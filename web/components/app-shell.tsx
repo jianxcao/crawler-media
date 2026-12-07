@@ -457,6 +457,27 @@ function navIdFromPath(pathname: string): string {
   if (pathname.startsWith("/collections")) return "collections";
   if (pathname.startsWith("/discover/movie")) return "explore-movies";
   if (pathname.startsWith("/discover/tv")) return "explore-tv";
+  if (pathname === "/dashboard" || pathname.startsWith("/dashboard/")) return "dashboard";
+  if (pathname.startsWith("/plugins/")) {
+    const [, , pid] = pathname.split("/");
+    if (pid) {
+      try {
+        return `plugin:${decodeURIComponent(pid)}`;
+      } catch {
+        return "";
+      }
+    }
+  }
+  if (pathname.startsWith("/plugin-apps/")) {
+    const [, , pid] = pathname.split("/");
+    if (pid) {
+      try {
+        return `plugin:${decodeURIComponent(pid)}`;
+      } catch {
+        return "";
+      }
+    }
+  }
   return "";
 }
 

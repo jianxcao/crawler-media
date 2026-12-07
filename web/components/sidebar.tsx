@@ -1,7 +1,8 @@
 "use client";
 
 import { ArtworkImage } from "@/components/artwork-image";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 
 import {
   ActivityIcon,
@@ -11,10 +12,17 @@ import {
   FolderSyncIcon,
   LibraryIcon,
   PanelLeftIcon,
+  PlugIcon,
+  PlusIcon,
   TvIcon,
 } from "@/components/icons";
 import { JobCenter } from "@/components/job-center";
 import { UserMenu } from "@/components/user-menu";
+import {
+  listPlugins,
+  PLUGINS_CHANGED_EVENT,
+  type PluginSummaryView,
+} from "@/lib/api/plugins";
 import { useBackdrop } from "@/lib/backdrop";
 import { sidebarGlass } from "@/lib/glass";
 import { applyNavOrder } from "@/lib/sidebar-nav";
@@ -103,7 +111,42 @@ export function Sidebar({
   // 基底为 LiquidGlassCard 同款材质；设置页拖动滑杆时经预览草稿实时生效。
   const { prefs } = useUiPrefs();
   const glass = sidebarGlass(prefs.sidebar, prefs.theme);
-  const { canSearch } = usePermissions();
+  const { session } = useSession();
+  const { canSearch, isAdmin } = usePermissions();
+  const [installedPlugins, setInstalledPlugins] = useState<PluginSummaryView[]>([]);
+
+  useEffect(() => {
+    if (!isAdmin) {
+      setInstalledPlugins([]);
+      return;
+    }
+    let active = true;
+    let reqSeq = 0;
+    let currentController: AbortController | null = null;
+    const load = () => {
+      currentController?.abort();
+      const ac = new AbortController();
+      currentController = ac;
+      const seq = ++reqSeq;
+      listPlugins({ signal: ac.signal })
+        .then((res) => {
+          if (active && seq === reqSeq && !ac.signal.aborted) {
+            setInstalledPlugins(res.items.filter((p) => p.source !== "builtin"));
+          }
+        })
+        .catch(() => {
+          // Preserve last known plugin list on transient refresh errors
+        });
+    };
+    load();
+    window.addEventListener(PLUGINS_CHANGED_EVENT, load);
+    return () => {
+      active = false;
+      reqSeq += 1;
+      currentController?.abort();
+      window.removeEventListener(PLUGINS_CHANGED_EVENT, load);
+    };
+  }, [isAdmin, session.id]);
   // 个人排序：prefs 已含设置页的未保存草稿，因此在设置页拖动时这里即时跟随
   const visibleNavItems = useVisibleNavItems();
   const navItems = applyNavOrder(visibleNavItems, prefs.nav.order);
@@ -189,6 +232,45 @@ export function Sidebar({
               </button>
             );
           })}
+
+          {isAdmin && (
+            <div className="pt-3">
+              {!collapsed && <p className="group-label mb-1 px-3">插件</p>}
+              {installedPlugins.map((plugin) => {
+                const pluginNavId = `plugin:${plugin.id}`;
+                return (
+                  <Link
+                    key={plugin.id}
+                    to={`/plugins/${encodeURIComponent(plugin.id)}`}
+                    data-active={activeNav === pluginNavId}
+                    title={collapsed ? plugin.name : undefined}
+                    className={`glass-row nav-item py-2 max-md:py-2.5 ${collapsed ? "justify-center px-0" : "px-3"}`}
+                  >
+                    <PlugIcon className="size-[18px] shrink-0 max-md:size-[22px]" />
+                    {!collapsed && (
+                      <>
+                        <span className="flex-1 truncate text-ui font-medium">{plugin.name}</span>
+                        <span
+                          aria-label={plugin.enabled ? "运行中" : "已停用"}
+                          className={`size-2 shrink-0 rounded-full ${
+                            plugin.enabled ? "bg-emerald-400" : "bg-white/25"
+                          }`}
+                        />
+                      </>
+                    )}
+                  </Link>
+                );
+              })}
+              <Link
+                to="/settings/plugins?tab=market"
+                title={collapsed ? "插件市场" : undefined}
+                className={`glass-row nav-item py-2 text-[var(--text-muted)] hover:text-[var(--text)] max-md:py-2.5 ${collapsed ? "justify-center px-0" : "px-3"}`}
+              >
+                <PlusIcon className="size-[18px] shrink-0 max-md:size-[22px]" />
+                {!collapsed && <span className="flex-1 truncate text-ui font-medium">插件市场</span>}
+              </Link>
+            </div>
+          )}
         </div>
 
       </nav>

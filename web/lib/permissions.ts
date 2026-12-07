@@ -43,19 +43,27 @@ export function roleLabel(session: SessionView): string {
  */
 export function accessiblePathFor(session: SessionView, requestedPath: string): string {
   if (session.role === "member") {
-    // Agent 入口（首页输入台 / 直达页 / 会话页）一律挡在成员之外：界面上已经
-    // 不给入口，手输 URL 也不该看到一个后端全 403 的空壳页
+    const pathname = requestedPath.split(/[?#]/, 1)[0];
+    // Agent 入口与管理员插件工作区一律挡在成员之外：后端也会返回 403
     if (
-      requestedPath === "/" ||
-      requestedPath === "/new" ||
-      requestedPath.startsWith("/sessions/")
+      pathname === "/" ||
+      pathname === "/new" ||
+      pathname.startsWith("/sessions/") ||
+      pathname === "/settings/plugins" ||
+      pathname.startsWith("/settings/plugins/") ||
+      pathname === "/plugins" ||
+      pathname.startsWith("/plugins/") ||
+      pathname === "/plugin-apps" ||
+      pathname.startsWith("/plugin-apps/") ||
+      pathname === "/dashboard" ||
+      pathname.startsWith("/dashboard/")
     ) {
       return "/library";
     }
-    if (!session.capabilities.allow_subscribe && requestedPath.startsWith("/subscriptions")) {
+    if (!session.capabilities.allow_subscribe && pathname.startsWith("/subscriptions")) {
       return "/library";
     }
-    if (!session.capabilities.allow_search && requestedPath.startsWith("/search")) {
+    if (!session.capabilities.allow_search && pathname.startsWith("/search")) {
       return "/library";
     }
   }
