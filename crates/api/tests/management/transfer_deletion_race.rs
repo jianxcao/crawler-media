@@ -24,8 +24,15 @@ struct GatedDownloader {
 }
 
 impl Downloader for GatedDownloader {
-    fn add(&self, _torrent: &Torrent) -> Result<(), DownloaderError> {
-        Ok(())
+    fn submit_verified(
+        &self,
+        payload: &downloader::SubmitPayload,
+        _options: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, DownloaderError> {
+        Ok(downloader::ClientSubmitResult::Added {
+            already_owned: false,
+            info_hash: payload.info_hash().to_string(),
+        })
     }
 
     fn remove(&self, _torrent: &Torrent, _delete_files: bool) -> Result<(), DownloaderError> {
@@ -75,6 +82,8 @@ fn make_torrent() -> Torrent {
         detail_url: None,
         category: None,
         poster_url: None,
+        free_2x: false,
+        free_until: None,
     }
 }
 

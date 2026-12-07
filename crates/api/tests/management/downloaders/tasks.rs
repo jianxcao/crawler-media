@@ -82,6 +82,8 @@ fn seed_pending_at(root: &std::path::Path, enclosure: &str, submitted_at: i64) -
         detail_url: None,
         category: None,
         poster_url: None,
+        free_2x: false,
+        free_until: None,
     };
     store
         .merge_pending(
@@ -280,6 +282,7 @@ async fn list_tasks_does_not_bind_pending_to_same_size_different_title() {
         upload_speed: 0,
         info_hash: "bbbb".into(),
         owned_tags: vec![],
+        ..Default::default()
     });
     let app = router(state(
         tmp.path(),
@@ -342,8 +345,15 @@ async fn list_tasks_prunes_orphan_pending_rows() {
 
 struct UnsupportedSnapshotDownloader;
 impl downloader::Downloader for UnsupportedSnapshotDownloader {
-    fn add(&self, _torrent: &domain::Torrent) -> Result<(), downloader::DownloaderError> {
-        Ok(())
+    fn submit_verified(
+        &self,
+        payload: &downloader::SubmitPayload,
+        _options: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, downloader::DownloaderError> {
+        Ok(downloader::ClientSubmitResult::Added {
+            already_owned: false,
+            info_hash: payload.info_hash().to_string(),
+        })
     }
     fn completed_files(
         &self,
@@ -362,7 +372,7 @@ async fn list_tasks_does_not_prune_stale_pending_when_snapshots_unsupported() {
     let state = ApiState::new(
         Store::open(tmp.path().join("data")).unwrap(),
         "management-secret".into(),
-        indexer::ProfileSet::load(None).unwrap(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
         Arc::new(Fixtures {
             requests: Mutex::new(Vec::new()),
             bodies: HashMap::new(),
@@ -533,6 +543,7 @@ async fn untagged_reachable_snapshot_does_not_prune_stale_pending() {
         upload_speed: 0,
         info_hash: "cccccccccccccccccccccccccccccccccccccccc".into(),
         owned_tags: vec![],
+        ..Default::default()
     });
     let app = router(state(
         tmp.path(),
@@ -590,6 +601,8 @@ async fn d_l4_deleting_a_downloader_orphans_its_pending() {
             detail_url: None,
             category: None,
             poster_url: None,
+            free_2x: false,
+            free_until: None,
         };
         store
             .merge_pending(
@@ -708,6 +721,7 @@ async fn list_tasks_succeeds_without_writing_when_read_only_even_with_stale_abse
         upload_speed: 0,
         info_hash: "cccc".into(),
         owned_tags: vec![downloader::ownership_tag("https://pt.example/other")],
+        ..Default::default()
     });
     let base_state = state(
         tmp.path(),
