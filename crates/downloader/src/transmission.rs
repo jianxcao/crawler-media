@@ -1,11 +1,21 @@
-use std::path::{Path, PathBuf};
+#[path = "transmission_boost.rs"]
+mod boost_ops;
+#[path = "transmission_helpers.rs"]
+mod helpers;
+#[path = "transmission_submit.rs"]
+mod submit_ops;
+use helpers::{RpcResponse, base64_basic, extract_item_files, is_transmission_post_send_err};
+
+use std::path::PathBuf;
 
 use domain::Torrent;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use ureq::typestate::WithBody;
 
-use crate::{Downloader, DownloaderError, PathMap, agent_for_url, apply_maps};
+use crate::{
+    ClientSubmitResult, ClientTaskQuery, Downloader, DownloaderError, PathMap, SubmitOptions,
+    SubmitPayload, agent_for_url,
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct TransmissionConfig {
@@ -32,40 +42,6 @@ impl std::fmt::Debug for TransmissionConfig {
     }
 }
 
-#[cfg(test)]
-mod debug_tests {
-    use super::TransmissionConfig;
-
-    #[test]
-    fn debug_never_prints_the_password() {
-        let config = TransmissionConfig {
-            url: "http://127.0.0.1:9091".into(),
-            username: Some("admin".into()),
-            password: Some("transmission-password-secret".into()),
-            path_maps: Vec::new(),
-        };
-        let rendered = format!("{config:?}");
-        assert!(
-            !rendered.contains("transmission-password-secret"),
-            "Debug 不得输出 password: {rendered}"
-        );
-        assert!(rendered.contains("<redacted>"), "{rendered}");
-        assert!(rendered.contains("127.0.0.1:9091"), "{rendered}");
-        assert!(rendered.contains("admin"), "{rendered}");
-
-        let anonymous = TransmissionConfig {
-            url: "http://127.0.0.1:9091".into(),
-            username: None,
-            password: None,
-            path_maps: Vec::new(),
-        };
-        assert!(
-            format!("{anonymous:?}").contains("None"),
-            "未配置口令应可诊断"
-        );
-    }
-}
-
 pub struct TransmissionDownloader {
     config: TransmissionConfig,
     session: parking_lot::Mutex<Option<String>>,
@@ -74,31 +50,6 @@ pub struct TransmissionDownloader {
 }
 
 impl TransmissionDownloader {
-    fn claim_duplicate(&self, hash: &str, torrent: &Torrent) -> Result<(), DownloaderError> {
-        let got = self.rpc(
-            "torrent-get",
-            json!({ "ids": [hash], "fields": ["labels"] }),
-        )?;
-        let mut labels: Vec<String> = got["torrents"][0]["labels"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect();
-        for wanted in [
-            crate::TASK_TAG.to_string(),
-            crate::ownership_tag(&torrent.enclosure),
-            crate::CLAIMED_TAG.to_string(),
-        ] {
-            if !labels.contains(&wanted) {
-                labels.push(wanted);
-            }
-        }
-        self.rpc("torrent-set", json!({ "ids": [hash], "labels": labels }))?;
-        tracing::info!(torrent = %torrent.title, %hash, "Transmission 已有同 hash 任务，补打标签认领");
-        Ok(())
-    }
-
     /// Review H-3: the task carries `CLAIMED_TAG` (unknown counts as claimed).
     fn hash_claimed(&self, hash: &str) -> bool {
         match self.rpc(
@@ -174,7 +125,9 @@ impl TransmissionDownloader {
 
     fn rpc(&self, method: &str, arguments: Value) -> Result<Value, DownloaderError> {
         let payload = json!({ "method": method, "arguments": arguments }).to_string();
-        let response = self.send(&payload)?;
+        let response = self
+            .send(&payload)
+            .map_err(|e| DownloaderError::Message(e.to_string()))?;
         if let Some(session) = response
             .headers()
             .get("X-Transmission-Session-Id")
@@ -194,7 +147,7 @@ impl TransmissionDownloader {
         Ok(parsed.arguments)
     }
 
-    fn send(&self, payload: &str) -> Result<ureq::http::Response<ureq::Body>, DownloaderError> {
+    fn send(&self, payload: &str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
         let agent = agent_for_url(&self.config.url, false);
         let make_req = |session_id: Option<&str>| {
             let mut request = agent.post(&self.config.url);
@@ -211,9 +164,7 @@ impl TransmissionDownloader {
         };
 
         let current_session = self.session.lock().clone();
-        let resp = make_req(current_session.as_deref())
-            .send(payload)
-            .map_err(|err| DownloaderError::Message(err.to_string()))?;
+        let resp = make_req(current_session.as_deref()).send(payload)?;
 
         if resp.status().as_u16() == 409 {
             return self.retry_after_409(&resp, payload, &make_req);
@@ -222,7 +173,7 @@ impl TransmissionDownloader {
         if !resp.status().is_success() {
             let status = resp.status();
             tracing::error!(url = %self.config.url, %status, "Transmission 响应非成功状态");
-            return Err(DownloaderError::Message(format!("HTTP error {status}")));
+            return Err(ureq::Error::StatusCode(status.as_u16()));
         }
         Ok(resp)
     }
@@ -232,39 +183,168 @@ impl TransmissionDownloader {
         resp: &ureq::http::Response<ureq::Body>,
         payload: &str,
         make_req: &F,
-    ) -> Result<ureq::http::Response<ureq::Body>, DownloaderError>
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>
     where
         F: Fn(Option<&str>) -> ureq::RequestBuilder<WithBody>,
     {
-        let new_token = resp
+        let Some(new_token) = resp
             .headers()
             .get("X-Transmission-Session-Id")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
-            .ok_or_else(|| {
-                tracing::error!(url = %self.config.url, "Transmission 409 响应缺少 X-Transmission-Session-Id");
-                DownloaderError::Message("missing X-Transmission-Session-Id on 409 response".into())
-            })?;
+        else {
+            tracing::error!(url = %self.config.url, "Transmission 409 响应缺少 X-Transmission-Session-Id");
+            return Err(ureq::Error::StatusCode(409));
+        };
         *self.session.lock() = Some(new_token.clone());
-        let retry_resp = make_req(Some(&new_token))
-            .send(payload)
-            .map_err(|err| DownloaderError::Message(err.to_string()))?;
+        let retry_resp = make_req(Some(&new_token)).send(payload)?;
         if retry_resp.status().as_u16() == 409 {
             tracing::error!(url = %self.config.url, "带新 Session ID 重试后 Transmission 仍然返回 409");
-            return Err(DownloaderError::Message(
-                "Transmission rejected session challenge token".into(),
-            ));
+            return Err(ureq::Error::StatusCode(409));
         }
         if !retry_resp.status().is_success() {
             let status = retry_resp.status();
             tracing::error!(url = %self.config.url, %status, "Transmission 重试响应非成功状态");
-            return Err(DownloaderError::Message(format!("HTTP error {status}")));
+            return Err(ureq::Error::StatusCode(status.as_u16()));
         }
         Ok(retry_resp)
+    }
+
+    fn fetch_task_row(&self, info_hash: &str) -> Result<Option<Value>, DownloaderError> {
+        let normalized = info_hash.trim().to_ascii_lowercase();
+        let mut fields = vec!["id", "hashString", "error", "status"];
+        if self.labels_supported {
+            fields.push("labels");
+        }
+        let got = self.rpc(
+            "torrent-get",
+            json!({ "ids": [normalized], "fields": fields }),
+        )?;
+        let Some(items) = got["torrents"].as_array() else {
+            return Ok(None);
+        };
+        Ok(items
+            .iter()
+            .find(|row| {
+                row["hashString"]
+                    .as_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&normalized))
+            })
+            .cloned())
+    }
+}
+
+const TASK_SNAPSHOT_FIELDS: &[&str] = &[
+    "name",
+    "hashString",
+    "totalSize",
+    "percentDone",
+    "rateDownload",
+    "rateUpload",
+    "uploadedEver",
+    "downloadedEver",
+    "status",
+    "secondsSeeding",
+    "addedDate",
+    "doneDate",
+    "activityDate",
+];
+
+fn opt_positive_timestamp(item: &Value, key: &str) -> Option<i64> {
+    item.get(key).and_then(Value::as_i64).filter(|&ts| ts > 0)
+}
+
+fn parse_task_snapshot(item: &Value) -> crate::TaskSnapshot {
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let info_hash = item
+        .get("hashString")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let size_bytes = item.get("totalSize").and_then(Value::as_u64).unwrap_or(0);
+    let labels = item["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let tag = labels
+        .clone()
+        .find(|label| *label == crate::TASK_TAG)
+        .unwrap_or("")
+        .to_string();
+    let owned_tags = crate::owned_tags_from(labels.clone());
+    let user_tags = crate::user_tags_from(labels);
+    let progress = item
+        .get("percentDone")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let download_speed = item
+        .get("rateDownload")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let upload_speed = item.get("rateUpload").and_then(Value::as_u64).unwrap_or(0);
+    let downloaded_bytes = item
+        .get("downloadedEver")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let uploaded_bytes = item
+        .get("uploadedEver")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tr_status = item.get("status").and_then(Value::as_i64).unwrap_or(0);
+    // Transmission status: 0=stopped, 1=check_wait, 2=check, 3=download_wait, 4=download, 5=seed_wait, 6=seed
+    let state = match tr_status {
+        0 if progress >= 1.0 => "pausedUP".into(),
+        0 => "pausedDL".into(),
+        1 | 2 => "checkingDL".into(),
+        3 | 4 => "downloading".into(),
+        5 | 6 => "uploading".into(),
+        _ => "unknown".into(),
+    };
+    let seeding_secs = item
+        .get("secondsSeeding")
+        .and_then(|v| {
+            v.as_i64()
+                .map(|n| u64::try_from(n.max(0)).unwrap_or(0))
+                .or_else(|| v.as_u64())
+        })
+        .unwrap_or(0);
+    let ratio = if size_bytes > 0 {
+        uploaded_bytes as f64 / size_bytes as f64
+    } else {
+        0.0
+    };
+    crate::TaskSnapshot {
+        info_hash,
+        name,
+        progress,
+        size_bytes,
+        download_speed,
+        upload_speed,
+        downloaded_bytes,
+        uploaded_bytes,
+        state,
+        tag,
+        owned_tags,
+        ratio,
+        seeding_secs,
+        added_at: opt_positive_timestamp(item, "addedDate"),
+        completed_at: opt_positive_timestamp(item, "doneDate"),
+        last_activity_at: opt_positive_timestamp(item, "activityDate"),
+        category: None,
+        user_tags,
     }
 }
 
 impl Downloader for TransmissionDownloader {
+    fn supports_labels(&self) -> bool {
+        self.labels_supported
+    }
+
     fn remember_identity(&self, torrent: &Torrent, hash: &str) -> Result<(), DownloaderError> {
         if let Some(hash) = crate::owned::normalize_hash(hash) {
             self.identities
@@ -275,51 +355,64 @@ impl Downloader for TransmissionDownloader {
         Ok(())
     }
 
-    fn add(&self, torrent: &Torrent) -> Result<(), DownloaderError> {
-        self.add_resolved(torrent, &torrent.enclosure)
-    }
-
-    fn add_resolved(&self, torrent: &Torrent, download_url: &str) -> Result<(), DownloaderError> {
-        self.add_with_options(torrent, download_url, None)
-    }
-
-    fn add_with_options(
+    fn submit_verified(
         &self,
-        torrent: &Torrent,
-        download_url: &str,
-        save_path: Option<&str>,
-    ) -> Result<(), DownloaderError> {
-        tracing::info!(torrent = %torrent.title, download_url, "添加种子到 Transmission");
-        let mut arguments = json!({ "filename": download_url, "paused": false });
-        if let Some(save_path) = save_path.filter(|path| !path.trim().is_empty()) {
-            arguments["download-dir"] = json!(save_path);
+        payload: &SubmitPayload,
+        options: &SubmitOptions,
+    ) -> Result<ClientSubmitResult, DownloaderError> {
+        let info_hash = payload.info_hash().trim().to_ascii_lowercase();
+        boost_ops::validate_tr_submit_options(&info_hash, options)?;
+        if let Some(existing) = self.check_existing_task_before_add(&info_hash, options)? {
+            return Ok(existing);
         }
-        if self.labels_supported {
-            arguments["labels"] =
-                json!([crate::TASK_TAG, crate::ownership_tag(&torrent.enclosure)]);
-        }
-        let added = self.rpc("torrent-add", arguments).map_err(|e| {
-            tracing::error!(torrent = %torrent.title, error = %e, "添加种子到 Transmission 失败");
-            e
-        })?;
-        // D-H2: a duplicate (e.g. added by hand) keeps its old labels; add ours
-        // so ownership survives restarts. Existing labels are preserved.
-        if self.labels_supported
-            && let Some(hash) = added["torrent-duplicate"]["hashString"].as_str()
-        {
-            self.claim_duplicate(hash, torrent)?;
-        }
-        for field in ["torrent-added", "torrent-duplicate"] {
-            if let Some(hash) = added[field]["hashString"]
-                .as_str()
-                .and_then(crate::owned::normalize_hash)
-            {
-                self.identities
-                    .lock()
-                    .insert(torrent.enclosure.clone(), hash);
+        let arguments = self.build_torrent_add_arguments(payload, options);
+        let rpc_payload = json!({ "method": "torrent-add", "arguments": arguments }).to_string();
+        let response = match self.send(&rpc_payload) {
+            Ok(resp) => resp,
+            Err(err) => {
+                return if is_transmission_post_send_err(&err) {
+                    Ok(ClientSubmitResult::UnknownOutcome {
+                        reason: err.to_string(),
+                    })
+                } else {
+                    Err(DownloaderError::Message(err.to_string()))
+                };
             }
-        }
-        Ok(())
+        };
+        self.parse_torrent_add_response(response, &info_hash, options)
+    }
+
+    fn query_task_status(
+        &self,
+        info_hash: &str,
+        ownership_tag: &str,
+    ) -> Result<ClientTaskQuery, DownloaderError> {
+        let Some(row) = self.fetch_task_row(info_hash)? else {
+            return Ok(ClientTaskQuery::default());
+        };
+        let owned_by_tag = self.labels_supported
+            && !ownership_tag.trim().is_empty()
+            && row["labels"]
+                .as_array()
+                .is_some_and(|ls| ls.iter().any(|v| v.as_str() == Some(ownership_tag)));
+        let broken = row["error"].as_i64().unwrap_or(0) != 0;
+        let tr_status = row["status"].as_i64().unwrap_or(-1);
+        let paused = tr_status == 0;
+        let state = match tr_status {
+            0 => Some("stopped".into()),
+            1 | 2 => Some("checking".into()),
+            3 | 4 => Some("downloading".into()),
+            5 | 6 => Some("seeding".into()),
+            _ => None,
+        };
+        Ok(ClientTaskQuery {
+            exists: true,
+            info_hash: row["hashString"].as_str().map(|s| s.to_ascii_lowercase()),
+            owned_by_tag,
+            broken,
+            state,
+            paused,
+        })
     }
 
     fn remove(&self, torrent: &Torrent, delete_files: bool) -> Result<(), DownloaderError> {
@@ -507,17 +600,7 @@ impl Downloader for TransmissionDownloader {
     }
 
     fn task_snapshots(&self) -> Result<Vec<crate::TaskSnapshot>, DownloaderError> {
-        let mut fields = vec![
-            "name",
-            "hashString",
-            "totalSize",
-            "percentDone",
-            "rateDownload",
-            "rateUpload",
-            "uploadedEver",
-            "downloadedEver",
-            "status",
-        ];
+        let mut fields = TASK_SNAPSHOT_FIELDS.to_vec();
         if self.labels_supported {
             fields.push("labels");
         }
@@ -531,143 +614,82 @@ impl Downloader for TransmissionDownloader {
             tracing::error!("Transmission 任务快照缺少 torrents 数组");
             DownloaderError::Message("invalid Transmission task snapshot list".into())
         })?;
-        let mut snapshots = Vec::new();
-        for item in items {
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let info_hash = item
-                .get("hashString")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let size_bytes = item.get("totalSize").and_then(Value::as_u64).unwrap_or(0);
-            let tag = item["labels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .find(|label| *label == crate::TASK_TAG)
-                .unwrap_or("")
-                .to_string();
-            let owned_tags = crate::owned_tags_from(
-                item["labels"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str),
-            );
-            let progress = item
-                .get("percentDone")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let download_speed = item
-                .get("rateDownload")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let upload_speed = item.get("rateUpload").and_then(Value::as_u64).unwrap_or(0);
-            let downloaded_bytes = item
-                .get("downloadedEver")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let uploaded_bytes = item
-                .get("uploadedEver")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let tr_status = item.get("status").and_then(Value::as_i64).unwrap_or(0);
-            // Transmission status: 0=stopped, 1=check_wait, 2=check, 3=download_wait, 4=download, 5=seed_wait, 6=seed
-            let state = match tr_status {
-                0 if progress >= 1.0 => "pausedUP".into(),
-                0 => "pausedDL".into(),
-                1 | 2 => "checkingDL".into(),
-                3 | 4 => "downloading".into(),
-                5 | 6 => "uploading".into(),
-                _ => "unknown".into(),
-            };
-            snapshots.push(crate::TaskSnapshot {
-                info_hash,
-                name,
-                progress,
-                size_bytes,
-                download_speed,
-                upload_speed,
-                downloaded_bytes,
-                uploaded_bytes,
-                state,
-                tag,
-                owned_tags,
-            });
-        }
-        Ok(snapshots)
+        Ok(items.iter().map(parse_task_snapshot).collect())
+    }
+
+    fn task_files_by_hash(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<crate::TaskFileSet>, DownloaderError> {
+        self.tr_task_files_by_hash(info_hash)
+    }
+
+    fn set_task_tags(&self, info_hash: &str, tags: &[String]) -> Result<(), DownloaderError> {
+        self.tr_set_task_tags(info_hash, tags)
+    }
+
+    fn set_task_limits(
+        &self,
+        info_hash: &str,
+        upload_limit: Option<u64>,
+        download_limit: Option<u64>,
+    ) -> Result<(), DownloaderError> {
+        self.tr_set_task_limits(info_hash, upload_limit, download_limit)
+    }
+
+    fn disk_free_space(&self) -> Result<crate::DiskSpaceInfo, DownloaderError> {
+        self.tr_disk_free_space()
     }
 }
 
-fn extract_item_files(item: &Value, path_maps: &[PathMap], files: &mut Vec<PathBuf>) {
-    let dir = item
-        .get("downloadDir")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if let Some(listed) = item.get("files").and_then(Value::as_array) {
-        let file_stats = item.get("fileStats").and_then(Value::as_array);
-        for (i, file) in listed.iter().enumerate() {
-            let bytes_completed = file
-                .get("bytesCompleted")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let length = file.get("length").and_then(Value::as_u64).unwrap_or(0);
-            // 验证是否被用户 deselect
-            let wanted = file_stats
-                .and_then(|stats| stats.get(i))
-                .and_then(|stat| stat.get("wanted"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            if !wanted {
-                continue;
-            }
-            // 未完成下载的文件不收集
-            if length > 0 && bytes_completed < length {
-                continue;
-            }
-            let name = file.get("name").and_then(Value::as_str).unwrap_or("");
-            if !name.is_empty() {
-                files.push(apply_maps(&Path::new(dir).join(name), path_maps));
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_snapshot_maps_seeding_secs_and_positive_timestamps() {
+        assert!(TASK_SNAPSHOT_FIELDS.contains(&"secondsSeeding"));
+        assert!(TASK_SNAPSHOT_FIELDS.contains(&"addedDate"));
+        assert!(TASK_SNAPSHOT_FIELDS.contains(&"doneDate"));
+        assert!(TASK_SNAPSHOT_FIELDS.contains(&"activityDate"));
+
+        let snap = parse_task_snapshot(&json!({
+            "name": "Movie.2026",
+            "hashString": "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+            "totalSize": 2000,
+            "percentDone": 1.0,
+            "rateDownload": 0,
+            "rateUpload": 512,
+            "uploadedEver": 4000,
+            "downloadedEver": 2000,
+            "status": 6,
+            "secondsSeeding": 7200,
+            "addedDate": 1_700_000_000,
+            "doneDate": 1_700_000_600,
+            "activityDate": 1_700_007_800,
+            "labels": ["crawler-media", "cm-op:op1", "boost"]
+        }));
+        assert_eq!(snap.seeding_secs, 7200);
+        assert_eq!(snap.added_at, Some(1_700_000_000));
+        assert_eq!(snap.completed_at, Some(1_700_000_600));
+        assert_eq!(snap.last_activity_at, Some(1_700_007_800));
+        assert_eq!(snap.owned_tags, vec!["cm-op:op1"]);
+        assert_eq!(snap.user_tags, vec!["boost"]);
+
+        let zero_ts = parse_task_snapshot(&json!({
+            "name": "Downloading.2026",
+            "hashString": "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+            "totalSize": 2000,
+            "percentDone": 0.25,
+            "status": 4,
+            "secondsSeeding": -15,
+            "addedDate": 0,
+            "doneDate": -1,
+            "activityDate": 0
+        }));
+        assert_eq!(zero_ts.seeding_secs, 0);
+        assert_eq!(zero_ts.added_at, None);
+        assert_eq!(zero_ts.completed_at, None);
+        assert_eq!(zero_ts.last_activity_at, None);
     }
-}
-
-#[derive(Deserialize)]
-struct RpcResponse {
-    result: String,
-    #[serde(default)]
-    arguments: Value,
-}
-
-fn base64_basic(user: &str, pass: &str) -> String {
-    encode(format!("{user}:{pass}").as_bytes())
-}
-
-fn encode(input: &[u8]) -> String {
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in input.chunks(3) {
-        let a = chunk[0];
-        let b = chunk.get(1).copied().unwrap_or(0);
-        let c = chunk.get(2).copied().unwrap_or(0);
-        out.push(T[(a >> 2) as usize] as char);
-        out.push(T[(((a & 3) << 4) | (b >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(T[(((b & 15) << 2) | (c >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(T[(c & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }

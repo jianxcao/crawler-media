@@ -79,6 +79,13 @@ impl SiteResponsePolicy for NexusPhpPolicy {
             "您今天已签到",
             "今天已经签到",
             "已经签到过",
+            "拒绝访问：已签到，无需再签",
+            "拒绝访问:已签到,无需再签",
+            "拒絕訪問：已簽到，無需再簽",
+            "已签到，无需再签",
+            "已签到,无需再签",
+            "已簽到，無需再簽",
+            "已签到",
             "已簽到",
             "You have already attended",
         ];
@@ -282,7 +289,7 @@ fn confirmation_suffix(suffix: &str) -> bool {
         })
 }
 
-pub(crate) fn reject_challenge(body: &str) -> Result<(), PluginError> {
+pub fn reject_challenge(body: &str) -> Result<(), PluginError> {
     let css = "input[type='password' i], input[name='password' i], form[action*='login' i], input[name*='captcha' i], input[id*='captcha' i], img[src*='captcha' i], iframe[src*='captcha' i], .g-recaptcha, .h-captcha, #challenge-form, #cf-challenge-running";
     if has_element(body, css)?
         || [
