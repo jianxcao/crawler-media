@@ -48,15 +48,8 @@ impl SiteResponsePolicy for NexusPhpPolicy {
         reject_challenge(body)?;
         // Keep inline markup in its containing clause; a child span is not independent evidence.
         let document = Html::parse_document(body);
-        let containers = document
-            .tree
-            .root()
-            .descendants()
-            .filter_map(ElementRef::wrap)
-            .filter(|element| is_clause_container(element.value().name()))
-            .filter(|element| !excluded(*element))
-            .map(|element| (element, normalize(&visible_text(element))))
-            .collect::<Vec<_>>();
+        let mut containers = Vec::new();
+        collect_clause_containers(document.root_element(), &mut containers);
         if containers.iter().any(|(_, text)| {
             [
                 "签到失败",
@@ -95,24 +88,23 @@ impl SiteResponsePolicy for NexusPhpPolicy {
             "Attendance successful",
             "Check-in successful",
         ];
-        let confirmed = |markers: &[&str]| {
+        let confirmed = |markers: &[&str], suffix_ok: fn(&str) -> bool| {
             containers.iter().any(|(element, text)| {
-                // Wrappers cannot launder confirmation from a nested help/result block.
-                !element
-                    .descendants()
-                    .skip(1)
-                    .filter_map(ElementRef::wrap)
-                    .any(|child| is_clause_container(child.value().name()) || help_semantics(child))
+                markers
+                    .iter()
+                    .any(|marker| text.strip_prefix(&normalize(marker)).is_some_and(suffix_ok))
+                    && !has_nested_clause_or_help(*element)
                     && !instructional_context(*element)
-                    && markers.iter().any(|marker| {
-                        text.strip_prefix(&normalize(marker))
-                            .is_some_and(confirmation_suffix)
-                    })
             })
         };
-        if confirmed(&already) {
+        let confirmed_nth_summary = containers.iter().any(|(element, text)| {
+            is_nth_checkin_summary(text)
+                && !has_nested_clause_or_help(*element)
+                && !instructional_context(*element)
+        });
+        if confirmed(&already, already_confirmation_suffix) {
             Ok(CheckInOutcome::AlreadyCompleted)
-        } else if confirmed(&success) {
+        } else if confirmed(&success, confirmation_suffix) || confirmed_nth_summary {
             Ok(CheckInOutcome::Completed)
         } else {
             Err(PluginError::Fetch(
@@ -150,51 +142,90 @@ fn is_clause_container(name: &str) -> bool {
     )
 }
 
-fn excluded(element: ElementRef<'_>) -> bool {
-    std::iter::once(element)
-        .chain(element.ancestors().filter_map(ElementRef::wrap))
-        .any(|ancestor| {
-            let element = ancestor.value();
-            let style = normalize(element.attr("style").unwrap_or_default());
-            matches!(element.name(), "script" | "style" | "noscript" | "template")
-                || element.attr("hidden").is_some()
-                || element
-                    .attr("aria-hidden")
-                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-                || style.contains("display:none")
-                || style.contains("visibility:hidden")
-        })
-}
-
-fn visible_text(element: ElementRef<'_>) -> String {
+fn has_nested_clause_or_help(element: ElementRef<'_>) -> bool {
     element
         .descendants()
-        .filter(|node| !node.ancestors().filter_map(ElementRef::wrap).any(excluded))
-        .filter_map(|node| node.value().as_text())
-        .map(|text| &**text)
-        .collect()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|child| is_clause_container(child.value().name()) || help_semantics(child))
+}
+
+fn is_self_excluded(element: ElementRef<'_>) -> bool {
+    let raw = element.value();
+    let style = normalize(raw.attr("style").unwrap_or_default());
+    matches!(raw.name(), "script" | "style" | "noscript" | "template")
+        || raw.attr("hidden").is_some()
+        || raw
+            .attr("aria-hidden")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        || style.contains("display:none")
+        || style.contains("visibility:hidden")
+}
+
+fn collect_clause_containers<'a>(
+    element: ElementRef<'a>,
+    out: &mut Vec<(ElementRef<'a>, String)>,
+) -> String {
+    if is_self_excluded(element) {
+        return String::new();
+    }
+    let mut combined = String::new();
+    for child in element.children() {
+        if let Some(text) = child.value().as_text() {
+            combined.push_str(&normalize(text));
+        } else if let Some(child_el) = ElementRef::wrap(child) {
+            combined.push_str(&collect_clause_containers(child_el, out));
+        }
+    }
+    if is_clause_container(element.value().name()) {
+        out.push((element, combined.clone()));
+    }
+    combined
+}
+
+fn collect_visible_normalized(element: ElementRef<'_>, out: &mut String) {
+    if is_self_excluded(element) {
+        return;
+    }
+    for child in element.children() {
+        if let Some(text) = child.value().as_text() {
+            out.push_str(&normalize(text));
+        } else if let Some(child_el) = ElementRef::wrap(child) {
+            collect_visible_normalized(child_el, out);
+        }
+    }
+}
+
+fn visible_normalized(element: ElementRef<'_>) -> String {
+    let mut out = String::new();
+    collect_visible_normalized(element, &mut out);
+    out
+}
+
+fn collect_context_text(element: ElementRef<'_>, out: &mut String) {
+    for child in element.children() {
+        if let Some(text) = child.value().as_text() {
+            out.push_str(&normalize(text));
+            continue;
+        }
+        let Some(child_el) = ElementRef::wrap(child) else {
+            continue;
+        };
+        if is_clause_container(child_el.value().name())
+            || matches!(child_el.value().name(), "footer" | "nav" | "header")
+            || is_self_excluded(child_el)
+            || matches!(visible_normalized(child_el).as_str(), "帮助" | "help")
+        {
+            continue;
+        }
+        collect_context_text(child_el, out);
+    }
 }
 
 fn context_text(element: ElementRef<'_>) -> String {
-    element
-        .descendants()
-        .filter_map(|node| {
-            let text = node.value().as_text()?;
-            for ancestor in node.ancestors().filter_map(ElementRef::wrap) {
-                if ancestor.id() == element.id() {
-                    break;
-                }
-                if is_clause_container(ancestor.value().name())
-                    || matches!(ancestor.value().name(), "footer" | "nav" | "header")
-                    || matches!(normalize(&visible_text(ancestor)).as_str(), "帮助" | "help")
-                    || excluded(ancestor)
-                {
-                    return None;
-                }
-            }
-            Some(&**text)
-        })
-        .collect()
+    let mut out = String::new();
+    collect_context_text(element, &mut out);
+    out
 }
 
 fn help_semantics(element: ElementRef<'_>) -> bool {
@@ -219,9 +250,9 @@ fn instructional_context(element: ElementRef<'_>) -> bool {
             // Parent context uses only its own prose/inline text, not sibling
             // result blocks or footer navigation elsewhere on the page.
             let text = if ancestor.id() == element.id() {
-                normalize(&visible_text(ancestor))
+                visible_normalized(ancestor)
             } else {
-                normalize(&context_text(ancestor))
+                context_text(ancestor)
             };
             help_semantics(ancestor)
                 || text.starts_with("if")
@@ -260,13 +291,53 @@ fn instructional_context(element: ElementRef<'_>) -> bool {
         })
 }
 
-fn confirmation_suffix(suffix: &str) -> bool {
+fn strip_clause_punctuation(suffix: &str) -> Option<&str> {
     let punctuation =
         |character| matches!(character, '！' | '!' | '，' | ',' | '。' | '.' | '：' | ':');
     if !suffix.is_empty() && !suffix.starts_with(punctuation) {
+        return None;
+    }
+    Some(suffix.trim_matches(punctuation))
+}
+
+fn already_confirmation_suffix(suffix: &str) -> bool {
+    if confirmation_suffix(suffix) {
+        return true;
+    }
+    let Some(stripped) = strip_clause_punctuation(suffix) else {
+        return false;
+    };
+    matches!(
+        stripped,
+        "请勿重复刷新"
+            | "请勿重复签到"
+            | "无需再签"
+            | "无需重复签到"
+            | "请明天再来"
+            | "明天再来"
+            | "明日再来"
+            | "请明日再来"
+    )
+}
+
+fn is_nth_checkin_summary(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("这是您的第") else {
+        return false;
+    };
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(0);
+    if digits == 0 || !rest[digits..].starts_with("次签到") {
         return false;
     }
-    let suffix = suffix.trim_matches(punctuation);
+    let Some((_, reward_tail)) = rest[digits..].split_once("本次签到获得") else {
+        return false;
+    };
+    reward_tail.starts_with(|c: char| c.is_ascii_digit())
+}
+
+fn confirmation_suffix(suffix: &str) -> bool {
+    let Some(suffix) = strip_clause_punctuation(suffix) else {
+        return false;
+    };
     if suffix.is_empty() {
         return true;
     }

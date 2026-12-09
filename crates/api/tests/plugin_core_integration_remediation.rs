@@ -451,6 +451,49 @@ async fn verify_site_enforces_foreground_write_admission_before_and_during_io() 
     );
 }
 
+async fn run_checkin_cmd(env: &HttpEnv, site_id: domain::SiteId, idem: &str) -> Value {
+    let rev = env.get_plugin_rev("cm.checkin").await;
+    let (st, _, b) = env
+        .send(req_json(
+            "POST",
+            "/api/v1/plugins/cm.checkin/commands",
+            Some(TOKEN),
+            &[
+                ("If-Match", &format!("\"{rev}\"")),
+                ("Idempotency-Key", idem),
+            ],
+            Some(json!({
+                "kind": "site.maintenance",
+                "payload": { "site_id": site_id.to_string(), "action": "check-in" }
+            })),
+        ))
+        .await;
+    let op_id = assert_ok(st, &b, StatusCode::ACCEPTED)["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    poll_op(env, &op_id).await
+}
+
+async fn catalog_supports_check_in(env: &HttpEnv, profile_id: &str) -> Value {
+    let (st, _, b) = env
+        .send(req_json(
+            "GET",
+            "/api/v1/sites/catalog",
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    assert_ok(st, &b, StatusCode::OK)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["profile_id"] == profile_id)
+        .unwrap()["supports_check_in"]
+        .clone()
+}
+
 async fn submit_boost_command(env: &HttpEnv, payload: Value, idem: &str) -> (StatusCode, Value) {
     let rev = env
         .state
@@ -722,65 +765,33 @@ async fn hdarea_api_key_check_in_via_plugin_actions_and_checkin_command_plus_cat
         &env, false, false, false, false,
     )
     .await;
-    let checkin_rev = env.get_plugin_rev("cm.checkin").await;
-    let (st_cmd, _, b_cmd) = env
-        .send(req_json(
-            "POST",
-            "/api/v1/plugins/cm.checkin/commands",
-            Some(TOKEN),
-            &[
-                ("If-Match", &format!("\"{checkin_rev}\"")),
-                ("Idempotency-Key", "hda-cmd-1"),
-            ],
-            Some(json!({
-                "kind": "site.maintenance",
-                "payload": { "site_id": hda_id.to_string(), "action": "check-in" }
-            })),
-        ))
-        .await;
-    let op_cmd_id = assert_ok(st_cmd, &b_cmd, StatusCode::ACCEPTED)["operation_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let op_cmd = poll_op(&env, &op_cmd_id).await;
+    let op_cmd = run_checkin_cmd(&env, hda_id, "hda-cmd-1").await;
     assert_eq!(op_cmd["state"], "succeeded", "op_cmd={op_cmd}");
+    // Same-day window on hda_id deduplicates against the completed receipt from hda-pa-1.
+    assert_eq!(signin_srv.hits.load(Ordering::SeqCst), 1);
+
+    // Submitting cm.checkin command on a fresh HDArea site exercises the API endpoint too.
+    let hda_id_2 = insert_test_site(
+        &env,
+        "HdareaCheckin2",
+        &format!("http://{}", signin_srv.addr),
+        "hdarea",
+        None,
+        Some("hda-live-key"),
+    );
+    let op_cmd2 = run_checkin_cmd(&env, hda_id_2, "hda-cmd-2").await;
+    assert_eq!(op_cmd2["state"], "succeeded", "op_cmd2={op_cmd2}");
     assert_eq!(signin_srv.hits.load(Ordering::SeqCst), 2);
 
     publish_yaml_plugin_with_maint(&env.state, true);
-    let (st_cat1, _, b_cat1) = env
-        .send(req_json(
-            "GET",
-            "/api/v1/sites/catalog",
-            Some(TOKEN),
-            &[],
-            None,
-        ))
-        .await;
-    let cat1 = assert_ok(st_cat1, &b_cat1, StatusCode::OK);
-    let entry1 = cat1
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["profile_id"] == "plugin:org.example.yaml-maint/customapi")
-        .unwrap();
-    assert_eq!(entry1["supports_check_in"], true);
+    assert_eq!(
+        catalog_supports_check_in(&env, "plugin:org.example.yaml-maint/customapi").await,
+        true
+    );
 
     publish_yaml_plugin_with_maint(&env.state, false);
-    let (st_cat2, _, b_cat2) = env
-        .send(req_json(
-            "GET",
-            "/api/v1/sites/catalog",
-            Some(TOKEN),
-            &[],
-            None,
-        ))
-        .await;
-    let cat2 = assert_ok(st_cat2, &b_cat2, StatusCode::OK);
-    let entry2 = cat2
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["profile_id"] == "plugin:org.example.yaml-maint/customapi")
-        .unwrap();
-    assert_eq!(entry2["supports_check_in"], false);
+    assert_eq!(
+        catalog_supports_check_in(&env, "plugin:org.example.yaml-maint/customapi").await,
+        false
+    );
 }

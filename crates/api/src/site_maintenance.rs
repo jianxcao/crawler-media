@@ -5,8 +5,8 @@ use std::sync::Arc;
 use domain::{MaintenanceVia, Site, SiteId};
 use hooks::{HookPipeline, LoginPlugin, PluginError, SiteCredentials};
 use indexer::{
-    Framework, IndexerError, MaintenanceAction, MaintenanceCallContext, MaintenanceProvider,
-    MaintenanceState,
+    Framework, IndexerError, MaintenanceAction, MaintenanceCallContext, MaintenanceOutcome,
+    MaintenanceProvider, MaintenanceState,
 };
 use store::{
     ClaimSiteMaintenanceReceipt, FinalizeSiteMaintenanceReceipt, SiteMaintenanceAction,
@@ -291,28 +291,27 @@ fn with_maintenance_store<T>(
     }
 }
 
-fn execute_receipt_maintenance_inner(
+enum ReceiptClaimStep {
+    Immediate(MaintenanceExecutionResult),
+    Claimed(SiteMaintenanceReceipt),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_window_receipt(
     state: &ApiState,
     observed: &SiteObservation,
     action: MaintenanceAction,
-    explicit_provider_id: Option<&str>,
+    plugin_id: String,
+    provider_id: String,
+    generation: i64,
     now_utc: i64,
-    job_id: &str,
     foreground: bool,
-) -> Result<Result<MaintenanceExecutionResult, MaintenanceError>, axum::response::Response> {
-    let site = observed.site().clone();
-    let (plugin_id, generation, provider) =
-        match resolve_maintenance_provider(state, &site, action, explicit_provider_id) {
-            Ok(triple) => triple,
-            Err(err) => return Ok(Err(err)),
-        };
-    let provider_id = provider.descriptor().id.clone();
-
+) -> Result<Result<ReceiptClaimStep, MaintenanceError>, axum::response::Response> {
+    let site = observed.site();
     let window = match crate::maintenance_window::compute_window(&site.timezone, now_utc) {
         Ok(w) => w,
         Err(err) => return Ok(Err(MaintenanceError::InvalidTimezone(err))),
     };
-
     let claim_input = ClaimSiteMaintenanceReceipt {
         site_id: site.id,
         action: to_store_action(action),
@@ -332,8 +331,7 @@ fn execute_receipt_maintenance_inner(
         Ok(c) => c,
         Err(e) => return Ok(Err(MaintenanceError::Failed(e.to_string()))),
     };
-
-    let receipt = match claim {
+    match claim {
         SiteMaintenanceClaimResult::AlreadyCompleted(r) => {
             tracing::info!(
                 site_id = %site.id,
@@ -341,10 +339,12 @@ fn execute_receipt_maintenance_inner(
                 window_key = %r.window_key,
                 "Site maintenance deduplicated via existing completed receipt"
             );
-            return Ok(Ok(MaintenanceExecutionResult {
-                receipt: r,
-                deduplicated: true,
-            }));
+            Ok(Ok(ReceiptClaimStep::Immediate(
+                MaintenanceExecutionResult {
+                    receipt: r,
+                    deduplicated: true,
+                },
+            )))
         }
         SiteMaintenanceClaimResult::BlockedUnknown(r) => {
             tracing::warn!(
@@ -353,12 +353,86 @@ fn execute_receipt_maintenance_inner(
                 receipt_id = %r.receipt_id,
                 "Site maintenance blocked by unresolved unknown receipt"
             );
-            return Ok(Err(MaintenanceError::BlockedUnknown(r.receipt_id)));
+            Ok(Err(MaintenanceError::BlockedUnknown(r.receipt_id)))
         }
-        SiteMaintenanceClaimResult::InFlight(_) => {
-            return Ok(Err(MaintenanceError::InFlight));
-        }
-        SiteMaintenanceClaimResult::Claimed(r) => r,
+        SiteMaintenanceClaimResult::InFlight(_) => Ok(Err(MaintenanceError::InFlight)),
+        SiteMaintenanceClaimResult::Claimed(r) => Ok(Ok(ReceiptClaimStep::Claimed(r))),
+    }
+}
+
+fn execute_api_check_in_run(
+    state: &ApiState,
+    observed: &SiteObservation,
+    profile: &indexer::Profile,
+) -> Result<MaintenanceOutcome, IndexerError> {
+    let creds = crate::check_in::StoreSites::new(state, observed.clone());
+    let current = creds
+        .load(observed.site().id)
+        .map_err(|err| IndexerError::Fetch(hooks::sanitize_reason(&err.to_string())))?;
+    crate::check_in::perform_api_check_in(state, &current, profile)
+        .map(|()| MaintenanceOutcome {
+            state: MaintenanceState::Completed,
+            evidence: "api-check-in".into(),
+            session_capture: None,
+        })
+        .map_err(|err| IndexerError::Fetch(hooks::sanitize_reason(&err.to_string())))
+}
+
+fn execute_receipt_maintenance_inner(
+    state: &ApiState,
+    observed: &SiteObservation,
+    action: MaintenanceAction,
+    explicit_provider_id: Option<&str>,
+    now_utc: i64,
+    job_id: &str,
+    foreground: bool,
+) -> Result<Result<MaintenanceExecutionResult, MaintenanceError>, axum::response::Response> {
+    let site = observed.site().clone();
+    if action == MaintenanceAction::CheckIn
+        && explicit_provider_id.is_none()
+        && let Some(profile) = state.indexer.profile(&site.profile_id)
+        && crate::check_in::uses_api_check_in(&profile, &site)
+    {
+        let receipt = match claim_window_receipt(
+            state,
+            observed,
+            action,
+            "native.api".into(),
+            site.profile_id.clone(),
+            1,
+            now_utc,
+            foreground,
+        )? {
+            Ok(ReceiptClaimStep::Immediate(res)) => return Ok(Ok(res)),
+            Ok(ReceiptClaimStep::Claimed(r)) => r,
+            Err(err) => return Ok(Err(err)),
+        };
+        let run_res = execute_api_check_in_run(state, observed, &profile);
+        let done_now = store::unix_now();
+        return finalize_maintenance_run(
+            state, observed, action, receipt, run_res, done_now, foreground,
+        );
+    }
+
+    let (plugin_id, generation, provider) =
+        match resolve_maintenance_provider(state, &site, action, explicit_provider_id) {
+            Ok(triple) => triple,
+            Err(err) => return Ok(Err(err)),
+        };
+    let provider_id = provider.descriptor().id.clone();
+    let receipt = match claim_window_receipt(
+        state,
+        observed,
+        action,
+        plugin_id,
+        provider_id,
+        generation,
+        now_utc,
+        foreground,
+    )? {
+        Ok(ReceiptClaimStep::Immediate(res)) => return Ok(Ok(res)),
+        Ok(ReceiptClaimStep::Claimed(r)) => r,
+        Err(err) => return Ok(Err(err)),
     };
 
     let ctx = MaintenanceCallContext {
@@ -574,84 +648,27 @@ fn finalize_maintenance_run(
     }
 }
 
-pub(super) fn try_perform_api_check_in(
-    state: &ApiState,
-    observed: &SiteObservation,
-) -> Option<Result<MaintenanceExecutionResult, MaintenanceError>> {
-    let site = observed.site();
-    let profile = state.indexer.profile(&site.profile_id)?;
-    if !crate::check_in::uses_api_check_in(&profile, site) {
-        return None;
-    }
-    let creds = crate::check_in::StoreSites::new(state, observed.clone());
-    let current = match creds.load(site.id) {
-        Ok(s) => s,
-        Err(err) => {
-            return Some(Err(MaintenanceError::Failed(hooks::sanitize_reason(
-                &err.to_string(),
-            ))));
-        }
-    };
-    let now_utc = store::unix_now();
-    let window = match crate::maintenance_window::compute_window(&current.timezone, now_utc) {
-        Ok(w) => w,
-        Err(err) => return Some(Err(MaintenanceError::InvalidTimezone(err))),
-    };
-    Some(
-        crate::check_in::perform_api_check_in(state, &current, &profile)
-            .map(|()| MaintenanceExecutionResult {
-                receipt: SiteMaintenanceReceipt {
-                    receipt_id: format!("api-checkin:{}:{now_utc}", current.id),
-                    site_id: current.id,
-                    action: SiteMaintenanceAction::CheckIn,
-                    window_key: window.window_key,
-                    timezone: window.timezone,
-                    window_start_utc: window.window_start_utc,
-                    window_end_utc: window.window_end_utc,
-                    plugin_id: "native.api".into(),
-                    provider_id: current.profile_id.clone(),
-                    generation: 1,
-                    credential_epoch: observed.credential_epoch().storage_key().to_string(),
-                    state: SiteMaintenanceState::Completed,
-                    outcome: Some("completed".into()),
-                    evidence: Some("api-check-in".into()),
-                    revision: 1,
-                    created_at: now_utc,
-                    updated_at: now_utc,
-                },
-                deduplicated: false,
-            })
-            .map_err(|err| MaintenanceError::Failed(hooks::sanitize_reason(&err.to_string()))),
-    )
-}
-
 pub(crate) fn run_scheduled_check_in_for_site(
     state: &ApiState,
     observed: SiteObservation,
 ) -> Result<(), String> {
-    if let Some(res) = try_perform_api_check_in(state, &observed) {
-        return res.map(|_| ()).map_err(|e| e.to_string());
-    }
     let site = observed.site().clone();
-    match resolve_maintenance_provider(state, &site, MaintenanceAction::CheckIn, None) {
-        Ok(_) => {}
-        Err(MaintenanceError::Unsupported(reason)) => {
-            tracing::info!(site = %site.name, site_id = %site.id, %reason, "【站点签到】无可用维护 provider，跳过签到");
-            return Ok(());
-        }
-        Err(err) => return Err(err.to_string()),
-    }
     let now = store::unix_now();
-    execute_receipt_maintenance(
+    match execute_receipt_maintenance(
         state,
         &observed,
         MaintenanceAction::CheckIn,
         None,
         now,
         &format!("check-in:{}", site.id),
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    ) {
+        Ok(_) => Ok(()),
+        Err(MaintenanceError::Unsupported(reason)) => {
+            tracing::info!(site = %site.name, site_id = %site.id, %reason, "【站点签到】无可用维护 provider，跳过签到");
+            Ok(())
+        }
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 pub fn perform_login(
@@ -692,9 +709,6 @@ pub fn perform_check_in(
     state: &ApiState,
     observed: &SiteObservation,
 ) -> Result<MaintenanceExecutionResult, MaintenanceError> {
-    if let Some(res) = try_perform_api_check_in(state, observed) {
-        return res;
-    }
     execute_receipt_maintenance(
         state,
         observed,
@@ -709,9 +723,6 @@ pub(crate) fn perform_foreground_check_in(
     state: &ApiState,
     observed: &SiteObservation,
 ) -> Result<Result<MaintenanceExecutionResult, MaintenanceError>, axum::response::Response> {
-    if let Some(res) = try_perform_api_check_in(state, observed) {
-        return Ok(res);
-    }
     execute_foreground_receipt_maintenance(
         state,
         observed,

@@ -231,6 +231,10 @@ fn response(command: &Value, mode: &str, authenticated: bool, polls: &mut usize)
         "Page.navigate" if !authenticated || mode == "navigation" => {
             json!({"errorText":"navigation rejected"})
         }
+        "Page.navigate" if mode == "slow_navigate" => {
+            std::thread::sleep(Duration::from_millis(5200));
+            json!({"frameId":"frame", "loaderId":"loader"})
+        }
         "Page.navigate" => json!({"frameId":"frame", "loaderId":"loader"}),
         "Runtime.evaluate" if mode == "evaluation" => {
             json!({"exceptionDetails":{"text":"script failed"}})
@@ -741,4 +745,16 @@ fn cdp_plugin_page_open_clamps_websocket_handshake_to_caller_deadline() {
         elapsed < Duration::from_secs(1),
         "WS handshake ignored 250ms caller deadline and took {elapsed:?}"
     );
+}
+
+#[test]
+fn cdp_page_session_goto_honors_caller_deadline_beyond_default_5s() {
+    let fixture = Fixture::start("slow_navigate");
+    let page = open_cdp_session(&fixture.url).unwrap();
+    page.set_site_cookies("https://site.invalid/attendance.php", "session=secret")
+        .unwrap();
+    page.set_deadline(Instant::now() + Duration::from_secs(8));
+    page.goto("https://site.invalid/attendance.php")
+        .expect("PageSession::goto must honor 8s render deadline past 5s transport default");
+    assert_eq!(page.content().unwrap(), "<html>authenticated</html>");
 }

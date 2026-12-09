@@ -464,3 +464,78 @@ fn hdarea_api_mode_omits_stale_cookie_in_search_and_download_requests() {
         ))
     );
 }
+
+#[test]
+fn hdarea_api_defaults_absent_hr_to_false_and_parses_promotion_until() {
+    struct Stub;
+    impl Fetcher for Stub {
+        fn fetch(&self, _request: &FetchRequest) -> Result<String, IndexerError> {
+            Ok(r#"{
+              "success": true,
+              "code": 0,
+              "http_code": 200,
+              "data": {
+                "items": [
+                  {
+                    "id": 485169,
+                    "name": "Whited Nighttime S01E02",
+                    "category_id": 402,
+                    "size": 65579136,
+                    "seeders": 12,
+                    "sp_state": 2,
+                    "is_free": true,
+                    "promotion_until": "2026-12-10 13:14:08"
+                  },
+                  {
+                    "id": 485170,
+                    "name": "Marked HR Torrent",
+                    "category_id": 402,
+                    "size": 65579136,
+                    "seeders": 3,
+                    "sp_state": 2,
+                    "is_free": true,
+                    "hr": true
+                  },
+                  {
+                    "id": 485171,
+                    "name": "Paid With Stale Promo Until",
+                    "category_id": 402,
+                    "size": 65579136,
+                    "seeders": 3,
+                    "sp_state": 1,
+                    "is_free": false,
+                    "promotion_until": "2026-12-10 13:14:08"
+                  }
+                ]
+              }
+            }"#
+            .into())
+        }
+    }
+
+    let indexer = Indexer::new(RegistrySnapshot::builtin().unwrap(), Arc::new(Stub));
+    let mut site = hdarea_site("https://hdarea.club", Some("valid-key"), None);
+    site.timezone = "Asia/Shanghai".into();
+    let outcome = indexer.search(std::slice::from_ref(&site), "Whited");
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(outcome.torrents.len(), 3);
+
+    let default_non_hr = &outcome.torrents[0];
+    assert_eq!(
+        default_non_hr.hr,
+        Some(false),
+        "HDArea REST v1 omits hr when absent; must resolve to Some(false)"
+    );
+    assert_eq!(
+        default_non_hr.free_until,
+        indexer::parse_site_datetime("2026-12-10 13:14:08", "Asia/Shanghai")
+    );
+
+    let explicit_hr = &outcome.torrents[1];
+    assert_eq!(explicit_hr.hr, Some(true));
+    assert_eq!(explicit_hr.free_until, None);
+
+    let non_free = &outcome.torrents[2];
+    assert_eq!(non_free.hr, Some(false));
+    assert_eq!(non_free.free_until, None);
+}

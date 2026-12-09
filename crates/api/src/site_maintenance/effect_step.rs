@@ -259,28 +259,14 @@ pub(crate) fn execute_effect_step(
         }
     };
 
-    let outcome = if action == MaintenanceAction::CheckIn && req.provider_id.is_none() {
-        match super::try_perform_api_check_in(state, &observed) {
-            Some(res) => res,
-            None => execute_receipt_maintenance(
-                state,
-                &observed,
-                action,
-                None,
-                ctx.now,
-                &ctx.operation_id.to_string(),
-            ),
-        }
-    } else {
-        execute_receipt_maintenance(
-            state,
-            &observed,
-            action,
-            req.provider_id.as_deref(),
-            ctx.now,
-            &ctx.operation_id.to_string(),
-        )
-    };
+    let outcome = execute_receipt_maintenance(
+        state,
+        &observed,
+        action,
+        req.provider_id.as_deref(),
+        ctx.now,
+        &ctx.operation_id.to_string(),
+    );
 
     match outcome {
         Ok(res) => ExternalEffectStep::Succeeded {

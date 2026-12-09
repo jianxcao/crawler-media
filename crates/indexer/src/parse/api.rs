@@ -154,7 +154,7 @@ pub(crate) fn parse_hdarea_torrents(
     };
     Ok(items
         .into_iter()
-        .map(|item| item.into_torrent(site.id, &base, profile))
+        .map(|item| item.into_torrent(site, &base, profile))
         .collect())
 }
 
@@ -459,6 +459,8 @@ struct HdareaItem {
     #[serde(default, alias = "hit_and_run", deserialize_with = "de_opt_bool")]
     hr: Option<bool>,
     #[serde(default, deserialize_with = "de_opt_string")]
+    promotion_until: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
     imdb_id: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     poster_url: Option<String>,
@@ -469,12 +471,19 @@ struct HdareaItem {
 }
 
 impl HdareaItem {
-    fn into_torrent(self, site_id: domain::SiteId, base: &str, profile: &Profile) -> Torrent {
+    fn into_torrent(self, site: &Site, base: &str, profile: &Profile) -> Torrent {
         let free_2x = self.sp_state == Some(4);
         let free = free_2x
             || self.is_free == Some(true)
             || self.download_volume_factor.is_some_and(|v| v == 0.0)
             || matches!(self.sp_state, Some(2 | 4));
+        let free_until = if free {
+            self.promotion_until
+                .as_deref()
+                .and_then(|raw| crate::tz::parse_site_datetime(raw, &site.timezone))
+        } else {
+            None
+        };
         let id = self.id.filter(|s| !s.trim().is_empty());
         let enclosure = self
             .download_url
@@ -506,15 +515,15 @@ impl HdareaItem {
                     .and_then(|cname| normalize_category(cname, profile.categories.as_ref()))
             });
         Torrent {
-            site_id,
+            site_id: site.id,
             title: combine_title_and_subtitle(self.name, self.small_descr),
             enclosure,
             size_bytes: self.size.as_deref().and_then(parse_size),
             seeders: self.seeders,
             free,
             free_2x,
-            free_until: None,
-            hr: self.hr,
+            free_until,
+            hr: Some(self.hr.unwrap_or(false)),
             imdb_id: self.imdb_id.filter(|s| !s.trim().is_empty()),
             id,
             leechers: self.leechers,

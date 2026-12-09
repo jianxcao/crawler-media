@@ -371,3 +371,48 @@ fn repo_http_policy_enables_benchmark_fake_ip_domains() {
             .is_err()
     );
 }
+
+#[test]
+fn attendance_http_hop0_post_404_returns_fetch_while_redirect_then_404_returns_unknown_outcome() {
+    let (addr_404, srv_404) = spawn_single_response(
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: close\r\n\r\n404".to_vec(),
+    );
+    let err_hop0 = loopback_http(addr_404)
+        .post(
+            &format!("http://{addr_404}/attendance.php"),
+            "a=1",
+            None,
+            None,
+        )
+        .unwrap_err();
+    srv_404.join().unwrap();
+    assert!(
+        matches!(err_hop0, PluginError::Fetch(_)),
+        "hop-0 POST -> 404 must return Fetch so sites without attendance.php do not freeze unknown, got {err_hop0:?}"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let resp: &[u8] = if idx == 0 {
+                b"HTTP/1.1 302 Found\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: close\r\n\r\n404"
+            };
+            let _ = stream.write_all(resp);
+            let _ = stream.flush();
+        }
+    });
+    let err_redirect = loopback_http(addr)
+        .post(&format!("http://{addr}/attendance.php"), "a=1", None, None)
+        .unwrap_err();
+    srv.join().unwrap();
+    assert!(
+        matches!(err_redirect, PluginError::UnknownOutcome(_)),
+        "POST -> 302 -> GET 404 must return UnknownOutcome, got {err_redirect:?}"
+    );
+}

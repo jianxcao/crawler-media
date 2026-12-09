@@ -474,6 +474,9 @@ fn handle_non_2xx_attendance_response(
         {
             return challenge_err;
         }
+        if matches!(status, 400 | 404 | 405 | 410 | 422) {
+            return PluginError::Fetch(format!("http status: {status}"));
+        }
         return PluginError::UnknownOutcome(format!("http status: {status}"));
     }
     if matches!(status, 401 | 403 | 503)

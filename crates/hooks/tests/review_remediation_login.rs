@@ -349,3 +349,92 @@ fn audiences_profile_authenticates_serialized_userbar_logout_action() {
         "expected guest html to fail authentication"
     );
 }
+
+#[test]
+fn pterclub_repeat_notice_and_hhanclub_nth_summary_confirm_checkin_while_instructional_stays_rejected()
+ {
+    let policy = hooks::NexusPhpPolicy::default();
+    let site = domain::Site {
+        id: domain::SiteId::new(),
+        name: "PT".into(),
+        url: "https://pt.example".into(),
+        profile_id: "pterclub".into(),
+        cookie: Some("uid=valid".into()),
+        api_key: None,
+        rss_url: None,
+        proxy: None,
+        rate_limit_per_minute: None,
+        cdp_url: None,
+        downloader_id: None,
+        enabled: true,
+        maintenance_via: domain::MaintenanceVia::Http,
+        browser_search: false,
+        timezone: "Asia/Shanghai".into(),
+    };
+    let pter_html = r#"<html><body><table><tr><td class="embedded"><h2>抱歉</h2><table><tr><td class="text" style="white-space: pre-line">您今天已经签到过了，请勿重复刷新。</td></tr></table></td></tr></table></body></html>"#;
+    assert_eq!(
+        hooks::SiteResponsePolicy::check_in(&policy, &site, pter_html).unwrap(),
+        hooks::CheckInOutcome::AlreadyCompleted
+    );
+
+    let hhan_html = r#"<html><body><div><p class="register-now-info register-info">这是您的第874次签到，已连续签到75天，本次签到获得380个憨豆。你目前拥有补签卡0张。</p></div></body></html>"#;
+    assert!(
+        hooks::SiteResponsePolicy::check_in(&policy, &site, hhan_html).is_ok(),
+        "expected HHanClub nth check-in summary to confirm"
+    );
+
+    for bad in [
+        "<div>如果这是您的第874次签到，已连续签到75天，本次签到获得380个憨豆。</div>",
+        "<div>您今天已经签到过了，如果未签到请刷新。</div>",
+    ] {
+        assert!(
+            hooks::SiteResponsePolicy::check_in(&policy, &site, bad).is_err(),
+            "expected instructional text to be rejected: {bad}"
+        );
+    }
+}
+
+#[test]
+fn heavy_nexusphp_attendance_html_verifies_within_millisecond_budget() {
+    use std::fmt::Write as _;
+
+    let policy = hooks::NexusPhpPolicy::default();
+    let site = domain::Site {
+        id: domain::SiteId::new(),
+        name: "HeavyPT".into(),
+        url: "https://pt.example".into(),
+        profile_id: "hhanclub".into(),
+        cookie: Some("uid=valid".into()),
+        api_key: None,
+        rss_url: None,
+        proxy: None,
+        rate_limit_per_minute: None,
+        cdp_url: None,
+        downloader_id: None,
+        enabled: true,
+        maintenance_via: domain::MaintenanceVia::Http,
+        browser_search: false,
+        timezone: "Asia/Shanghai".into(),
+    };
+    let mut html = String::from("<html><body><div class=\"page\"><table><tbody><tr><td>");
+    for _ in 0..8 {
+        html.push_str("<div>");
+    }
+    for i in 0..2500 {
+        let _ = write!(html, "<div class=\"cell\"><span>item {i}</span></div>");
+    }
+    html.push_str("<p class=\"register-now-info\">这是您的第874次签到，已连续签到75天，本次签到获得380个憨豆。</p>");
+    for _ in 0..8 {
+        html.push_str("</div>");
+    }
+    html.push_str("</td></tr></tbody></table></div></body></html>");
+
+    let start = std::time::Instant::now();
+    let res = hooks::SiteResponsePolicy::check_in(&policy, &site, &html);
+    let elapsed = start.elapsed();
+    assert!(res.is_ok(), "heavy attendance html must verify: {res:?}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "NexusPhpPolicy::check_in took {elapsed:?} on 2500-node html (must not be O(N^3)/O(N^4))"
+    );
+}

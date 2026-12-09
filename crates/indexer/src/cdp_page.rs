@@ -29,10 +29,9 @@ impl CdpPageSession {
         &self,
         operation: impl FnOnce(&mut Transport, Instant) -> Result<T, IndexerError>,
     ) -> Result<T, IndexerError> {
-        let now = Instant::now();
         let deadline = match *self.deadline.lock().unwrap_or_else(|p| p.into_inner()) {
-            Some(d) => now + TIMEOUT.min(d.saturating_duration_since(now)),
-            None => now + TIMEOUT,
+            Some(d) => d,
+            None => Instant::now() + TIMEOUT,
         };
         // A stalled caller cannot make subsequent callers wait indefinitely for the mutex.
         loop {
