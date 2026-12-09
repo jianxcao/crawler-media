@@ -7,6 +7,10 @@ import React from "react";
 import { MemoryRouter } from "react-router-dom";
 
 import { FeedbackProvider } from "../components/feedback";
+import {
+  PluginAdvancedSettingsModal,
+  resolvePluginRepositoryHref,
+} from "../components/plugins/PluginAdvancedSettingsModal";
 import { PluginManagerView } from "../components/plugins/PluginManagerView";
 import { PluginMarketTab } from "../components/plugins/PluginMarketTab";
 import { PluginUploadModal } from "../components/plugins/PluginUploadModal";
@@ -605,6 +609,90 @@ test("PluginMarketTab clears loading state when all repos are disabled mid-fetch
     fireEvent.click(upgradeBtn);
     await waitFor(() => assert.ok(screen.getByText("市场上游 500 故障")));
     assert.equal(screen.queryByRole("dialog", { name: "更新 自动刷流" }), null);
+  } finally {
+    cleanup();
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("resolvePluginRepositoryHref derives repository URLs safely and PluginAdvancedSettingsModal renders open-repo links", async () => {
+  assert.equal(
+    resolvePluginRepositoryHref(
+      "https://raw.githubusercontent.com/jianxcao/crawler-media-plugins/main/registry/index.json",
+    ),
+    "https://github.com/jianxcao/crawler-media-plugins",
+  );
+  assert.equal(
+    resolvePluginRepositoryHref(
+      "https://github.com/jianxcao/crawler-media-plugins/raw/main/registry/index.json",
+    ),
+    "https://github.com/jianxcao/crawler-media-plugins",
+  );
+  assert.equal(
+    resolvePluginRepositoryHref(
+      "https://cdn.jsdelivr.net/gh/jianxcao/crawler-media-plugins@main/registry/index.json",
+    ),
+    "https://github.com/jianxcao/crawler-media-plugins",
+  );
+  assert.equal(
+    resolvePluginRepositoryHref("https://gitlab.com/org/sub/plugins/-/raw/main/index.json"),
+    "https://gitlab.com/org/sub/plugins",
+  );
+  assert.equal(
+    resolvePluginRepositoryHref("https://gitee.com/owner/plugins/raw/master/index.json"),
+    "https://gitee.com/owner/plugins",
+  );
+  assert.equal(
+    resolvePluginRepositoryHref("https://community.example.test/registry/index.json"),
+    "https://community.example.test/registry/index.json",
+  );
+  assert.equal(resolvePluginRepositoryHref("javascript:alert(1)"), null);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith("/api/v1/plugin-repositories")) {
+      return jsonResp({
+        repositories: [
+          {
+            id: "official",
+            name: "crawler-media Official Plugins",
+            index_url: "https://raw.githubusercontent.com/jianxcao/crawler-media-plugins/main/registry/index.json",
+            enabled: true,
+            builtin: true,
+          },
+          {
+            id: "community",
+            name: "社区插件源",
+            index_url: "https://community.example.test/registry/index.json",
+            enabled: true,
+            builtin: false,
+          },
+        ],
+      });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  }) as typeof fetch;
+
+  try {
+    renderWithProviders(
+      <PluginAdvancedSettingsModal
+        open
+        onClose={() => {}}
+        onOpenUpload={() => {}}
+        onChanged={() => {}}
+      />,
+    );
+    const dialog = await screen.findByRole("dialog", { name: "插件仓库与本地安装" });
+    const links = await waitFor(() => {
+      const found = within(dialog).getAllByRole("link", { name: /打开仓库/ });
+      assert.equal(found.length, 2);
+      return found as HTMLAnchorElement[];
+    });
+    assert.equal(links[0].getAttribute("href"), "https://github.com/jianxcao/crawler-media-plugins");
+    assert.equal(links[0].getAttribute("target"), "_blank");
+    assert.equal(links[0].getAttribute("rel"), "noopener noreferrer");
+    assert.equal(links[1].getAttribute("href"), "https://community.example.test/registry/index.json");
   } finally {
     cleanup();
     globalThis.fetch = origFetch;

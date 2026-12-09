@@ -11,6 +11,43 @@ import {
   savePluginRepositories,
 } from "@/lib/api/plugins";
 
+export function resolvePluginRepositoryHref(indexUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(indexUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname.split("/").filter(Boolean);
+
+  if (host === "raw.githubusercontent.com" && segments.length >= 2) {
+    return `https://github.com/${segments[0]}/${segments[1]}`;
+  }
+  if (host === "github.com" && segments.length >= 2) {
+    return `https://github.com/${segments[0]}/${segments[1]}`;
+  }
+  if (host === "cdn.jsdelivr.net" && segments[0] === "gh" && segments.length >= 3) {
+    const repo = segments[2].split("@")[0];
+    if (repo) {
+      return `https://github.com/${segments[1]}/${repo}`;
+    }
+  }
+  if (host === "gitlab.com") {
+    const markerIdx = segments.indexOf("-");
+    if (markerIdx >= 2) {
+      return `https://gitlab.com/${segments.slice(0, markerIdx).join("/")}`;
+    }
+  }
+  if (host === "gitee.com" && segments.length >= 2) {
+    return `https://gitee.com/${segments[0]}/${segments[1]}`;
+  }
+  return parsed.toString();
+}
+
 export function PluginAdvancedSettingsModal({
   open,
   onClose,
@@ -132,7 +169,9 @@ export function PluginAdvancedSettingsModal({
             <p className="text-caption text-[var(--text-muted)]">加载中…</p>
           ) : (
             <div className="space-y-2">
-              {repos.map((repo) => (
+              {repos.map((repo) => {
+                const repoHref = resolvePluginRepositoryHref(repo.index_url);
+                return (
                 <div
                   key={repo.id}
                   className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3"
@@ -144,9 +183,26 @@ export function PluginAdvancedSettingsModal({
                         {repo.builtin ? "官方内置" : repo.id}
                       </span>
                     </div>
-                    <p className="truncate font-mono text-[11px] text-[var(--text-faint)]">{repo.index_url}</p>
+                    <p
+                      title={repo.index_url}
+                      className="truncate font-mono text-[11px] text-[var(--text-faint)]"
+                    >
+                      {repo.index_url}
+                    </p>
                   </div>
                   <div className="flex items-center gap-2">
+                    {repoHref && (
+                      <a
+                        href={repoHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={`打开 ${repo.name} 仓库 (${repoHref})`}
+                        className="btn-glass inline-flex items-center gap-1 px-3 py-1 text-caption font-medium"
+                      >
+                        打开仓库
+                        <span aria-hidden="true" className="text-[11px] opacity-75">↗</span>
+                      </a>
+                    )}
                     <button
                       type="button"
                       disabled={busy || loading || !loaded}
@@ -177,7 +233,8 @@ export function PluginAdvancedSettingsModal({
                     )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
           <form onSubmit={(e) => void handleAddRepo(e)} className="grid gap-2.5 border-t border-white/[0.08] pt-4 sm:grid-cols-4">
