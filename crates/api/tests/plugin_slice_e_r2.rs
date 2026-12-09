@@ -409,7 +409,14 @@ impl indexer::IndexerProvider for StubIdx {
     }
 }
 
-fn setup_item8_boost_env() -> (HttpEnv, SiteId, SiteId, DownloaderId, StubTorrentServer) {
+fn setup_item8_boost_env() -> (
+    HttpEnv,
+    SiteId,
+    SiteId,
+    DownloaderId,
+    Arc<BoostTestDownloader>,
+    StubTorrentServer,
+) {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let srv = StubTorrentServer::start_dynamic(2048);
     let dl = Arc::new(BoostTestDownloader::new(dir.path().join("stage")));
@@ -434,7 +441,7 @@ fn setup_item8_boost_env() -> (HttpEnv, SiteId, SiteId, DownloaderId, StubTorren
         Some(ADMIN_PASS.into()),
         RegistrySnapshot::builtin().unwrap(),
         Arc::new(NoopFetcher),
-        dl,
+        dl.clone(),
     )
     .unwrap()
     .with_plugin_http_policy_override(
@@ -456,20 +463,24 @@ fn setup_item8_boost_env() -> (HttpEnv, SiteId, SiteId, DownloaderId, StubTorren
             Ok(())
         })
         .unwrap();
-    (env, site_a, site_b, dl_id, srv)
+    (env, site_a, site_b, dl_id, dl, srv)
 }
 
 #[tokio::test]
 async fn slice_e_r2_item8_boost_cycle_uses_downloader_wide_snapshot() {
-    let (env, site_a, site_b, dl_id, _srv) = setup_item8_boost_env();
+    let (env, site_a, site_b, dl_id, dl, _srv) = setup_item8_boost_env();
     install_cm_boost(&env, false, false, false).await;
+    let hash_b = "bbbb000011111111111111111111111111111111";
+    dl.seed_active_magnet(hash_b, "other-site-tag");
+    let store = env.state.store();
+    let st = BoostTaskState::Seeding;
     seed_cm_boost_task(
-        env.state.store().as_ref(),
+        store.as_ref(),
         dl_id,
         site_b,
         "other-site-tag",
-        "bbbb000011111111111111111111111111111111",
-        BoostTaskState::Seeding,
+        hash_b,
+        st,
         10_000,
         0,
         None,
@@ -480,9 +491,8 @@ async fn slice_e_r2_item8_boost_cycle_uses_downloader_wide_snapshot() {
         "max_active": 1, "max_adds_per_round": 2, "min_free_disk_bytes": 0, "dry_run": false,
     });
     save_plugin_config_direct(&env.state, "cm.boost", cfg);
-    let rev = env.get_plugin_rev("cm.boost").await;
+    let hdr = format!("\"{}\"", env.get_plugin_rev("cm.boost").await);
     let payload = json!({ "kind": "boost.run", "payload": { "site_id": site_a.to_string(), "downloader_id": dl_id.to_string(), "dry_run": false } });
-    let hdr = format!("\"{rev}\"");
     let (st_run, _, b_run) = env
         .send(req_json(
             "POST",
@@ -492,21 +502,13 @@ async fn slice_e_r2_item8_boost_cycle_uses_downloader_wide_snapshot() {
             Some(payload),
         ))
         .await;
-    let op_id = assert_ok(st_run, &b_run, StatusCode::ACCEPTED)["operation_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(poll_op(&env, &op_id).await["state"], "succeeded");
-    let snap = env
-        .state
-        .store()
+    let op_val = assert_ok(st_run, &b_run, StatusCode::ACCEPTED);
+    let op_id = op_val["operation_id"].as_str().unwrap();
+    assert_eq!(poll_op(&env, op_id).await["state"], "succeeded");
+    let snap = store
         .get_boost_snapshot_for_plugin("cm.boost", &[], &[dl_id])
         .unwrap();
-    assert_eq!(
-        snap.tasks.len(),
-        1,
-        "must not add when max_active=1 is full"
-    );
+    assert_eq!(snap.tasks.len(), 1, "must not add when max_active=1");
 }
 
 #[tokio::test]

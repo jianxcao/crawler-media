@@ -261,6 +261,28 @@ impl BoostTestDownloader {
             root_path: None,
         };
     }
+
+    pub fn seed_active_magnet(&self, info_hash: &str, ownership_tag: &str) {
+        self.inner
+            .submit_verified(
+                &SubmitPayload::Magnet {
+                    uri: format!("magnet:?xt=urn:btih:{info_hash}"),
+                    info_hash: info_hash.into(),
+                },
+                &SubmitOptions {
+                    ownership_tag: ownership_tag.into(),
+                    save_path: None,
+                    category: Some("boost".into()),
+                    extra_tags: vec![],
+                    paused: false,
+                    upload_limit: None,
+                    download_limit: None,
+                    sequential: false,
+                    first_last_piece: false,
+                },
+            )
+            .unwrap();
+    }
 }
 
 impl Downloader for BoostTestDownloader {

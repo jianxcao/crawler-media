@@ -16,6 +16,10 @@ use transport::{TIMEOUT, Transport, failure, is_method_not_found, remaining};
 /// incompatible instead of running sessions in a shared cookie jar.
 pub const INCOMPATIBLE_PREFIX: &str = "endpoint incompatible:";
 
+/// Grace window after `DOMContentLoaded` before `goto()` proceeds despite stalled
+/// subresources (e.g. slow third-party images or broken scripts blocking `load`).
+const DOM_READY_GRACE: Duration = Duration::from_secs(4);
+
 pub struct CdpPageSession {
     target_id: String,
     context_id: Option<String>,
@@ -57,6 +61,7 @@ impl PageSession for CdpPageSession {
     fn goto(&self, url: &str) -> Result<(), IndexerError> {
         self.with_transport(|transport, deadline| {
             transport.loaded_loaders.clear();
+            transport.dom_loaded_loaders.clear();
             transport.doc_responses.clear();
             // -32601 means the page/method does not exist: nothing was sent to
             // the site, so this is a pre-navigation (fallback-safe) failure.
@@ -76,6 +81,7 @@ impl PageSession for CdpPageSession {
             if frame_id.is_none() || result["isDownload"].as_bool() == Some(true) {
                 return Err(failure("navigation", "no document navigation"));
             }
+            let mut dom_ready_since: Option<Instant> = None;
             loop {
                 remaining(deadline)?;
                 let state = evaluate(transport, "document.readyState", deadline)?;
@@ -92,6 +98,21 @@ impl PageSession for CdpPageSession {
                 let loaded = active_loader.is_none_or(|id| transport.loaded_loaders.contains(id));
                 if state == "complete" && loaded {
                     return Ok(());
+                }
+                let dom_ready =
+                    active_loader.is_some_and(|id| transport.dom_loaded_loaders.contains(id));
+                if dom_ready && matches!(state.as_str(), "interactive" | "complete") {
+                    let since = *dom_ready_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= DOM_READY_GRACE {
+                        tracing::debug!(
+                            url,
+                            ready_state = %state,
+                            "CDP goto proceeding after DOMContentLoaded grace (subresources still loading)"
+                        );
+                        return Ok(());
+                    }
+                } else {
+                    dom_ready_since = None;
                 }
                 if state != "loading" && state != "interactive" && state != "complete" {
                     return Err(failure("document readiness", state));

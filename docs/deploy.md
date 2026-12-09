@@ -65,8 +65,8 @@ CRAWLER_MEDIA_DATA=/absolute/path/to/new-data cargo run -p api --bin crawler-med
 
 **安装策略**（持久设置项 `obscura.install`，默认 `preinstalled`）：
 
-- `preinstalled`（默认）：不联网。推荐把 v0.2.3 对应平台原始发布归档（如 `obscura-x86_64-linux.tar.gz`）放为 `<data>/bin/obscura.tar.gz`，应用按代码固定 SHA-256 与大小校验后解包。实现也接受 `obscura`、`obscura-worker` 加同目录部署者提供的 `obscura.sha256sums`；该方式只能校验与部署者清单一致，不能提供代码固定归档哈希的信任保证，须保证整个目录来源可信。
-- `download`：首次需要时从 GitHub Releases 下载对应平台归档，按写死的 SHA-256 与大小校验，上限 200 MiB，通过后原子落盘。
+- `preinstalled`（默认）：不联网。推荐把默认版本 `v0.2.8`（或通过 `CRAWLER_MEDIA_OBSCURA_VERSION` 指定版本 + `CRAWLER_MEDIA_OBSCURA_SHA256` / `obscura.sha256sums` 校验）对应平台原始发布归档（如 `obscura-x86_64-linux.tar.gz`）放为 `<data>/bin/obscura.tar.gz`，应用校验 SHA-256 后解包。实现也接受 `obscura`、`obscura-worker` 加同目录部署者提供的 `obscura.sha256sums`；该方式只能校验与部署者清单一致，不能提供代码固定归档哈希的信任保证，须保证整个目录来源可信。
+- `download`：首次需要或版本切换时从 GitHub Releases 下载对应平台归档（默认 `v0.2.8` 使用内置固定 SHA-256 与大小；若通过 `CRAWLER_MEDIA_OBSCURA_VERSION` 指定其他版本，会优先校验 `CRAWLER_MEDIA_OBSCURA_SHA256`，未提供时自动拉取同标签的 `SHA256SUMS` 校验），上限 200 MiB，通过后原子落盘。
 
 归档安装的信任根是代码中写死的哈希与大小；部署者清单方式的信任根则是部署者提供的目录，二者不能混称同一供应链保证。实现见 `crates/api/src/obscura_install.rs`，决策与验证方法见 [ADR-0007](adr/0007-cdp-browser-opt-in.md)。
 

@@ -630,3 +630,91 @@ async fn hdarea_api_check_in_persists_receipt_and_deduplicates_per_window() {
     );
     assert_eq!(receipts.items[0].plugin_id, "native.api");
 }
+
+#[tokio::test]
+async fn audiences_check_in_returns_unsupported_and_btschool_uses_addbonus_get() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let stub = StubServer::start(vec![(
+        200,
+        "<html><body><a href='logout.php'>退出</a><p>今天签到您获得 25 点魔力值</p></body></html>",
+    )]);
+    let (app, _state) = build_app(dir.path());
+
+    // 1. Audiences declares supports_check_in: false -> check-in must report unsupported without hitting site.
+    let aud_created = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            "/api/v1/sites",
+            Some("management-secret"),
+            json!({
+                "name": "AudiencesTest",
+                "url": stub.base_url(),
+                "profile_id": "audiences",
+                "cookie": "c_secure_uid=1"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(aud_created.status(), StatusCode::CREATED);
+    let aud_id: domain::SiteId = common::json_data(aud_created).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let aud_ci = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("/api/v1/sites/{aud_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(aud_ci.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        stub.requests().is_empty(),
+        "Audiences check-in must not send HTTP request"
+    );
+
+    // 2. BTSchool declares check_in_path: /index.php?action=addbonus -> issues GET and completes.
+    let bt_created = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            "/api/v1/sites",
+            Some("management-secret"),
+            json!({
+                "name": "BTSchoolTest",
+                "url": stub.base_url(),
+                "profile_id": "btschool",
+                "cookie": "c_secure_uid=1"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bt_created.status(), StatusCode::CREATED);
+    let bt_id: domain::SiteId = common::json_data(bt_created).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bt_ci = app
+        .oneshot(common::request(
+            "POST",
+            &format!("/api/v1/sites/{bt_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bt_ci.status(), StatusCode::OK);
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs[0].starts_with("GET /index.php?action=addbonus "),
+        "expected GET /index.php?action=addbonus, got: {}",
+        reqs[0]
+    );
+}

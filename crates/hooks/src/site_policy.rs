@@ -20,11 +20,20 @@ pub trait SiteResponsePolicy {
 #[derive(Default)]
 pub struct NexusPhpPolicy {
     login_success_css: Option<String>,
+    index_addbonus_check_in: bool,
 }
 
 impl NexusPhpPolicy {
     pub const fn new(login_success_css: Option<String>) -> Self {
-        Self { login_success_css }
+        Self {
+            login_success_css,
+            index_addbonus_check_in: false,
+        }
+    }
+
+    pub fn with_check_in_path(mut self, path: &str) -> Self {
+        self.index_addbonus_check_in = path.to_ascii_lowercase().contains("action=addbonus");
+        self
     }
 }
 
@@ -44,7 +53,7 @@ impl SiteResponsePolicy for NexusPhpPolicy {
         }
     }
 
-    fn check_in(&self, _: &Site, body: &str) -> Result<CheckInOutcome, PluginError> {
+    fn check_in(&self, site: &Site, body: &str) -> Result<CheckInOutcome, PluginError> {
         reject_challenge(body)?;
         // Keep inline markup in its containing clause; a child span is not independent evidence.
         let document = Html::parse_document(body);
@@ -98,7 +107,7 @@ impl SiteResponsePolicy for NexusPhpPolicy {
             })
         };
         let confirmed_nth_summary = containers.iter().any(|(element, text)| {
-            is_nth_checkin_summary(text)
+            (is_nth_checkin_summary(text) || is_bonus_award_summary(text))
                 && !has_nested_clause_or_help(*element)
                 && !instructional_context(*element)
         });
@@ -106,6 +115,13 @@ impl SiteResponsePolicy for NexusPhpPolicy {
             Ok(CheckInOutcome::AlreadyCompleted)
         } else if confirmed(&success, confirmation_suffix) || confirmed_nth_summary {
             Ok(CheckInOutcome::Completed)
+        } else if self.index_addbonus_check_in
+            && self.authenticated(site, body).is_ok()
+            && !body.to_ascii_lowercase().contains("action=addbonus")
+        {
+            // BTSchool removes the `index.php?action=addbonus` link from index.php
+            // once the user has already checked in for the day.
+            Ok(CheckInOutcome::AlreadyCompleted)
         } else {
             Err(PluginError::Fetch(
                 "无法验证 Site Check-in 成功或已签到；请检查 Cookie 与站点签到响应".into(),
@@ -332,6 +348,23 @@ fn is_nth_checkin_summary(text: &str) -> bool {
         return false;
     };
     reward_tail.starts_with(|c: char| c.is_ascii_digit())
+}
+
+fn is_bonus_award_summary(text: &str) -> bool {
+    ["今天签到您获得", "今日签到您获得"]
+        .iter()
+        .filter_map(|prefix| text.strip_prefix(prefix))
+        .any(|reward| {
+            let number_end = reward
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(reward.len());
+            let (number, unit) = reward.split_at(number_end);
+            let unit = unit.trim_end_matches(['！', '!', '。', '.']);
+            !number.is_empty()
+                && number.chars().any(|c| c.is_ascii_digit())
+                && number.parse::<f64>().is_ok_and(|v| v.is_finite())
+                && matches!(unit, "点魔力值" | "魔力值" | "点魔力" | "魔力")
+        })
 }
 
 fn confirmation_suffix(suffix: &str) -> bool {

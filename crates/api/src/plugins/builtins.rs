@@ -405,12 +405,18 @@ impl MaintenanceProvider for BuiltinNexusPhpMaintenanceProvider {
         _job_id: &str,
     ) -> Result<MaintenanceOutcome, IndexerError> {
         let initial_obs = self.ensure_live_authority_and_site(site)?;
-        let login_css = self.indexer.upgrade().and_then(|idx| {
-            idx.snapshot()
-                .profile(&site.profile_id)
-                .and_then(|p| p.login_success_css.clone())
-        });
-        let policy = NexusPhpPolicy::new(login_css);
+        let (login_css, check_in_path) = self
+            .indexer
+            .upgrade()
+            .and_then(|idx| idx.snapshot().profile(&site.profile_id))
+            .map(|p| {
+                (
+                    p.login_success_css.clone(),
+                    p.effective_check_in_path().to_string(),
+                )
+            })
+            .unwrap_or_else(|| (None, "/attendance.php".to_string()));
+        let policy = NexusPhpPolicy::new(login_css).with_check_in_path(&check_in_path);
         let bus = HookPipeline::new();
         let creds = CapturedSiteCredentials::new(site.clone());
 
@@ -466,7 +472,9 @@ impl MaintenanceProvider for BuiltinNexusPhpMaintenanceProvider {
                     site,
                 );
                 let via_http = |fallback: bool| {
-                    let plugin = CheckInPlugin::http(&bus, &creds, &http).with_policy(&policy);
+                    let plugin = CheckInPlugin::http(&bus, &creds, &http)
+                        .with_policy(&policy)
+                        .with_check_in_path(check_in_path.clone());
                     if fallback {
                         plugin.without_gate()
                     } else {
@@ -483,6 +491,7 @@ impl MaintenanceProvider for BuiltinNexusPhpMaintenanceProvider {
                         || {
                             CheckInPlugin::browser(&bus, &creds, &self.browser)
                                 .with_policy(&policy)
+                                .with_check_in_path(check_in_path.clone())
                                 .check_in(site.id)
                         },
                         |fb| {

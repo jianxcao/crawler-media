@@ -604,7 +604,7 @@ test("CdpBrowserSection persists browser settings before syncCdp/startObscura, p
       downloading: false,
       port: 0,
       cdp_url: null,
-      expected_version: "v0.2.3",
+      expected_version: "v0.2.8",
       reported_version: null,
       binary_path: "/bin/obscura",
       install_policy: "preinstalled",

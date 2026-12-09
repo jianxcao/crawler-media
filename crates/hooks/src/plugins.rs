@@ -272,6 +272,7 @@ pub struct CheckInPlugin<'a> {
     via: Option<CheckInVia<'a>>,
     policy: &'a dyn SiteResponsePolicy,
     emit_hook: bool,
+    check_in_path: String,
 }
 
 impl<'a> CheckInPlugin<'a> {
@@ -282,6 +283,7 @@ impl<'a> CheckInPlugin<'a> {
             via: None,
             policy: &DEFAULT_POLICY,
             emit_hook: true,
+            check_in_path: "/attendance.php".into(),
         }
     }
 
@@ -296,6 +298,7 @@ impl<'a> CheckInPlugin<'a> {
             via: Some(CheckInVia::Http(http)),
             policy: &DEFAULT_POLICY,
             emit_hook: true,
+            check_in_path: "/attendance.php".into(),
         }
     }
 
@@ -310,11 +313,20 @@ impl<'a> CheckInPlugin<'a> {
             via: Some(CheckInVia::Browser(browser)),
             policy: &DEFAULT_POLICY,
             emit_hook: true,
+            check_in_path: "/attendance.php".into(),
         }
     }
 
     pub fn with_policy(mut self, policy: &'a dyn SiteResponsePolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_check_in_path(mut self, path: impl Into<String>) -> Self {
+        let p = path.into();
+        if !p.trim().is_empty() {
+            self.check_in_path = p.trim().to_string();
+        }
         self
     }
 
@@ -348,11 +360,15 @@ impl<'a> CheckInPlugin<'a> {
             PluginError::Fetch("Check-in 不支持仅分发 Hook；请配置 transport".into())
         })?;
         require_cookie(&site)?;
-        let url = format!("{}attendance.php", site_base(&site));
+        let path = self.check_in_path.trim_start_matches('/');
+        let url = format!("{}{path}", site_base(&site));
         let (body, cookie_update) = match via {
             CheckInVia::Http(http) => {
-                let response =
-                    http.post(&url, "", site.cookie.as_deref(), site.proxy.as_deref())?;
+                let response = if path.contains('?') {
+                    http.get(&url, site.cookie.as_deref(), site.proxy.as_deref())?
+                } else {
+                    http.post(&url, "", site.cookie.as_deref(), site.proxy.as_deref())?
+                };
                 let body = response_body(&response).to_string();
                 let cookie = cookies_from_response(&response);
                 (body, cookie)

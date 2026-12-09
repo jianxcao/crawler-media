@@ -171,6 +171,7 @@ fn build_api_state_struct<F>(
 where
     F: Fetcher + 'static,
 {
+    let obscura_store = store.clone();
     ApiState {
         store,
         library_reads,
@@ -241,7 +242,13 @@ where
         media_posters,
         image_delivery: crate::http::image_proxy::new(&data_dir),
         log_buffer,
-        obscura: Arc::new(crate::obscura_manager::ObscuraManager::new(&data_dir)),
+        obscura: Arc::new(
+            crate::obscura_manager::ObscuraManager::new(&data_dir).with_launcher(Arc::new(
+                crate::obscura_manager::ProcessLauncher::with_fake_ip_detector(
+                    store_fake_ip_detector(obscura_store),
+                ),
+            )),
+        ),
         browser,
         probe,
         plugins,
@@ -382,4 +389,39 @@ pub(super) fn jellyfin_server_id(
         store.put_setting("jellyfin.server_id", &id)?;
     }
     Ok(id)
+}
+
+fn store_fake_ip_detector(store: Arc<crate::Store>) -> crate::obscura_manager::FakeIpDetector {
+    use std::net::ToSocketAddrs;
+    Arc::new(move || {
+        let Ok(sites) = store.list_enabled_sites() else {
+            return false;
+        };
+        for site in sites {
+            let Ok(parsed) = url::Url::parse(&site.url) else {
+                continue;
+            };
+            let Some(url::Host::Domain(host)) = parsed.host() else {
+                continue;
+            };
+            let lower = host.to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".invalid")
+                || lower.ends_with(".test")
+                || lower.ends_with(".example")
+                || lower.ends_with(".local")
+            {
+                continue;
+            }
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            if let Ok(addrs) = (host, port).to_socket_addrs()
+                && addrs
+                    .into_iter()
+                    .any(|addr| net_guard::is_benchmark_fake_ip(addr.ip()))
+            {
+                return true;
+            }
+        }
+        false
+    })
 }

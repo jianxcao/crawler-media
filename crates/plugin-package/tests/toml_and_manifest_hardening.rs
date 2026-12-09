@@ -312,7 +312,7 @@ fn man_26_all_24_builtin_site_profiles_accepted_by_yaml_guard() {
         validate_cmplugin_bytes(&build_site_zip(&patched), dev_policy())
             .unwrap_or_else(|e| panic!("profile {} failed: {e:?}", path.display()));
     }
-    assert_eq!(count, 24, "expected all 24 profiles to be checked");
+    assert_eq!(count, 25, "expected all 25 profiles to be checked");
 }
 
 #[test]

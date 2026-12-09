@@ -1,4 +1,4 @@
-use downloader::MemoryTaskMetrics;
+use downloader::{Downloader, MemoryTaskMetrics};
 use serde_json::json;
 use store::{BoostProtectionState, BoostTaskState, UpsertBoostTaskFactInput};
 
@@ -573,4 +573,59 @@ async fn zero_thresholds_are_disabled_and_max_downloading_caps_round() {
             .state,
         BoostTaskState::Seeding
     );
+}
+
+#[tokio::test]
+async fn externally_deleted_downloader_task_reconciles_to_cleaned_and_unblocks_readd() {
+    let env = BrushEnv::new(4096);
+    let url = env.srv.url("readd-ext.torrent");
+    env.search_provider.feeds.lock().unwrap().insert(
+        env.site_search,
+        SiteFeedData {
+            search_hits: vec![make_torrent(env.site_search, &url, "ExtDeleted")],
+            ..Default::default()
+        },
+    );
+    save_plugin_cfg(
+        &env.http.state,
+        BRUSH_PLUGIN_ID,
+        json!({
+            "sites": [env.site_search.to_string()],
+            "downloader_id": env.dl_id.to_string(),
+            "budget_bytes": 5000,
+            "dry_run": false,
+        }),
+    );
+    let r1 = env.run_cycle(json!({}), "add-before-ext-del").await;
+    assert_eq!(r1["added"], 1, "initial add must succeed: {r1}");
+    let facts = env
+        .http
+        .state
+        .store()
+        .list_active_boost_task_facts()
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    let tid_gone = facts[0].task_fact_id.clone();
+    let h_gone = facts[0].info_hash.clone();
+
+    // Simulate a user manually deleting the torrent directly in qBittorrent.
+    env.dl.delete_task(&h_gone, true).unwrap();
+
+    // Next cycle must reconcile the vanished task to Cleaned AND admit a fresh add of the same URL/hash.
+    let r2 = env.run_cycle(json!({}), "reconcile-and-readd").await;
+    assert_eq!(
+        r2["reconciled_tasks"], 1,
+        "expected 1 reconciled task: {r2}"
+    );
+    assert_eq!(r2["added"], 1, "re-add must succeed after reconcile: {r2}");
+    let after = env
+        .http
+        .state
+        .store()
+        .list_active_boost_task_facts()
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].info_hash, h_gone);
+    assert_ne!(after[0].task_fact_id, tid_gone);
+    assert_eq!(after[0].state, BoostTaskState::Downloading);
 }

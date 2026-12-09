@@ -447,7 +447,57 @@ fn preinstalled_binaries_require_a_matching_manifest() {
 
 #[test]
 fn reported_version_must_mention_the_pinned_release() {
-    assert!(api::obscura_manager::version_matches("Obscura/0.2.3"));
-    assert!(api::obscura_manager::version_matches("obscura v0.2.3"));
+    assert!(api::obscura_manager::version_matches("Obscura/0.2.8"));
+    assert!(api::obscura_manager::version_matches("obscura v0.2.8"));
     assert!(!api::obscura_manager::version_matches("Chrome/120.0"));
+}
+
+#[test]
+fn custom_version_download_fetches_sha256sums_and_installs_verified_archive() {
+    let archive = make_tar_gz(&[("obscura", b"v029-bin"), ("obscura-worker", b"v029-worker")]);
+    let hash = sha256_hex(&archive);
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let asset_name = format!("obscura-{arch}-{os}.tar.gz");
+    let sums = format!("{hash}  {asset_name}\n").into_bytes();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sums_srv = sums.clone();
+    let archive_srv = archive.clone();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let n = stream.read(&mut req_buf).unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let body: &[u8] = if req.contains("SHA256SUMS") {
+                &sums_srv
+            } else {
+                &archive_srv
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let installer = ReleaseInstaller::new()
+        .with_version("v0.2.9")
+        .with_base_url(format!("http://{addr}"));
+    let installed = installer
+        .ensure_installed(&bin_dir, InstallPolicy::Download)
+        .expect("custom version download with SHA256SUMS must succeed");
+    assert_eq!(fs::read(&installed).unwrap(), b"v029-bin");
+    assert_eq!(
+        fs::read(bin_dir.join("obscura-worker")).unwrap(),
+        b"v029-worker"
+    );
+    handle.join().unwrap();
 }

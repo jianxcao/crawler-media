@@ -1427,7 +1427,7 @@ class MockObscuraCdpServer:
                 if parsed.path == "/json/version":
                     body = json.dumps(
                         {
-                            "Browser": "Obscura/v0.2.3 Chrome/145",
+                            "Browser": "Obscura/v0.2.8 Chrome/145",
                             "webSocketDebuggerUrl": parent.ws_url,
                         }
                     ).encode("utf-8")

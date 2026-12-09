@@ -219,6 +219,10 @@ pub struct Profile {
     #[serde(default)]
     pub api_check_in_path: Option<String>,
     #[serde(default)]
+    pub supports_check_in: Option<bool>,
+    #[serde(default)]
+    pub check_in_path: Option<String>,
+    #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
     pub web_base_url: Option<String>,
@@ -250,7 +254,19 @@ impl Profile {
     }
 
     pub fn supports_check_in(&self) -> bool {
-        self.framework == Framework::Nexusphp || self.api_check_in_path.is_some()
+        self.supports_check_in.unwrap_or_else(|| {
+            self.framework == Framework::Nexusphp
+                || self.api_check_in_path.is_some()
+                || self.check_in_path.is_some()
+        })
+    }
+
+    pub fn effective_check_in_path(&self) -> &str {
+        self.check_in_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("/attendance.php")
     }
 
     /// Resolve the base URL for HTTP requests against a configured `Site`.
@@ -304,6 +320,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("keepfrds", include_str!("profiles/keepfrds.yaml")),
     ("agsvpt", include_str!("profiles/agsvpt.yaml")),
     ("audiences", include_str!("profiles/audiences.yaml")),
+    ("btschool", include_str!("profiles/btschool.yaml")),
     ("hdarea", include_str!("profiles/hdarea.yaml")),
     ("hdhome", include_str!("profiles/hdhome.yaml")),
     ("hdtime", include_str!("profiles/hdtime.yaml")),

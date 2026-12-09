@@ -62,11 +62,16 @@ pub(super) fn capture(
                 .ok_or_else(|| fail("seek overflow".into()))?,
         )
         .ok_or_else(|| fail("seek overflow".into()))?;
+    // Include one AAC frame plus quantization tick past window.end_ms so
+    // ffprobe -read_intervals never drops the boundary packet covering end_ms
+    // across FFmpeg versions; pcm::decode trims output to the exact window.
+    let tail_ms = (1024 * 1000i64 + i64::from(rate) - 1) / i64::from(rate) + 2;
     let end_us = origin
         .checked_add(
             request
                 .window
                 .end_ms
+                .saturating_add(tail_ms)
                 .checked_mul(1000)
                 .ok_or_else(|| fail("end overflow".into()))?,
         )

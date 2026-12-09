@@ -183,6 +183,9 @@ pub(crate) fn resolve_maintenance_provider(
     let profile = snapshot.profile(&site.profile_id).ok_or_else(|| {
         MaintenanceError::Unsupported("Site profile 不可用；请选择支持认证验证的模板".into())
     })?;
+    if action == MaintenanceAction::CheckIn && !profile.supports_check_in() {
+        return Err(MaintenanceError::Unsupported("该站点不支持签到功能".into()));
+    }
     if !crate::check_in::uses_cookie_maintenance(&profile, site) {
         if action == MaintenanceAction::CheckIn
             && profile.framework == Framework::Api

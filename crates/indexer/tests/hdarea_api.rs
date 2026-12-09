@@ -539,3 +539,31 @@ fn hdarea_api_defaults_absent_hr_to_false_and_parses_promotion_until() {
     assert_eq!(non_free.hr, Some(false));
     assert_eq!(non_free.free_until, None);
 }
+
+#[test]
+fn audiences_disables_check_in_and_btschool_declares_addbonus_check_in_and_hr() {
+    let profiles = RegistrySnapshot::builtin().unwrap();
+
+    let audiences = profiles.profile("audiences").unwrap();
+    assert!(
+        !audiences.supports_check_in(),
+        "Audiences removed /attendance.php and must report supports_check_in=false"
+    );
+
+    let btschool = profiles
+        .profile("btschool")
+        .expect("btschool must be a built-in profile");
+    assert!(btschool.supports_check_in());
+    assert_eq!(
+        btschool.effective_check_in_path(),
+        "/index.php?action=addbonus"
+    );
+    assert!(
+        btschool
+            .fields
+            .hr
+            .as_ref()
+            .is_some_and(|f| !f.selector.trim().is_empty()),
+        "btschool profile must declare H&R selector"
+    );
+}

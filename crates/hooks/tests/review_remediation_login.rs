@@ -438,3 +438,124 @@ fn heavy_nexusphp_attendance_html_verifies_within_millisecond_budget() {
         "NexusPhpPolicy::check_in took {elapsed:?} on 2500-node html (must not be O(N^3)/O(N^4))"
     );
 }
+
+#[test]
+fn btschool_addbonus_check_in_uses_get_and_confirms_award_or_absent_button() {
+    let site = domain::Site {
+        id: domain::SiteId::new(),
+        name: "BTSchool".into(),
+        url: "https://pt.btschool.club".into(),
+        profile_id: "btschool".into(),
+        cookie: Some("c_secure_uid=1".into()),
+        api_key: None,
+        rss_url: None,
+        proxy: None,
+        rate_limit_per_minute: None,
+        cdp_url: None,
+        downloader_id: None,
+        enabled: true,
+        maintenance_via: domain::MaintenanceVia::Http,
+        browser_search: false,
+        timezone: "Asia/Shanghai".into(),
+    };
+    let policy = hooks::NexusPhpPolicy::default().with_check_in_path("/index.php?action=addbonus");
+
+    assert_eq!(
+        hooks::SiteResponsePolicy::check_in(
+            &policy,
+            &site,
+            "<html><body><a href='logout.php'>退出</a><p>今天签到您获得 42 点魔力值</p></body></html>",
+        )
+        .unwrap(),
+        hooks::CheckInOutcome::Completed
+    );
+    assert_eq!(
+        hooks::SiteResponsePolicy::check_in(
+            &policy,
+            &site,
+            "<html><body><a href='logout.php'>退出</a><span>魔力值: 1000</span></body></html>",
+        )
+        .unwrap(),
+        hooks::CheckInOutcome::AlreadyCompleted
+    );
+    assert!(
+        hooks::SiteResponsePolicy::check_in(
+            &policy,
+            &site,
+            "<html><body><a href='logout.php'>退出</a><a href='index.php?action=addbonus'>每日签到</a></body></html>",
+        )
+        .is_err(),
+        "still-visible addbonus button must not pass as checked in"
+    );
+    assert!(
+        hooks::SiteResponsePolicy::check_in(
+            &policy,
+            &site,
+            "<html><body><form action='takelogin.php'>登录</form></body></html>",
+        )
+        .is_err(),
+        "unauthenticated page must fail even when addbonus link is absent"
+    );
+    // Default /attendance.php policy must still reject plain authenticated index.php.
+    assert!(
+        hooks::SiteResponsePolicy::check_in(
+            &hooks::NexusPhpPolicy::default(),
+            &site,
+            "<html><body><a href='logout.php'>退出</a><span>魔力值: 1000</span></body></html>",
+        )
+        .is_err()
+    );
+
+    // CheckInPlugin with query-string check_in_path must issue HTTP GET to that exact path.
+    struct SpyGetHttp {
+        get_urls: std::sync::Mutex<Vec<String>>,
+        post_urls: std::sync::Mutex<Vec<String>>,
+    }
+    impl hooks::HttpPost for SpyGetHttp {
+        fn post(
+            &self,
+            url: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<String, hooks::PluginError> {
+            self.post_urls.lock().unwrap().push(url.to_string());
+            Ok(String::new())
+        }
+        fn get(
+            &self,
+            url: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<String, hooks::PluginError> {
+            self.get_urls.lock().unwrap().push(url.to_string());
+            Ok("<html><body><a href='logout.php'>退出</a><p>今天签到您获得 18 点魔力值</p></body></html>".into())
+        }
+    }
+    struct OneSite(std::sync::Mutex<domain::Site>);
+    impl hooks::SiteCredentials for OneSite {
+        fn load(&self, _: domain::SiteId) -> Result<domain::Site, hooks::PluginError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn save(&self, s: &domain::Site) -> Result<(), hooks::PluginError> {
+            *self.0.lock().unwrap() = s.clone();
+            Ok(())
+        }
+    }
+    let http = SpyGetHttp {
+        get_urls: Default::default(),
+        post_urls: Default::default(),
+    };
+    let creds = OneSite(std::sync::Mutex::new(site.clone()));
+    let bus = hooks::HookPipeline::new();
+    hooks::CheckInPlugin::http(&bus, &creds, &http)
+        .with_policy(&policy)
+        .with_check_in_path("/index.php?action=addbonus")
+        .check_in(site.id)
+        .expect("GET /index.php?action=addbonus check-in must succeed");
+    assert_eq!(
+        *http.get_urls.lock().unwrap(),
+        vec!["https://pt.btschool.club/index.php?action=addbonus".to_string()]
+    );
+    assert!(http.post_urls.lock().unwrap().is_empty());
+}

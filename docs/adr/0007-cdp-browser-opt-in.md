@@ -54,7 +54,7 @@
 
 ### 信任模型（受管二进制）
 
-- 发布归档的信任根是**代码中写死的各平台资产 SHA-256 与大小**，随 `OBSCURA_VERSION`（当前 `v0.2.3`）一起更新；不是无条件信任 `h4ckf0r0day/obscura` 仓库。`preinstalled` 另接受部署者提供 `obscura.sha256sums` 的二进制目录，该方式只校验与清单一致，不具有固定归档哈希同等的来源保证（`crates/api/src/obscura_install.rs`）。
+- 发布归档的信任根是**代码中写死的各平台资产 SHA-256 与大小**，随 `OBSCURA_VERSION`（当前 `v0.2.8`）一起更新；不是无条件信任 `h4ckf0r0day/obscura` 仓库。`preinstalled` 另接受部署者提供 `obscura.sha256sums` 的二进制目录，该方式只校验与清单一致，不具有固定归档哈希同等的来源保证（`crates/api/src/obscura_install.rs`）。
 - 下载先写临时文件，边写边计算哈希；大小上限 200 MiB，`Content-Length` 必须与表一致；不符即删除并报错。归档只接受 `obscura`、`obscura-worker` 两个普通文件，校验通过后原子 rename 到 `<data>/bin/`。
 - 预置二进制同样必须通过哈希校验（见 deploy 文档的预置规则）。
 - 更换受管二进制时，人工下载、核对哈希、更新资产表并重新执行端点兼容性检查。

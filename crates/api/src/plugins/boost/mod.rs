@@ -3,6 +3,7 @@ pub(crate) mod cycle;
 pub(crate) mod cycle_evict;
 pub(crate) mod cycle_filter;
 pub(crate) mod cycle_submit;
+pub(crate) mod cycle_sync;
 pub(crate) mod preview;
 pub(crate) mod snapshot;
 

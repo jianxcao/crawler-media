@@ -36,6 +36,7 @@ pub(crate) struct Transport {
     failed: bool,
     io_broken: bool,
     pub(crate) loaded_loaders: std::collections::HashSet<String>,
+    pub(crate) dom_loaded_loaders: std::collections::HashSet<String>,
     pub(crate) doc_responses: Vec<CapturedDocResponse>,
     /// Flat-mode target session (`Target.attachToTarget{flatten:true}`); page
     /// commands carry it and only its events are tracked.
@@ -101,6 +102,7 @@ impl Transport {
             failed: false,
             io_broken: false,
             loaded_loaders: std::collections::HashSet::new(),
+            dom_loaded_loaders: std::collections::HashSet::new(),
             doc_responses: Vec::new(),
             session_id: None,
             protocol_error: false,
@@ -184,10 +186,17 @@ impl Transport {
             return;
         }
         if response["method"] == "Page.lifecycleEvent"
-            && response["params"]["name"] == "load"
             && let Some(loader) = response["params"]["loaderId"].as_str()
         {
-            self.loaded_loaders.insert(loader.to_owned());
+            match response["params"]["name"].as_str() {
+                Some("load") => {
+                    self.loaded_loaders.insert(loader.to_owned());
+                }
+                Some("DOMContentLoaded") => {
+                    self.dom_loaded_loaders.insert(loader.to_owned());
+                }
+                _ => {}
+            }
         }
         if response["method"] == "Network.responseReceived"
             && response["params"]["type"].as_str() == Some("Document")

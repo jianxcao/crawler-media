@@ -112,7 +112,7 @@ impl DaemonLauncher for FakeLauncher {
                     if let Ok((mut stream, _)) = listener.accept() {
                         let mut buf = [0; 1024];
                         let _ = stream.read(&mut buf);
-                        let body = r#"{"Browser":"Obscura/0.2.3"}"#;
+                        let body = r#"{"Browser":"Obscura/0.2.8"}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -290,7 +290,7 @@ impl DaemonLauncher for RaceLauncher {
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     let mut buf = [0; 1024];
                     let _ = stream.read(&mut buf);
-                    let body = r#"{"Browser":"Obscura/0.2.3"}"#;
+                    let body = r#"{"Browser":"Obscura/0.2.8"}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -351,7 +351,7 @@ fn real_obscura_managed_start_survives_spawn_thread_and_stops() {
         .expect("start");
     let status = manager.status();
     assert!(status.running, "{status:?}");
-    assert_eq!(status.reported_version.as_deref(), Some("obscura 0.2.3"));
+    assert_eq!(status.reported_version.as_deref(), Some("obscura 0.2.8"));
     assert!(status.last_error.is_none(), "{status:?}");
     std::thread::sleep(std::time::Duration::from_secs(12));
     assert!(

@@ -169,6 +169,25 @@ fn serve_ws(
         };
         let events = if mode == "never_load" {
             vec![json!({"id":99999,"result":{}}), result]
+        } else if mode == "dom_ready_stalled_subresource" {
+            vec![
+                json!({
+                    "method": "Network.responseReceived",
+                    "params": {
+                        "requestId": "req-dom-ready-1",
+                        "type": "Document",
+                        "frameId": "frame",
+                        "loaderId": "loader",
+                        "response": {
+                            "url": "https://site.invalid/index.php",
+                            "status": 200,
+                            "headers": {"content-type": "text/html"}
+                        }
+                    }
+                }),
+                json!({"method":"Page.lifecycleEvent","params":{"name":"DOMContentLoaded","frameId":"frame","loaderId":"loader"}}),
+                result,
+            ]
         } else if mode == "redirect_loader" {
             vec![
                 json!({
@@ -241,7 +260,9 @@ fn response(command: &Value, mode: &str, authenticated: bool, polls: &mut usize)
         }
         "Runtime.evaluate" if command["params"]["expression"] == "document.readyState" => {
             *polls += 1;
-            let state = if mode == "loading" || (mode != "success" && *polls < 3) {
+            let state = if mode == "dom_ready_stalled_subresource" {
+                "interactive"
+            } else if mode == "loading" || (mode != "success" && *polls < 3) {
                 "loading"
             } else {
                 "complete"
@@ -756,5 +777,23 @@ fn cdp_page_session_goto_honors_caller_deadline_beyond_default_5s() {
     page.set_deadline(Instant::now() + Duration::from_secs(8));
     page.goto("https://site.invalid/attendance.php")
         .expect("PageSession::goto must honor 8s render deadline past 5s transport default");
+    assert_eq!(page.content().unwrap(), "<html>authenticated</html>");
+}
+
+#[test]
+fn cdp_page_session_goto_completes_after_dom_content_loaded_grace_when_subresources_stall() {
+    let fixture = Fixture::start("dom_ready_stalled_subresource");
+    let page = open_cdp_session(&fixture.url).unwrap();
+    page.set_site_cookies("https://site.invalid/index.php", "session=secret")
+        .unwrap();
+    page.set_deadline(Instant::now() + Duration::from_secs(10));
+    let started = Instant::now();
+    page.goto("https://site.invalid/index.php")
+        .expect("goto must proceed once DOMContentLoaded fired and subresource load grace elapsed");
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "must not burn full 10s deadline waiting on stalled subresources: {:?}",
+        started.elapsed()
+    );
     assert_eq!(page.content().unwrap(), "<html>authenticated</html>");
 }
