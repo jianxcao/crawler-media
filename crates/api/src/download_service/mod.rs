@@ -30,7 +30,6 @@ use store::{
     TransitionDownloadOperationInput,
 };
 
-use crate::delivery;
 use crate::management::ApiState;
 use crate::plugins::hooks_runtime;
 
@@ -39,6 +38,13 @@ pub(crate) use library_cancel::LibraryCancelSubmitter;
 pub(crate) use plugin_command::{execute_plugin_command_step, reconcile_plugin_command_step};
 pub(crate) use reconcile::reconcile_pending_operations;
 pub(crate) use source::{SubmissionFence, is_operation_rolled_back};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BoostSubmitPolicy {
+    pub budget_cap: Option<i64>,
+    pub min_free_disk_bytes: Option<i64>,
+    pub extra_reserved_bytes: u64,
+}
 
 #[derive(Clone)]
 pub struct ApiDownloadService {
@@ -79,6 +85,22 @@ impl ApiDownloadService {
         plan: FrozenDownloadPlan,
         op: DownloadOpContext,
         budget_cap: Option<i64>,
+    ) -> Result<DownloadOutcome, DownloadSubmitError> {
+        self.submit_sync_with_boost_policy(
+            plan,
+            op,
+            BoostSubmitPolicy {
+                budget_cap,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn submit_sync_with_boost_policy(
+        &self,
+        plan: FrozenDownloadPlan,
+        op: DownloadOpContext,
+        boost_policy: BoostSubmitPolicy,
     ) -> Result<DownloadOutcome, DownloadSubmitError> {
         helpers::validate_initial_plan_inputs(&plan)?;
         check_submission_fence(&self.state, &plan, self.fence.as_ref())?;
@@ -150,7 +172,7 @@ impl ApiDownloadService {
             frozen_dl_id,
             endpoint_fingerprint,
             ownership_tag,
-            budget_cap,
+            boost_policy,
             now,
         )
     }
@@ -318,53 +340,38 @@ fn reserve_provisional_or_reject(
 #[allow(clippy::too_many_arguments)]
 fn validate_boost_payload_guards(
     state: &ApiState,
+    client: &dyn downloader::Downloader,
     plan: &FrozenDownloadPlan,
     op: &DownloadOpContext,
     current_op: &DownloadOperationRecord,
     prepared: &PreparedSubmissionPayload,
     frozen_dl_id: DownloaderId,
+    policy: &BoostPolicyParams,
     verified_bytes: i64,
+    extra_reserved_bytes: u64,
     now: i64,
 ) -> Option<DownloadOutcome> {
-    if let Some(advertised) = plan.torrent.size_bytes
-        && advertised > 0
-        && u64::try_from(verified_bytes.max(0)).unwrap_or(u64::MAX)
-            > advertised
-                .saturating_mul(16)
-                .max(advertised.saturating_add(10 * 1024 * 1024))
-    {
-        return Some(reject_boost_reservation_op(
-            state,
-            op,
-            current_op,
-            prepared,
-            frozen_dl_id,
-            "advertised_size_mismatch",
-            "verified torrent payload size disagrees with advertised size",
-            now,
-        ));
-    }
-    if verified_bytes > 0
-        && let Ok(client) = delivery::frozen_client_for_id(state, Some(frozen_dl_id))
-        && let Ok(downloader::DiskSpaceInfo {
-            status: downloader::DiskSpaceStatus::Available,
-            available_bytes: Some(free_bytes),
-            ..
-        }) = client.disk_free_space()
-        && u64::try_from(verified_bytes).unwrap_or(u64::MAX) > free_bytes
-    {
-        return Some(reject_boost_reservation_op(
-            state,
-            op,
-            current_op,
-            prepared,
-            frozen_dl_id,
-            "insufficient_disk_space",
-            "insufficient downloader free disk space for boost torrent",
-            now,
-        ));
-    }
-    None
+    let (code, reason) = crate::plugins::boost::cycle_submit::check_boost_payload_guards(
+        state,
+        client,
+        plan.torrent.size_bytes,
+        &policy.plugin_id,
+        frozen_dl_id,
+        &current_op.operation_id,
+        verified_bytes,
+        policy.min_free_disk_bytes,
+        extra_reserved_bytes,
+    )?;
+    Some(reject_boost_reservation_op(
+        state,
+        op,
+        current_op,
+        prepared,
+        frozen_dl_id,
+        code,
+        reason,
+        now,
+    ))
 }
 
 struct BoostPolicyParams {
@@ -372,6 +379,7 @@ struct BoostPolicyParams {
     quota_key: String,
     budget_bytes: i64,
     max_add_per_hour: i64,
+    min_free_disk_bytes: i64,
 }
 
 fn resolve_boost_policy_params(
@@ -379,7 +387,7 @@ fn resolve_boost_policy_params(
     plan: &FrozenDownloadPlan,
     op: &DownloadOpContext,
     frozen_dl_id: DownloaderId,
-    budget_cap: Option<i64>,
+    boost_policy: BoostSubmitPolicy,
 ) -> Option<BoostPolicyParams> {
     let plugin_id = op.plugin_id.clone().or_else(|| {
         plan.budget_key
@@ -400,32 +408,38 @@ fn resolve_boost_policy_params(
         .unwrap_or_else(|| serde_json::json!({}));
     let cfg =
         crate::plugins::boost::config::BoostConfig::from_layers(&[&cfg_val]).unwrap_or_default();
-    let budget_bytes = match (cfg.budget_bytes, budget_cap) {
+    let budget_bytes = match (cfg.budget_bytes, boost_policy.budget_cap) {
         (Some(cfg_b), Some(cap_b)) => cfg_b.min(cap_b.max(0)),
         (Some(cfg_b), None) => cfg_b,
         (None, Some(cap_b)) => cap_b.max(0),
         (None, None) => i64::MAX / 2,
     };
+    let min_free_disk_bytes = boost_policy
+        .min_free_disk_bytes
+        .unwrap_or(cfg.min_free_disk_bytes)
+        .max(0);
     Some(BoostPolicyParams {
         plugin_id,
         quota_key,
         budget_bytes,
         max_add_per_hour: cfg.max_adds_per_hour,
+        min_free_disk_bytes,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_boost_reservation(
     state: &ApiState,
+    client: &dyn downloader::Downloader,
     plan: &FrozenDownloadPlan,
     op: &DownloadOpContext,
     current_op: &DownloadOperationRecord,
     prepared: &PreparedSubmissionPayload,
     frozen_dl_id: DownloaderId,
-    budget_cap: Option<i64>,
+    boost_policy: BoostSubmitPolicy,
     now: i64,
 ) -> Result<Result<DownloadOperationRecord, DownloadOutcome>, DownloadSubmitError> {
-    let Some(policy) = resolve_boost_policy_params(state, plan, op, frozen_dl_id, budget_cap)
+    let Some(policy) = resolve_boost_policy_params(state, plan, op, frozen_dl_id, boost_policy)
     else {
         return Ok(Err(reject_boost_reservation_op(
             state,
@@ -438,26 +452,30 @@ fn prepare_boost_reservation(
             now,
         )));
     };
-    let BoostPolicyParams {
-        plugin_id,
-        quota_key,
-        budget_bytes,
-        max_add_per_hour,
-    } = policy;
-    let max_add_per_hour = Some(max_add_per_hour);
     let verified_bytes = prepared.verified_bytes.unwrap_or(0);
     if let Some(rejected) = validate_boost_payload_guards(
         state,
+        client,
         plan,
         op,
         current_op,
         prepared,
         frozen_dl_id,
+        &policy,
         verified_bytes,
+        boost_policy.extra_reserved_bytes,
         now,
     ) {
         return Ok(Err(rejected));
     }
+    let BoostPolicyParams {
+        plugin_id,
+        quota_key,
+        budget_bytes,
+        max_add_per_hour,
+        ..
+    } = policy;
+    let max_add_per_hour = Some(max_add_per_hour);
     if budget_bytes <= 0 {
         return Ok(Err(reject_boost_reservation_op(
             state,
@@ -602,7 +620,7 @@ fn submit_prepared_to_client(
     frozen_dl_id: DownloaderId,
     endpoint_fingerprint: Option<String>,
     ownership_tag: String,
-    budget_cap: Option<i64>,
+    boost_policy: BoostSubmitPolicy,
     now: i64,
 ) -> Result<DownloadOutcome, DownloadSubmitError> {
     let client = source::validate_and_connect_pre_send_client(
@@ -618,12 +636,13 @@ fn submit_prepared_to_client(
     let current_op = if is_boost {
         match prepare_boost_reservation(
             state,
+            client.as_ref(),
             plan,
             op,
             &current_op,
             &prepared,
             frozen_dl_id,
-            budget_cap,
+            boost_policy,
             now,
         )? {
             Ok(updated) => updated,
@@ -654,7 +673,13 @@ fn submit_prepared_to_client(
         .ok()
         .and_then(|rows| {
             rows.into_iter()
-                .find(|r| r.ownership_state == DownloadOwnershipState::Owned)
+                .find(|r| {
+                    r.ownership_state == DownloadOwnershipState::Owned
+                        && match client.query_task_status(&prepared.info_hash, &r.ownership_tag) {
+                            Ok(q) => q.exists && (!client.supports_labels() || q.owned_by_tag),
+                            Err(err) => err.to_string().contains("unsupported"),
+                        }
+                })
                 .map(|r| r.ownership_tag)
         });
     let effective_tag = existing_owned_tag

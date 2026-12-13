@@ -668,6 +668,10 @@ test("PluginDetailView refreshes PluginConfigHost editable & revision when disab
     assert.ok(screen.getByText(/自动重载生效/));
 
     fireEvent.click(screen.getByRole("button", { name: "停用" }));
+    const confirmDisableBtn = await waitFor(() =>
+      screen.getAllByRole("button", { name: "停用" }).at(-1)!,
+    );
+    fireEvent.click(confirmDisableBtn);
     await waitFor(() => assert.equal(screen.queryByText(/自动重载生效/) === null, true));
     assert.equal(screen.queryByText("当前状态只读"), null);
     assert.equal((screen.getByLabelText(/endpoint/) as HTMLInputElement).disabled, false);

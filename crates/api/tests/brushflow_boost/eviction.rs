@@ -629,3 +629,144 @@ async fn externally_deleted_downloader_task_reconciles_to_cleaned_and_unblocks_r
     assert_ne!(after[0].task_fact_id, tid_gone);
     assert_eq!(after[0].state, BoostTaskState::Downloading);
 }
+
+fn replace_plugin_grants_live(store: &api::Store, grants: &[store::plugins::PluginGrant]) {
+    let cur = store.get_plugin(BRUSH_PLUGIN_ID).unwrap().unwrap();
+    let dis = store
+        .begin_plugin_lifecycle(&cur.plugin_id, cur.revision, uuid::Uuid::new_v4(), false)
+        .unwrap();
+    let dis = store
+        .finalize_plugin_lifecycle(&store::plugins::PluginLifecycleObservation {
+            plugin_id: dis.plugin_id,
+            operation_id: dis.active_operation_id.unwrap(),
+            revision: dis.revision,
+            generation: dis.generation,
+            workers_exited: true,
+            unknown_effects_reconciled: true,
+            validation_succeeded: true,
+        })
+        .unwrap();
+    let rep = store
+        .replace_plugin_grants(&dis.plugin_id, &dis.package_hash, dis.revision, grants)
+        .unwrap();
+    let en = store
+        .begin_plugin_lifecycle(&rep.plugin_id, rep.revision, uuid::Uuid::new_v4(), true)
+        .unwrap();
+    store
+        .finalize_plugin_lifecycle(&store::plugins::PluginLifecycleObservation {
+            plugin_id: en.plugin_id,
+            operation_id: en.active_operation_id.unwrap(),
+            revision: en.revision,
+            generation: en.generation,
+            workers_exited: true,
+            unknown_effects_reconciled: true,
+            validation_succeeded: true,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dynamic_eviction_skips_delete_when_delete_files_grant_or_cleanup_prereq_missing() {
+    let env = BrushEnv::new(4096);
+    let now = api::job_loop::unix_now();
+    let stage = env.stage_dir();
+    let (f1, f2) = (stage.join("NoGrant1.mkv"), stage.join("NoGrant2.mkv"));
+    std::fs::write(&f1, vec![1u8; 4096]).unwrap();
+    std::fs::write(&f2, vec![2u8; 4096]).unwrap();
+
+    let (tid1, h1) = seed_task_with_live(
+        &env,
+        env.site_search,
+        "ng-1",
+        "NoGrant1",
+        4096,
+        BoostTaskState::Seeding,
+        Some(false),
+        None,
+        None,
+        BoostProtectionState::Eligible,
+        None,
+        MemoryTaskMetrics {
+            progress: 1.0,
+            upload_speed: 5,
+            added_at: Some(now - 900),
+            ..Default::default()
+        },
+    );
+    let (tid2, h2) = seed_task_with_live(
+        &env,
+        env.site_search,
+        "ng-2",
+        "NoGrant2",
+        4096,
+        BoostTaskState::Seeding,
+        Some(false),
+        None,
+        None,
+        BoostProtectionState::Eligible,
+        None,
+        MemoryTaskMetrics {
+            progress: 1.0,
+            upload_speed: 10,
+            added_at: Some(now - 500),
+            ..Default::default()
+        },
+    );
+    env.dl.set_task_files(&h1, vec![f1.clone()], 4096);
+    env.dl.set_task_files(&h2, vec![f2.clone()], 4096);
+
+    save_plugin_cfg(
+        &env.http.state,
+        BRUSH_PLUGIN_ID,
+        json!({
+            "sites": [env.site_search.to_string()],
+            "downloader_id": env.dl_id.to_string(),
+            "budget_bytes": 4096,
+            "watermark_low_bytes": 0,
+            "dynamic_delete": true,
+            "dry_run": false,
+        }),
+    );
+
+    let store = env.http.state.store();
+    let reduced: Vec<_> = store
+        .get_plugin_grants(BRUSH_PLUGIN_ID)
+        .unwrap()
+        .into_iter()
+        .filter(|g| g.capability != "command:downloader.delete-files")
+        .collect();
+    replace_plugin_grants_live(&store, &reduced);
+
+    let r_no_grant = env.run_cycle(json!({}), "dyn-no-del-grant").await;
+    assert_eq!(r_no_grant["evicted_tasks"], 0, "r_no_grant={r_no_grant}");
+    assert_eq!(r_no_grant["cleaned_files_tasks"], 0);
+    assert_eq!(
+        store.get_boost_task_fact(&tid1).unwrap().unwrap().state,
+        BoostTaskState::Seeding
+    );
+    assert_eq!(
+        store.get_boost_task_fact(&tid2).unwrap().unwrap().state,
+        BoostTaskState::Seeding
+    );
+    assert!(f1.exists() && f2.exists());
+    assert_eq!(env.dl.task_snapshots().unwrap().len(), 2);
+
+    let mut restored = store.get_plugin_grants(BRUSH_PLUGIN_ID).unwrap();
+    restored.push(store::plugins::PluginGrant {
+        capability: "command:downloader.delete-files".into(),
+        scope: store::plugins::PluginGrantScope::Global,
+        sensitive: true,
+    });
+    replace_plugin_grants_live(&store, &restored);
+    let dir_target = stage.join("DirEntryTarget");
+    std::fs::create_dir_all(&dir_target).unwrap();
+    env.dl.set_task_files(&h1, vec![dir_target], 4096);
+    env.dl.set_task_files(&h2, vec![], 4096);
+
+    let r_bad_prereq = env.run_cycle(json!({}), "dyn-bad-prereq").await;
+    assert_eq!(
+        r_bad_prereq["evicted_tasks"], 0,
+        "failed cleanup precheck must NOT delete torrents: {r_bad_prereq}"
+    );
+    assert_eq!(env.dl.task_snapshots().unwrap().len(), 2);
+}

@@ -1,9 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 
-import { useConfirm, useToast } from "@/components/feedback";
 import { Modal } from "@/components/modal";
 import { PluginConfigHost } from "@/components/plugins/PluginConfigHost";
 import {
@@ -13,7 +12,11 @@ import {
   PluginTasksTab,
   TrustGrantModal,
 } from "@/components/plugins/PluginDetailTabs";
-import { PluginSurfaceHost } from "@/components/plugins/PluginSurfaceHost";
+import { PluginMainPanel } from "@/components/plugins/PluginMainPanel";
+import {
+  type PendingUpgradeReauth,
+  PluginUpgradeReauthModal,
+} from "@/components/plugins/PluginUpgradeReauthModal";
 import { usePluginDetailActions } from "@/components/plugins/usePluginDetailActions";
 import {
   type AuditEventView,
@@ -37,7 +40,6 @@ import {
 import { HttpError } from "@/lib/http";
 import { evictPluginFederationCache } from "@/lib/plugins/federation-loader";
 import { useOptionalSession } from "@/lib/session";
-import { useTheme } from "@/lib/ui-prefs";
 
 type DetailTab = "main" | "config" | "overview" | "page" | "permissions" | "tasks" | "audit";
 type AdvancedTab = "overview" | "permissions" | "tasks" | "audit";
@@ -157,111 +159,6 @@ function PluginPageHeader({
   );
 }
 
-function PluginMainPanel({
-  pluginId,
-  detail,
-  uiDesc,
-  uiAuthExpired,
-  primarySurface,
-  reloadKey,
-  busyAction,
-  onGoConfig,
-  onStart,
-  onPrepareTrust,
-}: {
-  pluginId: string;
-  detail: PluginDetailData;
-  uiDesc: UiDescriptorView | null;
-  uiAuthExpired: boolean;
-  primarySurface: UiDescriptorView["surfaces"][number] | null;
-  reloadKey: string;
-  busyAction: string | null;
-  onGoConfig: () => void;
-  onStart: () => void;
-  onPrepareTrust: () => void;
-}) {
-  const toast = useToast();
-  const confirm = useConfirm();
-  const theme = useTheme();
-
-  if (uiAuthExpired) {
-    return (
-      <div role="alert" className="rounded-xl border border-amber-400/30 bg-amber-400/10 p-5 text-sub text-amber-200">
-        当前浏览器的插件界面 Cookie 会话已失效 (HTTP 401)，请刷新或重新登录管理员账号后再试。
-      </div>
-    );
-  }
-
-  if (!detail.enabled) {
-    return (
-      <div className="css-glass flex flex-col items-center justify-center gap-4 px-6 py-12 text-center">
-        <div className="space-y-1">
-          <h2 className="text-body font-semibold text-[var(--text)]">「{detail.name}」当前未启动</h2>
-          <p className="text-sub text-[var(--text-muted)]">
-            请先完成配置，然后点击启动，插件及定时任务会自动开始运行。
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button type="button" onClick={onGoConfig} className="btn-glass px-4 py-2 text-sub font-medium">
-            前往配置
-          </button>
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={onStart}
-            className="btn-accent rounded-full px-5 py-2 text-sub font-semibold disabled:opacity-50"
-          >
-            {busyAction === "enable" ? "启动中…" : "启动插件"}
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  if (uiDesc && !uiDesc.ui_trusted) {
-    return (
-      <div className="css-glass flex flex-wrap items-center justify-between gap-4 p-6">
-        <div className="space-y-1">
-          <h2 className="text-body font-semibold text-[var(--text)]">需要信任该插件界面</h2>
-          <p className="text-sub text-[var(--text-muted)]">
-            该插件界面尚未确认信任，首次打开前需要管理员确认。
-          </p>
-        </div>
-        <button
-          type="button"
-          disabled={busyAction !== null}
-          onClick={onPrepareTrust}
-          className="btn-accent rounded-full px-4 py-2 text-sub font-semibold disabled:opacity-50"
-        >
-          授予 UI 信任
-        </button>
-      </div>
-    );
-  }
-
-  if (!primarySurface) {
-    return (
-      <div className="css-glass p-6 text-sub text-[var(--text-muted)]">
-        该插件正在后台运行，可在「配置」页调整参数。
-      </div>
-    );
-  }
-
-  return (
-    <PluginSurfaceHost
-      pluginId={pluginId}
-      surfaceId={primarySurface.id}
-      expectedKind={primarySurface.kind}
-      reloadKey={reloadKey}
-      deps={{
-        theme: theme.id,
-        notifyToast: (msg) => (msg.level === "error" ? toast.error(msg.message) : toast.info(msg.message)),
-        openConfirm: (c) => confirm({ title: c.title, description: c.message, confirmLabel: c.confirmLabel }),
-      }}
-    />
-  );
-}
-
 function usePluginDetailLoader(pluginId: string) {
   const sessionCtx = useOptionalSession();
   const sessionUserId = sessionCtx?.session.id ?? null;
@@ -371,6 +268,7 @@ export function PluginDetailView({
   pluginId: string;
   preferredSurfaceId?: string;
 }) {
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const explicitTab = searchParams.get("tab") as DetailTab | null;
   const state = usePluginDetailLoader(pluginId);
@@ -378,12 +276,14 @@ export function PluginDetailView({
   const [trustPrep, setTrustPrep] = useState<UiTrustPreparationView | null>(null);
   const [reauthPassword, setReauthPassword] = useState("");
   const [trustBusy, setTrustBusy] = useState(false);
+  const [upgradeReauth, setUpgradeReauth] = useState<PendingUpgradeReauth | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advancedTab, setAdvancedTab] = useState<AdvancedTab>("overview");
   const actions = usePluginDetailActions({
     pluginId, detail: state.detail, uiDesc: state.uiDesc, perms: state.perms,
     trustPrep, reauthPassword, setBusyAction, setTrustPrep, setReauthPassword,
-    setTrustBusy, setReceiptsByTask: state.setReceiptsByTask, loadAll: state.loadAll,
+    setTrustBusy, upgradeReauth, setUpgradeReauth, setReceiptsByTask: state.setReceiptsByTask,
+    loadAll: state.loadAll,
   });
 
   function selectTab(nextTab: DetailTab) {
@@ -409,7 +309,8 @@ export function PluginDetailView({
     );
   }
 
-  const primarySurface = pickPrimarySurface(state.uiDesc, preferredSurfaceId);
+  const requestedSurfaceId = preferredSurfaceId ?? searchParams.get("view") ?? undefined;
+  const primarySurface = pickPrimarySurface(state.uiDesc, requestedSurfaceId);
   const hasMainSurface = primarySurface !== null;
   const effectiveTab: DetailTab = explicitTab ?? (state.detail.enabled && hasMainSurface ? "main" : "config");
   const isDirectAdvancedTab = effectiveTab === "overview" || effectiveTab === "permissions" || effectiveTab === "tasks" || effectiveTab === "audit";
@@ -483,8 +384,17 @@ export function PluginDetailView({
           effectiveTab !== "main" &&
           effectiveTab !== "page" &&
           effectiveTab !== "overview" && (
-          <div role="alert" className="rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-sub text-amber-200">
-            当前浏览器的插件界面 Cookie 会话已失效 (HTTP 401)，请刷新或重新登录管理员账号。
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-sub text-amber-200"
+          >
+            <span>当前浏览器的插件界面 Cookie 会话已失效 (HTTP 401)，请刷新或重新登录管理员账号。</span>
+            <Link
+              to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`}
+              className="btn-accent inline-flex shrink-0 rounded-full px-3.5 py-1 text-caption font-semibold"
+            >
+              重新登录
+            </Link>
           </div>
         )}
 
@@ -588,6 +498,17 @@ export function PluginDetailView({
           onPasswordChange={setReauthPassword}
           onClose={() => setTrustPrep(null)}
           onConfirm={(e) => void actions.handleConfirmTrust(e)}
+        />
+      )}
+
+      {upgradeReauth && (
+        <PluginUpgradeReauthModal
+          pending={upgradeReauth}
+          onPasswordChange={(password) =>
+            setUpgradeReauth((cur) => (cur ? { ...cur, password } : null))
+          }
+          onClose={() => setUpgradeReauth(null)}
+          onConfirm={(e) => void actions.handleConfirmUpgradeReauth(e)}
         />
       )}
     </div>

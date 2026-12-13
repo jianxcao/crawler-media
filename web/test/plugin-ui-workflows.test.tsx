@@ -315,14 +315,14 @@ test("savePluginConfigLive re-enables and notifies when config save fails, and t
   }
 });
 
-test("Sidebar shows permanent 插件市场 link for admin (0 and >=1 plugins), hides it for member, and accessiblePathFor gates /plugins/*", async () => {
-  assert.equal(accessiblePathFor(MEMBER_SESSION, "/plugins/cm.checkin"), "/library");
-  assert.equal(accessiblePathFor(MEMBER_SESSION, "/plugins"), "/library");
+test("Sidebar shows permanent 插件市场 link for admin (0 and >=1 plugins), hides it for member, and accessiblePathFor gates /plugin-apps/*", async () => {
+  assert.equal(accessiblePathFor(MEMBER_SESSION, "/plugin-apps/cm.checkin"), "/library");
+  assert.equal(accessiblePathFor(MEMBER_SESSION, "/plugin-apps"), "/library");
   assert.equal(accessiblePathFor(MEMBER_SESSION, "/settings/plugins?tab=market"), "/library");
-  assert.equal(accessiblePathFor(MEMBER_SESSION, "/plugins/cm.checkin?tab=config"), "/library");
-  assert.equal(accessiblePathFor(MEMBER_SESSION, "/plugins#section"), "/library");
+  assert.equal(accessiblePathFor(MEMBER_SESSION, "/plugin-apps/cm.checkin?tab=config"), "/library");
+  assert.equal(accessiblePathFor(MEMBER_SESSION, "/plugin-apps#section"), "/library");
   assert.equal(accessiblePathFor(MEMBER_SESSION, "/library?sort=recent"), "/library?sort=recent");
-  assert.equal(accessiblePathFor(ADMIN_SESSION, "/plugins/cm.checkin"), "/plugins/cm.checkin");
+  assert.equal(accessiblePathFor(ADMIN_SESSION, "/plugin-apps/cm.checkin"), "/plugin-apps/cm.checkin");
   assert.equal(
     accessiblePathFor(ADMIN_SESSION, "/settings/plugins?tab=market"),
     "/settings/plugins?tab=market",
@@ -684,7 +684,7 @@ test("PluginConfigHost preserves unsaved edits on 400 validation error and clear
   function HostHarness() {
     const [reloadKey, setReloadKey] = React.useState(0);
     return (
-      <MemoryRouter initialEntries={["/plugins/cm.checkin"]}>
+      <MemoryRouter initialEntries={["/plugin-apps/cm.checkin"]}>
         <FeedbackProvider>
           <SessionProvider value={{ session: ADMIN_SESSION, setSession: () => {}, loginEpoch: "cfg-1" }}>
             <UiPrefsProvider>

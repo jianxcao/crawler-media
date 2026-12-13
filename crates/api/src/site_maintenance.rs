@@ -133,6 +133,9 @@ fn resolve_explicit_maintenance_provider(
                 "Site profile 不可用；请选择支持认证验证的模板".into(),
             ));
         };
+        if action == MaintenanceAction::CheckIn && !profile.supports_check_in() {
+            return Err(MaintenanceError::Unsupported("该站点不支持签到功能".into()));
+        }
         if !crate::check_in::uses_cookie_maintenance(&profile, site) {
             return Err(MaintenanceError::Unsupported(
                 "API Site 不支持页面 Login/Check-in；请配置有效 API key".into(),
@@ -378,7 +381,12 @@ fn execute_api_check_in_run(
             evidence: "api-check-in".into(),
             session_capture: None,
         })
-        .map_err(|err| IndexerError::Fetch(hooks::sanitize_reason(&err.to_string())))
+        .map_err(|err| match err {
+            PluginError::UnknownOutcome(msg) => {
+                IndexerError::UnknownOutcome(hooks::sanitize_reason(&msg))
+            }
+            other => IndexerError::Fetch(hooks::sanitize_reason(&other.to_string())),
+        })
 }
 
 fn execute_receipt_maintenance_inner(

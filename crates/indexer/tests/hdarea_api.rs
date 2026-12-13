@@ -567,3 +567,117 @@ fn audiences_disables_check_in_and_btschool_declares_addbonus_check_in_and_hr() 
         "btschool profile must declare H&R selector"
     );
 }
+
+#[test]
+fn hdarea_api_maps_unrecognized_present_hr_values_to_none_fail_closed() {
+    struct Stub;
+    impl Fetcher for Stub {
+        fn fetch(&self, _request: &FetchRequest) -> Result<String, IndexerError> {
+            Ok(r#"{
+              "success": true,
+              "code": 0,
+              "http_code": 200,
+              "data": {
+                "items": [
+                  { "id": 1, "name": "AbsentHr", "size": 1024 },
+                  { "id": 2, "name": "NullHr", "size": 1024, "hr": null },
+                  { "id": 3, "name": "FloatHr", "size": 1024, "hr": 1.5 },
+                  { "id": 4, "name": "UnknownStrHr", "size": 1024, "hr": "H&R" },
+                  { "id": 5, "name": "ObjectHr", "size": 1024, "hr": { "enabled": true } },
+                  { "id": 6, "name": "KnownTrueHr", "size": 1024, "hr": 1 },
+                  { "id": 7, "name": "KnownFalseHr", "size": 1024, "hr": "no" }
+                ]
+              }
+            }"#
+            .into())
+        }
+    }
+
+    let indexer = Indexer::new(RegistrySnapshot::builtin().unwrap(), Arc::new(Stub));
+    let site = hdarea_site("https://hdarea.club", Some("valid-key"), None);
+    let outcome = indexer.search(std::slice::from_ref(&site), "hr");
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    let hrs: Vec<Option<bool>> = outcome.torrents.iter().map(|t| t.hr).collect();
+    assert_eq!(
+        hrs,
+        vec![
+            Some(false),
+            Some(false),
+            None,
+            None,
+            None,
+            Some(true),
+            Some(false),
+        ]
+    );
+}
+
+#[test]
+fn btschool_html_parses_titled_details_and_standard_nexusphp_fields() {
+    const BTSCHOOL_HTML: &str = r##"<!doctype html>
+<html><body>
+<a href="logout.php">退出</a>
+<table class="torrents">
+  <tbody>
+    <tr>
+      <td class="rowfollow"><a href="?cat=405"><img alt="Movies" /></a></td>
+      <td class="rowfollow">
+        <table class="torrentname"><tr>
+          <td><a href="details.php?id=9001"><img src="thumb.jpg" /></a></td>
+          <td>
+            <a href="details.php?id=9001" title="Arrival 2016 2160p BluRay x265-BTS"><b>Arrival 2016</b></a>
+            <img class="pro_free" />
+            <img class="hitandrun" />
+          </td>
+          <td><a href="download.php?id=9001">DL</a></td>
+        </tr></table>
+      </td>
+      <td class="rowfollow">0</td>
+      <td class="rowfollow"><span title="2026-12-01 08:30:00">1d</span></td>
+      <td class="rowfollow">18.5 GB</td>
+      <td class="rowfollow"><a href="#seeders">42</a></td>
+      <td class="rowfollow"><a href="#leechers">9</a></td>
+      <td class="rowfollow"><a href="#snatched">123</a></td>
+    </tr>
+  </tbody>
+</table>
+</body></html>"##;
+
+    struct BtStub;
+    impl Fetcher for BtStub {
+        fn fetch(&self, _request: &FetchRequest) -> Result<String, IndexerError> {
+            Ok(BTSCHOOL_HTML.into())
+        }
+    }
+
+    let site = Site {
+        id: SiteId::new(),
+        name: "BTSchool".into(),
+        url: "https://pt.btschool.club".into(),
+        profile_id: "btschool".into(),
+        cookie: Some("c_secure_uid=1".into()),
+        api_key: None,
+        rss_url: None,
+        proxy: None,
+        rate_limit_per_minute: None,
+        cdp_url: None,
+        downloader_id: None,
+        enabled: true,
+        maintenance_via: domain::MaintenanceVia::Http,
+        browser_search: false,
+        timezone: "Asia/Shanghai".into(),
+    };
+    let indexer = Indexer::new(RegistrySnapshot::builtin().unwrap(), Arc::new(BtStub));
+    let outcome = indexer.search(&[site], "Arrival");
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(outcome.torrents.len(), 1);
+    let t = &outcome.torrents[0];
+    assert_eq!(t.title, "Arrival 2016 2160p BluRay x265-BTS");
+    assert_eq!(t.category.as_deref(), Some("movie"));
+    assert_eq!(t.upload_time.as_deref(), Some("2026-12-01 08:30:00"));
+    assert_eq!(t.seeders, Some(42));
+    assert_eq!(t.leechers, Some(9));
+    assert_eq!(t.snatched, Some(123));
+    assert!(t.free);
+    assert_eq!(t.hr, Some(true));
+}

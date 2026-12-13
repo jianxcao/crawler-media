@@ -16,7 +16,9 @@ use super::snapshot::{
     expand_protection_sets_off_lock, path_is_in_set,
 };
 use crate::delivery;
-use crate::download_service::plugin_command_cleanup::auto_cleanup_retained_task;
+use crate::download_service::plugin_command_cleanup::{
+    auto_cleanup_retained_task, precheck_auto_cleanup_prerequisites,
+};
 use crate::download_service::plugin_command_ops::{
     collect_db_sibling_paths, execute_delete_task_with_hold_policy, normalize_task_file_path,
 };
@@ -24,6 +26,7 @@ use crate::management::ApiState;
 use crate::plugins::ExternalEffectStep;
 
 struct CachedLiveTask {
+    save_path: String,
     file_paths: Vec<String>,
     fallback_path: Option<String>,
     claimed_by_app: bool,
@@ -115,9 +118,17 @@ impl LiveDownloaderFilesCache {
                     .to_string_lossy()
                     .into_owned()
             });
+            let mapped_save_path = if fset.save_path.trim().is_empty() {
+                fset.save_path.clone()
+            } else {
+                downloader::apply_maps(std::path::Path::new(&fset.save_path), path_maps)
+                    .to_string_lossy()
+                    .into_owned()
+            };
             self.tasks_by_hash.insert(
                 hash,
                 CachedLiveTask {
+                    save_path: mapped_save_path,
                     file_paths,
                     fallback_path,
                     claimed_by_app: fset.claimed_by_app,
@@ -156,6 +167,10 @@ fn task_in_eviction_scope(cfg: &BoostConfig, tf: &BoostTaskFactRecord) -> bool {
     true
 }
 
+fn task_in_budget_eviction_scope(cfg: &BoostConfig, tf: &BoostTaskFactRecord) -> bool {
+    cfg.enforce_budget_on_all || task_in_eviction_scope(cfg, tf)
+}
+
 pub(super) fn run_auto_cleanup_pass(
     state: &ApiState,
     plugin: &PluginRecord,
@@ -174,7 +189,7 @@ pub(super) fn run_auto_cleanup_pass(
         if tf.downloader_id != dl_id {
             continue;
         }
-        if !task_in_eviction_scope(cfg, tf) {
+        if !task_in_budget_eviction_scope(cfg, tf) {
             continue;
         }
         let eligible_state = tf.state == BoostTaskState::RetainedOnly
@@ -406,7 +421,7 @@ pub(super) fn run_dynamic_eviction_pass(
         let Some(tf) = facts_by_id.get(&view.handle) else {
             continue;
         };
-        if !task_in_eviction_scope(cfg, tf) {
+        if !task_in_budget_eviction_scope(cfg, tf) {
             continue;
         }
         if let Some((evicted, cleaned_bytes)) = delete_task_with_guards(
@@ -419,6 +434,13 @@ pub(super) fn run_dynamic_eviction_pass(
             if let Some(freed) = cleaned_bytes {
                 summary.cleaned_files_tasks += 1;
                 occupied = occupied.saturating_sub(freed);
+            } else {
+                tracing::warn!(
+                    plugin_id = %plugin.plugin_id,
+                    task_fact_id = %tf.task_fact_id,
+                    "boost dynamic eviction deleted torrent without freeing disk space; stopping eviction pass"
+                );
+                break;
             }
         }
     }
@@ -485,7 +507,28 @@ fn delete_task_with_guards(
     {
         return None;
     }
-    if has_host_protection_conflict(state, dl_id, tf, can_bypass_hold, live_cache, now) {
+    if cleanup_files
+        && (state
+            .store
+            .authorize_plugin_command(&auth, "downloader.prepare-cleanup", &targets)
+            .is_err()
+            || state
+                .store
+                .authorize_plugin_command(&auth, "downloader.delete-files", &targets)
+                .is_err())
+    {
+        return None;
+    }
+    if has_host_protection_conflict(
+        state,
+        plugin,
+        dl_id,
+        tf,
+        cleanup_files,
+        can_bypass_hold,
+        live_cache,
+        now,
+    ) {
         return None;
     }
     let dl_scope = [PluginGrantScope::Object {
@@ -534,10 +577,13 @@ fn delete_task_with_guards(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn has_host_protection_conflict(
     state: &ApiState,
+    plugin: &PluginRecord,
     dl_id: DownloaderId,
     tf: &BoostTaskFactRecord,
+    cleanup_files: bool,
     can_bypass_hold: bool,
     live_cache: &mut LiveDownloaderFilesCache,
     now: i64,
@@ -581,6 +627,24 @@ fn has_host_protection_conflict(
         return true;
     };
     if live_entry.claimed_by_app {
+        return true;
+    }
+    if cleanup_files
+        && let Err(reason) = precheck_auto_cleanup_prerequisites(
+            state,
+            plugin,
+            dl_id,
+            dl_row.as_ref(),
+            &live_entry.save_path,
+            &live_entry.file_paths,
+        )
+    {
+        tracing::warn!(
+            plugin_id = %plugin.plugin_id,
+            task_fact_id = %tf.task_fact_id,
+            reason,
+            "boost dynamic eviction pre-check blocked task deletion before removing torrent"
+        );
         return true;
     }
     if tf.hr_active != Some(false)

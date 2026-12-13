@@ -445,7 +445,7 @@ export function PluginMarketTab({
                 <div className="flex flex-wrap items-center justify-end gap-2 border-t border-white/[0.06] pt-3">
                   {installedVer && (
                     <Link
-                      to={`/plugins/${encodeURIComponent(entry.id)}`}
+                      to={`/plugin-apps/${encodeURIComponent(entry.id)}`}
                       className="btn-glass px-3.5 py-1.5 text-caption font-medium"
                     >
                       打开

@@ -142,7 +142,7 @@ export function SiteRow({
           <SiteActionsMenu
             site={site}
             busy={busy}
-            supportsCheckIn={item.supports_check_in ?? item.profile_id !== "mteam"}
+            supportsCheckIn={item.supports_check_in ?? false}
             onSetEnabled={(enabled) =>
               void guard(async () => onChanged(await setSiteEnabled(site.id, enabled)))
             }

@@ -366,11 +366,13 @@ fn live_downloader_speeds(
     (up, dn)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_cycle_admission(
     state: &ApiState,
     plugin: &PluginRecord,
     cfg: &BoostConfig,
     dl_id: DownloaderId,
+    sites: &[AuthorizedBoostSite],
     snap: plugin_api::BoostSnapshotView,
     summary: &mut BoostCycleSummary,
     now: i64,
@@ -380,10 +382,10 @@ fn evaluate_cycle_admission(
     }
 
     let disk_ok = snap.disk.status == "available"
-        && snap
-            .disk
-            .available_bytes
-            .is_some_and(|b| b >= u64::try_from(cfg.min_free_disk_bytes).unwrap_or(0));
+        && snap.disk.available_bytes.is_some_and(|b| {
+            b.saturating_sub(snap.reserved_bytes)
+                >= u64::try_from(cfg.min_free_disk_bytes).unwrap_or(0)
+        });
     if !disk_ok {
         summary.skipped_disk = true;
         record_kv_summary(state, plugin, summary, now);
@@ -434,13 +436,15 @@ fn evaluate_cycle_admission(
         .map_err(|e| e.to_string())?;
     let hourly_remaining =
         usize::try_from((cfg.max_adds_per_hour - hourly_used).max(0)).unwrap_or(0);
-    let max_rule_round = cfg
-        .rules
+    let sites_round_budget = sites
         .iter()
-        .filter(|r| r.enabled)
-        .filter_map(|r| r.overrides.max_adds_per_round)
-        .fold(cfg.defaults.max_adds_per_round, usize::max);
-    let round_cap = max_rule_round
+        .filter(|entry| cfg.is_site_enabled(entry.site.id))
+        .map(|entry| {
+            cfg.effective_for_site(Some(entry.site.id))
+                .max_adds_per_round
+        })
+        .fold(0usize, usize::saturating_add);
+    let round_cap = sites_round_budget
         .min(hourly_remaining)
         .min(cfg.max_active.saturating_sub(active_count))
         .min(
@@ -639,7 +643,7 @@ fn execute_boost_cycle_inner(
     )?;
 
     let Some((snap, round_cap)) =
-        evaluate_cycle_admission(state, plugin, cfg, dl_id, snap, &mut summary, now)?
+        evaluate_cycle_admission(state, plugin, cfg, dl_id, &sites, snap, &mut summary, now)?
     else {
         return Ok(summary);
     };

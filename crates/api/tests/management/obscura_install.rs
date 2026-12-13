@@ -501,3 +501,179 @@ fn custom_version_download_fetches_sha256sums_and_installs_verified_archive() {
     );
     handle.join().unwrap();
 }
+
+#[test]
+fn custom_version_download_skips_redownload_when_verified_and_supports_offline_fallback() {
+    let archive = make_tar_gz(&[("obscura", b"v029-bin"), ("obscura-worker", b"v029-worker")]);
+    let hash = sha256_hex(&archive);
+    let asset_name = format!(
+        "obscura-{}-{}.tar.gz",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
+    let sums = format!("{hash}  {asset_name}\n").into_bytes();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let archive_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sums_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let archive_hits_c = archive_hits.clone();
+    let sums_hits_c = sums_hits.clone();
+    let sums_srv = sums.clone();
+    let archive_srv = archive.clone();
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_c.load(Ordering::Relaxed) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_nonblocking(false);
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body: &[u8] = if req.contains("SHA256SUMS") {
+                    sums_hits_c.fetch_add(1, Ordering::SeqCst);
+                    &sums_srv
+                } else {
+                    archive_hits_c.fetch_add(1, Ordering::SeqCst);
+                    &archive_srv
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let installer = ReleaseInstaller::new()
+        .with_version("v0.2.9")
+        .with_base_url(format!("http://{addr}"));
+    installer
+        .ensure_installed(&bin_dir, InstallPolicy::Download)
+        .expect("initial install");
+    assert_eq!(sums_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(archive_hits.load(Ordering::SeqCst), 1);
+
+    // Second call: fetches SHA256SUMS, sees verified marker match, does NOT re-download archive.
+    installer
+        .ensure_installed(&bin_dir, InstallPolicy::Download)
+        .expect("second install should reuse verified binary");
+    assert_eq!(sums_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        archive_hits.load(Ordering::SeqCst),
+        1,
+        "must not re-download archive when marker already matches resolved SHA256SUMS"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+
+    // Offline fallback: unreachable release URL still accepts verified on-disk binary for same version.
+    let offline_same = ReleaseInstaller::new()
+        .with_version("v0.2.9")
+        .with_base_url("http://127.0.0.1:1");
+    assert!(
+        offline_same
+            .ensure_installed(&bin_dir, InstallPolicy::Download)
+            .is_ok(),
+        "offline fallback must allow verified on-disk binary for matching version"
+    );
+
+    // Version change while offline MUST fail (cannot reuse old version binary).
+    let offline_new = ReleaseInstaller::new()
+        .with_version("v0.2.10")
+        .with_base_url("http://127.0.0.1:1");
+    assert!(
+        offline_new
+            .ensure_installed(&bin_dir, InstallPolicy::Download)
+            .is_err(),
+        "offline fallback must reject different version"
+    );
+}
+
+#[test]
+fn preinstalled_manifest_fast_path_rechecks_manifest_change_and_archive_presence() {
+    let tmp = tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(bin_dir.join("obscura"), b"bin-v1").unwrap();
+    fs::write(bin_dir.join("obscura-worker"), b"worker-v1").unwrap();
+    let manifest_path = bin_dir.join(api::obscura_manager::PREINSTALLED_MANIFEST);
+    fs::write(
+        &manifest_path,
+        format!(
+            "{}  obscura\n{}  obscura-worker\n",
+            sha256_hex(b"bin-v1"),
+            sha256_hex(b"worker-v1")
+        ),
+    )
+    .unwrap();
+
+    let installer = ReleaseInstaller::new();
+    installer
+        .ensure_installed(&bin_dir, InstallPolicy::PreinstalledOnly)
+        .expect("initial manifest install");
+
+    // Changing obscura.sha256sums must invalidate MANIFEST_MARKER fast-path.
+    fs::write(
+        &manifest_path,
+        format!(
+            "{}  obscura\n{}  obscura-worker\n",
+            sha256_hex(b"bin-v2"),
+            sha256_hex(b"worker-v2")
+        ),
+    )
+    .unwrap();
+    assert!(
+        installer
+            .ensure_installed(&bin_dir, InstallPolicy::PreinstalledOnly)
+            .is_err(),
+        "stale MANIFEST_MARKER must not bypass updated obscura.sha256sums"
+    );
+
+    // Restore matching manifest, then drop a new obscura.tar.gz with matching custom_asset:
+    // MANIFEST_MARKER must NOT bypass unpacking the new archive.
+    fs::write(
+        &manifest_path,
+        format!(
+            "{}  obscura\n{}  obscura-worker\n",
+            sha256_hex(b"bin-v1"),
+            sha256_hex(b"worker-v1")
+        ),
+    )
+    .unwrap();
+    installer
+        .ensure_installed(&bin_dir, InstallPolicy::PreinstalledOnly)
+        .expect("re-verified manifest");
+
+    let archive = make_tar_gz(&[
+        ("obscura", b"bin-from-archive"),
+        ("obscura-worker", b"worker-from-archive"),
+    ]);
+    let hash = Box::leak(sha256_hex(&archive).into_boxed_str()) as &'static str;
+    let custom_asset: &'static [(&'static str, &'static str, &'static str, &'static str, u64)] =
+        Box::leak(Box::new([(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            "asset.tar.gz",
+            hash,
+            archive.len() as u64,
+        )]));
+    fs::write(bin_dir.join("obscura.tar.gz"), &archive).unwrap();
+
+    let archive_installer = ReleaseInstaller::new().with_assets(custom_asset);
+    archive_installer
+        .ensure_installed(&bin_dir, InstallPolicy::PreinstalledOnly)
+        .expect("archive must be unpacked");
+    assert_eq!(
+        fs::read(bin_dir.join("obscura")).unwrap(),
+        b"bin-from-archive"
+    );
+}

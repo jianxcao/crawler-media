@@ -119,35 +119,58 @@ fn resolve_site_plugin_providers(
     site: &domain::Site,
     idx_plugin: Option<&store::plugins::PluginRecord>,
 ) -> (bool, Option<serde_json::Value>, Option<serde_json::Value>) {
-    let check_in_provider = crate::site_maintenance::resolve_maintenance_provider(
-        state,
-        site,
-        MaintenanceAction::CheckIn,
-        None,
-    )
-    .or_else(|_| {
+    let reg = state.indexer.snapshot();
+    let profile = reg.profile(&site.profile_id);
+    let check_in_provider = if profile
+        .as_ref()
+        .is_some_and(|p| crate::check_in::uses_api_check_in(p, site))
+    {
+        Some(json!({
+            "plugin_id": "native.api",
+            "provider_id": site.profile_id,
+            "generation": 1,
+            "actions": [MaintenanceAction::CheckIn.as_str()],
+            "availability": "enabled",
+        }))
+    } else {
         crate::site_maintenance::resolve_maintenance_provider(
             state,
             site,
-            MaintenanceAction::VerifySession,
+            MaintenanceAction::CheckIn,
             None,
         )
-    })
-    .ok()
-    .map(|(plugin_id, generation, prov)| {
-        let desc = prov.descriptor();
-        json!({
-            "plugin_id": plugin_id,
-            "provider_id": desc.id,
-            "generation": generation,
-            "actions": desc.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
-            "availability": match &desc.availability {
-                indexer::ProviderAvailability::Enabled => "enabled",
-                indexer::ProviderAvailability::Disabled { .. } => "disabled",
-            },
+        .or_else(|_| {
+            crate::site_maintenance::resolve_maintenance_provider(
+                state,
+                site,
+                MaintenanceAction::VerifySession,
+                None,
+            )
         })
-    });
-    let reg = state.indexer.snapshot();
+        .ok()
+        .map(|(plugin_id, generation, prov)| {
+            let desc = prov.descriptor();
+            let allow_check_in = plugin_id != BUILTIN_NEXUSPHP_MAINTENANCE_PLUGIN_ID
+                || profile.as_ref().is_none_or(|p| p.supports_check_in());
+            let actions: Vec<&str> = desc
+                .actions
+                .iter()
+                .copied()
+                .filter(|a| *a != MaintenanceAction::CheckIn || allow_check_in)
+                .map(|a| a.as_str())
+                .collect();
+            json!({
+                "plugin_id": plugin_id,
+                "provider_id": desc.id,
+                "generation": generation,
+                "actions": actions,
+                "availability": match &desc.availability {
+                    indexer::ProviderAvailability::Enabled => "enabled",
+                    indexer::ProviderAvailability::Disabled { .. } => "disabled",
+                },
+            })
+        })
+    };
     let (available, indexer_provider) =
         if let Ok((pid, _)) = indexer::parse_plugin_provider_id(&site.profile_id) {
             let plugin_enabled =

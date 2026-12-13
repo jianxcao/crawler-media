@@ -607,3 +607,97 @@ fn verify_session_reclaims_unknown_receipt_while_check_in_stays_blocked() {
         other => panic!("expected Claimed for VerifySession, got {other:?}"),
     }
 }
+
+#[test]
+fn verify_session_reclaims_completed_receipt_while_pending_blocks() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let site = test_site("pt-live-verify");
+    store.insert_site(&site).unwrap();
+
+    let t_start = 1_700_006_400;
+    let t_end = t_start + 86_400;
+    let first = match store
+        .claim_site_maintenance_receipt(&claim_req(
+            site.id,
+            SiteMaintenanceAction::VerifySession,
+            ("2023-11-15", "UTC", t_start, t_end, t_start + 10),
+            ("builtin.nexusphp-maintenance", "nexusphp", 1, "epoch-1"),
+        ))
+        .unwrap()
+    {
+        SiteMaintenanceClaimResult::Claimed(r) => r,
+        other => panic!("expected Claimed, got {other:?}"),
+    };
+
+    // Concurrent verify while Pending must still block as InFlight.
+    let inflight = store
+        .claim_site_maintenance_receipt(&claim_req(
+            site.id,
+            SiteMaintenanceAction::VerifySession,
+            ("2023-11-15", "UTC", t_start, t_end, t_start + 11),
+            ("builtin.nexusphp-maintenance", "nexusphp", 1, "epoch-1"),
+        ))
+        .unwrap();
+    assert!(matches!(inflight, SiteMaintenanceClaimResult::InFlight(_)));
+
+    let completed = store
+        .finalize_site_maintenance_receipt(&FinalizeSiteMaintenanceReceipt {
+            receipt_id: first.receipt_id.clone(),
+            expected_revision: first.revision,
+            state: SiteMaintenanceState::Completed,
+            outcome: Some("completed".into()),
+            evidence: Some("verify-session".into()),
+            now_utc: t_start + 15,
+        })
+        .unwrap();
+
+    // Same-window VerifySession reclaims Completed receipt for live re-verification.
+    let reclaimed = match store
+        .claim_site_maintenance_receipt(&claim_req(
+            site.id,
+            SiteMaintenanceAction::VerifySession,
+            ("2023-11-15", "UTC", t_start, t_end, t_start + 30),
+            ("builtin.nexusphp-maintenance", "nexusphp", 1, "epoch-2"),
+        ))
+        .unwrap()
+    {
+        SiteMaintenanceClaimResult::Claimed(r) => r,
+        other => panic!("expected Claimed on Completed VerifySession, got {other:?}"),
+    };
+    assert_eq!(reclaimed.receipt_id, first.receipt_id);
+    assert_eq!(reclaimed.revision, completed.revision + 1);
+    assert_eq!(reclaimed.credential_epoch, "epoch-2");
+
+    store
+        .finalize_site_maintenance_receipt(&FinalizeSiteMaintenanceReceipt {
+            receipt_id: reclaimed.receipt_id,
+            expected_revision: reclaimed.revision,
+            state: SiteMaintenanceState::Completed,
+            outcome: Some("completed".into()),
+            evidence: Some("verify-session".into()),
+            now_utc: t_start + 35,
+        })
+        .unwrap();
+
+    // Overlapping window after timezone change must also not block VerifySession.
+    let overlap_start = t_start + 16 * 3600;
+    let overlap_claim = store
+        .claim_site_maintenance_receipt(&claim_req(
+            site.id,
+            SiteMaintenanceAction::VerifySession,
+            (
+                "2023-11-16",
+                "Asia/Shanghai",
+                overlap_start,
+                overlap_start + 86_400,
+                t_start + 18 * 3600,
+            ),
+            ("builtin.nexusphp-maintenance", "nexusphp", 1, "epoch-3"),
+        ))
+        .unwrap();
+    assert!(
+        matches!(overlap_claim, SiteMaintenanceClaimResult::Claimed(_)),
+        "overlapping Completed VerifySession must not block live re-verify: {overlap_claim:?}"
+    );
+}

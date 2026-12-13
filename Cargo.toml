@@ -83,6 +83,14 @@ tracing-appender = "0.2"
 sha2 = "0.10"
 time = "0.3.55"
 httpdate = "1"
+semver = "1"
+regex-automata = "0.4"
+blake2 = "0.10"
+crc32fast = "1"
+ring = "0.17"
+serde_yaml = "0.9"
+unsafe-libyaml = "0.2"
+idna = "1"
 
 # SQLite's mutex initialization read-barrier fix; provenance: vendor/README.md.
 [patch.crates-io]

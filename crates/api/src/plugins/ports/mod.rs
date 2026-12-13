@@ -119,8 +119,10 @@ pub(crate) struct ActiveInvocation {
     pub max_response_bytes: Option<u64>,
 }
 
+type ActiveEntry = (ActiveInvocation, Arc<std::sync::atomic::AtomicUsize>);
+
 pub(crate) struct InvocationGuard {
-    active: Arc<Mutex<HashMap<String, ActiveInvocation>>>,
+    active: Arc<Mutex<HashMap<String, ActiveEntry>>>,
     id: String,
     _flight: Option<OwnedInFlightGuard>,
 }
@@ -145,7 +147,7 @@ impl Drop for TaskStateGuard {
 type SiteStatsCache = Mutex<HashMap<(SiteId, String), (i64, StatsView)>>;
 
 pub(crate) struct StoreHostPorts {
-    active: Arc<Mutex<HashMap<String, ActiveInvocation>>>,
+    active: Arc<Mutex<HashMap<String, ActiveEntry>>>,
     active_task_states: Arc<Mutex<HashMap<String, ApiState>>>,
     deps: RwLock<Option<HostDeps>>,
     http_client: NetGuardClient,
@@ -204,7 +206,10 @@ impl StoreHostPorts {
         ctx: ActiveInvocation,
         flight: Option<OwnedInFlightGuard>,
     ) -> InvocationGuard {
-        self.active.lock().insert(id.clone(), ctx);
+        self.active.lock().insert(
+            id.clone(),
+            (ctx, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+        );
         InvocationGuard {
             active: self.active.clone(),
             id,
@@ -246,6 +251,14 @@ impl StoreHostPorts {
     }
 
     pub(super) fn lookup(&self, inv: &Invocation) -> Result<ActiveInvocation, ApiError> {
+        self.active
+            .lock()
+            .get(inv.id())
+            .map(|(ctx, _)| ctx.clone())
+            .ok_or_else(|| api_err(ErrorCode::PermissionDenied, "inactive plugin invocation"))
+    }
+
+    fn lookup_with_log_budget(&self, inv: &Invocation) -> Result<ActiveEntry, ApiError> {
         self.active
             .lock()
             .get(inv.id())
@@ -568,7 +581,10 @@ impl HostPorts for StoreHostPorts {
             max_response_bytes,
         };
         let id = inv.id().to_string();
-        self.active.lock().insert(id.clone(), active_ctx);
+        self.active.lock().insert(
+            id.clone(),
+            (active_ctx, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+        );
         Ok(Some(Box::new(InvocationGuard {
             active: self.active.clone(),
             id,
@@ -578,7 +594,7 @@ impl HostPorts for StoreHostPorts {
 
     fn authorized(&self, inv: &Invocation, cap: &str) -> bool {
         let guard = self.active.lock();
-        let Some(ctx) = guard.get(inv.id()) else {
+        let Some((ctx, _)) = guard.get(inv.id()) else {
             return false;
         };
         authz::is_capability_authorized(&ctx.auth, cap)
@@ -622,7 +638,7 @@ impl HostPorts for StoreHostPorts {
         message: &str,
         fields: &[(String, String)],
     ) -> Result<(), ApiError> {
-        let ctx = self.lookup(inv)?;
+        let (ctx, log_writes) = self.lookup_with_log_budget(inv)?;
         let plugin_id = match &ctx.auth {
             ActiveAuth::Runtime { authority, .. } => {
                 ctx.deps
@@ -633,13 +649,7 @@ impl HostPorts for StoreHostPorts {
             }
             ActiveAuth::Lifecycle { plugin_id, .. } => plugin_id.clone(),
         };
-        match level {
-            LogLevel::Debug => tracing::debug!(%plugin_id, ?fields, "{message}"),
-            LogLevel::Info => tracing::info!(%plugin_id, ?fields, "{message}"),
-            LogLevel::Warn => tracing::warn!(%plugin_id, ?fields, "{message}"),
-            LogLevel::Error => tracing::error!(%plugin_id, ?fields, "{message}"),
-        }
-        Ok(())
+        cookies_and_manifest::emit_plugin_log(&plugin_id, level, &log_writes, message, fields)
     }
 
     fn kv_get(&self, inv: &Invocation, key: &str) -> Result<Option<KvValue>, ApiError> {

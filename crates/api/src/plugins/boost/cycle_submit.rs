@@ -13,7 +13,7 @@ use super::cycle::{
     AuthorizedBoostSite, BoostCycleSummary, is_live_plugin_active_at, resolve_target_downloader,
 };
 use super::cycle_filter;
-use crate::download_service::ApiDownloadService;
+use crate::download_service::{ApiDownloadService, BoostSubmitPolicy};
 use crate::management::ApiState;
 
 pub(super) struct DiscoveredCandidate {
@@ -117,6 +117,7 @@ pub(super) fn submit_boost_candidates(
     }
     let rt = tokio::runtime::Handle::try_current();
     let mut added_per_site: HashMap<SiteId, usize> = HashMap::new();
+    let mut round_committed_bytes: u64 = 0;
     for cand in candidates {
         if summary.added >= round_cap {
             break;
@@ -170,9 +171,13 @@ pub(super) fn submit_boost_candidates(
             config_revision: u64::try_from(plugin.config_revision).ok(),
             dry_run: false,
         };
-        let budget_cap = cfg.budget_bytes;
+        let boost_policy = BoostSubmitPolicy {
+            budget_cap: cfg.budget_bytes,
+            min_free_disk_bytes: Some(cfg.min_free_disk_bytes),
+            extra_reserved_bytes: round_committed_bytes,
+        };
         let outcome = match &rt {
-            Ok(_) => submitter.submit_sync_with_budget_cap(plan, op_ctx, budget_cap),
+            Ok(_) => submitter.submit_sync_with_boost_policy(plan, op_ctx, boost_policy),
             Err(_) => {
                 let Ok(tmp_rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -181,12 +186,13 @@ pub(super) fn submit_boost_candidates(
                     break;
                 };
                 let _enter = tmp_rt.enter();
-                submitter.submit_sync_with_budget_cap(plan, op_ctx, budget_cap)
+                submitter.submit_sync_with_boost_policy(plan, op_ctx, boost_policy)
             }
         };
         match handle_submit_outcome(plugin, &enclosure, outcome, summary) {
-            SubmitFollowUp::Admitted => {
+            SubmitFollowUp::Admitted(committed_bytes) => {
                 *added_per_site.entry(cand.site_id).or_default() += 1;
+                round_committed_bytes = round_committed_bytes.saturating_add(committed_bytes);
             }
             SubmitFollowUp::Continue => {}
             SubmitFollowUp::Stop => break,
@@ -235,9 +241,89 @@ fn build_boost_plan(
 }
 
 enum SubmitFollowUp {
-    Admitted,
+    Admitted(u64),
     Continue,
     Stop,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_boost_payload_guards(
+    state: &ApiState,
+    client: &dyn downloader::Downloader,
+    advertised_size: Option<u64>,
+    plugin_id: &str,
+    dl_id: DownloaderId,
+    current_op_id: &str,
+    verified_bytes: i64,
+    min_free_disk_bytes: i64,
+    extra_reserved_bytes: u64,
+) -> Option<(&'static str, &'static str)> {
+    if let Some(advertised) = advertised_size
+        && advertised > 0
+        && u64::try_from(verified_bytes.max(0)).unwrap_or(u64::MAX)
+            > advertised
+                .saturating_mul(16)
+                .max(advertised.saturating_add(10 * 1024 * 1024))
+    {
+        return Some((
+            "advertised_size_mismatch",
+            "verified torrent payload size disagrees with advertised size",
+        ));
+    }
+    let verified_u64 = u64::try_from(verified_bytes.max(0)).unwrap_or(u64::MAX);
+    let min_free_u64 = u64::try_from(min_free_disk_bytes.max(0)).unwrap_or(u64::MAX);
+    if verified_u64 == 0 && min_free_u64 == 0 {
+        return None;
+    }
+    let free_bytes = match client.disk_free_space() {
+        Ok(downloader::DiskSpaceInfo {
+            status: downloader::DiskSpaceStatus::Available,
+            available_bytes: Some(bytes),
+            ..
+        }) => Some(bytes),
+        Ok(downloader::DiskSpaceInfo {
+            status: downloader::DiskSpaceStatus::Unknown,
+            root_path,
+            ..
+        }) => root_path
+            .as_deref()
+            .and_then(super::snapshot::statvfs_available_bytes),
+        _ => None,
+    };
+    let Some(free_bytes) = free_bytes else {
+        return Some((
+            "insufficient_disk_space",
+            "downloader free disk space unavailable for boost torrent",
+        ));
+    };
+    let db_reserved: u64 = state
+        .store
+        .get_boost_snapshot_for_plugin(plugin_id, &[], &[dl_id])
+        .map(|snap| {
+            snap.reservations
+                .iter()
+                .filter(|r| {
+                    r.operation_id != current_op_id
+                        && matches!(
+                            r.stage,
+                            store::BoostReservationStage::Provisional
+                                | store::BoostReservationStage::Final
+                                | store::BoostReservationStage::UnknownHeld
+                        )
+                })
+                .map(|r| u64::try_from(r.reserved_bytes.max(0)).unwrap_or(0))
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0);
+    let reserved = db_reserved.saturating_add(extra_reserved_bytes);
+    let needed = reserved.saturating_add(verified_u64);
+    if needed > free_bytes || free_bytes.saturating_sub(needed) < min_free_u64 {
+        return Some((
+            "insufficient_disk_space",
+            "insufficient downloader free disk space for boost torrent",
+        ));
+    }
+    None
 }
 
 fn handle_submit_outcome(
@@ -247,13 +333,29 @@ fn handle_submit_outcome(
     summary: &mut BoostCycleSummary,
 ) -> SubmitFollowUp {
     match outcome {
-        Ok(DownloadOutcome::Submitted { .. }) => {
+        Ok(DownloadOutcome::Submitted {
+            already_owned,
+            verified_total_bytes,
+            ..
+        }) => {
             summary.added += 1;
-            SubmitFollowUp::Admitted
+            let committed = if already_owned {
+                0
+            } else {
+                verified_total_bytes
+                    .and_then(|b| u64::try_from(b).ok())
+                    .unwrap_or(0)
+            };
+            SubmitFollowUp::Admitted(committed)
         }
         Ok(DownloadOutcome::Rejected { ref reason, .. }) if reason.contains("quota") => {
             summary.skipped_quota = true;
             SubmitFollowUp::Stop
+        }
+        Ok(DownloadOutcome::Rejected { ref reason, .. }) if reason.contains("disk") => {
+            summary.skipped_disk = true;
+            tracing::debug!(plugin_id = %plugin.plugin_id, enclosure, %reason, "boost candidate rejected for disk space");
+            SubmitFollowUp::Continue
         }
         Ok(DownloadOutcome::Rejected { ref reason, .. }) => {
             tracing::debug!(plugin_id = %plugin.plugin_id, enclosure, %reason, "boost candidate rejected");

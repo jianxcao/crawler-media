@@ -51,8 +51,6 @@ export function accessiblePathFor(session: SessionView, requestedPath: string): 
       pathname.startsWith("/sessions/") ||
       pathname === "/settings/plugins" ||
       pathname.startsWith("/settings/plugins/") ||
-      pathname === "/plugins" ||
-      pathname.startsWith("/plugins/") ||
       pathname === "/plugin-apps" ||
       pathname.startsWith("/plugin-apps/") ||
       pathname === "/dashboard" ||

@@ -235,6 +235,7 @@ impl PluginBrowserPage for CdpPluginPage {
         let mut nav_transmitted = false;
         let result = self.session.with_transport(|transport, deadline| {
             transport.loaded_loaders.clear();
+            transport.dom_loaded_loaders.clear();
             transport.doc_responses.clear();
             let before = transport.sent_count();
             let nav_res = transport.command("Page.navigate", json!({"url": url}), deadline);

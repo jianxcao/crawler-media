@@ -391,37 +391,176 @@ pub(super) fn jellyfin_server_id(
     Ok(id)
 }
 
+const FAKE_IP_DETECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn extract_fake_ip_probe_targets(sites: &[domain::Site]) -> Vec<(String, u16)> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for site in sites {
+        let Ok(parsed) = url::Url::parse(&site.url) else {
+            continue;
+        };
+        let Some(url::Host::Domain(host)) = parsed.host() else {
+            continue;
+        };
+        let lower = host.trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty()
+            || lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".invalid")
+            || lower.ends_with(".test")
+            || lower.ends_with(".example")
+            || lower.ends_with(".local")
+        {
+            continue;
+        }
+        if seen.insert(lower.clone()) {
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            targets.push((lower, port));
+        }
+    }
+    targets
+}
+
+fn detect_fake_ip_with_timeout<R>(
+    targets: Vec<(String, u16)>,
+    timeout: std::time::Duration,
+    resolver: R,
+) -> bool
+where
+    R: Fn(&str, u16) -> Option<Vec<std::net::IpAddr>> + Send + 'static,
+{
+    if targets.is_empty() || timeout.is_zero() {
+        return false;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    let deadline = std::time::Instant::now() + timeout;
+    if std::thread::Builder::new()
+        .name("obscura-fakeip-detect".into())
+        .spawn(move || {
+            let mut detected = false;
+            for (host, port) in targets {
+                if worker_cancel.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                if let Some(ips) = resolver(&host, port)
+                    && ips.into_iter().any(net_guard::is_benchmark_fake_ip)
+                {
+                    detected = true;
+                    break;
+                }
+            }
+            let _ = tx.try_send(detected);
+        })
+        .is_err()
+    {
+        return false;
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(detected) => detected,
+        Err(_) => {
+            cancel.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "Fake-IP DNS detection timed out; proceeding without auto --allow-private-network"
+            );
+            false
+        }
+    }
+}
+
 fn store_fake_ip_detector(store: Arc<crate::Store>) -> crate::obscura_manager::FakeIpDetector {
     use std::net::ToSocketAddrs;
     Arc::new(move || {
         let Ok(sites) = store.list_enabled_sites() else {
             return false;
         };
-        for site in sites {
-            let Ok(parsed) = url::Url::parse(&site.url) else {
-                continue;
-            };
-            let Some(url::Host::Domain(host)) = parsed.host() else {
-                continue;
-            };
-            let lower = host.to_ascii_lowercase();
-            if lower == "localhost"
-                || lower.ends_with(".invalid")
-                || lower.ends_with(".test")
-                || lower.ends_with(".example")
-                || lower.ends_with(".local")
-            {
-                continue;
-            }
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            if let Ok(addrs) = (host, port).to_socket_addrs()
-                && addrs
-                    .into_iter()
-                    .any(|addr| net_guard::is_benchmark_fake_ip(addr.ip()))
-            {
-                return true;
-            }
-        }
-        false
+        let targets = extract_fake_ip_probe_targets(&sites);
+        detect_fake_ip_with_timeout(targets, FAKE_IP_DETECT_TIMEOUT, |host, port| {
+            (host, port)
+                .to_socket_addrs()
+                .ok()
+                .map(|addrs| addrs.map(|a| a.ip()).collect())
+        })
     })
+}
+
+#[cfg(test)]
+mod fake_ip_detector_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    fn test_site(url: &str) -> domain::Site {
+        domain::Site {
+            id: domain::SiteId::new(),
+            name: "s".into(),
+            url: url.into(),
+            profile_id: "p".into(),
+            cookie: None,
+            api_key: None,
+            rss_url: None,
+            proxy: None,
+            rate_limit_per_minute: None,
+            cdp_url: None,
+            downloader_id: None,
+            enabled: true,
+            maintenance_via: domain::MaintenanceVia::Http,
+            browser_search: false,
+            timezone: "UTC".into(),
+        }
+    }
+
+    #[test]
+    fn extract_probe_targets_deduplicates_and_filters_non_public_hosts() {
+        let sites = vec![
+            test_site("https://PT.Tracker.org/a"),
+            test_site("https://pt.tracker.org./b"),
+            test_site("http://pt.tracker.org:8080/c"),
+            test_site("https://other.tracker.org/"),
+            test_site("https://skip.example/"),
+            test_site("http://localhost:8080/"),
+            test_site("http://nas.local/"),
+            test_site("http://127.0.0.1:8080/"),
+        ];
+        let targets = extract_fake_ip_probe_targets(&sites);
+        assert_eq!(
+            targets,
+            vec![
+                ("pt.tracker.org".to_string(), 443),
+                ("other.tracker.org".to_string(), 443),
+            ]
+        );
+    }
+
+    #[test]
+    fn detect_fake_ip_bounds_slow_dns_and_short_circuits_on_match() {
+        let started = Instant::now();
+        let timed_out = detect_fake_ip_with_timeout(
+            vec![("slow.tracker.org".into(), 443)],
+            Duration::from_millis(80),
+            |_, _| {
+                std::thread::sleep(Duration::from_secs(2));
+                Some(vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))])
+            },
+        );
+        assert!(!timed_out);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let hit = detect_fake_ip_with_timeout(
+            vec![("first.org".into(), 443), ("second.org".into(), 443)],
+            Duration::from_secs(1),
+            move |_, _| {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                Some(vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 42))])
+            },
+        );
+        assert!(hit);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }

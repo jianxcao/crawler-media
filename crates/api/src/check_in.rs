@@ -150,7 +150,8 @@ impl HttpPost for AttendanceHttp {
 }
 
 pub(crate) fn uses_api_check_in(profile: &indexer::Profile, site: &Site) -> bool {
-    profile.api_check_in_path.is_some()
+    profile.supports_check_in()
+        && profile.api_check_in_path.is_some()
         && site
             .api_key
             .as_deref()
@@ -216,12 +217,14 @@ pub(crate) fn perform_api_check_in(
     let initial_origin = target.origin.clone();
     let mut same_origin_chain = true;
     let mut body_opt: Option<&str> = Some("{}");
+    let mut mutating_sent = false;
     let started = std::time::Instant::now();
 
     for hop in 0..=5 {
         let is_post = body_opt.is_some();
         let method = if is_post { "POST" } else { "GET" };
-        let (agent, uri) = build_guarded_hop_agent(&target, &policy, site.proxy.as_deref(), false)?;
+        let (agent, uri) =
+            build_guarded_hop_agent(&target, &policy, site.proxy.as_deref(), mutating_sent)?;
         let mut req_builder = ureq::http::Request::builder()
             .method(method)
             .uri(uri)
@@ -236,11 +239,14 @@ pub(crate) fn perform_api_check_in(
         if same_origin_chain && target.origin == initial_origin {
             req_builder = req_builder.header("X-API-Key", api_key);
         }
-        let response =
-            run_optional_body_request(&agent, req_builder, body_opt, false).map_err(|err| {
+        let response = run_optional_body_request(&agent, req_builder, body_opt, mutating_sent)
+            .map_err(|err| {
                 tracing::error!(site_host = %host, %err, "Site API check-in HTTP request failed");
                 err
             })?;
+        if is_post {
+            mutating_sent = true;
+        }
         let status = response.status();
         if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             let next_target = resolve_guarded_redirect(
@@ -250,7 +256,7 @@ pub(crate) fn perform_api_check_in(
                 status.as_u16(),
                 method,
                 hop,
-                false,
+                mutating_sent,
             )?;
             if matches!(status.as_u16(), 301..=303) {
                 body_opt = None;
@@ -259,7 +265,7 @@ pub(crate) fn perform_api_check_in(
             target = next_target;
             continue;
         }
-        let text = read_bounded_string(response, false)?;
+        let text = read_bounded_string(response, mutating_sent || is_post)?;
         tracing::debug!(
             site_host = %host,
             elapsed_ms = started.elapsed().as_millis(),
@@ -268,7 +274,7 @@ pub(crate) fn perform_api_check_in(
         );
         return validate_api_check_in_response(status.as_u16(), status.is_success(), &text);
     }
-    Err(PluginError::Fetch("too many redirects".into()))
+    Err(wrap_hop_err("too many redirects".into(), mutating_sent))
 }
 
 fn validate_non_placeholder_url(url: &str) -> Result<String, PluginError> {

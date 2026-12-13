@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
@@ -19,6 +20,34 @@ pub trait DnsResolver: Send + Sync + Debug {
     ) -> Result<Vec<IpAddr>, NetGuardError>;
 }
 
+const MAX_CONCURRENT_DNS_THREADS: usize = 16;
+static IN_FLIGHT_DNS_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct DnsThreadPermit {
+    counter: &'static AtomicUsize,
+}
+
+impl DnsThreadPermit {
+    fn try_acquire(counter: &'static AtomicUsize, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self { counter }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for DnsThreadPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SystemDnsResolver;
 
@@ -32,6 +61,50 @@ fn collect_unique_ips(resolved: impl Iterator<Item = SocketAddr>) -> Vec<IpAddr>
     addrs
 }
 
+fn resolve_with_budget<F>(
+    host: &str,
+    timeout: Duration,
+    counter: &'static AtomicUsize,
+    limit: usize,
+    lookup: F,
+) -> Result<Vec<IpAddr>, NetGuardError>
+where
+    F: FnOnce() -> Result<Vec<IpAddr>, NetGuardError> + Send + 'static,
+{
+    if timeout.is_zero() {
+        return Err(NetGuardError::Timeout(
+            "DNS resolution deadline expired".into(),
+        ));
+    }
+    let permit = DnsThreadPermit::try_acquire(counter, limit).ok_or_else(|| {
+        NetGuardError::Timeout(format!(
+            "dns resolver thread limit ({limit}) reached for `{host}`"
+        ))
+    })?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("net-guard-dns".into())
+        .spawn(move || {
+            let _permit = permit;
+            let res = lookup();
+            let _ = tx.send(res);
+        })
+        .map_err(|e| {
+            NetGuardError::Transport(format!(
+                "failed to spawn dns resolver worker for `{host}`: {e}"
+            ))
+        })?;
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(NetGuardError::Timeout(format!(
+            "dns resolution timed out after {timeout:?} for `{host}`"
+        ))),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(NetGuardError::Transport(
+            format!("dns resolver worker disconnected for `{host}`"),
+        )),
+    }
+}
+
 impl DnsResolver for SystemDnsResolver {
     fn resolve(
         &self,
@@ -39,29 +112,19 @@ impl DnsResolver for SystemDnsResolver {
         port: u16,
         timeout: Duration,
     ) -> Result<Vec<IpAddr>, NetGuardError> {
-        if timeout.is_zero() {
-            return Err(NetGuardError::Timeout(
-                "DNS resolution deadline expired".into(),
-            ));
-        }
         let host_owned = host.to_string();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let res = (host_owned.as_str(), port)
-                .to_socket_addrs()
-                .map(collect_unique_ips)
-                .map_err(|e| NetGuardError::Transport(format!("dns resolution failed: {e}")));
-            let _ = tx.send(res);
-        });
-        match rx.recv_timeout(timeout) {
-            Ok(res) => res,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(NetGuardError::Timeout(
-                format!("dns resolution timed out after {timeout:?} for `{host}`"),
-            )),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(NetGuardError::Transport(
-                format!("dns resolver worker disconnected for `{host}`"),
-            )),
-        }
+        resolve_with_budget(
+            host,
+            timeout,
+            &IN_FLIGHT_DNS_THREADS,
+            MAX_CONCURRENT_DNS_THREADS,
+            move || {
+                (host_owned.as_str(), port)
+                    .to_socket_addrs()
+                    .map(collect_unique_ips)
+                    .map_err(|e| NetGuardError::Transport(format!("dns resolution failed: {e}")))
+            },
+        )
     }
 }
 
@@ -437,5 +500,85 @@ impl Connector<()> for DeadlinePinnedTcpConnector {
     ) -> Result<Option<Self::Out>, ureq::Error> {
         self.inner
             .connect_with_deadline(details, self.global_deadline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[test]
+    fn dns_resolver_bounds_concurrent_threads_and_releases_permits_on_exit() {
+        static TEST_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mut timed_out = Vec::new();
+        for idx in 0..2 {
+            let g = gate.clone();
+            let err = resolve_with_budget(
+                &format!("slow-{idx}.example"),
+                Duration::from_millis(25),
+                &TEST_IN_FLIGHT,
+                2,
+                move || {
+                    let (lock, cv) = &*g;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                    Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+                },
+            )
+            .unwrap_err();
+            timed_out.push(err);
+        }
+        assert_eq!(TEST_IN_FLIGHT.load(Ordering::Acquire), 2);
+        assert!(
+            timed_out
+                .iter()
+                .all(|e| matches!(e, NetGuardError::Timeout(_)))
+        );
+
+        // Saturated: 3rd call must fail immediately without waiting or spawning.
+        let started = Instant::now();
+        let sat_err = resolve_with_budget(
+            "saturated.example",
+            Duration::from_secs(5),
+            &TEST_IN_FLIGHT,
+            2,
+            || Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(sat_err, NetGuardError::Timeout(ref m) if m.contains("limit")),
+            "{sat_err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(TEST_IN_FLIGHT.load(Ordering::Acquire), 2);
+
+        // Release blocked workers and wait for permits to drop back to 0.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TEST_IN_FLIGHT.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(TEST_IN_FLIGHT.load(Ordering::Acquire), 0);
+
+        let ips = resolve_with_budget(
+            "recovered.example",
+            Duration::from_secs(1),
+            &TEST_IN_FLIGHT,
+            2,
+            || Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+        )
+        .unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+        assert_eq!(TEST_IN_FLIGHT.load(Ordering::Acquire), 0);
     }
 }

@@ -590,6 +590,26 @@ test("SiteRow avoids duplicate 已停用 badge and surfaces toast + inline feedb
     });
     assert.equal(toasts.error.length, 1, "Failed checkInSite must trigger toast.error");
     assert.match(toasts.error[0], /Cookie 已失效/);
+
+    // 4. When supports_check_in is omitted, SiteRow defaults to false (never hardcodes profile_id !== "mteam")
+    await act(async () => {
+      renderer.update(
+        React.createElement(SiteRow, {
+          item: { profile_id: "hdarea", auth_types: ["cookie"] },
+          site: disabledSite,
+          expanded: false,
+          onToggle() {},
+          onOpen() {},
+          onChanged: (next) => changed.push(next),
+          onDeleted() {},
+          onError: (msg) => errors.push(msg),
+        }),
+      );
+    });
+    const hiddenCheckInBtn = renderer.root
+      .findAllByType("button")
+      .find((btn) => textOf(btn).trim() === "立即签到");
+    assert.equal(hiddenCheckInBtn, undefined, "SiteRow must hide 立即签到 when supports_check_in is omitted");
   } finally {
     await act(async () => renderer.unmount());
   }

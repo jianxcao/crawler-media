@@ -263,18 +263,14 @@ impl Downloader for QbitDownloader {
 
     fn pause_task(&self, info_hash: &str) -> Result<(), DownloaderError> {
         tracing::info!(hash = %info_hash, "暂停 qBittorrent 任务");
-        let url = join(&self.config.url, "/api/v2/torrents/pause");
         let body = format!("hashes={}", form_enc(info_hash));
-        let _ = self.post_form(&url, &body)?;
-        Ok(())
+        self.post_form_with_404_fallback("/api/v2/torrents/pause", "/api/v2/torrents/stop", &body)
     }
 
     fn resume_task(&self, info_hash: &str) -> Result<(), DownloaderError> {
         tracing::info!(hash = %info_hash, "恢复 qBittorrent 任务");
-        let url = join(&self.config.url, "/api/v2/torrents/resume");
         let body = format!("hashes={}", form_enc(info_hash));
-        let _ = self.post_form(&url, &body)?;
-        Ok(())
+        self.post_form_with_404_fallback("/api/v2/torrents/resume", "/api/v2/torrents/start", &body)
     }
 
     fn get_speed_limits(&self) -> Result<(u64, u64), DownloaderError> {
@@ -516,6 +512,41 @@ impl QbitDownloader {
                 .send(body)
         })?;
         read_body(response)
+    }
+
+    fn post_form_with_404_fallback(
+        &self,
+        primary_path: &str,
+        fallback_path: &str,
+        body: &str,
+    ) -> Result<(), DownloaderError> {
+        let primary_url = join(&self.config.url, primary_path);
+        let primary_resp = self.authed(|auth_name, auth_val| {
+            match agent_for_url(&self.config.url, true)
+                .post(&primary_url)
+                .header("Referer", &self.config.url)
+                .header("Origin", self.config.url.trim_end_matches('/'))
+                .header(auth_name, auth_val)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .send(body)
+            {
+                Ok(resp) => Ok(Some(resp)),
+                Err(ureq::Error::StatusCode(404)) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })?;
+        if let Some(resp) = primary_resp {
+            let _ = read_body(resp)?;
+            return Ok(());
+        }
+        tracing::debug!(
+            primary = primary_path,
+            fallback = fallback_path,
+            "qBittorrent 返回 404，回退到 v5.0+ 端点"
+        );
+        let fallback_url = join(&self.config.url, fallback_path);
+        let _ = self.post_form(&fallback_url, body)?;
+        Ok(())
     }
 
     fn post_verified_add_form<'f>(

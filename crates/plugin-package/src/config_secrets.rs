@@ -4,12 +4,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "value", rename_all = "lowercase")]
 pub enum SecretWriteAction {
     Keep,
     Replace(String),
     Clear,
+}
+
+impl std::fmt::Debug for SecretWriteAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Keep => f.write_str("Keep"),
+            Self::Replace(_) => f.write_str("Replace(\"[REDACTED]\")"),
+            Self::Clear => f.write_str("Clear"),
+        }
+    }
 }
 
 pub type SecretFieldInput = SecretWriteAction;
@@ -322,4 +332,23 @@ fn is_secret_required_for_write(
         });
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_write_action_debug_redacts_replacement_value() {
+        let secret = "sk-super-secret-value-98765";
+        let action = SecretWriteAction::Replace(secret.to_string());
+        let dbg = format!("{action:?}");
+        assert!(
+            !dbg.contains(secret),
+            "Debug output must redact secret value: {dbg}"
+        );
+        assert!(dbg.contains("REDACTED"), "expected REDACTED marker: {dbg}");
+        assert_eq!(format!("{:?}", SecretWriteAction::Keep), "Keep");
+        assert_eq!(format!("{:?}", SecretWriteAction::Clear), "Clear");
+    }
 }

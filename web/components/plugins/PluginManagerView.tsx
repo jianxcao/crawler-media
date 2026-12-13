@@ -1,11 +1,16 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type React from "react";
 import { Link } from "react-router-dom";
 
 import { useConfirm, useToast } from "@/components/feedback";
 import { PluginAdvancedSettingsModal } from "@/components/plugins/PluginAdvancedSettingsModal";
 import { PluginMarketTab } from "@/components/plugins/PluginMarketTab";
+import {
+  type PendingUpgradeReauth,
+  PluginUpgradeReauthModal,
+} from "@/components/plugins/PluginUpgradeReauthModal";
 import {
   PluginUploadModal,
   prepareUpgradeWithSavedConfig,
@@ -61,6 +66,9 @@ export function PluginManagerView() {
   const [error, setError] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [upgradeReauth, setUpgradeReauth] = useState<PendingUpgradeReauth | null>(null);
+  const updatesAbortRef = useRef<AbortController | null>(null);
+  const updatesSeqRef = useRef(0);
 
   const userPlugins = plugins.filter((p) => p.source !== "builtin");
 
@@ -94,7 +102,14 @@ export function PluginManagerView() {
   }, []);
 
   const refreshMarketUpdates = useCallback(async () => {
-    setMarketUpdates(await listMarketUpdates());
+    updatesAbortRef.current?.abort();
+    const ac = new AbortController();
+    updatesAbortRef.current = ac;
+    const seq = ++updatesSeqRef.current;
+    const updates = await listMarketUpdates(ac.signal);
+    if (!ac.signal.aborted && seq === updatesSeqRef.current) {
+      setMarketUpdates(updates);
+    }
   }, []);
 
   const loadInstalledAndUpdates = useCallback(async () => {
@@ -102,13 +117,34 @@ export function PluginManagerView() {
   }, [loadInstalled, refreshMarketUpdates]);
 
   const refreshAll = useCallback(async () => {
-    setMarketRefreshKey((k) => k + 1);
-    await loadInstalledAndUpdates();
-  }, [loadInstalledAndUpdates]);
+    if (tab === "market") {
+      setMarketRefreshKey((k) => k + 1);
+      await loadInstalled();
+    } else {
+      await loadInstalledAndUpdates();
+    }
+  }, [tab, loadInstalled, loadInstalledAndUpdates]);
 
   useEffect(() => {
-    void loadInstalledAndUpdates();
-  }, [loadInstalledAndUpdates]);
+    void loadInstalled();
+  }, [loadInstalled]);
+
+  useEffect(() => {
+    if (tab !== "installed") return;
+    void refreshMarketUpdates();
+    return () => {
+      updatesSeqRef.current += 1;
+      updatesAbortRef.current?.abort();
+    };
+  }, [tab, refreshMarketUpdates]);
+
+  useEffect(
+    () => () => {
+      updatesSeqRef.current += 1;
+      updatesAbortRef.current?.abort();
+    },
+    [],
+  );
 
   async function toggleLifecycle(plugin: PluginSummaryView) {
     if (busyIds.has(plugin.id)) return;
@@ -143,6 +179,7 @@ export function PluginManagerView() {
   async function handleOneClickUpdate(plugin: PluginSummaryView, update: PluginMarketUpdateInfo) {
     if (busyIds.has(plugin.id)) return;
     markBusy(plugin.id);
+    let awaitingReauth = false;
     try {
       const { prep, baseRevision } = await prepareUpgradeWithSavedConfig(
         plugin.id,
@@ -150,6 +187,21 @@ export function PluginManagerView() {
         "preserve",
         false,
       );
+      if (prep.impact.requires_reauth) {
+        awaitingReauth = true;
+        setUpgradeReauth({
+          pluginId: plugin.id,
+          pluginName: plugin.name,
+          targetVersion: update.entry.version,
+          upgradePrep: prep,
+          baseRevision,
+          autoEnable: plugin.enabled,
+          password: "",
+          executing: false,
+          error: null,
+        });
+        return;
+      }
       const res = await runPreparedInstallOrUpgrade({
         installPrep: null,
         upgradePrep: prep,
@@ -172,9 +224,40 @@ export function PluginManagerView() {
         toast.error((err as Error).message || "更新失败");
       }
     } finally {
+      if (!awaitingReauth) {
+        notifyPluginsChanged();
+        await loadInstalledAndUpdates();
+      }
+      unmarkBusy(plugin.id);
+    }
+  }
+
+  async function handleConfirmUpgradeReauth(e: React.FormEvent) {
+    e.preventDefault();
+    if (!upgradeReauth) return;
+    const current = upgradeReauth;
+    setUpgradeReauth((cur) => (cur ? { ...cur, executing: true, error: null } : null));
+    try {
+      const res = await runPreparedInstallOrUpgrade({
+        installPrep: null,
+        upgradePrep: current.upgradePrep,
+        upgradeBaseRev: current.baseRevision,
+        selectedCaps: new Set(current.upgradePrep.grant_diff.required),
+        reauthPassword: current.password,
+        autoEnable: current.autoEnable,
+      });
+      if (res.enableWarning) {
+        toast.info(`已更新 ${current.pluginName} 到 v${current.targetVersion}，但自动启动失败：${res.enableWarning}`);
+      } else {
+        toast.success(`已更新 ${current.pluginName} 到 v${current.targetVersion}`);
+      }
+      setUpgradeReauth(null);
       notifyPluginsChanged();
       await loadInstalledAndUpdates();
-      unmarkBusy(plugin.id);
+    } catch (err) {
+      setUpgradeReauth((cur) =>
+        cur ? { ...cur, executing: false, error: (err as Error).message || "更新失败" } : null,
+      );
     }
   }
 
@@ -263,7 +346,7 @@ export function PluginManagerView() {
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <Link
-                          to={`/plugins/${encodeURIComponent(plugin.id)}`}
+                          to={`/plugin-apps/${encodeURIComponent(plugin.id)}`}
                           className="text-body font-semibold text-[var(--text)] hover:underline"
                         >
                           {plugin.name}
@@ -285,10 +368,10 @@ export function PluginManagerView() {
                       )}
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
-                      <Link to={`/plugins/${encodeURIComponent(plugin.id)}`} className="btn-accent rounded-full px-3.5 py-1.5 text-caption font-semibold">
+                      <Link to={`/plugin-apps/${encodeURIComponent(plugin.id)}`} className="btn-accent rounded-full px-3.5 py-1.5 text-caption font-semibold">
                         打开
                       </Link>
-                      <Link to={`/plugins/${encodeURIComponent(plugin.id)}?tab=config`} className="btn-glass px-3 py-1.5 text-caption font-medium">
+                      <Link to={`/plugin-apps/${encodeURIComponent(plugin.id)}?tab=config`} className="btn-glass px-3 py-1.5 text-caption font-medium">
                         配置
                       </Link>
                       <button
@@ -328,8 +411,19 @@ export function PluginManagerView() {
         <PluginMarketTab
           installedPlugins={userPlugins}
           refreshKey={marketRefreshKey}
-          onChanged={loadInstalledAndUpdates}
+          onChanged={loadInstalled}
           onOpenSources={() => setAdvancedOpen(true)}
+        />
+      )}
+
+      {upgradeReauth && (
+        <PluginUpgradeReauthModal
+          pending={upgradeReauth}
+          onPasswordChange={(password) =>
+            setUpgradeReauth((cur) => (cur ? { ...cur, password } : null))
+          }
+          onClose={() => setUpgradeReauth(null)}
+          onConfirm={(e) => void handleConfirmUpgradeReauth(e)}
         />
       )}
 

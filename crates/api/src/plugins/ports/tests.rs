@@ -99,6 +99,71 @@ fn store_host_ports_lifecycle_mode_allows_base_and_blocks_state_or_commands() {
     );
 }
 
+#[test]
+fn log_write_enforces_per_invocation_budget_and_redacts_captured_cookies_debug() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(dir.path().join("data")).unwrap());
+    let dl = Arc::new(downloader::MemoryDownloader::new(dir.path().join("dl")));
+    let state = crate::ApiState::new_arc(
+        store,
+        "test-tok".into(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
+        Arc::new(NoopFetcher),
+        dl,
+    )
+    .unwrap();
+    let ports = StoreHostPorts::default();
+    let mut inv = Invocation::new("org.example.logcap", Duration::from_secs(5));
+    inv.role = GuestRole::Lifecycle;
+    let _guard = ports.register(
+        inv.id().to_string(),
+        ActiveInvocation {
+            deps: HostDeps::from_state(&state),
+            auth: ActiveAuth::Lifecycle {
+                plugin_id: "org.example.logcap".into(),
+                config: None,
+            },
+            subject: PluginSubject::User(domain::UserId::new()),
+            cause: PluginCommandCause::root("test-logcap"),
+            role: PluginInvocationRole::Lifecycle,
+            manifest_http: Arc::new(Vec::new()),
+            max_response_bytes: None,
+        },
+    );
+
+    for i in 0..64 {
+        assert!(
+            ports
+                .log_write(&inv, LogLevel::Info, &format!("msg {i}"), &[])
+                .is_ok(),
+            "call {i} must succeed"
+        );
+    }
+    let err = ports
+        .log_write(&inv, LogLevel::Info, "msg 65", &[])
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::QuotaExceeded);
+
+    let record = super::CapturedCookieRecord {
+        site_id: domain::SiteId::new(),
+        credential_epoch: "ep-1".into(),
+        origin: net_guard::normalize_url("https://pt.example", true)
+            .unwrap()
+            .origin,
+        set_cookies: vec!["session=TOP_SECRET_SET_COOKIE; HttpOnly".into()],
+        merged_cookie: Some("session=TOP_SECRET_MERGED_COOKIE".into()),
+    };
+    let dbg = format!("{record:?}");
+    assert!(
+        !dbg.contains("TOP_SECRET_SET_COOKIE"),
+        "Debug leaked set_cookies: {dbg}"
+    );
+    assert!(
+        !dbg.contains("TOP_SECRET_MERGED_COOKIE"),
+        "Debug leaked merged_cookie: {dbg}"
+    );
+}
+
 pub(super) struct NoopFetcher;
 impl indexer::Fetcher for NoopFetcher {
     fn fetch(&self, _: &indexer::FetchRequest) -> Result<String, indexer::IndexerError> {

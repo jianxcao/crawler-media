@@ -588,6 +588,9 @@ impl Downloader for BlindIdentityDownloader {
     fn task_snapshots(&self) -> Result<Vec<TaskSnapshot>, DownloaderError> {
         Ok(vec![])
     }
+    fn disk_free_space(&self) -> Result<downloader::DiskSpaceInfo, DownloaderError> {
+        self.0.disk_free_space()
+    }
 }
 
 #[tokio::test]

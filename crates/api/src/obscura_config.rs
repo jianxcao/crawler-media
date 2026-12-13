@@ -71,16 +71,16 @@ fn is_valid_release_tag(tag: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-pub(crate) fn parse_sha256_override(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+pub(crate) fn parse_sha256_override(raw: Option<&str>) -> Result<Option<String>, InstallError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(trimmed.to_ascii_lowercase())
+        Ok(Some(trimmed.to_ascii_lowercase()))
     } else {
-        tracing::warn!(
-            env = OBSCURA_SHA256_ENV,
-            "Invalid SHA-256 override (expected 64 hex chars); ignoring"
-        );
-        None
+        Err(InstallError::InvalidArchive(format!(
+            "{OBSCURA_SHA256_ENV} must be a 64-character hex SHA-256 digest"
+        )))
     }
 }
 
@@ -89,14 +89,38 @@ pub fn effective_obscura_version() -> String {
     parse_obscura_version(env_val.as_deref())
 }
 
-pub(crate) fn effective_obscura_sha256() -> Option<String> {
+pub(crate) fn effective_obscura_sha256() -> Result<Option<String>, InstallError> {
     let env_val = std::env::var(OBSCURA_SHA256_ENV).ok();
     parse_sha256_override(env_val.as_deref())
 }
 
+fn is_version_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+}
+
 pub(crate) fn version_matches_expected(reported: &str, expected: &str) -> bool {
     let bare = expected.trim_start_matches('v');
-    reported.contains(expected) || reported.contains(bare)
+    if bare.is_empty() {
+        return false;
+    }
+    let bytes = reported.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = reported[offset..].find(bare) {
+        let start = offset + rel;
+        let end = start + bare.len();
+        let token_start = if start > 0 && matches!(bytes[start - 1], b'v' | b'V') {
+            start - 1
+        } else {
+            start
+        };
+        let left_ok = token_start == 0 || !is_version_token_char(bytes[token_start - 1]);
+        let right_ok = end == bytes.len() || !is_version_token_char(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + reported[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 pub(crate) fn resolve_target_asset(
@@ -106,6 +130,7 @@ pub(crate) fn resolve_target_asset(
     sha256_override: Option<&str>,
     custom_assets: Option<&'static [(&'static str, &'static str, &'static str, &'static str, u64)]>,
 ) -> Result<ResolvedAsset, InstallError> {
+    let parsed_override = parse_sha256_override(sha256_override)?;
     if let Some(assets) = custom_assets {
         let (_, _, name, hash, size) = assets
             .iter()
@@ -131,7 +156,7 @@ pub(crate) fn resolve_target_asset(
             arch: arch.into(),
         })?;
 
-    if let Some(hex) = parse_sha256_override(sha256_override) {
+    if let Some(hex) = parsed_override {
         return Ok(ResolvedAsset {
             asset_name: pinned.2.to_string(),
             expected_hash: Some(hex),
@@ -242,5 +267,33 @@ mod tests {
         assert_eq!(parse_sha256sums_entry(&body, "other.tar.gz"), None);
         assert!(version_matches_expected("obscura 0.2.9", "v0.2.9"));
         assert!(!version_matches_expected("obscura 0.2.8", "v0.2.9"));
+    }
+
+    #[test]
+    fn version_matches_expected_enforces_token_boundaries() {
+        assert!(version_matches_expected("obscura 0.2.8", "v0.2.8"));
+        assert!(version_matches_expected("obscura v0.2.8\n", "v0.2.8"));
+        assert!(version_matches_expected("0.2.8", "v0.2.8"));
+        assert!(version_matches_expected("Obscura/0.2.8", "v0.2.8"));
+        assert!(!version_matches_expected("obscura 0.2.80", "v0.2.8"));
+        assert!(!version_matches_expected("obscura 10.2.8", "v0.2.8"));
+        assert!(!version_matches_expected("obscura 0.2.8-rc.1", "v0.2.8"));
+        assert!(!version_matches_expected("obscura rev0.2.8", "v0.2.8"));
+    }
+
+    #[test]
+    fn invalid_sha256_override_fails_closed() {
+        let err = resolve_target_asset(
+            "macos",
+            "aarch64",
+            OBSCURA_VERSION,
+            Some("not-a-valid-hex-sha256"),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, InstallError::InvalidArchive(_)), "{err:?}");
+        assert!(
+            resolve_target_asset("macos", "aarch64", OBSCURA_VERSION, Some("   "), None).is_ok()
+        );
     }
 }

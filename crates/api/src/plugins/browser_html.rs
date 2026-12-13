@@ -53,13 +53,20 @@ enum AttrState {
     SelfClosingStartTag,
 }
 
+const MAX_SANITIZE_DEPTH: usize = 32;
+
 pub(super) fn sanitize_html(raw: &str) -> String {
     sanitize_html_with_mode(raw, None)
 }
 
 pub(super) fn sanitize_html_with_mode(raw: &str, explicit_xhtml: Option<bool>) -> String {
-    let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
+    sanitize_html_into(raw, explicit_xhtml, 0, &mut out);
+    out
+}
+
+fn sanitize_html_into(raw: &str, explicit_xhtml: Option<bool>, depth: usize, out: &mut String) {
+    let bytes = raw.as_bytes();
     let mut pos = 0;
     let mut unclosed = UnclosedQuoteFlags::default();
     let is_xhtml = explicit_xhtml.unwrap_or_else(|| xml::detect_prefixed_xhtml_root(raw));
@@ -119,14 +126,13 @@ pub(super) fn sanitize_html_with_mode(raw: &str, explicit_xhtml: Option<bool>) -
                 pos = end;
             }
             Some(b'/') if bytes.get(lt + 2).is_some_and(u8::is_ascii_alphabetic) => {
-                pos = handle_end_tag(raw, bytes, lt, &mut unclosed, &mut ns, &mut out);
+                pos = handle_end_tag(raw, bytes, lt, &mut unclosed, &mut ns, out);
             }
             Some(b'/' | b'!' | b'?') => {
                 if ns.suppressing_script() {
-                    let mut ignored = String::new();
-                    pos = handle_bogus_comment(raw, bytes, lt, &mut ignored);
+                    pos = skip_bogus_comment(bytes, lt);
                 } else {
-                    pos = handle_bogus_comment(raw, bytes, lt, &mut out);
+                    pos = handle_bogus_comment(raw, bytes, lt, Some(ns.is_xhtml()), depth, out);
                 }
             }
             Some(&b) if b.is_ascii_alphabetic() => {
@@ -135,9 +141,10 @@ pub(super) fn sanitize_html_with_mode(raw: &str, explicit_xhtml: Option<bool>) -
                     bytes,
                     lt,
                     explicit_xhtml,
+                    depth,
                     &mut unclosed,
                     &mut ns,
-                    &mut out,
+                    out,
                 );
             }
             Some(_) => {
@@ -148,7 +155,6 @@ pub(super) fn sanitize_html_with_mode(raw: &str, explicit_xhtml: Option<bool>) -
             }
         }
     }
-    out
 }
 
 fn scan_cdata_end(bytes: &[u8], lt: usize) -> usize {
@@ -159,29 +165,43 @@ fn scan_cdata_end(bytes: &[u8], lt: usize) -> usize {
         .map_or(bytes.len(), |rel| body_start + rel + 3)
 }
 
-fn handle_bogus_comment(raw: &str, bytes: &[u8], lt: usize, out: &mut String) -> usize {
+fn skip_bogus_comment(bytes: &[u8], lt: usize) -> usize {
     let body_start = lt + 2;
-    if let Some(rel_gt) = bytes[body_start..].iter().position(|&b| b == b'>') {
-        let close_gt = body_start + rel_gt;
-        let inner = &raw[body_start..close_gt];
-        if inner.contains('<') {
-            out.push_str(&raw[lt..body_start]);
-            out.push_str(&sanitize_html(inner));
+    bytes[body_start..]
+        .iter()
+        .position(|&b| b == b'>')
+        .map_or(bytes.len(), |rel_gt| body_start + rel_gt + 1)
+}
+
+fn handle_bogus_comment(
+    raw: &str,
+    bytes: &[u8],
+    lt: usize,
+    explicit_xhtml: Option<bool>,
+    depth: usize,
+    out: &mut String,
+) -> usize {
+    let body_start = lt + 2;
+    let close_gt = bytes[body_start..]
+        .iter()
+        .position(|&b| b == b'>')
+        .map(|rel| body_start + rel);
+    let inner_end = close_gt.unwrap_or(bytes.len());
+    let inner = &raw[body_start..inner_end];
+    if inner.contains('<') {
+        out.push_str(&raw[lt..body_start]);
+        if depth < MAX_SANITIZE_DEPTH {
+            sanitize_html_into(inner, explicit_xhtml, depth + 1, out);
+        }
+        if close_gt.is_some() {
             out.push('>');
-        } else {
-            out.push_str(&raw[lt..=close_gt]);
         }
-        close_gt + 1
+    } else if let Some(gt) = close_gt {
+        out.push_str(&raw[lt..=gt]);
     } else {
-        let inner = &raw[body_start..];
-        if inner.contains('<') {
-            out.push_str(&raw[lt..body_start]);
-            out.push_str(&sanitize_html(inner));
-        } else {
-            out.push_str(&raw[lt..]);
-        }
-        bytes.len()
+        out.push_str(&raw[lt..]);
     }
+    close_gt.map_or(bytes.len(), |gt| gt + 1)
 }
 
 fn handle_end_tag(
@@ -227,12 +247,16 @@ fn handle_end_tag(
 }
 
 fn is_select_allowed_start_tag(tag_name: &[u8]) -> bool {
-    tag_name.eq_ignore_ascii_case(b"script")
-        || tag_name.eq_ignore_ascii_case(b"template")
-        || tag_name.eq_ignore_ascii_case(b"option")
-        || tag_name.eq_ignore_ascii_case(b"optgroup")
-        || tag_name.eq_ignore_ascii_case(b"html")
-        || tag_name.eq_ignore_ascii_case(b"hr")
+    [
+        b"script".as_slice(),
+        b"template",
+        b"option",
+        b"optgroup",
+        b"html",
+        b"hr",
+    ]
+    .iter()
+    .any(|t| tag_name.eq_ignore_ascii_case(t))
 }
 
 fn emit_plain_start_tag(
@@ -241,34 +265,60 @@ fn emit_plain_start_tag(
     end: usize,
     first_unquoted_lt: Option<usize>,
     explicit_xhtml: Option<bool>,
+    depth: usize,
     out: &mut String,
 ) {
     if let Some(inner_lt) = first_unquoted_lt {
         out.push_str(&raw[lt..inner_lt]);
-        out.push_str(&sanitize_html_with_mode(
-            &raw[inner_lt..end],
-            explicit_xhtml,
-        ));
+        if depth < MAX_SANITIZE_DEPTH {
+            sanitize_html_into(&raw[inner_lt..end], explicit_xhtml, depth + 1, out);
+        } else if raw[inner_lt..end].ends_with('>') {
+            out.push('>');
+        }
     } else {
         out.push_str(&raw[lt..end]);
     }
 }
 
 fn is_html_rawtext_or_rcdata(tag_name: &[u8]) -> bool {
-    tag_name.eq_ignore_ascii_case(b"style")
-        || tag_name.eq_ignore_ascii_case(b"title")
-        || tag_name.eq_ignore_ascii_case(b"textarea")
-        || tag_name.eq_ignore_ascii_case(b"iframe")
-        || tag_name.eq_ignore_ascii_case(b"xmp")
-        || tag_name.eq_ignore_ascii_case(b"noembed")
-        || tag_name.eq_ignore_ascii_case(b"noframes")
+    [
+        b"style".as_slice(),
+        b"title",
+        b"textarea",
+        b"iframe",
+        b"xmp",
+        b"noembed",
+        b"noframes",
+    ]
+    .iter()
+    .any(|t| tag_name.eq_ignore_ascii_case(t))
 }
 
+fn select_scope_consumes_as_plain(tag_name: &[u8], ns: &mut NsStack) -> bool {
+    if ns.in_select_in_table() && is_table_scope_end_tag(tag_name) {
+        ns.pop_select_in_scope();
+        false
+    } else if tag_name.eq_ignore_ascii_case(b"select") {
+        ns.pop_select_in_scope();
+        true
+    } else if tag_name.eq_ignore_ascii_case(b"input")
+        || tag_name.eq_ignore_ascii_case(b"keygen")
+        || tag_name.eq_ignore_ascii_case(b"textarea")
+    {
+        ns.pop_select_in_scope();
+        false
+    } else {
+        !is_select_allowed_start_tag(tag_name)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_start_tag(
     raw: &str,
     bytes: &[u8],
     lt: usize,
     explicit_xhtml: Option<bool>,
+    depth: usize,
     unclosed: &mut UnclosedQuoteFlags,
     ns: &mut NsStack,
     out: &mut String,
@@ -299,22 +349,12 @@ fn handle_start_tag(
         } => {
             let tag_name = &bytes[lt + 1..tag_name_end];
             let attrs_raw = &raw[tag_name_end..end];
-            if !ns.is_xhtml() && ns.in_select_scope() {
-                if ns.in_select_in_table() && is_table_scope_end_tag(tag_name) {
-                    ns.pop_select_in_scope();
-                } else if tag_name.eq_ignore_ascii_case(b"select") {
-                    ns.pop_select_in_scope();
-                    emit_plain_start_tag(raw, lt, end, first_unquoted_lt, explicit_xhtml, out);
-                    return end;
-                } else if tag_name.eq_ignore_ascii_case(b"input")
-                    || tag_name.eq_ignore_ascii_case(b"keygen")
-                    || tag_name.eq_ignore_ascii_case(b"textarea")
-                {
-                    ns.pop_select_in_scope();
-                } else if !is_select_allowed_start_tag(tag_name) {
-                    emit_plain_start_tag(raw, lt, end, first_unquoted_lt, explicit_xhtml, out);
-                    return end;
-                }
+            if !ns.is_xhtml()
+                && ns.in_select_scope()
+                && select_scope_consumes_as_plain(tag_name, ns)
+            {
+                emit_plain_start_tag(raw, lt, end, first_unquoted_lt, explicit_xhtml, depth, out);
+                return end;
             }
             let was_foreign = ns.in_foreign_for_start_tag(tag_name);
             let is_xhtml = ns.is_xhtml();
@@ -346,7 +386,9 @@ fn handle_start_tag(
                         find_rawtext_close_opt(bytes, end, tag_name)
                     {
                         out.push_str(&raw[lt..end]);
-                        out.push_str(&sanitize_html_with_mode(&raw[end..close_lt], next_mode));
+                        if depth < MAX_SANITIZE_DEPTH {
+                            sanitize_html_into(&raw[end..close_lt], next_mode, depth + 1, out);
+                        }
                         out.push_str(&raw[close_lt..close_end]);
                         close_end
                     } else {
@@ -362,7 +404,7 @@ fn handle_start_tag(
                 out.push_str(&redact_input_tag(&raw[lt..end], tag_name_end - lt));
                 end
             } else {
-                emit_plain_start_tag(raw, lt, end, first_unquoted_lt, next_mode, out);
+                emit_plain_start_tag(raw, lt, end, first_unquoted_lt, next_mode, depth, out);
                 end
             }
         }

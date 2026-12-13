@@ -1,27 +1,27 @@
 # 插件界面与管理 API
 
-> 状态：Phase 1 已实施并接入（见[实施状态](implementation-status.md)）；Phase 2 远程仓库目录与榜单订阅（`?tab=repos`、`/subscriptions?tab=lists`、`/list-subscriptions/:id`）延后至后续阶段。
+> 状态：Phase 1 已实施并接入（见[实施状态](implementation-status.md)），含插件市场远程仓库（`GET/PUT /api/v1/plugin-repositories`、`GET /api/v1/plugin-repositories/:id/catalog`、`?tab=market`）与在线配置保存；榜单订阅（`/subscriptions?tab=lists`、`/list-subscriptions/:id`）延后至后续阶段。
 > 配套：[系统设计](../superpowers/specs/2026-11-03-plugin-system-design.md)、[编写接口](authoring.md)、[React前端/SDK/资产API](frontend.md)、[实施计划](../superpowers/plans/2026-11-03-plugin-system-plan.md)。
 > 现行基线：`web/src/main.tsx`、`web/lib/permissions.ts`、`web/lib/http.ts`、`crates/api/src/http/routes/` 与 [self 合同](../api-contracts/self.md)。
 
 ## 1. 页面入口、身份与前端边界
 
-设置「系统」分组增加「插件」用于管理。复用现有页面外壳、表单、确认对话框和可见页面轮询；业务侧栏增加「插件应用」分组，展示用户已信任且已启用插件的整页入口。
+设置「系统」分组增加「插件」用于管理。复用现有页面外壳、表单、确认对话框和可见页面轮询；管理员侧栏增加「插件」分组，列出已安装外部插件的 `/plugin-apps/:pluginId` 入口及常驻「插件市场」入口（`/settings/plugins?tab=market`）。
 插件管理、安装、运行、插件业务写、榜单管理、审计和 widget 默认仅 Admin。普通成员只在已有搜索/Subscribe 页面看到其获准业务的结果与精简说明。
 后端仍按当前 User、业务能力和对象归属鉴权；插件 grant 不能扩大调用者可操作的对象。
 
 | 路由 | 页面与主操作 | 门闸 |
 |---|---|---|
-| `/settings/plugins?tab=installed` | 已安装、状态、配置、启停；默认 tab | Admin |
-| `/settings/plugins?tab=repos` | 仓库、公钥指纹、包目录、安装、更新 | Admin |
-| `/settings/plugins?tab=developer` | 开发者模式、侧载包、诊断 | Admin + 必要时重新鉴权 |
+| `/settings/plugins?tab=installed` | 已安装、状态、配置、启停、一键更新、卸载；默认 tab | Admin |
+| `/settings/plugins?tab=market` | 插件市场目录、仓库切换、搜索、一键安装/更新；「仓库源」弹窗管理仓库与本地上传 | Admin |
+| `/plugin-apps/:pluginId` | 工作台插件统一详情与主视图（主页 / 配置 / 高级管理弹窗） | Admin；主工作台外壳 |
+| `/plugin-apps/:pluginId/:surfaceId` | 指定插件 React surface 整页入口（签到、刷流、多页面工具） | Admin+包级前端信任+可挂载状态；显式 React Router 与 pathname 门闸 |
 | `/settings/plugins/:id?tab=overview` | 概览、版本、依赖对象、当前 operation | Admin；显式新增路由 |
-| `/settings/plugins/:id?tab=config` | schema 表单、验证、保存 | Admin |
+| `/settings/plugins/:id?tab=config` | schema/React 配置表单、在线保存（运行中自动停用→保存→重启并恢复任务） | Admin |
 | `/settings/plugins/:id?tab=permissions` | 请求/已授予权限、对象 scope、撤销 | Admin |
 | `/settings/plugins/:id?tab=tasks` | 定义、间隔、真实 Job 回执、手动运行 | Admin |
 | `/settings/plugins/:id?tab=audit` | 审计、调用轨迹、错误与预算指标 | Admin |
-| `/settings/plugins/:id?tab=page&view=:surfaceId` | 插件React业务详情，按声明生成二级tab | Admin+包级前端信任+可挂载状态 |
-| `/plugin-apps/:pluginId/:surfaceId` | 插件React整页：签到、刷流、多页面工具 | 同上；显式React Router与pathname门闸 |
+| `/settings/plugins/:id?tab=page&view=:surfaceId` | 插件 React 业务详情，按 `view` 选择目标 surface | Admin+包级前端信任+可挂载状态 |
 | 工作台插件卡片 | 用户主动添加的React Dashboard | 同上；安装不会自动在首页运行JS |
 | `/settings/sites` | 内置/插件 Indexer 分组、自定义 Site、Browser 授权 | 沿用 Site 管理权限 |
 | `/subscriptions?tab=lists` | 榜单、待确认队列 | Admin 组件门闸 |
@@ -94,7 +94,7 @@ Browser：Site A 未选择；Site B 不支持网络隔离          [前往 Site 
 
 ### 2.3 配置、签到、刷流与自定义 Site
 
-配置数据一律由服务端JSON Schema校验；UI默认使用宿主生成表单，已声明Config且获包级前端信任时可用React配置页编辑非秘密草稿。后端校验/CAS/停用drain要求不变，secret仍由宿主控件保存；详情见[前端§4](frontend.md#4-路由与页面实现)。JSON Schema子集：object、string、integer、number、boolean、enum、array；默认拒绝未知字段。
+配置数据一律由服务端 JSON Schema 校验；UI 默认使用宿主生成表单，已声明 Config 且获包级前端信任时可用 React 配置页编辑非秘密草稿。后端 `PUT /plugins/:id/config` 仍要求插件处于停用且 drain 完成状态与 CAS 校验；前端 `savePluginConfigLive` 会在插件运行中保存时自动编排「记录启用任务 → 停用等待 drain → 刷新 revision/generation 并保存 → 重新启用并恢复先前已启用的任务」，secret 仍由宿主控件保存；详情见[前端§4](frontend.md#4-路由与页面实现)。JSON Schema子集：object、string、integer、number、boolean、enum、array；默认拒绝未知字段。
 允许 `minimum/maximum/minLength/maxLength/pattern/required` 和本地 `$defs`；不抓取远程 `$ref`、不执行表达式。
 `x-ui.widget` 仅允许 `text/textarea/password/select/multi-select/site/downloader/library/subscribe/interval/bytes`；可见条件只比较当前字段常量。
 只读 secret 返回 `{configured:true}`；保存用 `keep|replace|clear` 显式动作，空输入不代表删除。Site Cookie/API key 不存进插件表单副本。
@@ -214,7 +214,7 @@ GET operation 纯读不推进工作；轮询页面可见时进行，按服务端
 重新鉴权token绑定当前登录主体、purpose与短期expiry：写请求用reauth_token字段，GET导出下载用`X-Plugin-Reauth`头，不放URL/query。HTTP日志必须遮盖此头。
 `202 Op` 表示受理 operation 引用，`200 T`/`201 T` 均包在标准信封；只读 POST 验证单独进入只读路由组，不能执行插件或联网。
 
-> **Phase 1 实施范围说明**：下表包含完整目标契约；其中 `/plugins/:id/state/exports`、`/plugin-operations/:id/export`、`/plugins/:id/widgets`、`/plugin-invocations/:id`、`/plugin-repos*`、`/plugins/:id/endpoint-keys*` 与 `/list-subscriptions*` 属于后续阶段能力，Phase 1 未开放挂载（Phase 1 实际挂载路由以 `crates/api/src/http/plugins/mod.rs` 与 [implementation-status.md](implementation-status.md) 为准，含 `/plugins/dev`、`/plugins/:id/events*`、`/plugins/:id/endpoints/*path` 及 `/plugins/:id/ui*`）。
+> **Phase 1 实施范围说明**：下表包含完整目标契约；已挂载的远程仓库 API 为 `GET/PUT /plugin-repositories` 与 `GET /plugin-repositories/:id/catalog`（见下表）。其中 `/plugins/:id/state/exports`、`/plugin-operations/:id/export`、`/plugins/:id/widgets`、`/plugin-invocations/:id`、`/plugin-repos*` 细粒度签名仓库端点、`/plugins/:id/endpoint-keys*` 与 `/list-subscriptions*` 属于后续阶段能力，当前未开放挂载（实际挂载路由以 `crates/api/src/http/plugins/mod.rs` 与 [implementation-status.md](implementation-status.md) 为准，含 `/plugin-repositories*`、`/plugins/dev`、`/plugins/:id/events*`、`/plugins/:id/endpoints/*path` 及 `/plugins/:id/ui*`）。
 
 | 方法与路径 | 输入 | 输出 | 权限 / CAS |
 |---|---|---|---|
@@ -255,7 +255,10 @@ GET operation 纯读不推进工作；轮询页面可见时进行，按服务端
 | GET `/plugins/:id/widgets` | 无 | 200 声明式widget[] | A |
 | GET `/plugin-hook-catalog` | 无 | 200 已注册Hook合同/失败策略 | A |
 | GET `/plugin-invocations/:id` | 无 | 200 Invocation | A；成员使用业务摘要 |
-| GET `/plugin-repos` | `cursor?,limit?` | 200 仓库[] | A |
+| GET `/plugin-repositories` | 无 | 200 `{repositories: PluginRepositoryView[]}`（含内置官方源与自定义源） | A |
+| PUT `/plugin-repositories` | `{repositories: PluginRepositoryView[]}` | 200 `{repositories: PluginRepositoryView[]}` | A；幂等 |
+| GET `/plugin-repositories/:id/catalog` | 无 | 200 `{repo_id,repo_name,plugins[]}`（含已安装版本与可更新标记） | A |
+| GET `/plugin-repos` | `cursor?,limit?` | 200 仓库[]（后续阶段规划） | A |
 | GET `/plugin-trust-keys` | 无 | 200 key_id、公钥指纹、状态、关联包数 | A |
 | POST `/plugin-trust-keys/prepare` | `public_key,label` | 200 规范公钥/计算指纹/短期consent_token；不联网 | A；只读 |
 | POST `/plugin-trust-keys` | `public_key,fingerprint,consent_token,reauth_token` | 201 key元数据；可用于离线包验证，无需repo | A+R / 新建0 |
@@ -283,7 +286,7 @@ GET operation 纯读不推进工作；轮询页面可见时进行，按服务端
 离线签名包通过同一upload上传包外detached signature，随后prepare核验digest与本地已钉扎公钥；不能因没有仓库URL要求开启开发模式。YAML-only包也必须遵守签名/来源/命名空间/权限检查。
 尚无信任公钥时先调用trust-keys/prepare，界面展示由实际公钥计算的完整指纹，再经重新鉴权确认导入；不信任包/远端索引自报的公钥。撤销key是可观察异步操作，默认拒绝该key包的新调用并排空，不悄悄替换为新key。
 回滚使用已有版本调用升级准备接口，必须重新校验当前信任、包完整性和权限；没有“跳过确认的本地回退”。
-配置 PUT 仅在插件已停用且drain完成时保存经过宿主schema验证的配置并提升revision；其他状态返回409并提示先停用，不暗中在同步请求运行插件。下次启用时才执行组件lifecycle.validate，失败仍保持停用。
+后端 `PUT /plugins/:id/config` 仅在插件已停用且 drain 完成时保存经过宿主 schema 验证的配置并提升 revision（其他状态返回 409，不暗中在同步请求运行插件）；前端 `PluginConfigHost` 通过 `savePluginConfigLive` 在运行中保存时自动停用→保存→重启并恢复原有定时任务，重启失败时保留已保存配置并显式提示。下次启用时执行组件 lifecycle.validate，失败仍保持停用。
 state_schema改变时升级prepare必须选择reset并提交完整target_config；preserve只适用于相同state_schema。准备结果明确会清除哪些scope/数量/字节，先提供导出入口；确认token同时绑定package hash、当前revision、target_config digest、state_policy和重置范围。缺任何字段或摘要改变都拒绝激活，不能用一次普通升级确认暗含清空。
 导出在锁外分块写受保护临时artifact，快照按短read scope有界读取；插件停用及state revision fence保证导出期间无新KV写。下载仍须当前Admin权限和同一重新鉴权主体，不签发public URL；到期关闭handle并清理临时文件。导出可能包含插件曾保存的认证页面，界面标明敏感。此导出用于备份/检查，不提供跨state_schema自动导入。单独reset不删除Site凭据、维护receipt、下载归属、用户Subscribe或审计；升级reset与active指针采用同一app持久operation，崩溃后不能呈现“新代码+未重置旧state”。
 

@@ -81,7 +81,7 @@ impl PageSession for CdpPageSession {
             if frame_id.is_none() || result["isDownload"].as_bool() == Some(true) {
                 return Err(failure("navigation", "no document navigation"));
             }
-            let mut dom_ready_since: Option<Instant> = None;
+            let mut dom_ready_since: Option<(String, Instant)> = None;
             loop {
                 remaining(deadline)?;
                 let state = evaluate(transport, "document.readyState", deadline)?;
@@ -99,10 +99,19 @@ impl PageSession for CdpPageSession {
                 if state == "complete" && loaded {
                     return Ok(());
                 }
-                let dom_ready =
-                    active_loader.is_some_and(|id| transport.dom_loaded_loaders.contains(id));
-                if dom_ready && matches!(state.as_str(), "interactive" | "complete") {
-                    let since = *dom_ready_since.get_or_insert_with(Instant::now);
+                let dom_ready_loader =
+                    active_loader.filter(|id| transport.dom_loaded_loaders.contains(*id));
+                if let Some(loader_id) = dom_ready_loader
+                    && matches!(state.as_str(), "interactive" | "complete")
+                {
+                    let since = match &dom_ready_since {
+                        Some((prev_id, since)) if prev_id == loader_id => *since,
+                        _ => {
+                            let now = Instant::now();
+                            dom_ready_since = Some((loader_id.to_string(), now));
+                            now
+                        }
+                    };
                     if since.elapsed() >= DOM_READY_GRACE {
                         tracing::debug!(
                             url,

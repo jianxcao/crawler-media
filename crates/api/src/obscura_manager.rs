@@ -71,8 +71,26 @@ pub trait DaemonHandle: Send + Sync {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpawnOptions {
+    pub allow_private_network: bool,
+}
+
 pub trait DaemonLauncher: Send + Sync {
     fn spawn(&self, binary: &Path, port: u16) -> Result<Box<dyn DaemonHandle>, String>;
+    /// Compute per-start spawn options once before the retry loop (e.g. Fake-IP detection).
+    fn prepare_spawn(&self) -> SpawnOptions {
+        SpawnOptions::default()
+    }
+    /// Spawn using precomputed [`SpawnOptions`].
+    fn spawn_with_options(
+        &self,
+        binary: &Path,
+        port: u16,
+        _options: &SpawnOptions,
+    ) -> Result<Box<dyn DaemonHandle>, String> {
+        self.spawn(binary, port)
+    }
     /// `obscura --version` output, when the launcher can run the binary.
     fn version(&self, _binary: &Path) -> Option<String> {
         None
@@ -303,6 +321,7 @@ impl ObscuraManager {
                 Some(format!("Obscura 版本不符：期望 {expected_ver}，实际 {v}"));
         }
         *self.reported_version.lock() = version;
+        let spawn_options = self.launcher.prepare_spawn();
 
         for attempt in 0..=2 {
             let port = if let Some(picker) = &self.port_picker {
@@ -313,7 +332,7 @@ impl ObscuraManager {
             *self.port.lock() = port;
 
             tracing::info!(port, attempt, "Spawning Obscura daemon");
-            let child = match self.launcher.spawn(&bin, port) {
+            let child = match self.launcher.spawn_with_options(&bin, port, &spawn_options) {
                 Ok(c) => c,
                 Err(e) => {
                     last_err = Some(e);

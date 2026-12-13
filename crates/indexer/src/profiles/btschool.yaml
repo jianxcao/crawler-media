@@ -18,7 +18,7 @@ list:
   item: "table.torrents > tbody > tr, table.torrents > tr"
 fields:
   title:
-    selector: "a[href*='details.php'][title], a[href*='details.php']"
+    selector: "a[href*='details.php'][title]"
     attr: title
   enclosure:
     selector: "a[href*='download.php']"
@@ -30,6 +30,16 @@ fields:
     selector: "td.rowfollow:nth-child(5)"
   seeders:
     selector: "td.rowfollow:nth-child(6) a, td.rowfollow:nth-child(6)"
+  leechers:
+    selector: "td.rowfollow:nth-child(7) a, td.rowfollow:nth-child(7)"
+  snatched:
+    selector: "td.rowfollow:nth-child(8) a, td.rowfollow:nth-child(8)"
+  upload_time:
+    selector: "td.rowfollow:nth-child(4) > span, td:nth-child(4) > span"
+    attr: title
+  category:
+    selector: "td:nth-child(1) a[href*='cat=']"
+    attr: href
   free:
     selector: "img.pro_free, img.pro_free2up, font.free"
   hr:

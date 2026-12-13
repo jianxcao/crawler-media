@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 
 import { Modal } from "@/components/modal";
 import {
@@ -39,6 +39,9 @@ export function PluginOverviewSection({
   onPrepareTrust: () => void;
   onRevokeTrust: () => void;
 }) {
+  const location = useLocation();
+  const loginNext =
+    location.pathname + location.search || `/plugin-apps/${encodeURIComponent(pluginId)}`;
   return (
     <div className="grid gap-5 md:grid-cols-2">
       <section className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-5">
@@ -75,7 +78,7 @@ export function PluginOverviewSection({
               请重新登录以刷新同源浏览器 Cookie 后再查看或授权插件 UI。
             </p>
             <Link
-              to={`/login?next=${encodeURIComponent(`/settings/plugins/${pluginId}`)}`}
+              to={`/login?next=${encodeURIComponent(loginNext)}`}
               className="btn-accent inline-flex rounded-full px-3.5 py-1 text-caption font-semibold"
             >
               重新登录

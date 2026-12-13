@@ -742,3 +742,48 @@ fn round12_html5_foreign_stack_and_prefixed_xhtml_never_leak() {
         assert!(!out.contains(js), "leaked `{js}` in `{out}`");
     }
 }
+
+#[test]
+fn deeply_nested_bogus_comments_and_unquoted_attrs_do_not_overflow_or_stall() {
+    let bogus = format!(
+        "{}><script>DEEP_BOGUS_JS()</script><input type=\"password\" value=\"DEEP_BOGUS_PW\">",
+        "<!".repeat(20_000)
+    );
+    let started = std::time::Instant::now();
+    let out_bogus = sanitize_html(&bogus);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "bogus comment sanitization too slow: {:?}",
+        started.elapsed()
+    );
+    assert!(!out_bogus.contains("DEEP_BOGUS_JS"));
+    assert!(!out_bogus.contains("DEEP_BOGUS_PW"));
+
+    let bogus_inner = format!(
+        "{}<input type=\"password\" value=\"DEEP_INNER_PW\">",
+        "<!".repeat(20_000)
+    );
+    let out_inner = sanitize_html(&bogus_inner);
+    assert!(!out_inner.contains("DEEP_INNER_PW"));
+
+    let unquoted = format!(
+        "{}><script>DEEP_ATTR_JS()</script><input type=\"password\" value=\"DEEP_ATTR_PW\">",
+        "<a x=".repeat(20_000)
+    );
+    let started = std::time::Instant::now();
+    let out_attr = sanitize_html(&unquoted);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "unquoted attr sanitization too slow: {:?}",
+        started.elapsed()
+    );
+    assert!(!out_attr.contains("DEEP_ATTR_JS"));
+    assert!(!out_attr.contains("DEEP_ATTR_PW"));
+
+    let unquoted_inner = format!(
+        "{}<input type=\"password\" value=\"DEEP_ATTR_INNER_PW\">",
+        "<a x=".repeat(20_000)
+    );
+    let out_attr_inner = sanitize_html(&unquoted_inner);
+    assert!(!out_attr_inner.contains("DEEP_ATTR_INNER_PW"));
+}

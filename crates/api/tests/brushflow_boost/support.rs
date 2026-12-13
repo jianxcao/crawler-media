@@ -33,6 +33,7 @@ pub struct BrushTestDownloader {
     pub inner: MemoryDownloader,
     disk: StdMutex<DiskSpaceInfo>,
     pub unknown_on_submit: AtomicBool,
+    pub fail_snapshots: AtomicBool,
 }
 
 impl BrushTestDownloader {
@@ -45,7 +46,14 @@ impl BrushTestDownloader {
                 root_path: None,
             }),
             unknown_on_submit: AtomicBool::new(false),
+            fail_snapshots: AtomicBool::new(false),
         }
+    }
+
+    pub fn set_disk(&self, status: DiskSpaceStatus, available_bytes: Option<u64>) {
+        let mut guard = self.disk.lock().unwrap();
+        guard.status = status;
+        guard.available_bytes = available_bytes;
     }
 
     pub fn submitted_options(&self) -> Vec<SubmitOptions> {
@@ -94,6 +102,11 @@ impl Downloader for BrushTestDownloader {
         self.inner.resume_task(info_hash)
     }
     fn task_snapshots(&self) -> Result<Vec<TaskSnapshot>, DownloaderError> {
+        if self.fail_snapshots.load(Ordering::SeqCst) {
+            return Err(DownloaderError::Message(
+                "simulated task_snapshots failure".into(),
+            ));
+        }
         self.inner.task_snapshots()
     }
     fn task_files_by_hash(&self, info_hash: &str) -> Result<Option<TaskFileSet>, DownloaderError> {

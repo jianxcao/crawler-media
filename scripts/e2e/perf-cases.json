@@ -925,13 +925,6 @@
       "url": "/api/v1/sites"
     },
     {
-      "id": "self-sites-boost-stats",
-      "surface": "self",
-      "route": "/sites/boost-stats",
-      "class": "A",
-      "url": "/api/v1/sites/boost-stats"
-    },
-    {
       "id": "self-sites-catalog",
       "surface": "self",
       "route": "/sites/catalog",

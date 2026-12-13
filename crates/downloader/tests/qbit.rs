@@ -23,6 +23,7 @@ struct Capture {
     injected_infos: Mutex<Option<String>>,
     drop_after_add_headers: Mutex<bool>,
     fail_adds: AtomicBool,
+    v5_stop_start_only: AtomicBool,
 }
 
 impl Capture {
@@ -34,6 +35,7 @@ impl Capture {
             injected_infos: Mutex::new(None),
             drop_after_add_headers: Mutex::new(false),
             fail_adds: AtomicBool::new(false),
+            v5_stop_start_only: AtomicBool::new(false),
         })
     }
 }
@@ -102,8 +104,15 @@ fn match_fake_qbit_route(
     } else if req.contains("/api/v2/torrents/delete") {
         capture.deletes.lock().push(req.to_string());
         ("200 OK", "Ok.".into(), "")
-    } else if req.contains("/api/v2/torrents/pause")
-        || req.contains("/api/v2/torrents/resume")
+    } else if req.contains("/api/v2/torrents/pause") || req.contains("/api/v2/torrents/resume") {
+        capture.posts.lock().push(req.to_string());
+        if capture.v5_stop_start_only.load(Ordering::SeqCst) {
+            ("404 Not Found", "Not Found".into(), "")
+        } else {
+            ("200 OK", "Ok.".into(), "")
+        }
+    } else if req.contains("/api/v2/torrents/stop")
+        || req.contains("/api/v2/torrents/start")
         || req.contains("/api/v2/torrents/addTags")
         || req.contains("/api/v2/app/setPreferences")
     {
@@ -505,4 +514,35 @@ fn broken_foreign_task_returns_foreign_duplicate_before_existing_broken() {
             info_hash: parsed.info_hash
         }
     );
+}
+
+#[test]
+fn pause_and_resume_fallback_to_stop_and_start_on_qbit_v5_404() {
+    let capture = Capture::new();
+    let (url, _server) = serve(capture.clone(), "/downloads".into());
+    let dl = connect(&url);
+
+    // qBittorrent 4.x: 200 on /pause and /resume without hitting /stop or /start.
+    dl.pause_task("hash4x").unwrap();
+    dl.resume_task("hash4x").unwrap();
+    let v4_posts = capture.posts.lock().clone();
+    assert_eq!(v4_posts.len(), 2, "v4 posts={v4_posts:?}");
+    assert!(v4_posts[0].contains("/api/v2/torrents/pause"));
+    assert!(v4_posts[0].contains("hashes=hash4x"));
+    assert!(v4_posts[1].contains("/api/v2/torrents/resume"));
+    assert!(v4_posts[1].contains("hashes=hash4x"));
+
+    // qBittorrent 5.0+: 404 on /pause and /resume -> retries /stop and /start.
+    capture.posts.lock().clear();
+    capture.v5_stop_start_only.store(true, Ordering::SeqCst);
+    dl.pause_task("hash5x").unwrap();
+    dl.resume_task("hash5x").unwrap();
+    let v5_posts = capture.posts.lock().clone();
+    assert_eq!(v5_posts.len(), 4, "v5 posts={v5_posts:?}");
+    assert!(v5_posts[0].contains("/api/v2/torrents/pause"));
+    assert!(v5_posts[1].contains("/api/v2/torrents/stop"));
+    assert!(v5_posts[1].contains("hashes=hash5x"));
+    assert!(v5_posts[2].contains("/api/v2/torrents/resume"));
+    assert!(v5_posts[3].contains("/api/v2/torrents/start"));
+    assert!(v5_posts[3].contains("hashes=hash5x"));
 }

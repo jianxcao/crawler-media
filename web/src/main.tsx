@@ -89,7 +89,7 @@ createRoot(document.getElementById("root")!).render(
             <Route path="settings" element={<SettingsIndexPage />} />
             <Route path="settings/:section" element={<SettingsSectionPage />} />
             <Route path="settings/plugins/:pluginId" element={<PluginDetailPage />} />
-            <Route path="plugins/:pluginId" element={<PluginDetailPage />} />
+            <Route path="plugin-apps/:pluginId" element={<PluginDetailPage />} />
             <Route path="plugin-apps/:pluginId/:surfaceId" element={<PluginAppRoutePage />} />
             <Route path="dashboard" element={<PluginDashboardPage />} />
             <Route path="subscriptions" element={<SubscriptionsPageRoute />} />

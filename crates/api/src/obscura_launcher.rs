@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use crate::obscura_manager::{DaemonHandle, DaemonLauncher};
+use crate::obscura_manager::{DaemonHandle, DaemonLauncher, SpawnOptions};
 
 pub type FakeIpDetector = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -177,14 +177,7 @@ impl DaemonLauncher for ProcessLauncher {
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    fn spawn(&self, binary: &Path, port: u16) -> Result<Box<dyn DaemonHandle>, String> {
-        let mut command = Command::new(binary);
-        command
-            .arg("serve")
-            .arg("--host")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string());
+    fn prepare_spawn(&self) -> SpawnOptions {
         // Obscura blocks loopback/RFC1918/198.18.0.0/15 targets by default (SSRF guard).
         // Honor explicit env override; when unset, auto-enable if configured sites
         // resolve through a Clash/Mihomo Fake-IP (198.18.0.0/15) DNS proxy.
@@ -198,7 +191,30 @@ impl DaemonLauncher for ProcessLauncher {
             }
             detected
         });
-        if allow_private {
+        SpawnOptions {
+            allow_private_network: allow_private,
+        }
+    }
+
+    fn spawn(&self, binary: &Path, port: u16) -> Result<Box<dyn DaemonHandle>, String> {
+        let options = self.prepare_spawn();
+        self.spawn_with_options(binary, port, &options)
+    }
+
+    fn spawn_with_options(
+        &self,
+        binary: &Path,
+        port: u16,
+        options: &SpawnOptions,
+    ) -> Result<Box<dyn DaemonHandle>, String> {
+        let mut command = Command::new(binary);
+        command
+            .arg("serve")
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string());
+        if options.allow_private_network {
             command.arg("--allow-private-network");
         }
         #[cfg(unix)]

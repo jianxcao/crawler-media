@@ -1,6 +1,9 @@
 use domain::DownloaderId;
 use store::download_operations::BoostTaskFactRecord;
-use store::{BoostProtectionState, BoostTaskState, UpsertBoostTaskFactInput};
+use store::{
+    BoostProtectionState, BoostTaskState, DownloadOwnershipState, RecordDownloadOwnershipInput,
+    UpsertBoostTaskFactInput,
+};
 
 use crate::delivery;
 use crate::management::ApiState;
@@ -51,13 +54,14 @@ fn live_snapshot_matches_ownership(
 }
 
 fn next_live_state(
-    client: &dyn downloader::Downloader,
+    client: Option<&dyn downloader::Downloader>,
     supports_labels: bool,
     tf: &BoostTaskFactRecord,
-    snaps: &[downloader::TaskSnapshot],
+    snaps: Option<&[downloader::TaskSnapshot]>,
 ) -> Option<(BoostTaskState, i64, i64)> {
     match tf.state {
         BoostTaskState::Downloading | BoostTaskState::Seeding | BoostTaskState::Paused => {
+            let (client, snaps) = (client?, snaps?);
             if let Some(live) = snaps
                 .iter()
                 .find(|s| s.info_hash.eq_ignore_ascii_case(&tf.info_hash))
@@ -97,24 +101,64 @@ fn next_live_state(
     }
 }
 
+fn mark_externally_deleted_ownership(state: &ApiState, tf: &BoostTaskFactRecord, now: i64) {
+    match state
+        .store
+        .get_download_ownership(tf.downloader_id, &tf.ownership_tag)
+    {
+        Ok(Some(own)) if own.ownership_state != DownloadOwnershipState::Deleted => {
+            if let Err(err) = state
+                .store
+                .record_download_ownership(&RecordDownloadOwnershipInput {
+                    downloader_id: own.downloader_id,
+                    ownership_tag: own.ownership_tag,
+                    info_hash: own.info_hash,
+                    operation_id: own.operation_id,
+                    subscribe_id: own.subscribe_id,
+                    plugin_id: own.plugin_id,
+                    subject: own.subject,
+                    site_id: own.site_id,
+                    enclosure: own.enclosure,
+                    ownership_state: DownloadOwnershipState::Deleted,
+                    provenance_kind: own.provenance_kind,
+                    verified_bytes: own.verified_bytes,
+                    bytes_digest: own.bytes_digest,
+                    now_utc: now,
+                })
+            {
+                tracing::warn!(
+                    task_fact_id = %tf.task_fact_id,
+                    ownership_tag = %tf.ownership_tag,
+                    error = %err,
+                    "failed to mark externally deleted boost ownership as deleted"
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                task_fact_id = %tf.task_fact_id,
+                ownership_tag = %tf.ownership_tag,
+                error = %err,
+                "failed to load ownership row for externally deleted boost task"
+            );
+        }
+    }
+}
+
 pub(super) fn sync_live_task_facts(
     state: &ApiState,
     dl_id: DownloaderId,
     tasks: &[BoostTaskFactRecord],
     now: i64,
 ) -> usize {
-    let Ok(client) = delivery::client_for_store_id(&state.store, &state.downloader, Some(dl_id))
-    else {
-        return 0;
-    };
-    let supports_labels = client.supports_labels();
-    let Ok(snaps) = client.task_snapshots() else {
-        return 0;
-    };
+    let client = delivery::client_for_store_id(&state.store, &state.downloader, Some(dl_id)).ok();
+    let supports_labels = client.as_ref().is_some_and(|c| c.supports_labels());
+    let snaps = client.as_ref().and_then(|c| c.task_snapshots().ok());
     let mut updated = 0usize;
     for tf in tasks {
         let Some((next_state, next_occupied, next_retained)) =
-            next_live_state(client.as_ref(), supports_labels, tf, &snaps)
+            next_live_state(client.as_deref(), supports_labels, tf, snaps.as_deref())
         else {
             continue;
         };
@@ -125,7 +169,7 @@ pub(super) fn sync_live_task_facts(
             || next_prot != tf.protection_state
             || next_reason != tf.protection_reason
         {
-            let _ = state
+            match state
                 .store
                 .upsert_boost_task_fact(&UpsertBoostTaskFactInput {
                     task_fact_id: tf.task_fact_id.clone(),
@@ -147,8 +191,22 @@ pub(super) fn sync_live_task_facts(
                     observed_at: now,
                     expected_revision: Some(tf.revision),
                     now_utc: now,
-                });
-            updated += 1;
+                }) {
+                Ok(_) => {
+                    if next_state == BoostTaskState::Cleaned {
+                        mark_externally_deleted_ownership(state, tf, now);
+                    }
+                    updated += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        task_fact_id = %tf.task_fact_id,
+                        info_hash = %tf.info_hash,
+                        error = %err,
+                        "failed to persist synced boost task fact"
+                    );
+                }
+            }
         }
     }
     updated

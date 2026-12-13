@@ -396,6 +396,35 @@ where
     })
 }
 
+#[derive(Default)]
+enum HrField {
+    #[default]
+    AbsentOrNull,
+    Known(bool),
+    Unrecognized,
+}
+
+fn de_hr_field<'de, D>(deserializer: D) -> Result<HrField, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(serde_json::Value::Null) => HrField::AbsentOrNull,
+        Some(serde_json::Value::Bool(flag)) => HrField::Known(flag),
+        Some(serde_json::Value::Number(num)) => match num.as_i64() {
+            Some(n) => HrField::Known(n != 0),
+            None => HrField::Unrecognized,
+        },
+        Some(serde_json::Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => HrField::Known(true),
+            "false" | "0" | "no" => HrField::Known(false),
+            _ => HrField::Unrecognized,
+        },
+        Some(_) => HrField::Unrecognized,
+    })
+}
+
 #[derive(Deserialize)]
 struct HdareaSearchResponse {
     #[serde(default, deserialize_with = "de_opt_bool")]
@@ -456,8 +485,8 @@ struct HdareaItem {
     download_volume_factor: Option<f64>,
     #[serde(default, deserialize_with = "de_opt_bool")]
     is_free: Option<bool>,
-    #[serde(default, alias = "hit_and_run", deserialize_with = "de_opt_bool")]
-    hr: Option<bool>,
+    #[serde(default, alias = "hit_and_run", deserialize_with = "de_hr_field")]
+    hr: HrField,
     #[serde(default, deserialize_with = "de_opt_string")]
     promotion_until: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
@@ -523,7 +552,11 @@ impl HdareaItem {
             free,
             free_2x,
             free_until,
-            hr: Some(self.hr.unwrap_or(false)),
+            hr: match self.hr {
+                HrField::AbsentOrNull => Some(false),
+                HrField::Known(flag) => Some(flag),
+                HrField::Unrecognized => None,
+            },
             imdb_id: self.imdb_id.filter(|s| !s.trim().is_empty()),
             id,
             leechers: self.leechers,

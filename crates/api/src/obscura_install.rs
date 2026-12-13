@@ -122,126 +122,267 @@ impl crate::obscura_manager::ObscuraInstaller for ReleaseInstaller {
         bin_dir: &Path,
         policy: InstallPolicy,
     ) -> Result<PathBuf, InstallError> {
-        let binary_path = bin_dir.join(if cfg!(windows) {
-            "obscura.exe"
-        } else {
-            "obscura"
-        });
-        let worker_path = bin_dir.join(if cfg!(windows) {
-            "obscura-worker.exe"
-        } else {
-            "obscura-worker"
-        });
-        let hash_path = bin_dir.join(".obscura.sha256");
-
+        let paths = InstallPaths::new(bin_dir);
         let os = std::env::consts::OS;
         let arch = std::env::consts::ARCH;
         let version = self
             .version_override
             .clone()
             .unwrap_or_else(effective_obscura_version);
-        let env_sha = effective_obscura_sha256();
+        let env_sha = effective_obscura_sha256()?;
         let spec =
             resolve_target_asset(os, arch, &version, env_sha.as_deref(), self.custom_assets)?;
         let asset_name = spec.asset_name.as_str();
-        let expected_size = spec.expected_size;
         let base_url = self.effective_base_url(&version);
-        let preinstalled_archive = bin_dir.join("obscura.tar.gz");
-        let manifest = bin_dir.join(PREINSTALLED_MANIFEST);
+        let expected_hash =
+            resolve_expected_hash(spec.expected_hash, policy, &paths.manifest, asset_name);
 
-        let expected_hash = match spec.expected_hash {
-            Some(h) => Some(h),
-            None if policy == InstallPolicy::PreinstalledOnly => manifest
-                .is_file()
-                .then(|| fs::read_to_string(&manifest).ok())
-                .flatten()
-                .and_then(|text| {
-                    parse_sha256sums_entry(&text, asset_name)
-                        .or_else(|| parse_sha256sums_entry(&text, "obscura.tar.gz"))
-                }),
-            None => None,
-        };
-
-        // 1. Already installed: the marker must name the expected archive AND the
-        //    on-disk binaries must still hash to what was recorded at install.
-        if binary_path.is_file() && worker_path.is_file() && hash_path.is_file() {
-            let mut accepted_archive = Vec::new();
-            if let Some(ref h) = expected_hash {
-                accepted_archive.push(h.clone());
-            }
-            if policy == InstallPolicy::PreinstalledOnly {
-                accepted_archive.push(MANIFEST_MARKER.to_string());
-            }
-            if accepted_archive
-                .iter()
-                .any(|a| installed_marker_matches(&hash_path, a, &binary_path, &worker_path))
-            {
-                return Ok(binary_path);
-            }
-            tracing::warn!(path = %bin_dir.display(), "Obscura install marker or binary hash mismatch; reinstalling");
+        // 1. Fast path for already-installed verified binaries.
+        if check_existing_install(&paths, policy, expected_hash.as_deref(), env_sha.is_some()) {
+            return Ok(paths.binary);
         }
 
         fs::create_dir_all(bin_dir)?;
 
-        // 2. Obtain archive and expected SHA-256 depending on policy
+        // 2. Obtain archive and expected SHA-256 depending on policy.
         let (archive_source_path, resolved_hash) = match policy {
             InstallPolicy::PreinstalledOnly => {
-                if !preinstalled_archive.is_file() {
-                    // Image-baked binaries: accept them only with an operator
-                    // supplied `obscura.sha256sums` manifest that they match.
-                    if binary_path.is_file() && worker_path.is_file() && manifest.is_file() {
-                        verify_manifest(&manifest, &binary_path, &worker_path)?;
-                        let marker = format!(
-                            "archive={MANIFEST_MARKER}\nobscura={}\nobscura-worker={}\n",
-                            sha256_file(&binary_path)?,
-                            sha256_file(&worker_path)?,
-                        );
-                        fs::write(&hash_path, marker)?;
-                        tracing::info!(path = %binary_path.display(), "Preinstalled Obscura binaries verified against manifest");
-                        return Ok(binary_path);
-                    }
-                    return Err(InstallError::NotInstalled);
+                match resolve_preinstalled(
+                    &paths,
+                    &version,
+                    asset_name,
+                    expected_hash,
+                    env_sha.is_some(),
+                )? {
+                    PreinstalledOutcome::Ready => return Ok(paths.binary),
+                    PreinstalledOutcome::Archive(path, hash) => (path, hash),
                 }
-                let hash = expected_hash.ok_or_else(|| {
-                    InstallError::InvalidArchive(format!(
-                        "custom Obscura version {version} requires CRAWLER_MEDIA_OBSCURA_SHA256 or {PREINSTALLED_MANIFEST} entry for {asset_name}"
-                    ))
-                })?;
-                (preinstalled_archive.clone(), hash)
             }
             InstallPolicy::Download => {
-                let hash = match expected_hash {
-                    Some(h) => h,
-                    None => fetch_release_sha256(&base_url, asset_name)?,
-                };
-                let part =
-                    self.download_archive(bin_dir, &base_url, asset_name, &hash, expected_size)?;
-                (part, hash)
+                match self.resolve_download(
+                    bin_dir,
+                    &paths,
+                    &version,
+                    &base_url,
+                    asset_name,
+                    expected_hash,
+                    spec.expected_size,
+                    env_sha.is_some(),
+                )? {
+                    DownloadOutcome::Ready => return Ok(paths.binary),
+                    DownloadOutcome::Archive(path, hash) => (path, hash),
+                }
             }
         };
 
-        let _archive_reader =
-            verify_archive(&archive_source_path, &preinstalled_archive, &resolved_hash)?;
-
+        let _archive_reader = verify_archive(
+            &archive_source_path,
+            &paths.preinstalled_archive,
+            &resolved_hash,
+        )?;
         let (temp_unpack_dir, _archive) =
-            unpack_archive(bin_dir, &archive_source_path, &preinstalled_archive)?;
-
+            unpack_archive(bin_dir, &archive_source_path, &paths.preinstalled_archive)?;
         publish_staged_archive(
             bin_dir,
             &temp_unpack_dir,
             &archive_source_path,
-            &preinstalled_archive,
+            &paths.preinstalled_archive,
         )?;
 
         let marker = format!(
-            "archive={}\nobscura={}\nobscura-worker={}\n",
+            "archive={}\nversion={}\nobscura={}\nobscura-worker={}\n",
             resolved_hash,
-            sha256_file(&binary_path)?,
-            sha256_file(&worker_path)?,
+            version,
+            sha256_file(&paths.binary)?,
+            sha256_file(&paths.worker)?,
         );
-        fs::write(&hash_path, marker)?;
-        tracing::info!(path = %binary_path.display(), "Obscura daemon verified and installed");
-        Ok(binary_path)
+        fs::write(&paths.hash, marker)?;
+        tracing::info!(path = %paths.binary.display(), "Obscura daemon verified and installed");
+        Ok(paths.binary)
+    }
+}
+
+struct InstallPaths {
+    bin_dir: PathBuf,
+    binary: PathBuf,
+    worker: PathBuf,
+    hash: PathBuf,
+    preinstalled_archive: PathBuf,
+    manifest: PathBuf,
+}
+
+impl InstallPaths {
+    fn new(bin_dir: &Path) -> Self {
+        Self {
+            bin_dir: bin_dir.to_path_buf(),
+            binary: bin_dir.join(if cfg!(windows) {
+                "obscura.exe"
+            } else {
+                "obscura"
+            }),
+            worker: bin_dir.join(if cfg!(windows) {
+                "obscura-worker.exe"
+            } else {
+                "obscura-worker"
+            }),
+            hash: bin_dir.join(".obscura.sha256"),
+            preinstalled_archive: bin_dir.join("obscura.tar.gz"),
+            manifest: bin_dir.join(PREINSTALLED_MANIFEST),
+        }
+    }
+
+    fn has_installed_files(&self) -> bool {
+        self.binary.is_file() && self.worker.is_file() && self.hash.is_file()
+    }
+}
+
+enum PreinstalledOutcome {
+    Ready,
+    Archive(PathBuf, String),
+}
+
+enum DownloadOutcome {
+    Ready,
+    Archive(PathBuf, String),
+}
+
+fn resolve_expected_hash(
+    spec_hash: Option<String>,
+    policy: InstallPolicy,
+    manifest: &Path,
+    asset_name: &str,
+) -> Option<String> {
+    match spec_hash {
+        Some(h) => Some(h),
+        None if policy == InstallPolicy::PreinstalledOnly => manifest
+            .is_file()
+            .then(|| fs::read_to_string(manifest).ok())
+            .flatten()
+            .and_then(|text| {
+                parse_sha256sums_entry(&text, asset_name)
+                    .or_else(|| parse_sha256sums_entry(&text, "obscura.tar.gz"))
+            }),
+        None => None,
+    }
+}
+
+fn check_existing_install(
+    paths: &InstallPaths,
+    policy: InstallPolicy,
+    expected_hash: Option<&str>,
+    has_env_sha: bool,
+) -> bool {
+    if !paths.has_installed_files() {
+        return false;
+    }
+    if let Some(h) = expected_hash
+        && installed_marker_matches(&paths.hash, h, &paths.binary, &paths.worker)
+    {
+        return true;
+    }
+    if policy == InstallPolicy::PreinstalledOnly
+        && !paths.preinstalled_archive.is_file()
+        && !has_env_sha
+        && paths.manifest.is_file()
+        && installed_manifest_marker_matches(
+            &paths.hash,
+            &paths.manifest,
+            &paths.binary,
+            &paths.worker,
+        )
+    {
+        return true;
+    }
+    if expected_hash.is_some() || policy == InstallPolicy::PreinstalledOnly {
+        tracing::warn!(path = %paths.bin_dir.display(), "Obscura install marker or binary hash mismatch; reinstalling");
+    }
+    false
+}
+
+fn resolve_preinstalled(
+    paths: &InstallPaths,
+    version: &str,
+    asset_name: &str,
+    expected_hash: Option<String>,
+    has_env_sha: bool,
+) -> Result<PreinstalledOutcome, InstallError> {
+    if !paths.preinstalled_archive.is_file() {
+        if !has_env_sha
+            && paths.binary.is_file()
+            && paths.worker.is_file()
+            && paths.manifest.is_file()
+        {
+            verify_manifest(&paths.manifest, &paths.binary, &paths.worker)?;
+            let marker = format!(
+                "archive={MANIFEST_MARKER}\nmanifest={}\nobscura={}\nobscura-worker={}\n",
+                sha256_file(&paths.manifest)?,
+                sha256_file(&paths.binary)?,
+                sha256_file(&paths.worker)?,
+            );
+            fs::write(&paths.hash, marker)?;
+            tracing::info!(path = %paths.binary.display(), "Preinstalled Obscura binaries verified against manifest");
+            return Ok(PreinstalledOutcome::Ready);
+        }
+        return Err(InstallError::NotInstalled);
+    }
+    let hash = expected_hash.ok_or_else(|| {
+        InstallError::InvalidArchive(format!(
+            "custom Obscura version {version} requires CRAWLER_MEDIA_OBSCURA_SHA256 or {PREINSTALLED_MANIFEST} entry for {asset_name}"
+        ))
+    })?;
+    Ok(PreinstalledOutcome::Archive(
+        paths.preinstalled_archive.clone(),
+        hash,
+    ))
+}
+
+impl ReleaseInstaller {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_download(
+        &self,
+        bin_dir: &Path,
+        paths: &InstallPaths,
+        version: &str,
+        base_url: &str,
+        asset_name: &str,
+        expected_hash: Option<String>,
+        expected_size: Option<u64>,
+        has_env_sha: bool,
+    ) -> Result<DownloadOutcome, InstallError> {
+        let hash = match expected_hash {
+            Some(h) => h,
+            None => match fetch_release_sha256(base_url, asset_name) {
+                Ok(h) => {
+                    if paths.has_installed_files()
+                        && installed_marker_matches(&paths.hash, &h, &paths.binary, &paths.worker)
+                    {
+                        return Ok(DownloadOutcome::Ready);
+                    }
+                    h
+                }
+                Err(err @ (InstallError::Download(_) | InstallError::Io(_)))
+                    if !has_env_sha
+                        && paths.has_installed_files()
+                        && installed_version_marker_matches(
+                            &paths.hash,
+                            version,
+                            &paths.binary,
+                            &paths.worker,
+                        ) =>
+                {
+                    tracing::warn!(
+                        %version,
+                        error = %err,
+                        path = %paths.binary.display(),
+                        "Failed to fetch Obscura SHA256SUMS; using previously verified on-disk binary for version"
+                    );
+                    return Ok(DownloadOutcome::Ready);
+                }
+                Err(err) => return Err(err),
+            },
+        };
+        let part = self.download_archive(bin_dir, base_url, asset_name, &hash, expected_size)?;
+        Ok(DownloadOutcome::Archive(part, hash))
     }
 }
 
@@ -287,7 +428,23 @@ fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Marker format: `archive=<sha>\nobscura=<sha>\nobscura-worker=<sha>\n`.
+fn marker_field(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+        .map(|v| v.trim().to_string())
+}
+
+fn marker_binaries_match(text: &str, bin: &Path, worker: &Path) -> bool {
+    let (Some(b), Some(w)) = (
+        marker_field(text, "obscura").map(|v| v.to_ascii_lowercase()),
+        marker_field(text, "obscura-worker").map(|v| v.to_ascii_lowercase()),
+    ) else {
+        return false;
+    };
+    sha256_file(bin).is_ok_and(|h| h == b) && sha256_file(worker).is_ok_and(|h| h == w)
+}
+
+/// Marker format: `archive=<sha>\nversion=<tag>\nobscura=<sha>\nobscura-worker=<sha>\n`.
 fn installed_marker_matches(
     marker: &Path,
     expected_archive: &str,
@@ -297,19 +454,51 @@ fn installed_marker_matches(
     let Ok(text) = fs::read_to_string(marker) else {
         return false;
     };
-    let field = |key: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
-            .map(|v| v.trim().to_ascii_lowercase())
-    };
-    let (Some(archive), Some(b), Some(w)) =
-        (field("archive"), field("obscura"), field("obscura-worker"))
-    else {
+    let Some(archive) = marker_field(&text, "archive") else {
         return false;
     };
-    archive.eq_ignore_ascii_case(expected_archive)
-        && sha256_file(bin).is_ok_and(|h| h == b)
-        && sha256_file(worker).is_ok_and(|h| h == w)
+    archive.eq_ignore_ascii_case(expected_archive) && marker_binaries_match(&text, bin, worker)
+}
+
+fn installed_manifest_marker_matches(
+    marker: &Path,
+    manifest: &Path,
+    bin: &Path,
+    worker: &Path,
+) -> bool {
+    let Ok(text) = fs::read_to_string(marker) else {
+        return false;
+    };
+    let (Some(archive), Some(recorded_manifest)) = (
+        marker_field(&text, "archive"),
+        marker_field(&text, "manifest").map(|v| v.to_ascii_lowercase()),
+    ) else {
+        return false;
+    };
+    archive.eq_ignore_ascii_case(MANIFEST_MARKER)
+        && sha256_file(manifest).is_ok_and(|h| h == recorded_manifest)
+        && marker_binaries_match(&text, bin, worker)
+}
+
+fn installed_version_marker_matches(
+    marker: &Path,
+    expected_version: &str,
+    bin: &Path,
+    worker: &Path,
+) -> bool {
+    let Ok(text) = fs::read_to_string(marker) else {
+        return false;
+    };
+    let (Some(archive), Some(version)) = (
+        marker_field(&text, "archive"),
+        marker_field(&text, "version"),
+    ) else {
+        return false;
+    };
+    archive.len() == 64
+        && archive.bytes().all(|b| b.is_ascii_hexdigit())
+        && version == expected_version
+        && marker_binaries_match(&text, bin, worker)
 }
 
 impl ReleaseInstaller {

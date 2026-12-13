@@ -34,13 +34,23 @@ export interface Site {
   enabled: boolean;
   auth_type: SiteAuthType;
   maintenance_via: "http" | "browser";
+  browser_search?: boolean;
+  timezone?: string | null;
 }
 
 /** 目录项：一个可用的 Indexer profile 及其支持授权方式。 */
 export interface CatalogItem {
   profile_id: string;
+  name?: string;
+  kind?: string;
   auth_types: SiteAuthType[];
   supports_check_in?: boolean;
+  capabilities?: string[];
+  source?: string;
+  availability?: {
+    status: "enabled" | "disabled";
+    reason?: string;
+  };
 }
 
 /** 创建 / 更新站点时可提交的字段（凭证字段仅写入时回显）。 */

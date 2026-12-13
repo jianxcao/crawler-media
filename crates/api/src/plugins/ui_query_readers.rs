@@ -24,6 +24,39 @@ where
         .map_err(map_store_call_error)??)
 }
 
+fn site_supports_check_in(snapshot: &indexer::RegistrySnapshot, profile_id: &str) -> bool {
+    if snapshot
+        .profile(profile_id)
+        .is_some_and(|profile| profile.supports_check_in())
+    {
+        return true;
+    }
+    let plugin_id = snapshot
+        .indexer(profile_id)
+        .and_then(|entry| entry.descriptor().source.plugin_id())
+        .or_else(|| {
+            indexer::parse_plugin_provider_id(profile_id)
+                .ok()
+                .map(|(pid, _)| pid)
+        });
+    plugin_id.is_some_and(|pid| {
+        snapshot.maintenance_entries().any(|m| {
+            let desc = m.descriptor();
+            desc.source.plugin_id() == Some(pid)
+                && desc.availability.is_enabled()
+                && desc.actions.contains(&indexer::MaintenanceAction::CheckIn)
+        })
+    })
+}
+
+fn site_capabilities(supports_check_in: bool) -> Vec<&'static str> {
+    if supports_check_in {
+        vec!["search", "check-in"]
+    } else {
+        vec!["search"]
+    }
+}
+
 pub(super) async fn query_config_options(
     state: &ApiState,
     caps: &BTreeSet<String>,
@@ -33,17 +66,20 @@ pub(super) async fn query_config_options(
     let items: Vec<Value> = match kind {
         "sites" => {
             require_any_ui_cap(caps, &["read:sites"])?;
-            run_app_read(state, move |store| Ok(store.list_sites()?))
-                .await?
+            let sites = run_app_read(state, move |store| Ok(store.list_sites()?)).await?;
+            let snapshot = state.indexer.snapshot();
+            sites
                 .into_iter()
                 .take(limit)
                 .map(|s| {
+                    let supports_check_in = site_supports_check_in(&snapshot, &s.profile_id);
                     json!({
                         "id": s.id.to_string(),
                         "name": s.name,
                         "enabled": s.enabled,
                         "maintenance_via": s.maintenance_via.as_str(),
-                        "capabilities": ["search", "check-in"],
+                        "supports_check_in": supports_check_in,
+                        "capabilities": site_capabilities(supports_check_in),
                     })
                 })
                 .collect()
@@ -113,11 +149,13 @@ pub(super) async fn query_sites_list(
     limit: usize,
 ) -> Result<Value, PluginServiceError> {
     let sites = run_app_read(state, move |store| Ok(store.list_sites()?)).await?;
+    let snapshot = state.indexer.snapshot();
     let total = sites.len();
     let items: Vec<Value> = sites
         .into_iter()
         .take(limit)
         .map(|s| {
+            let supports_check_in = site_supports_check_in(&snapshot, &s.profile_id);
             json!({
                 "id": s.id.to_string(),
                 "name": s.name,
@@ -129,7 +167,8 @@ pub(super) async fn query_sites_list(
                 "downloader_id": s.downloader_id.map(|d| d.to_string()),
                 "has_cookie": s.cookie.as_deref().is_some_and(|c| !c.trim().is_empty()),
                 "has_api_key": s.api_key.as_deref().is_some_and(|c| !c.trim().is_empty()),
-                "capabilities": ["search", "check-in"],
+                "supports_check_in": supports_check_in,
+                "capabilities": site_capabilities(supports_check_in),
             })
         })
         .collect();
@@ -348,4 +387,82 @@ pub(super) async fn query_checkin_receipts(
         })
         .collect();
     Ok(json!({ "items": items, "next_cursor": page.next_cursor }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use domain::{MaintenanceVia, Site, SiteId};
+    use serde_json::json;
+
+    use super::*;
+
+    fn mk_site(name: &str, profile_id: &str) -> Site {
+        Site {
+            id: SiteId::new(),
+            name: name.into(),
+            url: format!("https://{profile_id}.example"),
+            profile_id: profile_id.into(),
+            cookie: Some("uid=1".into()),
+            api_key: None,
+            rss_url: None,
+            proxy: None,
+            rate_limit_per_minute: None,
+            cdp_url: None,
+            downloader_id: None,
+            enabled: true,
+            maintenance_via: MaintenanceVia::Http,
+            browser_search: false,
+            timezone: "UTC".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn site_ui_queries_compute_supports_check_in_and_gate_check_in_capability() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let store = Arc::new(Store::open(dir.path().join("data")).unwrap());
+        let dl = Arc::new(downloader::MemoryDownloader::new(dir.path().join("dl")));
+        let snap = indexer::RegistrySnapshot::builtin().unwrap();
+        let fetcher = Arc::new(crate::http_fetcher::HttpFetcher::new());
+        let state =
+            crate::ApiState::new_arc(store.clone(), "ui-q-test".into(), snap, fetcher, dl).unwrap();
+
+        let pter = mk_site("Pter", "pterclub");
+        let hdarea = mk_site("HDArea", "hdarea");
+        let mteam = mk_site("MTeam", "mteam");
+        let audiences = mk_site("Audiences", "audiences");
+        for s in [&pter, &hdarea, &mteam, &audiences] {
+            store.insert_site(s).unwrap();
+        }
+
+        let caps: BTreeSet<String> = ["read:sites".to_string()].into_iter().collect();
+        let opts = query_config_options(&state, &caps, "sites", 20)
+            .await
+            .unwrap();
+        let list = query_sites_list(&state, 20).await.unwrap();
+
+        for resp in [&opts, &list] {
+            let items = resp["items"].as_array().unwrap();
+            for (site, expected_ci) in [
+                (&pter, true),
+                (&hdarea, true),
+                (&mteam, false),
+                (&audiences, false),
+            ] {
+                let row = items
+                    .iter()
+                    .find(|i| i["id"] == site.id.to_string())
+                    .unwrap();
+                assert_eq!(row["supports_check_in"], json!(expected_ci), "{row}");
+                let expected_caps = if expected_ci {
+                    json!(["search", "check-in"])
+                } else {
+                    json!(["search"])
+                };
+                assert_eq!(row["capabilities"], expected_caps, "{row}");
+            }
+        }
+    }
 }

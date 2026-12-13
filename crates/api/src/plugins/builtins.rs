@@ -302,6 +302,17 @@ fn record_merged_cookie_token(
     }))
 }
 
+fn is_unverified_check_in_response(msg: &str) -> bool {
+    msg.contains("无法验证 Site Check-in")
+}
+
+fn is_auth_expired_message(msg: &str) -> bool {
+    if is_unverified_check_in_response(msg) {
+        return false;
+    }
+    msg.contains("Cookie") || msg.contains("登录状态") || msg.contains("Login required")
+}
+
 fn classify_plugin_error(
     err: PluginError,
     action: MaintenanceAction,
@@ -331,7 +342,7 @@ fn classify_plugin_error(
             session_capture: None,
         });
     }
-    if msg.contains("Cookie") || msg.contains("登录状态") || msg.contains("Login required") {
+    if is_auth_expired_message(&msg) {
         return Ok(MaintenanceOutcome {
             state: MaintenanceState::AuthExpired,
             evidence: msg,
@@ -390,6 +401,120 @@ impl BuiltinNexusPhpMaintenanceProvider {
         .map_err(|e| IndexerError::Fetch(e.to_string()))?;
         Ok(initial_obs)
     }
+    fn profile_policy(&self, site: &Site) -> (NexusPhpPolicy, String) {
+        let (login_css, check_in_path) = self
+            .indexer
+            .upgrade()
+            .and_then(|idx| idx.snapshot().profile(&site.profile_id))
+            .map(|p| {
+                (
+                    p.login_success_css.clone(),
+                    p.effective_check_in_path().to_string(),
+                )
+            })
+            .unwrap_or_else(|| (None, "/attendance.php".to_string()));
+        let policy = NexusPhpPolicy::new(login_css).with_check_in_path(&check_in_path);
+        (policy, check_in_path)
+    }
+
+    fn run_verify_session(
+        &self,
+        ctx: &MaintenanceCallContext<'_>,
+        site: &Site,
+        policy: &NexusPhpPolicy,
+        bus: &HookPipeline,
+        creds: &CapturedSiteCredentials,
+    ) -> (Result<(), PluginError>, bool) {
+        if site.cookie.as_deref().is_none_or(|c| c.trim().is_empty()) {
+            return (
+                Err(PluginError::Fetch("请人工登录并配置有效 Cookie".into())),
+                false,
+            );
+        }
+        let via_http = || {
+            let req = FetchRequest {
+                key: format!("verify:{}", site.id),
+                url: site.url.clone(),
+                method: FetchMethod::Get,
+                body: None,
+                cookie: site.cookie.clone(),
+                api_key: site.api_key.clone(),
+                proxy: site.proxy.clone(),
+                cdp_url: site.cdp_url.clone(),
+            };
+            let body = ctx
+                .fetcher
+                .fetch(site, &req)
+                .map_err(|e| PluginError::Fetch(e.to_string()))?;
+            policy.authenticated(site, &body)
+        };
+        let mut fell_back_to_http = false;
+        let res = match site.maintenance_via {
+            MaintenanceVia::Http => via_http(),
+            MaintenanceVia::Browser => crate::site_maintenance::run_with_browser_fallback(
+                site,
+                "verify-session",
+                browser_endpoint_resolves(&self.browser, site),
+                || {
+                    LoginPlugin::browser(bus, creds, &self.browser)
+                        .with_policy(policy)
+                        .login(site.id)
+                },
+                |_| {
+                    fell_back_to_http = true;
+                    via_http()
+                },
+            ),
+        };
+        (res, fell_back_to_http)
+    }
+
+    fn run_check_in(
+        &self,
+        site: &Site,
+        policy: &NexusPhpPolicy,
+        check_in_path: &str,
+        bus: &HookPipeline,
+        creds: &CapturedSiteCredentials,
+    ) -> (Result<(), PluginError>, bool) {
+        let (override_policy, self_listen) = self.ports.site_http_policy_parts();
+        let http = crate::check_in::attendance_http_from_parts(
+            override_policy.as_ref(),
+            self_listen,
+            site,
+        );
+        let via_http = |fallback: bool| {
+            let plugin = CheckInPlugin::http(bus, creds, &http)
+                .with_policy(policy)
+                .with_check_in_path(check_in_path.to_string());
+            if fallback {
+                plugin.without_gate()
+            } else {
+                plugin
+            }
+            .check_in(site.id)
+        };
+        let mut fell_back_to_http = false;
+        let res = match site.maintenance_via {
+            MaintenanceVia::Http => via_http(false),
+            MaintenanceVia::Browser => crate::site_maintenance::run_with_browser_fallback(
+                site,
+                "check_in",
+                browser_endpoint_resolves(&self.browser, site),
+                || {
+                    CheckInPlugin::browser(bus, creds, &self.browser)
+                        .with_policy(policy)
+                        .with_check_in_path(check_in_path.to_string())
+                        .check_in(site.id)
+                },
+                |fb| {
+                    fell_back_to_http = true;
+                    via_http(fb)
+                },
+            ),
+        };
+        (res, fell_back_to_http)
+    }
 }
 
 impl MaintenanceProvider for BuiltinNexusPhpMaintenanceProvider {
@@ -405,101 +530,16 @@ impl MaintenanceProvider for BuiltinNexusPhpMaintenanceProvider {
         _job_id: &str,
     ) -> Result<MaintenanceOutcome, IndexerError> {
         let initial_obs = self.ensure_live_authority_and_site(site)?;
-        let (login_css, check_in_path) = self
-            .indexer
-            .upgrade()
-            .and_then(|idx| idx.snapshot().profile(&site.profile_id))
-            .map(|p| {
-                (
-                    p.login_success_css.clone(),
-                    p.effective_check_in_path().to_string(),
-                )
-            })
-            .unwrap_or_else(|| (None, "/attendance.php".to_string()));
-        let policy = NexusPhpPolicy::new(login_css).with_check_in_path(&check_in_path);
+        let (policy, check_in_path) = self.profile_policy(site);
         let bus = HookPipeline::new();
         let creds = CapturedSiteCredentials::new(site.clone());
 
-        let mut fell_back_to_http = false;
-        let result: Result<(), PluginError> = match action {
+        let (result, fell_back_to_http) = match action {
             MaintenanceAction::VerifySession => {
-                if site.cookie.as_deref().is_none_or(|c| c.trim().is_empty()) {
-                    Err(PluginError::Fetch("请人工登录并配置有效 Cookie".into()))
-                } else {
-                    let via_http = || {
-                        let req = FetchRequest {
-                            key: format!("verify:{}", site.id),
-                            url: site.url.clone(),
-                            method: FetchMethod::Get,
-                            body: None,
-                            cookie: site.cookie.clone(),
-                            api_key: site.api_key.clone(),
-                            proxy: site.proxy.clone(),
-                            cdp_url: site.cdp_url.clone(),
-                        };
-                        let body = ctx
-                            .fetcher
-                            .fetch(site, &req)
-                            .map_err(|e| PluginError::Fetch(e.to_string()))?;
-                        policy.authenticated(site, &body)
-                    };
-                    match site.maintenance_via {
-                        MaintenanceVia::Http => via_http(),
-                        MaintenanceVia::Browser => {
-                            crate::site_maintenance::run_with_browser_fallback(
-                                site,
-                                "verify-session",
-                                browser_endpoint_resolves(&self.browser, site),
-                                || {
-                                    LoginPlugin::browser(&bus, &creds, &self.browser)
-                                        .with_policy(&policy)
-                                        .login(site.id)
-                                },
-                                |_| {
-                                    fell_back_to_http = true;
-                                    via_http()
-                                },
-                            )
-                        }
-                    }
-                }
+                self.run_verify_session(ctx, site, &policy, &bus, &creds)
             }
             MaintenanceAction::CheckIn => {
-                let (override_policy, self_listen) = self.ports.site_http_policy_parts();
-                let http = crate::check_in::attendance_http_from_parts(
-                    override_policy.as_ref(),
-                    self_listen,
-                    site,
-                );
-                let via_http = |fallback: bool| {
-                    let plugin = CheckInPlugin::http(&bus, &creds, &http)
-                        .with_policy(&policy)
-                        .with_check_in_path(check_in_path.clone());
-                    if fallback {
-                        plugin.without_gate()
-                    } else {
-                        plugin
-                    }
-                    .check_in(site.id)
-                };
-                match site.maintenance_via {
-                    MaintenanceVia::Http => via_http(false),
-                    MaintenanceVia::Browser => crate::site_maintenance::run_with_browser_fallback(
-                        site,
-                        "check_in",
-                        browser_endpoint_resolves(&self.browser, site),
-                        || {
-                            CheckInPlugin::browser(&bus, &creds, &self.browser)
-                                .with_policy(&policy)
-                                .with_check_in_path(check_in_path.clone())
-                                .check_in(site.id)
-                        },
-                        |fb| {
-                            fell_back_to_http = true;
-                            via_http(fb)
-                        },
-                    ),
-                }
+                self.run_check_in(site, &policy, &check_in_path, &bus, &creds)
             }
         };
 
@@ -522,5 +562,45 @@ impl MaintenanceProvider for BuiltinNexusPhpMaintenanceProvider {
             }
             Err(err) => classify_plugin_error(err, action, browser_attempted),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_plugin_error_maps_unverified_browser_checkin_to_unknown_outcome_not_auth_expired() {
+        let unverified = PluginError::Fetch(
+            "无法验证 Site Check-in 成功或已签到；请检查 Cookie 与站点签到响应".into(),
+        );
+        let browser_res = classify_plugin_error(unverified, MaintenanceAction::CheckIn, true);
+        assert!(
+            matches!(browser_res, Err(IndexerError::UnknownOutcome(_))),
+            "unrecognized browser check-in response must map to UnknownOutcome, got {browser_res:?}"
+        );
+
+        let unverified_http = PluginError::Fetch(
+            "无法验证 Site Check-in 成功或已签到；请检查 Cookie 与站点签到响应".into(),
+        );
+        let http_res = classify_plugin_error(unverified_http, MaintenanceAction::CheckIn, false);
+        assert!(
+            matches!(http_res, Err(IndexerError::Fetch(_))),
+            "unrecognized HTTP check-in response must map to Fetch (not AuthExpired), got {http_res:?}"
+        );
+
+        let auth_err =
+            PluginError::Fetch("无法验证 Site 登录状态；请更新 Cookie 或人工登录后重试".into());
+        let auth_res = classify_plugin_error(auth_err, MaintenanceAction::VerifySession, true);
+        assert!(
+            matches!(
+                auth_res,
+                Ok(MaintenanceOutcome {
+                    state: MaintenanceState::AuthExpired,
+                    ..
+                })
+            ),
+            "real auth failure must still map to AuthExpired, got {auth_res:?}"
+        );
     }
 }

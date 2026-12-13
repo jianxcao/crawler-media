@@ -334,6 +334,38 @@ fn port_race_retries_with_a_new_port() {
     assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn start_runs_fake_ip_detection_at_most_once_across_spawn_retries() {
+    let tmp = tempdir().unwrap();
+    let installer = Arc::new(FakeInstaller {
+        succeed: true,
+        called: AtomicBool::new(false),
+    });
+    let detect_calls = Arc::new(AtomicUsize::new(0));
+    let detect_calls_c = detect_calls.clone();
+    let launcher = Arc::new(
+        api::obscura_manager::ProcessLauncher::with_fake_ip_detector(Arc::new(move || {
+            detect_calls_c.fetch_add(1, Ordering::SeqCst);
+            false
+        })),
+    );
+
+    let manager = ObscuraManager::new(tmp.path())
+        .with_installer(installer)
+        .with_launcher(launcher)
+        .with_port_picker(pick_test_port)
+        .with_ready_timeout(Duration::from_millis(80));
+
+    // FakeInstaller writes a non-executable stub so all 3 spawn attempts fail.
+    let res = manager.start(InstallPolicy::Download);
+    assert!(res.is_err());
+    assert_eq!(
+        detect_calls.load(Ordering::SeqCst),
+        1,
+        "fake-ip detector must run at most once per ObscuraManager::start() call"
+    );
+}
+
 /// Real managed lifecycle against the pinned release archive (T0).
 /// `OBSCURA_ARCHIVE=/path/obscura-x86_64-linux.tar.gz cargo test -p api --test management real_obscura -- --ignored`
 #[test]

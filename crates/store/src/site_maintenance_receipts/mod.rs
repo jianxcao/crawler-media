@@ -117,8 +117,8 @@ fn fetch_overlapping_active(
              WHERE site_id = ?1
                AND action = ?2
                AND (
-                    state IN ('pending', 'completed')
-                    OR (state = 'unknown' AND ?2 = 'check-in')
+                    state = 'pending'
+                    OR (state IN ('completed', 'unknown') AND ?2 = 'check-in')
                )
                AND window_end_utc > ?3
                AND (?4 IS NULL OR receipt_id != ?4)
@@ -177,7 +177,10 @@ impl App<'_> {
         if let Some(row) = existing {
             let reclaimable = row.state == SiteMaintenanceState::Failed
                 || (input.action == SiteMaintenanceAction::VerifySession
-                    && row.state == SiteMaintenanceState::Unknown);
+                    && matches!(
+                        row.state,
+                        SiteMaintenanceState::Completed | SiteMaintenanceState::Unknown
+                    ));
             if !reclaimable {
                 tx.commit()?;
                 return blocking_result(row);

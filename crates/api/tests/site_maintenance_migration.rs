@@ -358,7 +358,7 @@ async fn builtin_plugins_bootstrap_idempotently_and_accept_site_maintenance_comm
 }
 
 #[tokio::test]
-async fn verify_uses_verify_session_without_space_search_and_deduplicates_per_window() {
+async fn verify_uses_verify_session_without_space_search_and_reprobes_live() {
     let env = live_http_env().await;
     let srv = StubServer::start(|_path, _| {
         (
@@ -390,7 +390,7 @@ async fn verify_uses_verify_session_without_space_search_and_deduplicates_per_wi
         "verify must never issue space search: {paths:?}"
     );
 
-    // Second verify in same local-day window must short-circuit with 0 HTTP calls
+    // Second verify in same window must re-probe live (no 24h Completed dedup for VerifySession)
     let (st, _, body) = env
         .send(req_json(
             "POST",
@@ -402,7 +402,7 @@ async fn verify_uses_verify_session_without_space_search_and_deduplicates_per_wi
         .await;
     let v2 = assert_ok(st, &body, StatusCode::OK);
     assert_eq!(v2["ok"], true);
-    assert_eq!(srv.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.calls.load(Ordering::SeqCst), 2);
 
     let parsed_id: SiteId = site_id.parse().unwrap();
     let page = env
@@ -420,6 +420,7 @@ async fn verify_uses_verify_session_without_space_search_and_deduplicates_per_wi
         .unwrap();
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].state, SiteMaintenanceState::Completed);
+    assert_eq!(page.items[0].revision, 4);
 }
 
 async fn assert_unknown_receipt_freezes_checkin(env: &HttpEnv, srv: &StubServer) {

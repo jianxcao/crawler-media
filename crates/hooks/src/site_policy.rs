@@ -65,6 +65,11 @@ impl SiteResponsePolicy for NexusPhpPolicy {
                 "签到未成功",
                 "未签到成功",
                 "登录失败",
+                "未登录",
+                "未登入",
+                "请先登录",
+                "请登录后",
+                "您尚未登录",
                 "Attendance failed",
                 "Check-in failed",
                 "Login required",
@@ -117,7 +122,7 @@ impl SiteResponsePolicy for NexusPhpPolicy {
             Ok(CheckInOutcome::Completed)
         } else if self.index_addbonus_check_in
             && self.authenticated(site, body).is_ok()
-            && !body.to_ascii_lowercase().contains("action=addbonus")
+            && is_btschool_index_settled(&document, body)
         {
             // BTSchool removes the `index.php?action=addbonus` link from index.php
             // once the user has already checked in for the day.
@@ -359,7 +364,10 @@ fn is_bonus_award_summary(text: &str) -> bool {
                 .find(|c: char| !c.is_ascii_digit() && c != '.')
                 .unwrap_or(reward.len());
             let (number, unit) = reward.split_at(number_end);
-            let unit = unit.trim_end_matches(['！', '!', '。', '.']);
+            let unit = unit
+                .split(['，', ',', '。', '.', '！', '!', '；', ';'])
+                .next()
+                .unwrap_or("");
             !number.is_empty()
                 && number.chars().any(|c| c.is_ascii_digit())
                 && number.parse::<f64>().is_ok_and(|v| v.is_finite())
@@ -420,4 +428,102 @@ fn has_element(body: &str, css: &str) -> Result<bool, PluginError> {
         .select(&selector)
         .next()
         .is_some())
+}
+
+fn doc_has_selector(document: &Html, css: &str) -> bool {
+    Selector::parse(css).is_ok_and(|sel| document.select(&sel).next().is_some())
+}
+
+fn has_nexusphp_error_or_notice(document: &Html) -> bool {
+    const HEADING_ERRORS: &[&str] = &[
+        "错误",
+        "錯誤",
+        "出错",
+        "出錯",
+        "失败",
+        "失敗",
+        "限制",
+        "频繁",
+        "頻繁",
+        "禁止",
+        "警告",
+        "维护",
+        "維護",
+        "抱歉",
+        "error",
+        "warning",
+        "forbidden",
+        "denied",
+        "ratelimit",
+        "maintenance",
+    ];
+    const BOX_ERRORS: &[&str] = &[
+        "错误",
+        "錯誤",
+        "出错",
+        "出錯",
+        "失败",
+        "失敗",
+        "限制",
+        "频繁",
+        "頻繁",
+        "禁止",
+        "警告",
+        "维护",
+        "維護",
+        "ratelimit",
+        "toomanyrequests",
+        "forbidden",
+        "accessdenied",
+        "maintenance",
+    ];
+    if let Ok(sel) = Selector::parse("h1, h2, h3, td.colhead")
+        && document.select(&sel).any(|el| {
+            let text = visible_normalized(el);
+            HEADING_ERRORS.iter().any(|marker| text.contains(marker))
+        })
+    {
+        return true;
+    }
+    if let Ok(sel) =
+        Selector::parse("td.embedded td.text, .stdmsg, .notice, .error, .warning, .alert")
+        && document.select(&sel).any(|el| {
+            let text = visible_normalized(el);
+            BOX_ERRORS.iter().any(|marker| text.contains(marker))
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn has_nexusphp_index_markers(document: &Html) -> bool {
+    let has_nav = doc_has_selector(document, "a[href*='torrents.php']");
+    let has_userinfo = doc_has_selector(
+        document,
+        "#info_block, a[href*='userdetails.php'], a[href*='mybonus.php']",
+    );
+    if !has_nav || !has_userinfo {
+        return false;
+    }
+    if doc_has_selector(
+        document,
+        "#knews, #news, .news, #shoutbox, iframe[src*='shoutbox'], a[href*='shoutbox'], #polls, #funbox, #kstats",
+    ) {
+        return true;
+    }
+    Selector::parse("h1, h2, h3, td.colhead").is_ok_and(|sel| {
+        document.select(&sel).any(|el| {
+            let text = visible_normalized(el);
+            ["最近消息", "群聊区", "站点统计", "趣味盒"]
+                .iter()
+                .any(|marker| text.contains(marker))
+        })
+    })
+}
+
+fn is_btschool_index_settled(document: &Html, body: &str) -> bool {
+    !body.to_ascii_lowercase().contains("action=addbonus")
+        && !has_nexusphp_error_or_notice(document)
+        && has_nexusphp_index_markers(document)
 }

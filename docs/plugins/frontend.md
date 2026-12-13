@@ -102,14 +102,14 @@ title = "签到概况"
 
 | 入口 | 路由/位置 | 宿主与插件分工 |
 |---|---|---|
-| Config | `/settings/plugins/:pluginId?tab=config` | 宿主读取 schema/config/revision；remote 编辑非秘密草稿；保存走宿主 CAS，secret 在宿主控件单独编辑 |
-| Page | `/settings/plugins/:pluginId?tab=page&view=:surfaceId` | 插件详情中的业务 tab；多个 page 用二级 tab |
-| AppPage | `/plugin-apps/:pluginId/:surfaceId` | 侧栏「插件应用」分组进入完整主内容区；宿主保留导航、账号和返回入口 |
+| Config | `/plugin-apps/:pluginId?tab=config` 或 `/settings/plugins/:pluginId?tab=config` | 宿主读取 schema/config/revision；remote 编辑非秘密草稿；保存走 `savePluginConfigLive`（运行中自动停用→CAS 保存→重启并恢复任务），secret 在宿主控件单独编辑 |
+| Page | `/plugin-apps/:pluginId?tab=page&view=:surfaceId` 或 `/settings/plugins/:pluginId?tab=page&view=:surfaceId` | 统一详情页主面板，按 `view` 参数或默认主 surface 挂载，并承载插件通过 `registerAction`/`registerTabs` 注册的动作与子页签 |
+| AppPage | `/plugin-apps/:pluginId` 与 `/plugin-apps/:pluginId/:surfaceId` | 管理员侧栏「插件」分组进入工作台主内容区（另附常驻「插件市场」入口 `/settings/plugins?tab=market`）；宿主保留导航、账号、生命周期与高级管理入口 |
 | Dashboard | `/dashboard` 与工作台卡片 | 宿主提供卡片布局/标题/移除；remote 负责内容，不能因安装自动在所有用户首页执行 |
 
-设置「系统 / 插件」仍用于管理。AppPage 显式注册在 `web/src/main.tsx` 的 `/plugin-apps/:pluginId/:surfaceId`（与 `/plugins/*` 后端管理 API 区分），并同步更新 `accessiblePathFor`、侧栏模型和 Admin 检查。
+设置「系统 / 插件」（`/settings/plugins`）包含「已安装」与「插件市场」（`?tab=market`，对接 `/api/v1/plugin-repositories*`）两个标签页，并通过「仓库源」弹窗管理仓库列表与本地 `.cmplugin` 上传。工作台插件入口显式注册在 `web/src/main.tsx` 的 `/plugin-apps/:pluginId` 与 `/plugin-apps/:pluginId/:surfaceId`（避免与生产单端口托管的 Jellyfin `/plugins/*` 命名空间冲突），并同步更新 `accessiblePathFor`、侧栏「插件」+「插件市场」分组和 Admin 检查。
 
-Config 可在已安装、已信任、无升级/卸载且 drain 完成的 disabled 状态加载；enabled 时可查看草稿但 `editable=false`，保存提示先停用。其他 surface 仅 enabled 可挂载。未信任、版本不匹配、停用、熔断、权限不足均显示宿主原因和操作入口，不先下载 JS 再隐藏。准备中的新版本可预先授权，但激活前不允许加载其入口。
+Config 可在已安装、已信任且无升级/卸载操作时加载与编辑：停用状态下直接走 CAS `PUT /plugins/:id/config`，运行中保存由前端 `savePluginConfigLive` 编排停用→刷新 revision/generation→保存→重新启用并恢复先前已启用的定时任务（保存或重启失败时保留现场并显式提示）。其他业务 surface 仅 enabled 可挂载。未信任、版本不匹配、停用、熔断、权限不足均显示宿主原因和操作入口，不先下载 JS 再隐藏。准备中的新版本可预先授权，但激活前不允许加载其入口。
 
 核心组件职责：`PluginManagerView` 管安装和生命周期；`PluginDetailView` 管固定tab；`PluginSurfaceHost` 管授权、挂载和错误边界；`PluginConfigHost` 管草稿/CAS/secret；`PluginAppPage` 管整页路由；`PluginDashboardSlot` 管卡片；`PluginSchemaForm` 提供无需 JS 的表单。宿主 UI Kit 提供 Button、Field、Select、SitePicker、DownloaderPicker、DataTable、Stat、Progress、Dialog；复杂交互可用插件自己的 React 组件，不受这份列表限制。
 
@@ -194,7 +194,7 @@ export interface PluginSurfaceProps {
 | `browser.availability` | `{site_id,purpose}` → BrowserAvailability | 已有Browser诊断API；CDP操作通过后端任务/Provider |
 | `ui.toast/confirm/dialog` | 纯文本提示、确认选项；dialog接受插件React组件并返回close | 宿主统一容器；业务危险操作仍由专用宿主确认流程处理 |
 | `navigation.open` | 宿主路由ID+typed参数 → opened | 允许的内部路由、ACL；不接受任意URL或JS |
-| `shell.registerAction/registerTabs` | 固定surface内按钮/tab描述与回调 → dispose | 仅AppPage；禁止覆盖宿主账号/管理导航 |
+| `shell.registerAction/registerTabs` | 固定 surface 内按钮/tab 描述与回调 → dispose | 统一 `PluginDetailView` 主面板与 `PluginAppPage`；禁止覆盖宿主账号/管理导航 |
 
 查询闭集：`sites.list/downloaders.list/libraries.list/filters.list` 输入分页，返回选择器DTO；`subscribes.list` 输入分页与可选media_id返回Subscribe摘要；`media.get`输入media_id返回Media公开视图；`downloads.list`输入可选site_id/downloader_id与分页返回脱敏任务；`checkin.receipts`输入site_id与分页返回维护结果；`boost.snapshot`输入可选site_id/downloader_id返回已有brush-state事实。权限复用作者合同 `read:sites/downloads/history/boost/library/subscribes/catalog`；Media账本归`read:library`，catalog选择器归`read:catalog`，filters选项归`read:subscribes`，Downloader选择项归`read:downloads`。结果ID再交业务方法时仍须重验scope。
 
@@ -261,7 +261,7 @@ React与SDK版本升级时重新发布精确契约及示例；不会承诺任意
 第一方也交付同样的独立前端包：
 
 - **签到**：Config配置Site、interval、transport；AppPage展示每Site历史/认证状态/Browser可用性及“运行一轮”；通过已注册task受理，operation关联Job与各Site receipt；Dashboard显示实际成功/失败/Unknown，打开页面不会隐式签到。
-- **刷流**：AppPage含容量、预留、上传量图表、任务表、保护原因、运行与暂停新添加；清理按钮走宿主精确文件预览/确认与持久删除command；Config保存仍要求停用/drain；Dashboard与业务页共用权威snapshot，task删除后保留文件继续占用。
+- **刷流**：AppPage 含容量、预留、上传量图表、任务表、保护原因、运行与暂停新添加；清理按钮走宿主精确文件预览/确认与持久删除 command；Config 支持运行中在线保存（前端自动编排停用→CAS 保存→重启并恢复任务）；Dashboard 与业务页共用权威 snapshot，task 删除后保留文件继续占用。
 - **自定义Site**：插件可提供自己的说明/诊断页；Site的凭据字段、Provider选择、授权和最终保存仍由宿主Site表单管理。
 - **搜索策略**：可提供规则编辑和影响统计页；真正过滤/评分/排序在后端Hook执行，用户没打开插件页时也生效。前端排序只影响展示。
 

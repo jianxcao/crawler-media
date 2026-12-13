@@ -2,6 +2,7 @@ import type React from "react";
 import { useNavigate } from "react-router-dom";
 
 import { useConfirm, useToast } from "@/components/feedback";
+import type { PendingUpgradeReauth } from "@/components/plugins/PluginUpgradeReauthModal";
 import {
   prepareUpgradeWithSavedConfig,
   runPreparedInstallOrUpgrade,
@@ -54,6 +55,8 @@ export interface DetailActionsArgs {
   setTrustPrep: (v: UiTrustPreparationView | null) => void;
   setReauthPassword: (v: string) => void;
   setTrustBusy: (v: boolean) => void;
+  upgradeReauth: PendingUpgradeReauth | null;
+  setUpgradeReauth: React.Dispatch<React.SetStateAction<PendingUpgradeReauth | null>>;
   setReceiptsByTask: React.Dispatch<React.SetStateAction<Record<string, TaskReceiptView[]>>>;
   loadAll: () => Promise<void>;
 }
@@ -72,14 +75,28 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
 
   async function runLifecycle(action: "enable" | "disable" | "uninstall") {
     if (!detail) return;
-    if (action === "uninstall") {
+    let removePrivateData = false;
+    if (action === "disable") {
       const ok = await confirm({
+        title: `停用插件「${detail.name}」？`,
+        description: "停用后将暂停定时任务与页面功能，配置与数据会保留。",
+        confirmLabel: "停用",
+      });
+      if (!ok) return;
+    }
+    if (action === "uninstall") {
+      const res = await confirm({
         title: `卸载插件「${detail.name}」？`,
         description: "卸载后将移除插件版本与授权。",
         confirmLabel: "卸载",
         tone: "danger",
+        checkbox: {
+          label: "同时删除插件私有数据",
+          description: "一并清除该插件保存的配置、密钥和状态数据",
+        },
       });
-      if (!ok) return;
+      if (!res.ok) return;
+      removePrivateData = res.checked;
     }
     let uninstalled = false;
     args.setBusyAction(action);
@@ -93,7 +110,7 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
         const op =
           action === "disable"
             ? await disablePlugin(pluginId, detail.revision, "admin-ui")
-            : await uninstallPlugin(pluginId, false, detail.revision);
+            : await uninstallPlugin(pluginId, removePrivateData, detail.revision);
         ensureOperationSucceeded(await waitOperationTerminal(op, 30_000));
         toast.success(action === "disable" ? `已停用 ${detail.name}` : `已卸载 ${detail.name}`);
       }
@@ -122,6 +139,7 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
   async function handleOneClickUpgrade(repoId: string, entry: PluginCatalogEntryView) {
     if (!detail) return;
     let navigatedAway = false;
+    let awaitingReauth = false;
     args.setBusyAction("upgrade");
     try {
       const { prep, baseRevision } = await prepareUpgradeWithSavedConfig(
@@ -130,6 +148,21 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
         "preserve",
         false,
       );
+      if (prep.impact.requires_reauth) {
+        awaitingReauth = true;
+        args.setUpgradeReauth({
+          pluginId,
+          pluginName: detail.name,
+          targetVersion: entry.version,
+          upgradePrep: prep,
+          baseRevision,
+          autoEnable: detail.enabled,
+          password: "",
+          executing: false,
+          error: null,
+        });
+        return;
+      }
       const res = await runPreparedInstallOrUpgrade({
         installPrep: null,
         upgradePrep: prep,
@@ -153,11 +186,42 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
         toast.error((err as Error).message || "更新插件失败");
       }
     } finally {
-      notifyPluginsChanged();
-      if (!navigatedAway) {
-        await loadAll();
+      if (!awaitingReauth) {
+        notifyPluginsChanged();
+        if (!navigatedAway) {
+          await loadAll();
+        }
       }
       args.setBusyAction(null);
+    }
+  }
+
+  async function handleConfirmUpgradeReauth(e: React.FormEvent) {
+    e.preventDefault();
+    const current = args.upgradeReauth;
+    if (!current) return;
+    args.setUpgradeReauth((cur) => (cur ? { ...cur, executing: true, error: null } : null));
+    try {
+      const res = await runPreparedInstallOrUpgrade({
+        installPrep: null,
+        upgradePrep: current.upgradePrep,
+        upgradeBaseRev: current.baseRevision,
+        selectedCaps: new Set(current.upgradePrep.grant_diff.required),
+        reauthPassword: current.password,
+        autoEnable: current.autoEnable,
+      });
+      if (res.enableWarning) {
+        toast.info(`已更新到 v${current.targetVersion}，但自动启动失败：${res.enableWarning}`);
+      } else {
+        toast.success(`已更新 ${current.pluginName} 到 v${current.targetVersion}`);
+      }
+      args.setUpgradeReauth(null);
+      notifyPluginsChanged();
+      await loadAll();
+    } catch (err) {
+      args.setUpgradeReauth((cur) =>
+        cur ? { ...cur, executing: false, error: (err as Error).message || "更新插件失败" } : null,
+      );
     }
   }
 
@@ -237,6 +301,7 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
   return {
     runLifecycle,
     handleOneClickUpgrade,
+    handleConfirmUpgradeReauth,
     handlePrepareTrust,
     handleConfirmTrust,
     handleRevokeTrust,

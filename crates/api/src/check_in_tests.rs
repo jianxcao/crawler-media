@@ -416,3 +416,115 @@ fn attendance_http_hop0_post_404_returns_fetch_while_redirect_then_404_returns_u
         "POST -> 302 -> GET 404 must return UnknownOutcome, got {err_redirect:?}"
     );
 }
+
+#[test]
+fn api_check_in_post_redirect_and_truncated_body_return_unknown_outcome_and_freeze_receipt() {
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Arc::new(store::Store::open(dir.path().join("data")).unwrap());
+    let dl = Arc::new(downloader::MemoryDownloader::new(dir.path().join("dl")));
+    let snap = indexer::RegistrySnapshot::builtin().unwrap();
+    let profile = snap.profile("hdarea").unwrap();
+    let fetcher = Arc::new(crate::http_fetcher::HttpFetcher::with_store(store.clone()));
+    let state =
+        crate::ApiState::new_arc(store.clone(), "secret".into(), snap, fetcher, dl).unwrap();
+
+    // 1. POST -> 302 -> dead port must return UnknownOutcome and freeze receipt as Unknown.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf);
+        drop(listener);
+        let _ = stream.write_all(
+            b"HTTP/1.1 302 Found\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+    });
+    let site = domain::Site {
+        id: domain::SiteId::new(),
+        name: "HDAreaRedirect".into(),
+        url: format!("http://{addr}"),
+        profile_id: "hdarea".into(),
+        cookie: None,
+        api_key: Some("0123456789abcdef0123456789abcdef".into()),
+        rss_url: None,
+        proxy: None,
+        rate_limit_per_minute: None,
+        cdp_url: None,
+        downloader_id: None,
+        enabled: true,
+        maintenance_via: domain::MaintenanceVia::Http,
+        browser_search: false,
+        timezone: "UTC".into(),
+    };
+    store.insert_site(&site).unwrap();
+    let observed = store.observe_site(site.id).unwrap().unwrap();
+    let res = crate::site_maintenance::perform_check_in(&state, &observed);
+    srv.join().unwrap();
+    let err = res.err();
+    assert!(
+        matches!(
+            err,
+            Some(crate::site_maintenance::MaintenanceError::Unknown(_))
+        ),
+        "API check-in POST -> 302 -> dead port must produce MaintenanceError::Unknown, got {err:?}"
+    );
+    let receipts = store
+        .list_site_maintenance_receipts(
+            &store::SiteMaintenanceReceiptFilter {
+                site_id: Some(site.id),
+                action: Some(store::SiteMaintenanceAction::CheckIn),
+                state: None,
+            },
+            None,
+            Some(10),
+        )
+        .unwrap();
+    assert_eq!(receipts.items.len(), 1);
+    assert_eq!(
+        receipts.items[0].state,
+        store::SiteMaintenanceState::Unknown
+    );
+
+    // 2. POST -> 200 with truncated body must return PluginError::UnknownOutcome.
+    let (trunc_addr, trunc_srv) = spawn_single_response(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ok\"".to_vec(),
+    );
+    let mut site2 = site;
+    site2.id = domain::SiteId::new();
+    site2.url = format!("http://{trunc_addr}");
+    let err = super::perform_api_check_in(&state, &site2, &profile).unwrap_err();
+    trunc_srv.join().unwrap();
+    assert!(
+        matches!(err, PluginError::UnknownOutcome(_)),
+        "API check-in truncated body after POST must return UnknownOutcome, got {err:?}"
+    );
+}
+
+#[test]
+fn uses_api_check_in_respects_supports_check_in_false() {
+    let snap = indexer::RegistrySnapshot::builtin().unwrap();
+    let mut profile = (*snap.profile("hdarea").unwrap()).clone();
+    profile.supports_check_in = Some(false);
+    let site = domain::Site {
+        id: domain::SiteId::new(),
+        name: "HDAreaDisabled".into(),
+        url: "https://hdarea.club".into(),
+        profile_id: "hdarea".into(),
+        cookie: None,
+        api_key: Some("0123456789abcdef0123456789abcdef".into()),
+        rss_url: None,
+        proxy: None,
+        rate_limit_per_minute: None,
+        cdp_url: None,
+        downloader_id: None,
+        enabled: true,
+        maintenance_via: domain::MaintenanceVia::Http,
+        browser_search: false,
+        timezone: "UTC".into(),
+    };
+    assert!(!super::uses_api_check_in(&profile, &site));
+}

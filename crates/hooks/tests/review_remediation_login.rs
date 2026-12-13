@@ -473,7 +473,7 @@ fn btschool_addbonus_check_in_uses_get_and_confirms_award_or_absent_button() {
         hooks::SiteResponsePolicy::check_in(
             &policy,
             &site,
-            "<html><body><a href='logout.php'>退出</a><span>魔力值: 1000</span></body></html>",
+            "<html><body><table id='info_block'><tr><td><a href='userdetails.php?id=1'>user</a><a href='logout.php'>退出</a><a href='mybonus.php'>魔力值</a>: 1000</td></tr></table><nav><a href='torrents.php'>种子</a></nav><div id='knews'><h2>最近消息</h2></div></body></html>",
         )
         .unwrap(),
         hooks::CheckInOutcome::AlreadyCompleted
@@ -558,4 +558,64 @@ fn btschool_addbonus_check_in_uses_get_and_confirms_award_or_absent_button() {
         vec!["https://pt.btschool.club/index.php?action=addbonus".to_string()]
     );
     assert!(http.post_urls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn btschool_addbonus_rejects_stdmsg_errors_and_arbitrary_authenticated_pages() {
+    let site = domain::Site {
+        id: domain::SiteId::new(),
+        name: "BTSchool".into(),
+        url: "https://pt.btschool.club".into(),
+        profile_id: "btschool".into(),
+        cookie: Some("c_secure_uid=1".into()),
+        api_key: None,
+        rss_url: None,
+        proxy: None,
+        rate_limit_per_minute: None,
+        cdp_url: None,
+        downloader_id: None,
+        enabled: true,
+        maintenance_via: domain::MaintenanceVia::Http,
+        browser_search: false,
+        timezone: "Asia/Shanghai".into(),
+    };
+    let policy = hooks::NexusPhpPolicy::default().with_check_in_path("/index.php?action=addbonus");
+
+    let bad_pages = [
+        // Bare authenticated page without index markers
+        "<html><body><a href='logout.php'>退出</a><span>魔力值: 1000</span></body></html>",
+        // Rules / messages page with standard NexusPHP header but no index sections
+        "<html><body><table id='info_block'><tr><td><a href='logout.php'>退出</a><a href='mybonus.php'>魔力值</a>: 1000</td></tr></table><nav><a href='torrents.php'>种子</a></nav><h2>站点规则</h2><p>请遵守规则</p></body></html>",
+        // NexusPHP stdmsg error / rate-limit / warning / maintenance boxes
+        "<html><body><table id='info_block'><tr><td><a href='logout.php'>退出</a><a href='mybonus.php'>魔力值</a>: 1000</td></tr></table><nav><a href='torrents.php'>种子</a></nav><div id='knews'></div><table><tr><td class='embedded'><h2>错误</h2><table><tr><td class='text'>操作过于频繁，请稍后再试</td></tr></table></td></tr></table></body></html>",
+        "<html><body><table id='info_block'><tr><td><a href='logout.php'>退出</a><a href='mybonus.php'>魔力值</a>: 1000</td></tr></table><nav><a href='torrents.php'>种子</a></nav><div id='shoutbox'></div><table><tr><td class='embedded'><h2>警告</h2><table><tr><td class='text'>您的账号受到限制</td></tr></table></td></tr></table></body></html>",
+        "<html><body><table id='info_block'><tr><td><a href='logout.php'>退出</a><a href='mybonus.php'>魔力值</a>: 1000</td></tr></table><nav><a href='torrents.php'>种子</a></nav><div id='knews'></div><div class='stdmsg'>站点维护中，暂停签到</div></body></html>",
+    ];
+    for body in bad_pages {
+        assert!(
+            hooks::SiteResponsePolicy::check_in(&policy, &site, body).is_err(),
+            "must reject non-settled/error page: {body}"
+        );
+    }
+
+    // Bonus award summary with trailing clause must succeed, while instructional help prose fails.
+    for ok_body in [
+        "<html><body><p>今天签到您获得10点魔力值，连续签到3天</p></body></html>",
+        "<html><body><p>今日签到您获得 25.5 魔力值！明天再来</p></body></html>",
+    ] {
+        assert_eq!(
+            hooks::SiteResponsePolicy::check_in(&policy, &site, ok_body).unwrap(),
+            hooks::CheckInOutcome::Completed,
+            "expected Completed for: {ok_body}"
+        );
+    }
+    for bad_summary in [
+        "<html><body><p>今天签到您获得10点魔力值，如果未到账请查看帮助</p></body></html>",
+        "<html><body><p>今天签到您获得10个苹果，连续签到3天</p></body></html>",
+    ] {
+        assert!(
+            hooks::SiteResponsePolicy::check_in(&policy, &site, bad_summary).is_err(),
+            "expected Err for: {bad_summary}"
+        );
+    }
 }

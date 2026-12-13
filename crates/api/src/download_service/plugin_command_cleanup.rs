@@ -563,6 +563,58 @@ fn execute_delete_files_inner(
     }
 }
 
+pub(crate) fn precheck_auto_cleanup_prerequisites(
+    state: &ApiState,
+    plugin: &PluginRecord,
+    dl_id: domain::DownloaderId,
+    dl_row: Option<&store::DownloaderRow>,
+    save_path: &str,
+    paths: &[String],
+) -> Result<(), &'static str> {
+    let auth = state
+        .store
+        .issue_plugin_state_authority(plugin, None)
+        .map_err(|_| "authority-rejected")?;
+    let targets = [PluginCommandTarget::Downloader(dl_id)];
+    state
+        .store
+        .authorize_plugin_command(&auth, "downloader.prepare-cleanup", &targets)
+        .map_err(|_| "missing-prepare-cleanup-grant")?;
+    state
+        .store
+        .authorize_plugin_command(&auth, "downloader.delete-files", &targets)
+        .map_err(|_| "missing-delete-files-grant")?;
+    if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty()) {
+        return Err("manual-cleanup-required");
+    }
+    let allowed_roots: Vec<String> = dl_row
+        .map(|row| {
+            row.path_maps
+                .iter()
+                .map(|m| m.to.to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let meta = json!({
+        "save_path": save_path,
+        "allowed_roots": allowed_roots,
+    });
+    let roots = resolve_host_roots(&meta, dl_row);
+    if roots.is_empty() {
+        return Err("manual-cleanup-required");
+    }
+    for raw_path in paths {
+        let (safe_target, _) = validate_path_inside_roots(Path::new(raw_path), &roots)?;
+        match std::fs::symlink_metadata(&safe_target) {
+            Ok(m) if m.is_dir() => return Err("directory-entry-refused"),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("host-fs-stat-failed"),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn auto_cleanup_retained_task(
     state: &ApiState,
     plugin: &PluginRecord,

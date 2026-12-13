@@ -241,7 +241,7 @@ export function Sidebar({
                 return (
                   <Link
                     key={plugin.id}
-                    to={`/plugins/${encodeURIComponent(plugin.id)}`}
+                    to={`/plugin-apps/${encodeURIComponent(plugin.id)}`}
                     data-active={activeNav === pluginNavId}
                     title={collapsed ? plugin.name : undefined}
                     className={`glass-row nav-item py-2 max-md:py-2.5 ${collapsed ? "justify-center px-0" : "px-3"}`}
