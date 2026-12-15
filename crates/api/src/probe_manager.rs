@@ -129,6 +129,7 @@ pub struct ProbeManager {
     fingerprint_receiver: tokio::sync::Mutex<()>,
     clock: Mutex<Arc<dyn clock::ProbeClock>>,
     pub comparison_runs: std::sync::atomic::AtomicUsize,
+    deferred_cursor: Mutex<Option<String>>,
     analysis_schedule: Mutex<season_schedule::SeasonAnalysisSchedule>,
     /// Times `request_probe` assessed a row. Selection must not assess rows
     /// that are not on the selected page.
@@ -304,6 +305,7 @@ impl ProbeManager {
             fingerprint_receiver: tokio::sync::Mutex::new(()),
             clock: Mutex::new(Arc::new(clock::SystemClock)),
             comparison_runs: std::sync::atomic::AtomicUsize::new(0),
+            deferred_cursor: Mutex::new(None),
             analysis_schedule: Mutex::new(season_schedule::SeasonAnalysisSchedule::new(
                 2_000, 10_000,
             )),
@@ -678,6 +680,7 @@ mod tests {
     mod queue {
         use super::*;
         include!("probe_manager/queue_tests.rs");
+        include!("probe_manager/deferred_pause_tests.rs");
     }
 
     mod marker_refresh {

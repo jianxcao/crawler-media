@@ -25,6 +25,7 @@ import { isTerminalOperation } from "@crawler-media/plugin-ui-sdk";
 
 import type { SessionView } from "@/lib/api/auth";
 import type { UiDescriptorView } from "@/lib/api/plugins";
+import { SCOPE_ALL } from "@/lib/categories";
 import { publicEnv } from "@/lib/env";
 import { getAuthToken } from "@/lib/http";
 import {
@@ -35,6 +36,7 @@ import {
   normalizeReceiptState,
   resolveRoutePath,
 } from "@/lib/plugins/sdk-helpers";
+import { buildSearchPath } from "@/lib/search-url";
 
 export interface PluginHostSdkOptions {
   descriptor: UiDescriptorView;
@@ -200,23 +202,17 @@ function createSdkTransport(
     const envObj =
       parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)
         ? (parsedJson as {
-            ok?: boolean;
-            data?: T;
             error?: { code?: string; message?: string; fields?: unknown };
           })
         : null;
-    const isHostErrorEnvelope =
-      envObj?.ok === false && envObj.error != null && typeof envObj.error === "object";
-    if (!res.ok || isHostErrorEnvelope) {
+    // An HTTP success carries the guest's payload, not a host management envelope.
+    if (!res.ok) {
       throw mapHttpToSdkError(
         res.status,
         envObj?.error?.code,
         envObj?.error?.message ?? (rawText.trim() || `Request failed (${res.status})`),
         envObj?.error?.fields,
       );
-    }
-    if (envObj && envObj.ok === true && "data" in envObj) {
-      return envObj.data as T;
     }
     if (parsedJson !== undefined) {
       return parsedJson as T;
@@ -238,10 +234,42 @@ function createSdkTransport(
   return { assertActive, apiJson, apiEndpoint, apiPaged, runQuery };
 }
 
+async function findTaskRevision(
+  pluginIdEnc: string,
+  transport: SdkTransport,
+  taskId: string,
+): Promise<string> {
+  let cursor: string | null = null;
+  const seenCursors = new Set<string>();
+  do {
+    const query = new URLSearchParams({ limit: "100" });
+    if (cursor) query.set("cursor", cursor);
+    const page = await transport.apiPaged<Record<string, unknown>>(
+      `/plugins/${pluginIdEnc}/tasks?${query}`,
+    );
+    const task = page.items.find((item) => String(item.task_id ?? item.id ?? "") === taskId);
+    if (task) {
+      if (task.enabled !== true) {
+        throw makeSdkError("request-failed", "任务已停用，请先启用再运行", 409);
+      }
+      const revision = String(task.definition_revision ?? "");
+      if (!/^[1-9]\d*$/.test(revision)) {
+        throw makeSdkError("request-failed", "无法确认任务定义版本");
+      }
+      return revision;
+    }
+    cursor = page.next_cursor;
+    if (cursor && seenCursors.has(cursor)) {
+      throw makeSdkError("request-failed", "无法读取完整的任务列表");
+    }
+    if (cursor) seenCursors.add(cursor);
+  } while (cursor);
+  return "0";
+}
+
 function buildTasksSubSdk(
   pluginIdEnc: string,
   transport: SdkTransport,
-  getOperation: PluginHostSDK["operations"]["get"],
 ): PluginHostSDK["tasks"] {
   return {
     async list(input: PageInput) {
@@ -263,70 +291,7 @@ function buildTasksSubSdk(
     async run(taskId: string, input: Json, writeOpts: WriteOptions): Promise<OperationRef> {
       let realDefRev = String(writeOpts.expectedRevision ?? "").trim();
       if (!realDefRev || realDefRev === "0") {
-        const page = await transport.apiPaged<Record<string, unknown>>(
-          `/plugins/${pluginIdEnc}/tasks?limit=100`,
-        );
-        const found = page.items.find((t) => String(t.task_id ?? t.id ?? "") === taskId);
-        if (found) {
-          const curRev = Number(found.definition_revision ?? 1);
-          if (!found.enabled) {
-            const sched =
-              found.schedule && typeof found.schedule === "object"
-                ? (found.schedule as Record<string, unknown>)
-                : undefined;
-            const rawSecs = Number(sched?.interval_secs ?? found.interval_secs ?? 3600);
-            const intervalSecs =
-              Number.isFinite(rawSecs) && rawSecs >= 60 && rawSecs <= 86400
-                ? Math.trunc(rawSecs)
-                : 3600;
-            const cfg = (found.config ?? found.public_config ?? {}) as Record<string, unknown>;
-            const enOp = await transport.apiJson<{
-              operation_id: string;
-              state: OperationState;
-              error?: string | null;
-              blocked_reason?: string | null;
-              phase?: string | null;
-            }>(`/plugins/${pluginIdEnc}/tasks/${encodeURIComponent(taskId)}/update`, {
-              method: "POST",
-              headers: {
-                "If-Match": `"${curRev}"`,
-                "Idempotency-Key": `${writeOpts.idempotencyKey}:enable`,
-              },
-              body: JSON.stringify({
-                enabled: true,
-                schedule: { interval_secs: intervalSecs },
-                config: cfg,
-              }),
-            });
-            let finalState = enOp.state;
-            let finalErr = enOp.error ?? enOp.blocked_reason ?? enOp.phase ?? null;
-            if (!isTerminalOperation(finalState)) {
-              let polled = await getOperation(enOp.operation_id);
-              for (let i = 0; i < 30 && !isTerminalOperation(polled.state); i += 1) {
-                await new Promise((r) => setTimeout(r, 200));
-                polled = await getOperation(enOp.operation_id);
-              }
-              finalState = polled.state;
-              finalErr = polled.error ?? polled.phase ?? finalErr;
-            }
-            if (finalState !== "succeeded") {
-              throw makeSdkError(
-                "request-failed",
-                finalErr || `Auto-enabling task "${taskId}" failed (${finalState})`,
-              );
-            }
-            const refreshed = await transport
-              .apiPaged<Record<string, unknown>>(`/plugins/${pluginIdEnc}/tasks?limit=100`)
-              .catch(() => ({ items: [] as Array<Record<string, unknown>>, next_cursor: null }));
-            const nextTask = refreshed.items.find((t) => String(t.task_id ?? t.id ?? "") === taskId);
-            const nextRevNum = Number(nextTask?.definition_revision ?? 0);
-            realDefRev = String(nextRevNum > curRev ? nextRevNum : curRev + 1);
-          } else {
-            realDefRev = String(curRev);
-          }
-        } else {
-          realDefRev = "0";
-        }
+        realDefRev = await findTaskRevision(pluginIdEnc, transport, taskId);
       }
       const op = await transport.apiJson<{ operation_id: string; state: OperationState }>(
         `/plugins/${pluginIdEnc}/tasks/${encodeURIComponent(taskId)}/run`,
@@ -681,9 +646,25 @@ function buildCoreQueryHelpers(
         transport.runQuery("indexer.cached", { ...input, search_operation_id: operationId }),
       async open(input) {
         transport.assertActive();
-        const qs = new URLSearchParams();
-        if (input.query) qs.set("q", input.query);
-        options.navigate(qs.toString() ? `/search?${qs.toString()}` : "/search");
+        const siteIds = Array.isArray(input.site_ids) ? [...new Set(input.site_ids)] : [];
+        // The native route treats missing sites as an unrestricted search.
+        if (
+          input.site_ids !== undefined &&
+          (!siteIds.length || siteIds.some((id) => typeof id !== "string" || !id || /[\s,]/.test(id)))
+        ) {
+          throw makeSdkError("request-failed", "搜索范围中的站点 ID 无效");
+        }
+        let keyword = input.query?.trim() ?? "";
+        if (!keyword && input.media_id !== undefined) {
+          const media = await transport.runQuery("media.get", { media_id: input.media_id });
+          transport.assertActive();
+          keyword = media?.title?.trim() ?? "";
+          if (!keyword) throw makeSdkError("request-failed", "没有可搜索的媒体标题");
+        }
+        if (!keyword && !siteIds.length) {
+          throw makeSdkError("request-failed", "请指定搜索词、媒体或站点");
+        }
+        options.navigate(buildSearchPath({ keyword, scope: { ...SCOPE_ALL, siteIds } }));
         return { status: "opened" };
       },
     },
@@ -745,7 +726,7 @@ export function createPluginHostSdk(options: PluginHostSdkOptions): ManagedPlugi
     },
     ...buildCoreQueryHelpers(options, transport, handleRevisions),
     commands: { submit: submitCommand },
-    tasks: buildTasksSubSdk(pluginIdEnc, transport, operations.get),
+    tasks: buildTasksSubSdk(pluginIdEnc, transport),
     operations,
     downloads: buildDownloadsSubSdk(
       pluginIdEnc,

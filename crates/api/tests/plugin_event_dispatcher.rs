@@ -519,3 +519,6 @@ async fn startup_recovery_reclaims_orphaned_delivering_rows_after_crash() {
     api::drain_plugin_events_for_test(&env.state, t0 + 200).await;
     assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
 }
+
+#[path = "plugin_event_dispatcher/round31.rs"]
+mod round31;

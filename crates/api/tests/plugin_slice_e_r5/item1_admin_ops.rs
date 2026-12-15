@@ -328,6 +328,8 @@ async fn assert_cleanup_token_consumed_wal_replay(
     );
     let plan_json =
         crate::support::plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities(
+            &store,
+            &tf_id,
             stage,
             &[stage],
             &[victim],

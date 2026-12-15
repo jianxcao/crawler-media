@@ -5,7 +5,7 @@ import test from "node:test";
 import React from "react";
 
 import { isSdkError } from "@crawler-media/plugin-ui-sdk";
-import { fetchPluginUiDescriptor, type UiDescriptorView } from "../lib/api/plugins";
+import { fetchPluginUiDescriptor } from "../lib/api/plugins";
 import {
   clearFederationCache,
   descriptorCacheKey,
@@ -14,62 +14,8 @@ import {
   loadFederatedSurface,
 } from "../lib/plugins/federation-loader";
 import { createPluginHostSdk } from "../lib/plugins/sdk";
-
-function makeDescriptor(overrides: Partial<UiDescriptorView> = {}): UiDescriptorView {
-  return {
-    plugin_id: "cm.checkin",
-    plugin_name: "Site Check-in Orchestrator",
-    version: "1.0.0",
-    generation: 3,
-    lifecycle: "enabled",
-    source: "external",
-    package_hash: "pkg-hash-abc",
-    package_sha256: "pkg-hash-abc",
-    bundle_sha256: "bundle-hash-xyz",
-    subject_user_id: "user-admin-1",
-    subject_role: "admin",
-    ui_mode: "federation-react",
-    remote_name: "cmCheckin",
-    entry: "ui/assets/remoteEntry.js",
-    entry_url: "/api/v1/plugin-ui-assets/cm.checkin/pkg-hash-abc/ui/assets/remoteEntry.js",
-    asset_base_url: "/api/v1/plugin-ui-assets/cm.checkin/pkg-hash-abc",
-    contract: "1.0.0",
-    react: "19.3.0",
-    react_dom: "19.3.0",
-    ui_trusted: true,
-    trust: {
-      status: "trusted",
-      revision: 1,
-      granted_at: "2026-11-23T00:00:00Z",
-      granted_by_user_id: "system",
-      revoked_at: null,
-    },
-    capabilities: ["read:sites", "read:history", "command:site.maintenance", "task:run:check-in"],
-    surfaces: [
-      {
-        id: "main",
-        kind: "page",
-        expose: "./Page",
-        title: "Site Check-in",
-        icon: "calendar-check",
-        location: "/settings/plugins/cm.checkin?tab=page&view=main",
-        mountable: true,
-        editable: false,
-        required_role: "admin",
-      },
-    ],
-    ...overrides,
-  };
-}
-
-const ADMIN_SESSION = {
-  id: "user-admin-1",
-  username: "admin",
-  nickname: "Admin",
-  avatar_url: null,
-  role: "admin" as const,
-  capabilities: { allow_subscribe: true, allow_search: true, allow_direct_download: true },
-};
+import { parseSearchQuery } from "../lib/search-url";
+import { ADMIN_SESSION, makeDescriptor } from "./plugin-ui-sdk-host-fixture";
 
 test("fetchPluginUiDescriptor uses cookie credentials only and omits Authorization Bearer", async () => {
   const storageMap = new Map<string, string>([["mc_token", "secret-bearer-token"]]);
@@ -222,9 +168,53 @@ test("PluginHostSDK attaches X-Plugin-Package/Generation headers, avoids entity 
   assert.equal(calls.length, countBeforeDispose);
 });
 
-test("sdk.tasks auto-enables disabled tasks on run, forwards cursors, and normalizes task receipts; disabled catalogs use config.options", async () => {
+test("sdk.search.open preserves native search and browse scope and resolves media titles", async (t) => {
+  const routes: URL[] = [];
+  const host = createPluginHostSdk({
+    descriptor: makeDescriptor({ capabilities: ["read:sites", "read:library"] }),
+    surfaceId: "main",
+    session: ADMIN_SESSION,
+    loginEpoch: "epoch-1",
+    theme: "silver",
+    navigate: (path) => routes.push(new URL(path, "http://localhost")),
+    notifyToast: () => {},
+    openConfirm: async () => true,
+    openDialog: () => () => {},
+    fetchImpl: async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      assert.deepEqual(body, { name: "media.get", input: { media_id: "media-1" } });
+      return Response.json({ ok: true, data: { id: "media-1", title: "Arrival", revision: 1 } });
+    },
+  });
+  t.after(() => host.dispose());
+  await host.sdk.search.open({ query: "Dune & 沙丘", site_ids: ["site-a", "site-b"] });
+  assert.equal(routes[0].pathname, "/search");
+  const query = parseSearchQuery(routes[0].searchParams);
+  assert.equal(query?.keyword, "Dune & 沙丘");
+  assert.deepEqual(query?.scope.siteIds, ["site-a", "site-b"]);
+  await host.sdk.search.open({ site_ids: ["site-c"] });
+  const browse = parseSearchQuery(routes[1].searchParams);
+  assert.equal(browse?.keyword, "");
+  assert.deepEqual(browse?.scope.siteIds, ["site-c"]);
+  await host.sdk.search.open({ query: "Dune" });
+  assert.deepEqual(parseSearchQuery(routes[2].searchParams)?.scope.siteIds, []);
+  await host.sdk.search.open({ media_id: "media-1", site_ids: ["site-a"] });
+  const media = parseSearchQuery(routes[3].searchParams);
+  assert.equal(media?.keyword, "Arrival");
+  assert.deepEqual(media?.scope.siteIds, ["site-a"]);
+  for (const site_ids of [[], [""], ["   "], ["site-a,site-b"]]) {
+    await assert.rejects(
+      host.sdk.search.open({ query: "Dune", site_ids }),
+      (err: unknown) => isSdkError(err) && err.code === "request-failed",
+    );
+  }
+  await assert.rejects(host.sdk.search.open({}), (err: unknown) => isSdkError(err));
+  assert.equal(routes.length, 4);
+});
+
+test("sdk.tasks does not implicitly enable a task and preserves pagination and receipt normalization", async () => {
   let taskEnabled = false;
-  let taskRev = 1;
+  const taskRev = 1;
   const seenCalls: Array<{ url: string; method: string; headers: Headers; body: unknown }> = [];
 
   const fakeFetch: typeof fetch = async (input, init) => {
@@ -235,6 +225,10 @@ test("sdk.tasks auto-enables disabled tasks on run, forwards cursors, and normal
     seenCalls.push({ url, method, headers, body });
 
     if (url.includes("/tasks?") && method === "GET") {
+      if (!url.includes("cursor=")) {
+        return Response.json({ ok: true, data: [], next_cursor: "cur-tasks-1" });
+      }
+
       return new Response(
         JSON.stringify({
           ok: true,
@@ -247,17 +241,9 @@ test("sdk.tasks auto-enables disabled tasks on run, forwards cursors, and normal
               config: { site_id: "s-1" },
             },
           ],
-          next_cursor: "cur-tasks-2",
+          next_cursor: url.includes("cur-tasks-1") ? "cur-tasks-2" : null,
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }
-    if (url.endsWith("/tasks/check-in/update") && method === "POST") {
-      taskEnabled = true;
-      taskRev += 1;
-      return new Response(
-        JSON.stringify({ ok: true, data: { operation_id: "op-en-1", state: "succeeded" } }),
-        { status: 202, headers: { "Content-Type": "application/json" } },
       );
     }
     if (url.endsWith("/tasks/check-in/run") && method === "POST") {
@@ -323,17 +309,20 @@ test("sdk.tasks auto-enables disabled tasks on run, forwards cursors, and normal
     definition_revision: "1",
   });
 
+  await assert.rejects(
+    disabledHost.sdk.tasks.run("check-in", {}, { expectedRevision: "0", idempotencyKey: "disabled" }),
+    (error) => isSdkError(error) && error.code === "request-failed" && /已停用/.test(error.message),
+  );
+  assert.equal(seenCalls.some((call) => call.method === "POST" && call.url.includes("/tasks/")), false);
+  taskEnabled = true;
   const runRes = await disabledHost.sdk.tasks.run(
-    "check-in",
-    {},
-    { expectedRevision: "0", idempotencyKey: "manual-k1" },
+    "check-in", { scope: "one" }, { expectedRevision: "0", idempotencyKey: "manual-k1" },
   );
   assert.equal(runRes.operation_id, "op-run-1");
-  const updateCall = seenCalls.find((c) => c.url.endsWith("/tasks/check-in/update"))!;
-  assert.equal(updateCall.headers.get("If-Match"), "\"1\"");
-  assert.equal(updateCall.headers.get("Idempotency-Key"), "manual-k1:enable");
-  const runCall = seenCalls.find((c) => c.url.endsWith("/tasks/check-in/run"))!;
-  assert.equal(runCall.headers.get("If-Match"), "\"2\"");
+  const runCall = seenCalls.find((call) => call.url.endsWith("/tasks/check-in/run"))!;
+  assert.equal(runCall.headers.get("If-Match"), '"1"');
+  assert.equal(runCall.headers.get("Idempotency-Key"), "manual-k1");
+  assert.equal(seenCalls.some((call) => call.url.endsWith("/tasks/check-in/update")), false);
 
   const rcPage = await disabledHost.sdk.tasks.receipts("check-in", { cursor: "00000000-0000-0000-0000-000000000001" });
   assert.equal(rcPage.items[0].site_id, "site-scoped-1");
@@ -687,6 +676,15 @@ test("endpoint.request supports multi-segment paths, explicit method, raw Endpoi
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (url.endsWith("/endpoints/guest-json")) {
+      return Response.json({ ok: true, data: { count: 2 }, page: 3 });
+    }
+    if (url.endsWith("/endpoints/guest-status")) {
+      return Response.json({ ok: false, error: { code: "waiting", message: "Still Processing" } });
+    }
+    if (url.endsWith("/endpoints/invalid-json")) {
+      return new Response("{", { headers: { "Content-Type": "application/json" } });
+    }
     if (url.includes("/endpoints/boost-snapshot")) {
       return new Response("rev=1;tasks=0;res=0", {
         status: 200,
@@ -729,6 +727,21 @@ test("endpoint.request supports multi-segment paths, explicit method, raw Endpoi
     assert.deepEqual(rawJson, { items: [1, 2] });
     assert.ok(seen[0].url.endsWith("/plugins/cm.checkin/endpoints/v1/kv-get?site_id=s1"));
     assert.equal(seen[0].method, "DELETE");
+
+    assert.deepEqual(await handle.sdk.endpoint.request("guest-json", {}), {
+      ok: true, data: { count: 2 }, page: 3,
+    });
+    assert.deepEqual(await handle.sdk.endpoint.request("guest-status", {}), {
+      ok: false, error: { code: "waiting", message: "Still Processing" },
+    });
+    await assert.rejects(
+      handle.sdk.endpoint.request("invalid-json", {}),
+      (error) => isSdkError(error) && error.code === "request-failed",
+    );
+    await assert.rejects(
+      handle.sdk.endpoint.request("missing", {}),
+      (error) => isSdkError(error) && error.message === "missing",
+    );
 
     const plain = await handle.sdk.endpoint.request("/boost-snapshot", {});
     assert.equal(plain, "rev=1;tasks=0;res=0");

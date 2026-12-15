@@ -252,23 +252,37 @@ fn boost_payload_guards_check_per_submit_disk_free_space() {
     });
     let (_dir, state) = make_state(dl.clone());
     let dl_id = DownloaderId::new();
-    let res = check_boost_payload_guards(
-        &state,
-        dl.as_ref(),
-        Some(1024),
-        "cm.boost",
-        dl_id,
-        "op-1",
-        1024,
-        0,
-        0,
-        Some("/other-volume/boost"),
-        Some("boost"),
-    );
+    let guard = |plugin_id, save_path| {
+        check_boost_payload_guards(
+            &state,
+            dl.as_ref(),
+            Some(1024),
+            plugin_id,
+            dl_id,
+            "op-1",
+            1024,
+            0,
+            0,
+            save_path,
+            Some("boost"),
+        )
+    };
     assert_eq!(
-        res.map(|(code, _)| code),
+        guard("cm.boost", Some("/other-volume/boost")).map(|(code, _)| code),
         Some("insufficient_disk_space"),
         "override volume with 100B free must reject 1024B torrent"
+    );
+    assert_eq!(guard("cm.boost", None), None);
+    // Invalid lookup key makes the real Store return an error without damaging the fixture.
+    assert!(
+        state
+            .store
+            .get_boost_snapshot_for_plugin("", &[], &[dl_id])
+            .is_err()
+    );
+    assert_eq!(
+        guard("", None).map(|(code, _)| code),
+        Some("reservation_unavailable")
     );
 }
 
@@ -379,21 +393,13 @@ fn round2_unverifiable_or_replaced_blocks_prepare_cleanup_and_protects_replaceme
     );
 }
 
-#[test]
-fn round2_prepare_cleanup_rejects_bystander_on_expired_partial_delete_and_empty_roots() {
-    let stage_dir = tempfile::tempdir_in("/tmp").unwrap();
-    let dl = Arc::new(downloader::MemoryDownloader::new(stage_dir.path()));
-    let (_dir, state) = make_state(dl);
-    let plugin_gen = seed_plugin(&state.store, "cm.boost");
-    let dl_id = DownloaderId::from_uuid(uuid::Uuid::nil());
-    let file_nr = stage_dir.path().join("noroot.mkv");
-    let file_a = stage_dir.path().join("part_a.mkv");
-    let file_b = stage_dir.path().join("part_b.mkv");
+fn assert_missing_root_rejected(
+    state: &crate::management::ApiState,
+    dl_id: DownloaderId,
+    root: &std::path::Path,
+) {
+    let file_nr = root.join("noroot.mkv");
     std::fs::write(&file_nr, b"nnnn").unwrap();
-    std::fs::write(&file_a, b"aaaa").unwrap();
-    std::fs::write(&file_b, b"bbbb").unwrap();
-
-    // 1. Empty roots MUST be rejected at prepare-cleanup time.
     seed_boost_task_and_owner(
         &state.store,
         "cm.boost",
@@ -416,13 +422,28 @@ fn round2_prepare_cleanup_rejects_bystander_on_expired_partial_delete_and_empty_
         "targets": [{ "task_id": "tf-noroot", "expected_revision": ret_nr.revision }]
     }))
     .unwrap();
-    let step_nr = execute_prepare_cleanup(&state, "cm.boost", &targets, &prep_nr, 200);
+    let step_nr = execute_prepare_cleanup(state, "cm.boost", &targets, &prep_nr, 200);
     assert!(
         matches!(step_nr, ExternalEffectStep::Rejected { ref phase } if phase == "manual-cleanup-required"),
         "prepare-cleanup must fail closed when roots is empty, got {step_nr:?}"
     );
+}
 
-    // 2. Expired CleanupPlanned with prior_deleted_paths MUST reject bystander file at deleted path.
+#[test]
+fn round2_prepare_cleanup_rejects_bystander_on_expired_partial_delete_and_empty_roots() {
+    let stage_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dl = Arc::new(downloader::MemoryDownloader::new(stage_dir.path()));
+    let (_dir, state) = make_state(dl);
+    let plugin_gen = seed_plugin(&state.store, "cm.boost");
+    let dl_id = DownloaderId::from_uuid(uuid::Uuid::nil());
+    let file_a = stage_dir.path().join("part_a.mkv");
+    let file_b = stage_dir.path().join("part_b.mkv");
+    std::fs::write(&file_a, b"aaaa").unwrap();
+    std::fs::write(&file_b, b"bbbb").unwrap();
+
+    assert_missing_root_rejected(&state, dl_id, stage_dir.path());
+    let targets = [store::plugins::PluginGrantScope::Global];
+    // Expired CleanupPlanned with prior_deleted_paths MUST reject bystander file at deleted path.
     seed_boost_task_and_owner(
         &state.store,
         "cm.boost",
@@ -435,12 +456,12 @@ fn round2_prepare_cleanup_rejects_bystander_on_expired_partial_delete_and_empty_
         None,
         None,
     );
-    let ret_json = json!({
-        "save_path": stage_dir.path(),
-        "allowed_roots": [stage_dir.path()],
-        "paths": [&file_a, &file_b],
-    })
-    .to_string();
+    let ret_json = super::audit_round1_tests::retained_json(
+        &state.store,
+        "tf-partial",
+        stage_dir.path(),
+        &[&file_a, &file_b],
+    );
     let ret = state
         .store
         .mark_boost_task_retained_with_paths("tf-partial", 1, 1024, Some(&ret_json), 150)

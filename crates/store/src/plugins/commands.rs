@@ -251,17 +251,48 @@ impl App<'_> {
         let stale_reject = outcome.state == PluginOperationState::Rejected
             && outcome.effect == PluginEffectObservation::NoEffect
             && outcome.result.is_none();
-        let (op, cmd) = if stale_reject {
-            claimed_unchecked(self, claim)?
-        } else {
-            claimed(self, claim)?
-        };
+        let (op, cmd) = claimed_unchecked(self, claim)?;
+        let search_result = op.kind == "indexer.search"
+            && cmd.class == "runtime"
+            && (outcome.state == PluginOperationState::Succeeded || outcome.result.is_some());
+        let mut scope_lost = false;
+        if !stale_reject && let Err(error) = validate_command(self, &op, &cmd) {
+            match error {
+                StoreError::Plugin(PluginError::StaleAuthority | PluginError::Denied)
+                    if search_result =>
+                {
+                    scope_lost = true
+                }
+                other => return Err(other),
+            }
+        }
         if cmd.effect != PluginEffectObservation::NoEffect {
             return Err(PluginError::EffectDispositionRequired.into());
         }
         if op.revision == i64::MAX || cmd.revision == i64::MAX {
             return Err(PluginError::Conflict.into());
         }
+        // Scope or site can change between the last provider read and publication.
+        // A discarded search has no write to reconcile. Never replay it on drain.
+        let stale_search;
+        let outcome = if scope_lost
+            || (search_result
+                && !super::operation_payloads::indexer_search_sites_current(
+                    self,
+                    op.operation_id,
+                    cmd.scope.as_ref(),
+                )?) {
+            stale_search = PluginCommandOutcome {
+                state: PluginOperationState::Failed,
+                phase: "stale-site-binding".into(),
+                next_run_at: None,
+                result: None,
+                effect: PluginEffectObservation::NoEffect,
+            };
+            &stale_search
+        } else {
+            outcome
+        };
         if let Some(bytes) = &outcome.result {
             if let Some(scope) = &cmd.scope {
                 let key = scope.key()?;
@@ -300,6 +331,15 @@ impl App<'_> {
         };
         tx.execute("UPDATE plugin_operations SET state=?2,phase=?3,revision=revision+1,next_run_at=?4,updated_at=?5 WHERE operation_id=?1",params![op.operation_id.to_string(),operation_rows::state_name(state),phase,next_run_at,crate::unix_now()])?;
         tx.execute("UPDATE plugin_commands SET revision=revision+1,claim_nonce=NULL,effect=?2 WHERE operation_id=?1",params![op.operation_id.to_string(),effect])?;
+        if super::is_site_maintenance_command_kind(&op.kind)
+            && (state.is_terminal() || outcome.effect == PluginEffectObservation::NoEffect)
+        {
+            super::site_maintenance_commands::clear_site_evidence(
+                self,
+                op.operation_id,
+                cmd.attempt,
+            )?;
+        }
         let updated = operation_rows::get(self, op.operation_id)?.ok_or(PluginError::NotFound)?;
         tx.commit()?;
         Ok(updated)

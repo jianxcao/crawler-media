@@ -215,6 +215,23 @@ pub(super) fn site_stats(
     Ok(view)
 }
 
+pub(crate) fn validate_invocation_site_version(
+    inv: &Invocation,
+    observed: &store::SiteObservation,
+) -> Result<(), ApiError> {
+    if inv
+        .site_revision
+        .is_some_and(|revision| revision != observed.revision())
+        || inv
+            .credential_epoch
+            .as_deref()
+            .is_some_and(|epoch| observed.credential_epoch().storage_key() != epoch)
+    {
+        return Err(api_err(ErrorCode::StaleGeneration, "site version changed"));
+    }
+    Ok(())
+}
+
 pub(super) fn site_credential_epoch(
     ports: &StoreHostPorts,
     handle: &str,
@@ -275,11 +292,14 @@ fn load_scoped_site(
             "site access scoped to invocation site",
         ));
     }
-    ctx.deps
+    let observed = ctx
+        .deps
         .store
         .observe_site(target_site_id)
         .map_err(map_store_error)?
-        .ok_or_else(|| api_err(ErrorCode::NotFound, "site not found"))
+        .ok_or_else(|| api_err(ErrorCode::NotFound, "site not found"))?;
+    validate_invocation_site_version(inv, &observed)?;
+    Ok(observed)
 }
 
 impl StoreHostPorts {
@@ -293,14 +313,15 @@ impl StoreHostPorts {
         let Ok(sid) = SiteId::from_str(strip_site_prefix(raw_site)) else {
             return Ok(None);
         };
-        if let Some(ep) = inv.credential_epoch.as_deref() {
+        if inv.credential_epoch.is_some() || inv.site_revision.is_some() {
             let Some(ob) = deps.store.observe_site(sid).map_err(map_store_error)? else {
                 return Err(api_err(ErrorCode::StaleGeneration, "site no longer exists"));
             };
-            if !ob.site().enabled || ob.credential_epoch().storage_key() != ep {
+            validate_invocation_site_version(inv, &ob)?;
+            if !ob.site().enabled {
                 return Err(api_err(
                     ErrorCode::StaleGeneration,
-                    "site disabled or credential epoch mismatch",
+                    "bound site is disabled",
                 ));
             }
         }
@@ -331,14 +352,15 @@ impl StoreHostPorts {
                 ));
             }
         }
-        if let Some(ep) = inv.credential_epoch.as_deref() {
+        if inv.credential_epoch.is_some() || inv.site_revision.is_some() {
             let Some(ref ob) = obs else {
                 return Err(api_err(ErrorCode::StaleGeneration, "site no longer exists"));
             };
-            if !ob.site().enabled || ob.credential_epoch().storage_key() != ep {
+            validate_invocation_site_version(inv, ob)?;
+            if !ob.site().enabled {
                 return Err(api_err(
                     ErrorCode::StaleGeneration,
-                    "site disabled or credential epoch mismatch",
+                    "bound site is disabled",
                 ));
             }
         }

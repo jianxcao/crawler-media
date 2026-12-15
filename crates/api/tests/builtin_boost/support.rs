@@ -540,6 +540,35 @@ pub fn seed_boost_task(
     hr_active: Option<bool>,
     hold_until: Option<i64>,
 ) -> String {
+    seed_boost_task_at(
+        store,
+        dl_id,
+        site_id,
+        tag,
+        hash,
+        state_val,
+        occupied_bytes,
+        retained_bytes,
+        hr_active,
+        hold_until,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn seed_boost_task_at(
+    store: &Store,
+    dl_id: DownloaderId,
+    site_id: SiteId,
+    tag: &str,
+    hash: &str,
+    state_val: BoostTaskState,
+    occupied_bytes: i64,
+    retained_bytes: i64,
+    hr_active: Option<bool>,
+    hold_until: Option<i64>,
+    endpoint: Option<String>,
+) -> String {
     let op_id = format!("op-{tag}");
     let now = 1_700_000_000i64;
     store
@@ -553,7 +582,7 @@ pub fn seed_boost_task(
             cause_id: "seed".into(),
             site_id: Some(site_id),
             downloader_id: Some(dl_id),
-            endpoint_fingerprint: None,
+            endpoint_fingerprint: endpoint.clone(),
             enclosure: format!("https://pt.example/{tag}.torrent"),
             ownership_tag: tag.into(),
             info_hash: Some(hash.into()),
@@ -578,7 +607,7 @@ pub fn seed_boost_task(
             provenance_kind: DownloadProvenanceKind::CreatedFresh,
             verified_bytes: Some(occupied_bytes.max(retained_bytes)),
             bytes_digest: Some(format!("dig-{tag}")),
-            endpoint_fingerprint: None,
+            endpoint_fingerprint: endpoint,
             session_id: None,
             task_instance_id: None,
             fresh_creation_proof: None,

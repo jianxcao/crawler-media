@@ -634,6 +634,7 @@ CREATE TABLE reference_recovery_cursors(kind TEXT PRIMARY KEY,cursor TEXT NOT NU
 INSERT INTO reference_recovery_cursors VALUES('collection','');
 
 INSERT INTO reference_recovery_cursors VALUES('orphan','');
+INSERT INTO reference_recovery_cursors VALUES('probe.deferred.history','');
 
 CREATE TABLE subscribe_compensation_receipts(generation TEXT PRIMARY KEY NOT NULL,protected INTEGER NOT NULL CHECK(protected IN (0,1)));
 -- Plugin event outbox and per-subscriber delivery state (timestamps in Unix milliseconds).

@@ -15,6 +15,7 @@ pub(crate) use cookies_and_manifest::CapturedCookieRecord;
 use cookies_and_manifest::{CapturedCookieBook, filter_grants_for_manifest_invocation};
 pub(crate) use ops_and_errors::{api_err, map_store_error};
 use ops_and_errors::{parse_etag, state_entry_dto};
+pub(crate) use site::validate_invocation_site_version;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;

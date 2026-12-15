@@ -427,7 +427,10 @@ impl BrushEnv {
                 password: None,
                 api_key: None,
                 category: None,
-                path_maps: vec![],
+                path_maps: vec![downloader::PathMap::new(
+                    dir.path().join("stage").to_str().unwrap(),
+                    dir.path().join("stage"),
+                )],
                 is_default: true,
                 enabled: true,
             })

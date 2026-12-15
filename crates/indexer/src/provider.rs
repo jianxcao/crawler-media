@@ -191,6 +191,14 @@ pub trait SiteFetch: Send + Sync {
     fn fetch(&self, site: &Site, request: &FetchRequest) -> Result<String, IndexerError>;
 }
 
+/// Host-selected site affinity. Built-ins receive the original Site value;
+/// providers that read site state through another host must also use this fence.
+#[derive(Clone, Copy)]
+pub struct ProviderSiteVersion<'a> {
+    pub revision: i64,
+    pub credential_epoch: &'a str,
+}
+
 pub struct ProviderCallContext<'a> {
     pub generation: u64,
     pub fetcher: &'a dyn SiteFetch,
@@ -244,6 +252,16 @@ pub trait IndexerProvider: Send + Sync {
         site: &Site,
         query: &SearchQuery<'_>,
     ) -> Result<Vec<Torrent>, IndexerError>;
+
+    fn search_at_site_version(
+        &self,
+        ctx: &ProviderCallContext<'_>,
+        site: &Site,
+        query: &SearchQuery<'_>,
+        _version: ProviderSiteVersion<'_>,
+    ) -> Result<Vec<Torrent>, IndexerError> {
+        self.search(ctx, site, query)
+    }
 
     fn rss(
         &self,
@@ -304,4 +322,17 @@ pub trait MaintenanceProvider: Send + Sync {
         action: MaintenanceAction,
         job_id: &str,
     ) -> Result<MaintenanceOutcome, IndexerError>;
+
+    /// Providers which fetch credentials from a host must carry this version
+    /// through any rate limit wait to the actual invocation.
+    fn run_at_site_version(
+        &self,
+        ctx: &MaintenanceCallContext<'_>,
+        site: &Site,
+        action: MaintenanceAction,
+        job_id: &str,
+        _version: ProviderSiteVersion<'_>,
+    ) -> Result<MaintenanceOutcome, IndexerError> {
+        self.run(ctx, site, action, job_id)
+    }
 }

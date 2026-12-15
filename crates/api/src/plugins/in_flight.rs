@@ -8,10 +8,15 @@ use plugin_host::Invocation;
 
 use super::ports::api_err;
 
+struct TrackedInvocation {
+    invocation: Invocation,
+    generation: i64,
+}
+
 #[derive(Default)]
 struct PluginDispatchEntry {
     closed_below_generation: i64,
-    active: HashMap<String, Invocation>,
+    active: HashMap<String, TrackedInvocation>,
 }
 
 #[derive(Default)]
@@ -130,7 +135,13 @@ impl InFlightRegistry {
                 "plugin dispatch closed for draining",
             )));
         }
-        entry.active.insert(inv.id().to_string(), inv.clone());
+        entry.active.insert(
+            inv.id().to_string(),
+            TrackedInvocation {
+                invocation: inv.clone(),
+                generation,
+            },
+        );
         Ok(())
     }
 
@@ -173,11 +184,26 @@ impl InFlightRegistry {
     }
 
     pub(crate) fn close_dispatch(&self, plugin_id: &str, min_open_generation: i64) {
+        self.raise_dispatch_floor(plugin_id, min_open_generation, true);
+    }
+
+    /// Startup may overlap already-admitted current work. Applying a stored
+    /// floor retires only older generations, not every active invocation.
+    pub(super) fn seed_generation_floor(&self, plugin_id: &str, min_open_generation: i64) {
+        self.raise_dispatch_floor(plugin_id, min_open_generation, false);
+    }
+
+    fn raise_dispatch_floor(&self, plugin_id: &str, min_open_generation: i64, cancel_all: bool) {
         let to_cancel: Vec<Invocation> = {
             let mut state = self.state.lock();
             let entry = state.entries.entry(plugin_id.to_string()).or_default();
             entry.closed_below_generation = entry.closed_below_generation.max(min_open_generation);
-            entry.active.values().cloned().collect()
+            entry
+                .active
+                .values()
+                .filter(|flight| cancel_all || flight.generation < entry.closed_below_generation)
+                .map(|flight| flight.invocation.clone())
+                .collect()
         };
         for inv in to_cancel {
             inv.cancel();
@@ -189,7 +215,11 @@ impl InFlightRegistry {
             let mut state = self.state.lock();
             let entry = state.entries.entry(plugin_id.to_string()).or_default();
             entry.closed_below_generation = entry.closed_below_generation.max(min_open_generation);
-            entry.active.values().cloned().collect()
+            entry
+                .active
+                .values()
+                .map(|flight| flight.invocation.clone())
+                .collect()
         };
         self.metrics.lock().remove(plugin_id);
         for inv in to_cancel {
@@ -206,8 +236,8 @@ impl InFlightRegistry {
                 .entries
                 .values()
                 .flat_map(|entry| entry.active.values())
-                .filter(|inv| inv.library_id.as_deref() == Some(library_id))
-                .cloned()
+                .filter(|flight| flight.invocation.library_id.as_deref() == Some(library_id))
+                .map(|flight| flight.invocation.clone())
                 .collect()
         };
         for inv in to_cancel {
@@ -255,5 +285,54 @@ impl InFlightRegistry {
             .get(plugin_id)
             .cloned()
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod generation_floor_tests {
+    use super::*;
+    use crate::management::ApiState;
+
+    struct Offline;
+
+    impl indexer::Fetcher for Offline {
+        fn fetch(&self, _: &indexer::FetchRequest) -> Result<String, indexer::IndexerError> {
+            panic!("generation recovery must not contact a site")
+        }
+    }
+
+    #[test]
+    fn round31_takeover_preserves_current_invocations_and_still_cancels_on_drain() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let state = ApiState::new(
+            store::Store::open(tmp.path().join("store")).unwrap(),
+            "generation-floor-fixture".into(),
+            indexer::RegistrySnapshot::builtin().unwrap(),
+            Arc::new(Offline),
+            Arc::new(downloader::MemoryDownloader::new(tmp.path().join("stage"))),
+        )
+        .unwrap();
+        let pid = "org.example.activation";
+        state
+            .store
+            .put_setting(&format!("plugin.generation_floor.{pid}"), "4")
+            .unwrap();
+        let registry = state.plugins.in_flight();
+        let old = Invocation::new(pid, Duration::from_secs(30));
+        let current = Invocation::new(pid, Duration::from_secs(30));
+        let _old = registry.try_enter(pid, 3, &old).unwrap();
+        let _current = registry.try_enter_owned(pid, 4, &current).unwrap();
+
+        crate::plugins::recover_startup(&state).unwrap();
+        assert!(old.cancelled());
+        assert!(
+            !current.cancelled(),
+            "current invocation cancelled during startup"
+        );
+        let late = Invocation::new(pid, Duration::from_secs(30));
+        assert!(registry.try_enter(pid, 3, &late).is_err());
+        // A deliberate drain, unlike seeding a floor, cancels all active work.
+        registry.close_dispatch(pid, 5);
+        assert!(current.cancelled());
     }
 }

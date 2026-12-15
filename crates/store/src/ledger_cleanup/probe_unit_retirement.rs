@@ -25,6 +25,7 @@ pub(crate) fn retire_probe_units_for_file(
     for job_id in &job_ids {
         crate::probe_analysis::transfer_reconciliation(conn, job_id, file_id)?;
     }
+    crate::probe_analysis::deferred::forget(conn, file_id)?;
     conn.execute("DELETE FROM probe_job_units WHERE file_id = ?1", [file_id])?;
     for job_id in &job_ids {
         resync_probe_job(conn, job_id)?;

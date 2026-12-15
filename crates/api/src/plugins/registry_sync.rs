@@ -307,6 +307,17 @@ pub(crate) fn validate_enabling_plugin_providers(
     Ok(())
 }
 
+fn published_plugin_ids(snapshot: &indexer::RegistrySnapshot) -> impl Iterator<Item = &str> {
+    snapshot
+        .indexer_descriptors()
+        .filter_map(|d| d.source.plugin_id())
+        .chain(
+            snapshot
+                .maintenance_descriptors()
+                .filter_map(|d| d.source.plugin_id()),
+        )
+}
+
 fn snapshot_has_stale_db_provider(
     store: &Store,
     snapshot: &indexer::RegistrySnapshot,
@@ -314,15 +325,7 @@ fn snapshot_has_stale_db_provider(
 ) -> Result<bool, PluginServiceError> {
     let enabled_ids: std::collections::HashSet<&str> =
         enabled.iter().map(|(p, _)| p.plugin_id.as_str()).collect();
-    let plugin_ids = snapshot
-        .indexer_descriptors()
-        .filter_map(|d| d.source.plugin_id())
-        .chain(
-            snapshot
-                .maintenance_descriptors()
-                .filter_map(|d| d.source.plugin_id()),
-        );
-    for pid in plugin_ids {
+    for pid in published_plugin_ids(snapshot) {
         if !enabled_ids.contains(pid) && store.get_plugin(pid)?.is_some() {
             return Ok(true);
         }
@@ -330,7 +333,63 @@ fn snapshot_has_stale_db_provider(
     Ok(false)
 }
 
+/// Withdraw providers for unfinished drains without replacing the already
+/// correct snapshot on every reconciliation tick.
+pub(super) fn sync_registry_for_draining_plugins(
+    state: &ApiState,
+    draining_ids: &[&str],
+) -> Result<(), PluginServiceError> {
+    rebuild_and_publish_registry(&state.indexer, |current| {
+        if published_plugin_ids(current).any(|id| draining_ids.contains(&id)) {
+            build_registry_candidate(state, current, true)
+        } else {
+            Ok(None)
+        }
+    })
+}
+
 pub fn sync_registry_snapshot(state: &ApiState, force: bool) -> Result<(), PluginServiceError> {
+    rebuild_and_publish_registry(&state.indexer, |current| {
+        build_registry_candidate(state, current, force)
+    })
+}
+
+fn rebuild_and_publish_registry(
+    indexer: &indexer::Indexer,
+    mut build: impl FnMut(
+        &indexer::RegistrySnapshot,
+    ) -> Result<Option<RegistryCandidate>, PluginServiceError>,
+) -> Result<(), PluginServiceError> {
+    const MAX_ATTEMPTS: usize = 4;
+    for _ in 0..MAX_ATTEMPTS {
+        // Observe the publication generation before reading App. Reload the DB
+        // rather than publishing a candidate after a concurrent rebuild wins.
+        let current = indexer.snapshot();
+        let Some(candidate) = build(&current)? else {
+            return Ok(());
+        };
+        match indexer.publish_if_generation(current.generation(), candidate) {
+            Ok(_) => return Ok(()),
+            Err(indexer::RegistryError::StaleExpectedGeneration { .. }) => continue,
+            Err(error) => {
+                return Err(PluginServiceError::conflict(
+                    "plugin.registry_collision",
+                    error.to_string(),
+                ));
+            }
+        }
+    }
+    Err(PluginServiceError::Busy {
+        code: "plugin.registry_busy",
+        message: "plugin registry changed repeatedly during rebuild; retry".into(),
+    })
+}
+
+fn build_registry_candidate(
+    state: &ApiState,
+    current_snap: &indexer::RegistrySnapshot,
+    force: bool,
+) -> Result<Option<RegistryCandidate>, PluginServiceError> {
     let enabled = load_enabled_plugins(&state.store)?;
     let has_provider_plugins = enabled.iter().any(|(_, v)| {
         v.manifest_json != "{}"
@@ -343,7 +402,6 @@ pub fn sync_registry_snapshot(state: &ApiState, force: bool) -> Result<(), Plugi
             && serde_json::from_str::<PluginManifest>(&v.manifest_json)
                 .is_ok_and(|m| manifest_contributes_providers(&m))
     });
-    let current_snap = state.indexer.snapshot();
     let snapshot_builtin_only = current_snap
         .indexer_descriptors()
         .all(|d| d.source.is_builtin())
@@ -351,14 +409,14 @@ pub fn sync_registry_snapshot(state: &ApiState, force: bool) -> Result<(), Plugi
             .maintenance_descriptors()
             .all(|d| d.source.is_builtin());
     let has_stale_db_provider =
-        snapshot_has_stale_db_provider(&state.store, &current_snap, &enabled)?;
+        snapshot_has_stale_db_provider(&state.store, current_snap, &enabled)?;
     if !force
         && state.indexer_overlay_dir.is_none()
         && !has_non_builtin_providers
         && !has_stale_db_provider
         && !(has_provider_plugins && snapshot_builtin_only)
     {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut candidate = RegistryCandidate::from_builtin()
@@ -378,11 +436,7 @@ pub fn sync_registry_snapshot(state: &ApiState, force: bool) -> Result<(), Plugi
         }
     }
 
-    state
-        .indexer
-        .publish(candidate)
-        .map_err(|e| PluginServiceError::conflict("plugin.registry_collision", e.to_string()))?;
-    Ok(())
+    Ok(Some(candidate))
 }
 
 pub(crate) fn sync_registry_snapshot_on_startup(state: &ApiState) {
@@ -390,3 +444,7 @@ pub(crate) fn sync_registry_snapshot_on_startup(state: &ApiState) {
         tracing::error!(error = %err, "Failed to rebuild plugin RegistrySnapshot on startup");
     }
 }
+
+#[cfg(test)]
+#[path = "registry_sync_tests.rs"]
+mod tests;

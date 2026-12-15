@@ -14,13 +14,13 @@ use super::idempotency::{
 use super::install_ops::{
     manifest_required_capabilities, validate_grant_targets, validate_grants_within_manifest,
 };
+use super::lifecycle_drain::drain_claimed_management_op_sync;
 use super::lifecycle_ops::{
-    check_management_replay, check_management_replay_after_write, drain_plugin_sync,
-    load_operation_admin_view, settle_drain_failure, sync_all_plugin_tasks,
+    check_management_replay, check_management_replay_after_write, load_operation_admin_view,
+    sync_all_plugin_tasks,
 };
 use super::op_settlement::{complete_foreground_non_staged_op, complete_non_staged_app_op};
 use super::reauth::{ConsentPayload, digest_grants, now_unix};
-use super::recovery::settle_interrupted_lifecycle_operation;
 use super::service::{
     PluginService, run_app_read, run_blocking, run_foreground_app_tx, run_foreground_store_sync,
 };
@@ -182,7 +182,7 @@ impl PluginService {
         let idem = input.idempotency_key;
         let req = input.request;
         let st_guard = state.clone();
-        let (updated, claim, _op_guard) = match run_app_write_tx(state, move |app| {
+        let (updated, op_id, drain) = match run_app_write_tx(state, move |app| {
             let accepted = app.accept_plugin_operation(&AcceptPluginOperation {
                 plugin_id: Some(pid.clone()),
                 subject: PluginSubject::User(actor),
@@ -208,8 +208,16 @@ impl PluginService {
             )?;
             let claim =
                 app.claim_plugin_command(op_id, accepted.operation.revision, None, 0, now_unix())?;
-            let guard = st_guard.plugins.try_acquire_staged_op(op_id);
-            Ok(OpBegin::Proceed((updated, claim, guard)))
+            let drain = if updated.lifecycle == PluginLifecycle::Draining {
+                let guard = st_guard.plugins.try_acquire_staged_op(op_id);
+                Some((claim, guard))
+            } else {
+                // Already disabled: no separate drain to await, so the grants
+                // and their operation result can commit in the same App tx.
+                complete_non_staged_app_op(app, &claim, true, "revoked")?;
+                None
+            };
+            Ok(OpBegin::Proceed((updated, op_id, drain)))
         })
         .await?
         {
@@ -217,22 +225,14 @@ impl PluginService {
             OpBegin::Proceed(triple) => triple,
         };
 
-        let op_id = claim.operation_id();
-        if updated.lifecycle == PluginLifecycle::Draining {
+        if let Some((claim, _op_guard)) = drain {
             self.in_flight()
                 .close_dispatch(plugin_id, updated.generation);
             let s = state.clone();
-            let pid = plugin_id.to_string();
             let reason = input.reason;
             return run_blocking(move || {
                 let _guard = _op_guard;
-                if let Err(err) =
-                    drain_plugin_sync(&s.plugins, &s, &pid, op_id, &updated, Some(&reason))
-                {
-                    settle_drain_failure(&s, &claim, &err);
-                    return Err(err);
-                }
-                complete_foreground_non_staged_op(&s, &claim, true, "revoked")?;
+                drain_claimed_management_op_sync(&s, &updated, &claim, Some(&reason), "revoked")?;
                 super::registry_sync::sync_registry_snapshot(&s, true)?;
                 load_operation_admin_view(&s.store, op_id)
             })
@@ -240,12 +240,7 @@ impl PluginService {
         }
         self.in_flight()
             .close_dispatch(plugin_id, updated.generation.saturating_add(1));
-        run_app_write_tx(state, move |app| {
-            let _guard = _op_guard;
-            complete_non_staged_app_op(app, &claim, true, "revoked")?;
-            load_app_operation_admin_view(app, op_id)
-        })
-        .await
+        run_app_read(state, move |store| load_operation_admin_view(store, op_id)).await
     }
 
     pub async fn revoke_trust_key(
@@ -429,38 +424,35 @@ fn drain_existing_active_plugin(
     if plugin.lifecycle == PluginLifecycle::Enabling
         && let Some(active_op) = plugin.active_operation_id
     {
-        let finalized = run_foreground_store_sync(state, |store| {
-            match store.finalize_plugin_lifecycle_checked(
-                &PluginLifecycleObservation {
-                    plugin_id: pid.clone(),
-                    operation_id: active_op,
-                    revision: plugin.revision,
-                    generation: plugin.generation,
-                    workers_exited: true,
-                    unknown_effects_reconciled: true,
-                    validation_succeeded: false,
-                },
-                Some(reason),
-            ) {
-                Ok(_) => {
-                    let _ = settle_interrupted_lifecycle_operation(store, active_op, false, reason);
-                    Ok(true)
-                }
-                Err(StoreError::Plugin(PluginError::Conflict)) => {
-                    if store.get_plugin(&pid)?.is_none_or(|cur| {
-                        matches!(
-                            cur.lifecycle,
-                            PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
-                        )
-                    }) {
-                        Ok(false)
-                    } else {
-                        Err(PluginServiceError::Store(PluginError::Conflict.into()))
-                    }
-                }
-                Err(err) => Err(err.into()),
+        let finalized = match run_foreground_store_sync(state, |store| {
+            Ok(store.app_write(|app| {
+                app.finalize_interrupted_plugin_lifecycle(
+                    &PluginLifecycleObservation {
+                        plugin_id: pid.clone(),
+                        operation_id: active_op,
+                        revision: plugin.revision,
+                        generation: plugin.generation,
+                        workers_exited: true,
+                        unknown_effects_reconciled: true,
+                        validation_succeeded: false,
+                    },
+                    Some(reason),
+                )
+            })?)
+        }) {
+            Ok(_) => true,
+            Err(PluginServiceError::Store(StoreError::Plugin(PluginError::Conflict)))
+                if state.store.get_plugin(&pid)?.is_none_or(|cur| {
+                    matches!(
+                        cur.lifecycle,
+                        PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
+                    )
+                }) =>
+            {
+                false
             }
-        })?;
+            Err(err) => return Err(err),
+        };
         if finalized {
             let _ = sync_all_plugin_tasks(state, &pid);
         }
@@ -505,13 +497,7 @@ fn drain_existing_active_plugin(
         }
         Err(err) => return Err(err),
     };
-    let op_id = claim.operation_id();
-    if let Err(err) = drain_plugin_sync(&state.plugins, state, &pid, op_id, &draining, Some(reason))
-    {
-        settle_drain_failure(state, &claim, &err);
-        return Err(err);
-    }
-    complete_foreground_non_staged_op(state, &claim, true, reason)?;
+    drain_claimed_management_op_sync(state, &draining, &claim, Some(reason), reason)?;
     super::registry_sync::sync_registry_snapshot(state, true)?;
     Ok(())
 }

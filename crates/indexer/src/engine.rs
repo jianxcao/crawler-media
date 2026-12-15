@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
 
@@ -7,8 +8,8 @@ use parking_lot::RwLock;
 use crate::fetch::{FetchRequest, Fetcher};
 use crate::profile::Profile;
 use crate::provider::{
-    ProviderAvailability, ProviderCallContext, ProviderCapability, ResolvedDownload, SearchQuery,
-    SiteFetch, SiteRateLimiter,
+    ProviderAvailability, ProviderCallContext, ProviderCapability, ProviderSiteVersion,
+    ResolvedDownload, SearchQuery, SiteFetch, SiteRateLimiter,
 };
 use crate::registry::{RegistryCandidate, RegistrySnapshot};
 use crate::{IndexerError, RegistryError, SiteFailureKind};
@@ -41,6 +42,7 @@ enum Mode<'a> {
         keyword: &'a str,
         page: u32,
         categories: &'a [String],
+        site_versions: Option<&'a HashMap<SiteId, ProviderSiteVersion<'a>>>,
     },
     Rss,
 }
@@ -160,6 +162,29 @@ impl Indexer {
                 keyword,
                 page: page.max(1),
                 categories,
+                site_versions: None,
+            },
+        )
+    }
+
+    /// Freeze Site versions for providers using host-managed credentials.
+    pub fn search_page_categories_at_sites_with_snapshot(
+        &self,
+        snapshot: &RegistrySnapshot,
+        sites: &[Site],
+        keyword: &str,
+        page: u32,
+        categories: &[String],
+        site_versions: &HashMap<SiteId, ProviderSiteVersion<'_>>,
+    ) -> SearchOutcome {
+        self.run(
+            snapshot,
+            sites,
+            Mode::Search {
+                keyword,
+                page: page.max(1),
+                categories,
+                site_versions: Some(site_versions),
             },
         )
     }
@@ -347,6 +372,7 @@ impl Indexer {
                 keyword,
                 page,
                 categories,
+                site_versions,
             } => {
                 tracing::debug!(site = %site.name, keyword = %keyword, "正在索引站点搜索");
                 let query = SearchQuery {
@@ -354,7 +380,16 @@ impl Indexer {
                     page,
                     categories,
                 };
-                entry.provider().search(&ctx, site, &query)
+                if let Some(versions) = site_versions {
+                    let version = versions.get(&site.id).ok_or_else(|| {
+                        IndexerError::InvalidInput("missing search site version".into())
+                    })?;
+                    entry
+                        .provider()
+                        .search_at_site_version(&ctx, site, &query, *version)
+                } else {
+                    entry.provider().search(&ctx, site, &query)
+                }
             }
             Mode::Rss => {
                 tracing::debug!(site = %site.name, "正在拉取索引站点 RSS");

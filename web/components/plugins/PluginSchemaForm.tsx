@@ -7,7 +7,7 @@ import {
   type SchemaOptionItem,
 } from "@/components/plugins/PluginSchemaFields";
 import type { SecretConfiguredStatus, SecretWriteAction } from "@/lib/api/plugins";
-import { PluginConfigRestartError } from "@/lib/api/plugin-workflows";
+import { isPluginConfigConflict, PluginConfigRestartError } from "@/lib/api/plugin-workflows";
 import {
   buildInitialValues,
   computeSecretPaths,
@@ -388,7 +388,7 @@ export function PluginSchemaForm({
       setSecretActions({});
       setSecretValues({});
     } catch (err) {
-      if (err instanceof PluginConfigRestartError) {
+      if (err instanceof PluginConfigRestartError || isPluginConfigConflict(err)) {
         setSecretActions({});
         setSecretValues({});
       }

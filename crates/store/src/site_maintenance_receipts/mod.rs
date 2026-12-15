@@ -314,6 +314,7 @@ impl App<'_> {
             crate::plugin_events::emit_outbox_event_in_tx(&tx, ev)?;
         }
         let updated = fetch_by_id(&tx, &input.receipt_id)?.ok_or(PluginError::NotFound)?;
+        crate::plugins::record_site_receipt_transition(self, &updated, input.expected_revision)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -386,6 +387,7 @@ impl App<'_> {
             crate::plugin_events::emit_outbox_event_in_tx(&tx, ev)?;
         }
         let updated = fetch_by_id(&tx, &input.receipt_id)?.ok_or(PluginError::NotFound)?;
+        crate::plugins::record_site_receipt_transition(self, &updated, input.expected_revision)?;
         tx.commit()?;
         Ok(updated)
     }

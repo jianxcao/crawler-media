@@ -157,7 +157,7 @@ pub(super) async fn update_task(
     }
     match state
         .plugins()
-        .update_task(
+        .update_task_with_restore_precondition(
             &state,
             &id,
             &task_id,
@@ -170,6 +170,7 @@ pub(super) async fn update_task(
                 idempotency_key: w.idempotency_key,
                 request: w.request,
             },
+            w.body.restore_precondition,
         )
         .await
     {

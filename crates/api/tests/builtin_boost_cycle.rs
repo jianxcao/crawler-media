@@ -468,8 +468,13 @@ async fn auto_cleanup_files_cleans_eligible_retained_while_respecting_protection
     );
     seed_library_file_entry(env.state.store().as_ref(), &f_lib);
     for (tid, f) in [(&t_ok, &f_ok), (&t_hr, &f_hr), (&t_lib, &f_lib)] {
-        let pjson =
-            json!({ "save_path": stage, "allowed_roots": [stage], "paths": [f] }).to_string();
+        let pjson = plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities(
+            &env.state.store(),
+            tid,
+            &stage,
+            &[&stage],
+            &[f],
+        );
         env.state
             .store()
             .mark_boost_task_retained_with_paths(tid, 1, 100, Some(&pjson), 1_700_000_010)

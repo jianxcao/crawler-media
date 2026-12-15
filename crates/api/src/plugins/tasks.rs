@@ -33,6 +33,34 @@ fn task_spec(binding_id: PluginTaskBindingId, binding: &PluginTaskBinding) -> jo
     }
 }
 
+pub(super) fn enqueue_manual_task(
+    reservation: &crate::JobsReservation<'_>,
+    operation_id: uuid::Uuid,
+    binding: &PluginTaskBinding,
+    input: serde_json::Value,
+) -> Result<(domain::JobId, Option<JobDefId>), PluginServiceError> {
+    let binding_id = PluginTaskBindingId::from_uuid(binding.binding_id);
+    let queue = reservation.acquire()?;
+    // A first run may introduce a manual-only binding. An older pending
+    // projection cannot admit the Job: enqueue checks its exact Jobs fence.
+    let projected = if binding.projection_pending() {
+        queue
+            .project_plugin_task(&task_spec(binding_id, binding))?
+            .fence
+            .def_id
+    } else {
+        None
+    };
+    let job = queue.enqueue_plugin_manual(&jobs::NewPluginManualJob {
+        operation_id: domain::PluginOperationId::from_uuid(operation_id),
+        binding_id,
+        generation: binding.generation,
+        definition_revision: binding.definition_revision,
+        input,
+    })?;
+    Ok((job, projected))
+}
+
 pub(super) fn is_plugin_active_for_binding(
     state: &ApiState,
     binding: &PluginTaskBinding,
@@ -58,6 +86,15 @@ pub(super) fn sync_task_binding_with_handles(
     binding: &PluginTaskBinding,
 ) -> Result<(), PluginServiceError> {
     let plugin = store.get_plugin(&binding.plugin_id)?;
+    // Enabling can still succeed at this same generation. Closing its
+    // fence now would make any subsequent projection permanently stale.
+    if plugin.as_ref().is_some_and(|p| {
+        p.lifecycle == PluginLifecycle::Enabling
+            && p.desired_enabled
+            && p.generation == binding.generation
+    }) {
+        return Ok(());
+    }
     let plugin_active = plugin.is_some_and(|p| {
         p.lifecycle == PluginLifecycle::Enabled
             && p.desired_enabled
@@ -77,17 +114,27 @@ pub(super) fn sync_task_binding_with_handles(
         let reservation = jobs.reserve()?;
         let queue = reservation.acquire()?;
         let proj = if plugin_active {
-            let spec = task_spec(binding_id, &current);
-            let proj = queue.project_plugin_task(&spec)?;
-            if spec.enabled && spec.schedule.is_some() {
-                queue.ensure_scheduled_identity(0, jobs::JobIdentity::plugin_task(binding_id))?;
-            }
-            proj
+            queue.project_plugin_task(&task_spec(binding_id, &current))?
         } else {
             queue.close_plugin_task(binding_id, current.generation, current.definition_revision)?
         };
-        proj.fence.def_id.map(|id| id.to_string())
+        if proj.fence.generation != current.generation
+            || proj.fence.definition_revision != current.definition_revision
+            || proj.fence.closed == plugin_active
+        {
+            return Ok(());
+        }
+        proj.fence.def_id
     };
+    acknowledge_projection(store, &current, def_id)
+}
+
+pub(super) fn acknowledge_projection(
+    store: &store::Store,
+    current: &PluginTaskBinding,
+    def_id: Option<JobDefId>,
+) -> Result<(), PluginServiceError> {
+    let def_id = def_id.map(|id| id.to_string());
     match store.acknowledge_plugin_task_sync(
         current.binding_id,
         current.generation,
@@ -105,12 +152,6 @@ pub(super) fn sync_task_binding_with_handles(
             Ok(())
         }
         Err(error) => Err(error.into()),
-    }
-}
-
-fn disable_stale_task_def(state: &ApiState, def_id: JobDefId) {
-    if let Ok(queue) = state.jobs.acquire() {
-        let _ = queue.set_def_enabled_by_id(def_id, false);
     }
 }
 
@@ -183,9 +224,6 @@ pub fn run_task_job(state: &ApiState, job: &jobs::Job) -> Result<(), String> {
         .get_plugin_task_binding_by_id(binding_id.as_uuid())
         .map_err(|e| e.to_string())?
     else {
-        if let Some(def_id) = job.def_id {
-            disable_stale_task_def(state, def_id);
-        }
         return Ok(());
     };
     let Some(plugin) = state
@@ -200,14 +238,35 @@ pub fn run_task_job(state: &ApiState, job: &jobs::Job) -> Result<(), String> {
         || !plugin.desired_enabled
         || plugin.generation != binding.generation
     {
-        if let Some(def_id) = job.def_id {
-            disable_stale_task_def(state, def_id);
-        }
         return Ok(());
     }
-    let input_override = serde_json::from_str::<serde_json::Value>(&job.payload)
-        .ok()
-        .and_then(|v| v.get("input").cloned());
+    // Only the fenced projector can disable or rewrite a definition; the
+    // Job being checked here may have been claimed under an older snapshot.
+    let mut payload: serde_json::Value = serde_json::from_str(&job.payload)
+        .map_err(|e| format!("invalid plugin task payload: {e}"))?;
+    let input_override = payload.get_mut("input").map(serde_json::Value::take);
+    let current = match (job.def_id, payload.get("manual")) {
+        (None, Some(fence)) => {
+            fence["generation"].as_i64() == Some(binding.generation)
+                && fence["definition_revision"].as_i64() == Some(binding.definition_revision)
+                && input_override.is_some()
+        }
+        (Some(def_id), None) => {
+            binding.definition.interval_secs.is_some()
+                && input_override.is_none()
+                && job.periodic_task_claim.is_some_and(|fence| {
+                    !fence.closed
+                        && fence.binding_id == binding_id
+                        && fence.def_id == Some(def_id)
+                        && fence.generation == binding.generation
+                        && fence.definition_revision == binding.definition_revision
+                })
+        }
+        _ => false,
+    };
+    if !current {
+        return Ok(());
+    }
     let Some(site_obs) = resolve_task_site(state, &binding, input_override.as_ref())? else {
         return Ok(());
     };

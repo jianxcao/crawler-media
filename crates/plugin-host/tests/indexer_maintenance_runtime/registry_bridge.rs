@@ -458,3 +458,72 @@ fn wasm_indexer_and_maintenance_propagate_provider_id_on_invocations() {
         "expected provider_id=Some(\"checkin\"), got {maint_observed:?}"
     );
 }
+
+#[test]
+fn round31_site_wasm_maintenance_keeps_the_submitted_epoch() {
+    let runtime = PluginRuntime::new(Limits::default()).unwrap();
+    let ports = Arc::new(FakeSitePorts::new(&[
+        "http",
+        "http:site-auth",
+        "read:sites",
+        "kv",
+    ]));
+    let site = sample_site();
+    ports
+        .epochs
+        .lock()
+        .unwrap()
+        .insert(site.id.to_string(), "account-A".into());
+    ports.sites.lock().unwrap().insert(
+        site.id.to_string(),
+        plugin_api::SiteView {
+            handle: site.id.to_string(),
+            id: site.id.to_string(),
+            name: "Sample".into(),
+            enabled: true,
+            profile_ref: site.profile_id.clone(),
+            capabilities: vec!["search".into()],
+            maintenance_policy: "http".into(),
+        },
+    );
+    let host = runtime.host(ports.clone());
+    let compiled = host
+        .load_maintenance(MAINTENANCE_WASM, plugin_host::MAINTENANCE_WORLD)
+        .unwrap();
+    let provider = WasmMaintenanceProvider::new(
+        host,
+        compiled,
+        WasmMaintenanceConfig {
+            plugin_id: "org.example.site".into(),
+            provider_id: "checkin".into(),
+            descriptor: sample_maintenance_descriptor(),
+            trust: PluginTrust::BuiltIn,
+            rate_limiter: None,
+        },
+    );
+    let perform = || {
+        provider.run_at_site_version(
+            &MaintenanceCallContext {
+                generation: 1,
+                fetcher: &NoopSiteFetch,
+            },
+            &site,
+            IdxMaintenanceAction::CheckIn,
+            "http-checkin",
+            indexer::ProviderSiteVersion {
+                revision: 1,
+                credential_epoch: "account-A",
+            },
+        )
+    };
+    perform().unwrap();
+    let calls = ports.http_calls.lock().unwrap().len();
+    assert!(calls > 0);
+    ports
+        .epochs
+        .lock()
+        .unwrap()
+        .insert(site.id.to_string(), "account-B".into());
+    assert!(matches!(perform(), Err(IndexerError::Fetch(_))));
+    assert_eq!(ports.http_calls.lock().unwrap().len(), calls);
+}

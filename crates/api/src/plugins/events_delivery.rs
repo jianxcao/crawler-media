@@ -11,7 +11,6 @@ use plugin_api::{
     SiteCheckinAfterEvent, TransferCompletedEvent,
 };
 use plugin_package::PluginManifest;
-use store::Store;
 use store::plugin_events::{
     ClaimedOutboxDelivery, MarkDeadLetterInput, MarkDeliveredInput, OutboxDb, OutboxEventRecord,
     ScheduleRetryInput,
@@ -19,6 +18,7 @@ use store::plugin_events::{
 use store::plugins::{
     PluginEffectObservation, PluginLifecycle, PluginOperationState, PluginRecord, RecordPluginAudit,
 };
+use store::{Store, StoreError};
 use uuid::Uuid;
 
 use super::events::{
@@ -30,35 +30,70 @@ use super::ports::strip_site_prefix;
 use super::wasm_runner::resolve_plugin_trust;
 use progress::{DeliveryTarget, execute_target_components};
 
+#[derive(Debug, thiserror::Error)]
+enum ResolutionError {
+    #[error("{0}")]
+    Rejected(String),
+    #[error("{0}")]
+    Failed(String),
+    #[error("plugin event authority lookup: {0}")]
+    Store(#[from] StoreError),
+}
+
+impl ResolutionError {
+    fn retryable(&self) -> bool {
+        match self {
+            Self::Store(
+                StoreError::ReadBusy
+                | StoreError::ReadClosed
+                | StoreError::ReadDeadline
+                | StoreError::ReadCancelled
+                | StoreError::WriteBusy,
+            ) => true,
+            Self::Store(StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, _))) => {
+                matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::DatabaseLocked
+                        | rusqlite::ErrorCode::OperationInterrupted
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn rejected(&self) -> bool {
+        matches!(
+            self,
+            Self::Rejected(_) | Self::Store(StoreError::Plugin(_) | StoreError::Missing(_))
+        )
+    }
+}
+
 fn resolve_event_authority_mode(
     store: &Store,
     plugin: &PluginRecord,
     credential_bound: bool,
     event: &OutboxEventRecord,
-) -> Result<PolicyAuthority, String> {
+) -> Result<PolicyAuthority, ResolutionError> {
     if !credential_bound {
-        let authority = store
-            .issue_plugin_state_authority(plugin, None)
-            .map_err(|e| format!("failed to issue plugin authority: {e}"))?;
+        let authority = store.issue_plugin_state_authority(plugin, None)?;
         return Ok(PolicyAuthority::Fixed {
             authority,
             credential_epoch: None,
         });
     }
     let (resolved_site_id, _, _) = extract_event_scope(event);
-    let raw_site = resolved_site_id
-        .as_deref()
-        .ok_or_else(|| "credential-bound plugin event missing site_id".to_string())?;
+    let raw_site = resolved_site_id.as_deref().ok_or_else(|| {
+        ResolutionError::Rejected("credential-bound plugin event missing site_id".into())
+    })?;
     let sid = SiteId::from_str(strip_site_prefix(raw_site))
-        .map_err(|_| format!("invalid event site_id `{raw_site}`"))?;
+        .map_err(|_| ResolutionError::Rejected("invalid event site_id".into()))?;
     let obs = store
-        .observe_site(sid)
-        .map_err(|e| format!("failed to observe site: {e}"))?
-        .ok_or_else(|| "event site not found".to_string())?;
+        .observe_site(sid)?
+        .ok_or_else(|| ResolutionError::Rejected("event site not found".into()))?;
     let epoch = obs.credential_epoch().storage_key().to_string();
-    let authority = store
-        .issue_plugin_state_authority(plugin, Some(&obs))
-        .map_err(|e| format!("failed to issue site-bound plugin authority: {e}"))?;
+    let authority = store.issue_plugin_state_authority(plugin, Some(&obs))?;
     Ok(PolicyAuthority::Fixed {
         authority,
         credential_epoch: Some(epoch),
@@ -69,34 +104,32 @@ fn resolve_delivery_targets(
     ctx: &EventDispatchContext,
     plugin_id: &str,
     event: &OutboxEventRecord,
-) -> Result<(PluginRecord, Vec<DeliveryTarget>), String> {
+) -> Result<(PluginRecord, Vec<DeliveryTarget>), ResolutionError> {
     let event_kind = event.event_kind.as_str();
     let plugin = ctx
         .store
-        .get_plugin(plugin_id)
-        .map_err(|e| format!("failed to load plugin: {e}"))?
-        .ok_or_else(|| "plugin not installed".to_string())?;
+        .get_plugin(plugin_id)?
+        .ok_or_else(|| ResolutionError::Rejected("plugin not installed".into()))?;
     if plugin.lifecycle != PluginLifecycle::Enabled || !plugin.desired_enabled {
-        return Err("plugin is disabled".to_string());
+        return Err(ResolutionError::Rejected("plugin is disabled".into()));
     }
-    if !plugin_holds_dual_event_grants_for_event(&ctx.store, plugin_id, event) {
-        return Err(format!(
+    if !plugin_holds_dual_event_grants_for_event(&ctx.store, plugin_id, event)? {
+        return Err(ResolutionError::Rejected(format!(
             "missing scoped hooks:{event_kind} or events:{event_kind} grant"
-        ));
+        )));
     }
     let version = ctx
         .store
-        .get_plugin_version(&plugin.plugin_id, &plugin.package_hash)
-        .map_err(|e| format!("failed to load plugin version: {e}"))?
-        .ok_or_else(|| "active plugin version missing".to_string())?;
+        .get_plugin_version(&plugin.plugin_id, &plugin.package_hash)?
+        .ok_or_else(|| ResolutionError::Rejected("active plugin version missing".into()))?;
     let manifest = serde_json::from_str::<PluginManifest>(&version.manifest_json)
-        .map_err(|e| format!("invalid manifest JSON: {e}"))?;
+        .map_err(|e| ResolutionError::Failed(format!("invalid manifest JSON: {e}")))?;
     let authority_mode =
         resolve_event_authority_mode(&ctx.store, &plugin, version.credential_bound, event)?;
     let host = ctx
         .plugins
         .wasm_host()
-        .map_err(|e| format!("wasm host unavailable: {e}"))?;
+        .map_err(|e| ResolutionError::Failed(format!("wasm host unavailable: {e}")))?;
     let trust = resolve_plugin_trust(
         &plugin.plugin_id,
         &version.signature_status,
@@ -122,6 +155,7 @@ fn resolve_delivery_targets(
             &ctx.deps,
             &host,
             &plugin,
+            &version,
             comp,
             event_kind,
             authority_mode.clone(),
@@ -129,15 +163,17 @@ fn resolve_delivery_targets(
             EVENT_NOTIFY_TIMEOUT_MS,
         )
         .ok_or_else(|| {
-            format!(
+            ResolutionError::Failed(format!(
                 "failed to load policy component `{}` for hook {event_kind}",
                 comp.id
-            )
+            ))
         })?;
         targets.push((hook.priority, comp.id.clone(), invoker));
     }
     if targets.is_empty() {
-        return Err(format!("no policy component declared hook {event_kind}"));
+        return Err(ResolutionError::Rejected(format!(
+            "no policy component declared hook {event_kind}"
+        )));
     }
     targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok((plugin, targets))
@@ -293,7 +329,7 @@ fn dead_letter_pre_delivery_error(
     reason: String,
     clamped_now: i64,
 ) -> bool {
-    let _ = store.mark_dead_letter(
+    if let Err(err) = store.mark_dead_letter(
         db,
         &MarkDeadLetterInput {
             event_id: item.event.event_id.clone(),
@@ -302,7 +338,10 @@ fn dead_letter_pre_delivery_error(
             error: reason,
             now_ms: clamped_now,
         },
-    );
+    ) {
+        tracing::warn!(event_id = %item.event.event_id, error = %err, "Failed to settle pre-delivery rejection");
+        return false;
+    }
     append_delivery_audit(
         store,
         &item.delivery.plugin_id,
@@ -332,21 +371,40 @@ pub(super) fn deliver_claimed_item(
 
     let (plugin, targets) = match resolve_delivery_targets(ctx, &plugin_id, &item.event) {
         Ok(found) => found,
-        Err(reason) => {
+        Err(error) => {
+            let reason = error.to_string();
+            if error.retryable() && item.delivery.attempt_count < MAX_EVENT_ATTEMPTS {
+                return schedule_delivery_retry(
+                    &ctx.store,
+                    db,
+                    &item,
+                    claim_nonce,
+                    reason,
+                    None,
+                    pre_now,
+                );
+            }
+            let (state, phase) = if error.rejected() {
+                (
+                    PluginOperationState::Rejected,
+                    format!("rejected: {reason}"),
+                )
+            } else {
+                (PluginOperationState::Failed, format!("failed: {reason}"))
+            };
             let generation = ctx
                 .store
                 .get_plugin(&plugin_id)
                 .ok()
                 .flatten()
                 .map(|p| p.generation);
-            let phase = format!("rejected: {reason}");
             return dead_letter_pre_delivery_error(
                 &ctx.store,
                 db,
                 &item,
                 generation,
                 claim_nonce,
-                PluginOperationState::Rejected,
+                state,
                 phase,
                 reason,
                 pre_now,
@@ -533,8 +591,6 @@ fn settle_notify_failure(
     retry_after: Option<u64>,
     clamped_now: i64,
 ) -> bool {
-    let plugin_id = item.delivery.plugin_id.clone();
-    let event_id = item.event.event_id.clone();
     if item.delivery.attempt_count >= MAX_EVENT_ATTEMPTS {
         return dead_letter_failure(
             &ctx.store,
@@ -547,6 +603,28 @@ fn settle_notify_failure(
             clamped_now,
         );
     }
+    schedule_delivery_retry(
+        &ctx.store,
+        db,
+        &item,
+        claim_nonce,
+        reason,
+        retry_after,
+        clamped_now,
+    )
+}
+
+fn schedule_delivery_retry(
+    store: &Store,
+    db: OutboxDb,
+    item: &ClaimedOutboxDelivery,
+    claim_nonce: String,
+    reason: String,
+    retry_after: Option<u64>,
+    clamped_now: i64,
+) -> bool {
+    let plugin_id = item.delivery.plugin_id.clone();
+    let event_id = item.event.event_id.clone();
     let delay = retry_delay_ms(item.delivery.attempt_count, retry_after);
     let next_attempt = clamped_now.saturating_add(delay);
     tracing::warn!(
@@ -557,7 +635,7 @@ fn settle_notify_failure(
         reason = %reason,
         "Plugin event delivery failed; scheduling retry"
     );
-    if let Err(err) = ctx.store.schedule_retry(
+    if let Err(err) = store.schedule_retry(
         db,
         &ScheduleRetryInput {
             event_id,

@@ -117,6 +117,11 @@ fn run_job_blocking(state: &ApiState, id: JobDefId) -> Response {
     let Some(def) = defs.into_iter().find(|d| d.id == id) else {
         return err(StatusCode::NOT_FOUND, "job.missing", "任务不存在");
     };
+    // Plugin runs require the binding revision, validated input and a
+    // durable operation key. Never repurpose a scheduled child here.
+    if def.kind == jobs::JobKind::PluginTask {
+        return plugin_task_configuration_conflict();
+    }
     if !def.enabled {
         // 禁用任务不入队：显式 409，而不是 queued:true 却没入队（DB8 4.2）。
         return err(
@@ -216,7 +221,7 @@ fn plugin_task_configuration_conflict() -> Response {
     err(
         StatusCode::CONFLICT,
         "job.use_plugin_tasks",
-        "请通过插件设置更新该任务的启停或周期",
+        "请通过插件设置运行该任务或更新启停和周期",
     )
 }
 

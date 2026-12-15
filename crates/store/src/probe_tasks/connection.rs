@@ -106,6 +106,7 @@ impl crate::LibraryConnection<'_> {
                     }
                     return Err(error.into());
                 }
+                crate::probe_analysis::deferred::forget(&tx, unit.ledger_id)?;
             }
             Ok(true)
         })();
@@ -413,7 +414,7 @@ impl crate::LibraryConnection<'_> {
     ) -> Result<bool, StoreError> {
         let changed = self.library.execute(
             "UPDATE probe_job_units SET sampling_plan_json = ?3
-             WHERE job_id = ?1 AND file_id = ?2",
+             WHERE job_id = ?1 AND file_id = ?2 AND status IN ('queued','running')",
             params![job_id, ledger_id, sampling_plan_json],
         )?;
         Ok(changed > 0)
@@ -427,7 +428,7 @@ impl crate::LibraryConnection<'_> {
     ) -> Result<bool, StoreError> {
         let changed = self.library.execute(
             "UPDATE probe_job_units SET detection_outcome_json = ?3
-             WHERE job_id = ?1 AND file_id = ?2",
+             WHERE job_id = ?1 AND file_id = ?2 AND status IN ('queued','running')",
             params![job_id, ledger_id, detection_outcome_json],
         )?;
         Ok(changed > 0)

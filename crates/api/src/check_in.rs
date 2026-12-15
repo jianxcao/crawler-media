@@ -158,6 +158,14 @@ pub(crate) fn uses_api_check_in(profile: &indexer::Profile, site: &Site) -> bool
             .is_some_and(|k| !k.trim().is_empty())
 }
 
+pub(crate) fn select_native_check_in(
+    profile: &indexer::Profile,
+    site: &Site,
+    requested: Option<&str>,
+) -> bool {
+    uses_api_check_in(profile, site) && requested.is_none_or(|id| id == site.profile_id)
+}
+
 pub(crate) fn uses_cookie_maintenance(profile: &indexer::Profile, site: &Site) -> bool {
     match profile.framework {
         indexer::Framework::Nexusphp => true,

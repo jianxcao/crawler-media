@@ -46,6 +46,7 @@ pub fn run_plugin_command_for_test(
     let job = jobs::Job {
         id: domain::JobId::new(),
         def_id: None,
+        periodic_task_claim: None,
         kind: jobs::JobKind::PluginCommand,
         scope: jobs::JobScope::PluginOperation(op_id),
         status: jobs::JobStatus::Running,
@@ -84,6 +85,7 @@ pub fn run_plugin_reconcile_for_test(
     let job = jobs::Job {
         id: domain::JobId::new(),
         def_id: None,
+        periodic_task_claim: None,
         kind: jobs::JobKind::PluginReconcile,
         scope: jobs::JobScope::PluginOperation(op_id),
         status: jobs::JobStatus::Running,

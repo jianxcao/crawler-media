@@ -405,6 +405,8 @@ fn seed_retained_cleanup_plan(
         None,
     );
     let pjson = support::plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities(
+        store,
+        &tf,
         stage,
         &[stage],
         &[target_file],

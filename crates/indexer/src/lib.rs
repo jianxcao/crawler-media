@@ -30,8 +30,9 @@ pub use profile::{ApiDialect, CategoryMapping, Framework, Profile, normalize_cat
 pub use provider::{
     AuthType, IndexerProvider, MaintenanceAction, MaintenanceCallContext, MaintenanceDescriptor,
     MaintenanceOutcome, MaintenanceProvider, MaintenanceState, ProviderAvailability,
-    ProviderCallContext, ProviderCapability, ProviderCategory, ProviderDescriptor, ProviderSource,
-    ResolvedDownload, SearchQuery, SiteFetch, SiteRateLimiter, UserStats,
+    ProviderCallContext, ProviderCapability, ProviderCategory, ProviderDescriptor,
+    ProviderSiteVersion, ProviderSource, ResolvedDownload, SearchQuery, SiteFetch, SiteRateLimiter,
+    UserStats,
 };
 pub use registry::{
     IndexerEntry, MaintenanceEntry, RegistryCandidate, RegistrySnapshot, parse_plugin_provider_id,

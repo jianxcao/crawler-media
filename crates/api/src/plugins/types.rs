@@ -287,6 +287,32 @@ pub struct PluginConfigView {
     pub schema_revision: String,
     pub values: serde_json::Value,
     pub secrets: BTreeMap<String, SecretConfiguredStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_revision_change: Option<PluginConfigTaskChange>,
+}
+
+/// Exact task revision transition committed by a config write; GET omits it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginConfigTaskChange {
+    pub task_id: String,
+    pub binding_id: Uuid,
+    pub previous_definition_revision: i64,
+    pub definition_revision: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PluginTaskRevision {
+    pub task_id: String,
+    pub binding_id: Uuid,
+    pub definition_revision: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PluginTaskRestorePrecondition {
+    pub binding_id: Uuid,
+    pub generation: i64,
 }
 
 #[derive(Clone)]
@@ -690,7 +716,7 @@ pub struct TaskAdminView {
 pub struct UpdateTaskInput {
     pub actor_user_id: UserId,
     pub enabled: bool,
-    pub interval_secs: i64,
+    pub interval_secs: Option<i64>,
     pub config: serde_json::Value,
     pub expected_revision: i64,
     pub idempotency_key: String,

@@ -672,6 +672,21 @@ async fn provider_site_grants_enforced_and_set_cookie_capture_restricted_to_main
     }
 }
 
+fn build_site_bound_task_package(plugin_id: &str) -> Vec<u8> {
+    use plugin_http_support::pkg;
+
+    let manifest =
+        pkg::task_manifest_with_options(plugin_id, "1.0.0", 1, true, &["http:site-auth"]);
+    let config = pkg::sample_schema(false, None);
+    let input = br#"{"type":"object","additionalProperties":false,"properties":{"site_id":{"type":"string"},"action":{"type":"string"}}}"#;
+    build_stored_zip(&[
+        ("plugin.toml", manifest.as_bytes()),
+        ("schemas/config.schema.json", config.as_bytes()),
+        ("schemas/task.schema.json", input),
+        ("components/worker.wasm", pkg::task_wasm()),
+    ])
+}
+
 #[tokio::test]
 async fn run_task_job_resolves_site_id_from_input_override_with_config_fallback() {
     struct CaptureRunner(Arc<parking_lot::Mutex<Vec<Option<SiteId>>>>);
@@ -700,15 +715,7 @@ async fn run_task_job_resolves_site_id_from_input_override_with_config_fallback(
     let (site_a, site_b) = (env.insert_site("TaskSiteA"), env.insert_site("TaskSiteB"));
 
     let pid = "org.example.cb-task-input";
-    let zip = plugin_http_support::pkg::build_task_package_custom(
-        pid,
-        "1.0.0",
-        1,
-        false,
-        None,
-        true,
-        &["http:site-auth"],
-    );
+    let zip = build_site_bound_task_package(pid);
     let inst = env
         .install_pkg(
             &zip,
@@ -728,37 +735,51 @@ async fn run_task_job_resolves_site_id_from_input_override_with_config_fallback(
     let rec = env.state.store().get_plugin(pid).unwrap().unwrap();
     let def = store::plugins::PluginTaskDefinition {
         enabled: true,
-        interval_secs: Some(300),
+        interval_secs: None,
         public_config: json!({ "site_id": site_b.to_string() }),
     };
-    env.state
+    let binding = env
+        .state
         .store()
         .save_plugin_task_binding(&rec, "sync", binding.definition_revision, &def)
         .unwrap();
 
-    let b_id = domain::PluginTaskBindingId::from_uuid(binding.binding_id);
-    let mk_job = |input: Value| jobs::Job {
-        id: domain::JobId::new(),
-        def_id: None,
-        kind: jobs::JobKind::PluginTask,
-        scope: jobs::JobScope::PluginTask(b_id),
-        status: jobs::JobStatus::Running,
-        attempt: 1,
-        payload: json!({ "binding_id": b_id, "plugin_id": pid, "task_id": "sync", "input": input })
-            .to_string(),
-        run_after: 0,
-        started_at: Some(1),
-        finished_at: None,
-        error: None,
-        progress: None,
-        concurrency_key: None,
-        timeout_secs: Some(60),
-    };
-    api::plugins::run_task_job(
-        &env.state,
-        &mk_job(json!({ "site_id": site_a.to_string() })),
-    )
-    .unwrap();
-    api::plugins::run_task_job(&env.state, &mk_job(json!({ "extra": 1 }))).unwrap();
+    let jobs = env.state.jobs();
+    for (key, input) in [
+        ("site-override", json!({ "site_id": site_a })),
+        // A nonempty override without site_id reaches the runner fallback
+        // instead of having the dispatch service replace it with config.
+        ("site-fallback", json!({ "action": "check" })),
+    ] {
+        let (st, _, body) = env
+            .send(req_json(
+                "POST",
+                &format!("/api/v1/plugins/{pid}/tasks/sync/run"),
+                Some(TOKEN),
+                &[
+                    ("if-match", &format!("\"{}\"", binding.definition_revision)),
+                    ("idempotency-key", key),
+                ],
+                Some(json!({ "input": input })),
+            ))
+            .await;
+        let dispatched = assert_ok(st, &body, StatusCode::ACCEPTED);
+        assert_eq!(dispatched["state"], "succeeded");
+        let id: domain::JobId = dispatched["job_id"].as_str().unwrap().parse().unwrap();
+        let job = jobs
+            .acquire()
+            .unwrap()
+            .claim(1_700_000_000, 16)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.id == id)
+            .unwrap();
+        api::plugins::run_task_job(&env.state, &job).unwrap();
+        jobs.acquire()
+            .unwrap()
+            .succeed_claimed(&job, 1_700_000_000)
+            .unwrap()
+            .unwrap();
+    }
     assert_eq!(*seen.lock(), vec![Some(site_a), Some(site_b)]);
 }

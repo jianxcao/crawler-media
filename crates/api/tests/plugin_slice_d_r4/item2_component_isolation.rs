@@ -221,45 +221,38 @@ async fn assert_multi_task_isolation_and_cache(
         assert_ok(st, &body, StatusCode::ACCEPTED);
     }
 
-    let b_b = store
-        .get_plugin_task_binding(pid, "task-b")
+    let claimed = env
+        .state
+        .jobs()
+        .acquire()
         .unwrap()
+        .claim(1_700_000_000, 16)
         .unwrap();
-    let job_b = jobs::Job {
-        id: domain::JobId::new(),
-        def_id: None,
-        kind: jobs::JobKind::PluginTask,
-        scope: jobs::JobScope::PluginTask(domain::PluginTaskBindingId::from_uuid(b_b.binding_id)),
-        status: jobs::JobStatus::Running,
-        attempt: 1,
-        payload: "{}".into(),
-        run_after: 0,
-        started_at: Some(1_700_000_000),
-        finished_at: None,
-        error: None,
-        progress: None,
-        concurrency_key: None,
-        timeout_secs: None,
+    let scheduled_job = |task_id| {
+        let binding = store
+            .get_plugin_task_binding(pid, task_id)
+            .unwrap()
+            .unwrap();
+        let scope =
+            jobs::JobScope::PluginTask(domain::PluginTaskBindingId::from_uuid(binding.binding_id));
+        claimed
+            .iter()
+            .find(|job| job.def_id.is_some() && job.scope == scope)
+            .unwrap()
     };
-    let res_b = api::plugins::run_task_job(&env.state, &job_b);
+    let err_b = api::plugins::run_task_job(&env.state, scheduled_job("task-b"))
+        .expect_err("task-b without kv/blob permissions must fail state write");
     assert!(
-        res_b.is_err(),
-        "task-b without kv/blob permissions must fail state write"
+        err_b.contains("PermissionDenied"),
+        "unprivileged task must reach the component capability check: {err_b}"
     );
 
     std::fs::write(pkg_dir.join("components/task_a.wasm"), b"corrupt-wasm").unwrap();
-    let b_a = store
-        .get_plugin_task_binding(pid, "task-a")
-        .unwrap()
-        .unwrap();
-    let job_a = jobs::Job {
-        scope: jobs::JobScope::PluginTask(domain::PluginTaskBindingId::from_uuid(b_a.binding_id)),
-        ..job_b
-    };
-    let res_a = api::plugins::run_task_job(&env.state, &job_a);
+    let err_a = api::plugins::run_task_job(&env.state, scheduled_job("task-a"))
+        .expect_err("task-a must load its own entry rather than reusing task-b's cache");
     assert!(
-        res_a.is_err(),
-        "task-a must load its own entry task_a.wasm rather than reusing task_b cache"
+        err_a.contains("invalid component"),
+        "expected the corrupt task-a component to fail loading: {err_a}"
     );
 }
 

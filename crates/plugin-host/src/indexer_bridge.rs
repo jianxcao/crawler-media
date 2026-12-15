@@ -7,7 +7,7 @@ use indexer::{
     IndexerError, IndexerProvider, MaintenanceAction, MaintenanceCallContext,
     MaintenanceDescriptor, MaintenanceOutcome, MaintenanceProvider, MaintenanceState,
     ProviderCallContext, ProviderCapability, ProviderCategory, ProviderDescriptor,
-    ResolvedDownload, SearchQuery, SiteRateLimiter, UserStats,
+    ProviderSiteVersion, ResolvedDownload, SearchQuery, SiteRateLimiter, UserStats,
 };
 use plugin_api::{self as api, ErrorCode, GuestRole, PluginTrust};
 use std::collections::HashSet;
@@ -96,19 +96,36 @@ impl WasmIndexerProvider {
         site: &Site,
         call_generation: u64,
     ) -> Result<Invocation, IndexerError> {
+        self.build_invocation_at_site(site, call_generation, None)
+    }
+
+    fn build_invocation_at_site(
+        &self,
+        site: &Site,
+        call_generation: u64,
+        site_version: Option<ProviderSiteVersion<'_>>,
+    ) -> Result<Invocation, IndexerError> {
         let generation =
             effective_plugin_generation(&self.config.descriptor.source, call_generation);
-        let site_id = site.id.to_string();
-        let epoch = match self.host.ports.site_credential_epoch(&site_id) {
-            Ok(ep) => ep,
-            Err(err) if err.code == ErrorCode::Unsupported => None,
-            Err(err) => {
-                return Err(map_api_error(
-                    &self.config.descriptor.id,
-                    "",
-                    generation,
-                    err,
-                ));
+        let (revision, epoch) = match site_version {
+            Some(version) => (
+                Some(version.revision),
+                Some(version.credential_epoch.to_owned()),
+            ),
+            None => {
+                let epoch = match self.host.ports.site_credential_epoch(&site.id.to_string()) {
+                    Ok(ep) => ep,
+                    Err(err) if err.code == ErrorCode::Unsupported => None,
+                    Err(err) => {
+                        return Err(map_api_error(
+                            &self.config.descriptor.id,
+                            "",
+                            generation,
+                            err,
+                        ));
+                    }
+                };
+                (None, epoch)
             }
         };
         let mut inv = Invocation::new(
@@ -118,11 +135,43 @@ impl WasmIndexerProvider {
         inv.provider_id = Some(self.config.provider_id.clone());
         inv.generation = generation;
         inv.role = GuestRole::Indexer;
-        inv.site_id = Some(site_id);
+        inv.site_id = Some(site.id.to_string());
         inv.credential_epoch = epoch;
+        inv.site_revision = revision;
         inv.trust = self.config.trust;
         inv.max_http_calls = self.host.core.limits.max_http_calls;
         Ok(inv)
+    }
+
+    fn search_inner(
+        &self,
+        ctx: &ProviderCallContext<'_>,
+        site: &Site,
+        query: &SearchQuery<'_>,
+        site_version: Option<ProviderSiteVersion<'_>>,
+    ) -> Result<Vec<Torrent>, IndexerError> {
+        self.require_cap(ProviderCapability::Search)?;
+        self.wait_rate_limit(site);
+        let inv = self.build_invocation_at_site(site, ctx.generation, site_version)?;
+        let api_query = api::SearchQuery {
+            keyword: query.keyword.to_string(),
+            page: query.page,
+            categories: query.categories.to_vec(),
+        };
+        let batch = self
+            .host
+            .indexer_search(
+                &self.compiled,
+                inv.clone(),
+                &self.config.provider_id,
+                api_query,
+            )
+            .map_err(|e| map_failure(&self.config.descriptor.id, "search", inv.generation, e))?;
+        Ok(batch
+            .items
+            .into_iter()
+            .map(|raw| map_torrent(site, raw))
+            .collect())
     }
 
     fn wait_rate_limit(&self, site: &Site) {
@@ -143,28 +192,17 @@ impl IndexerProvider for WasmIndexerProvider {
         site: &Site,
         query: &SearchQuery<'_>,
     ) -> Result<Vec<Torrent>, IndexerError> {
-        self.require_cap(ProviderCapability::Search)?;
-        self.wait_rate_limit(site);
-        let inv = self.build_invocation(site, ctx.generation)?;
-        let api_query = api::SearchQuery {
-            keyword: query.keyword.to_string(),
-            page: query.page,
-            categories: query.categories.to_vec(),
-        };
-        let batch = self
-            .host
-            .indexer_search(
-                &self.compiled,
-                inv.clone(),
-                &self.config.provider_id,
-                api_query,
-            )
-            .map_err(|e| map_failure(&self.config.descriptor.id, "search", inv.generation, e))?;
-        Ok(batch
-            .items
-            .into_iter()
-            .map(|raw| map_torrent(site, raw))
-            .collect())
+        self.search_inner(ctx, site, query, None)
+    }
+
+    fn search_at_site_version(
+        &self,
+        ctx: &ProviderCallContext<'_>,
+        site: &Site,
+        query: &SearchQuery<'_>,
+        version: ProviderSiteVersion<'_>,
+    ) -> Result<Vec<Torrent>, IndexerError> {
+        self.search_inner(ctx, site, query, Some(version))
     }
 
     fn rss(
@@ -326,6 +364,30 @@ impl MaintenanceProvider for WasmMaintenanceProvider {
         action: MaintenanceAction,
         job_id: &str,
     ) -> Result<MaintenanceOutcome, IndexerError> {
+        self.run_maintenance(ctx, site, action, job_id, None)
+    }
+
+    fn run_at_site_version(
+        &self,
+        ctx: &MaintenanceCallContext<'_>,
+        site: &Site,
+        action: MaintenanceAction,
+        job_id: &str,
+        version: indexer::ProviderSiteVersion<'_>,
+    ) -> Result<MaintenanceOutcome, IndexerError> {
+        self.run_maintenance(ctx, site, action, job_id, Some(version))
+    }
+}
+
+impl WasmMaintenanceProvider {
+    fn run_maintenance(
+        &self,
+        ctx: &MaintenanceCallContext<'_>,
+        site: &Site,
+        action: MaintenanceAction,
+        job_id: &str,
+        version: Option<indexer::ProviderSiteVersion<'_>>,
+    ) -> Result<MaintenanceOutcome, IndexerError> {
         if !self.config.descriptor.actions.contains(&action) {
             return Err(IndexerError::UnsupportedCapability {
                 provider_id: self.config.descriptor.id.clone(),
@@ -358,6 +420,14 @@ impl MaintenanceProvider for WasmMaintenanceProvider {
         inv.generation = generation;
         inv.role = GuestRole::Maintenance;
         inv.site_id = Some(site_id);
+        if let Some(version) = version {
+            if epoch.as_deref() != Some(version.credential_epoch) {
+                return Err(IndexerError::Fetch(
+                    "Site changed during maintenance".into(),
+                ));
+            }
+            inv.site_revision = Some(version.revision);
+        }
         inv.credential_epoch = epoch;
         inv.trust = self.config.trust;
         inv.max_http_calls = self.host.core.limits.max_http_calls;

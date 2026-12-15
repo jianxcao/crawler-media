@@ -21,6 +21,8 @@
 
 #[path = "perf_baseline/ddl_write_cost.rs"]
 mod ddl_write_cost;
+#[path = "perf_baseline/deferred.rs"]
+mod deferred;
 #[path = "perf_baseline/fixture.rs"]
 mod fixture;
 #[path = "perf_baseline/fixture_cache.rs"]

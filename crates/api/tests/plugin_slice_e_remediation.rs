@@ -604,6 +604,8 @@ async fn assert_delete_files_string_revision(
         None,
     );
     let pjson = support::plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities(
+        &env.state.store(),
+        &tf_id,
         stage,
         &[stage],
         &[victim],

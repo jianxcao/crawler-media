@@ -1,32 +1,55 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use domain::JobDefId;
+use domain::{JobDefId, JobId, PluginOperationId, PluginTaskBindingId};
 use plugin_package::{PluginManifest, validate_config_schema};
 use store::LibraryReadError;
 use store::plugins::{
-    AcceptPluginOperation, PluginCommandCause, PluginLifecycle, PluginSubject, PluginTaskDefinition,
+    AcceptPluginOperation, PluginCommandCause, PluginError, PluginLifecycle, PluginOperationState,
+    PluginPendingCommand, PluginRecord, PluginSubject, PluginTaskDefinition,
 };
 use uuid::Uuid;
 
-use super::config_ops::run_app_write_tx;
+use super::config_ops::{app_write_service, run_app_write_tx};
 use super::idempotency::{OpBegin, load_app_operation_admin_view};
 use super::lifecycle_ops::{check_management_replay, load_operation_admin_view};
-use super::op_settlement::{
-    complete_foreground_non_staged_op, complete_foreground_non_staged_op_with_result,
-    complete_non_staged_app_op,
-};
+use super::op_settlement::complete_non_staged_app_op;
 use super::reauth::now_unix;
-use super::service::{PluginService, run_app_read, run_blocking};
-use super::tasks::sync_task_binding_with_handles;
+use super::service::{
+    ActiveStagedOpGuard, PluginService, run_app_read, run_app_write, run_blocking,
+};
+use super::tasks::{enqueue_manual_task, sync_task_binding_with_handles};
 use super::types::{
-    OperationAdminView, PagedView, PluginServiceError, RunTaskInput, TaskAdminView,
-    TaskReceiptView, TaskScheduleView, UpdateTaskInput, format_rfc3339, map_package_err,
+    OperationAdminView, PagedView, PluginServiceError, PluginTaskRestorePrecondition, RunTaskInput,
+    TaskAdminView, TaskReceiptView, TaskScheduleView, UpdateTaskInput, format_rfc3339,
+    map_package_err,
 };
 use crate::management::ApiState;
 
 pub(super) const PLUGIN_TASK_MIN_INTERVAL_SECS: i64 = 60;
 pub(super) const PLUGIN_TASK_MAX_INTERVAL_SECS: i64 = 86_400;
+
+fn require_restore_precondition(
+    app: &store::App<'_>,
+    plugin: &PluginRecord,
+    task_id: &str,
+    precondition: Option<PluginTaskRestorePrecondition>,
+) -> Result<(), PluginServiceError> {
+    let Some(expected) = precondition else {
+        return Ok(());
+    };
+    if plugin.generation != expected.generation
+        || !app
+            .get_plugin_task_binding(&plugin.plugin_id, task_id)?
+            .is_some_and(|binding| binding.binding_id == expected.binding_id)
+    {
+        return Err(PluginServiceError::conflict(
+            "plugin.revision_conflict",
+            "plugin activation or task binding changed during restore",
+        ));
+    }
+    Ok(())
+}
 
 impl PluginService {
     pub async fn list_tasks(
@@ -54,22 +77,30 @@ impl PluginService {
                     .and_then(|s| JobDefId::from_str(s).ok())
             })
             .collect();
-        let mut children_by_def: HashMap<JobDefId, jobs::JobChildren> = HashMap::new();
-        if !def_ids.is_empty() {
-            let rows = crate::jobs_readers::read_async(state.jobs_readers.clone(), move |queue| {
-                queue.children_for_defs(&def_ids)
+        let binding_ids: Vec<_> = page
+            .items
+            .iter()
+            .map(|b| PluginTaskBindingId::from_uuid(b.binding_id))
+            .collect();
+        let (children_by_def, last_jobs) = if binding_ids.is_empty() {
+            (HashMap::new(), HashMap::new())
+        } else {
+            crate::jobs_readers::read_async(state.jobs_readers.clone(), move |queue| {
+                let children = queue
+                    .children_for_defs(&def_ids)?
+                    .into_iter()
+                    .map(|ch| (ch.def_id, ch))
+                    .collect();
+                Ok((children, queue.last_plugin_task_jobs(&binding_ids)?))
             })
             .await
-            .map_err(map_jobs_read_error)?;
-            for ch in rows {
-                children_by_def.insert(ch.def_id, ch);
-            }
-        }
+            .map_err(map_jobs_read_error)?
+        };
 
         let items = page
             .items
             .into_iter()
-            .map(|b| task_admin_view(b, &children_by_def))
+            .map(|b| task_admin_view(b, &children_by_def, &last_jobs))
             .collect();
         Ok(PagedView {
             items,
@@ -84,6 +115,18 @@ impl PluginService {
         task_id: &str,
         input: UpdateTaskInput,
     ) -> Result<OperationAdminView, PluginServiceError> {
+        self.update_task_with_restore_precondition(state, plugin_id, task_id, input, None)
+            .await
+    }
+
+    pub(crate) async fn update_task_with_restore_precondition(
+        &self,
+        state: &ApiState,
+        plugin_id: &str,
+        task_id: &str,
+        input: UpdateTaskInput,
+        restore_precondition: Option<PluginTaskRestorePrecondition>,
+    ) -> Result<OperationAdminView, PluginServiceError> {
         if let Some(replayed) = check_management_replay(
             state,
             input.actor_user_id,
@@ -96,8 +139,8 @@ impl PluginService {
         {
             return Ok(replayed);
         }
-        if !(PLUGIN_TASK_MIN_INTERVAL_SECS..=PLUGIN_TASK_MAX_INTERVAL_SECS)
-            .contains(&input.interval_secs)
+        if let Some(secs) = input.interval_secs
+            && !(PLUGIN_TASK_MIN_INTERVAL_SECS..=PLUGIN_TASK_MAX_INTERVAL_SECS).contains(&secs)
         {
             return Err(PluginServiceError::invalid(
                 "plugin.invalid_input",
@@ -164,6 +207,7 @@ impl PluginService {
                     "plugin package changed",
                 ));
             }
+            require_restore_precondition(app, &p, &tid, restore_precondition)?;
             let claim =
                 app.claim_plugin_command(op_id, accepted.operation.revision, None, 0, now_unix())?;
             let binding = app.save_plugin_task_binding(
@@ -172,7 +216,7 @@ impl PluginService {
                 expected_rev,
                 &PluginTaskDefinition {
                     enabled: input.enabled,
-                    interval_secs: Some(input.interval_secs),
+                    interval_secs: input.interval_secs,
                     public_config: cfg,
                 },
             )?;
@@ -210,12 +254,16 @@ impl PluginService {
         )
         .await?
         {
-            return Ok(replayed);
+            if replayed.state.is_terminal() {
+                return Ok(replayed);
+            }
+            let worker = state.clone();
+            return run_app_write(state, move |_| replay_task_run(&worker, replayed)).await;
         }
 
         let pid_read = plugin_id.to_string();
         let tid_read = task_id.to_string();
-        let (ver, existing_binding) = run_app_read(state, move |store| {
+        let (ver, existing_binding, generation) = run_app_read(state, move |store| {
             let p = store.get_plugin(&pid_read)?.ok_or_else(|| {
                 PluginServiceError::not_found("plugin.missing", "plugin not found")
             })?;
@@ -231,7 +279,7 @@ impl PluginService {
                     PluginServiceError::not_found("plugin.missing", "plugin version missing")
                 })?;
             let binding = store.get_plugin_task_binding(&pid_read, &tid_read)?;
-            Ok((ver, binding))
+            Ok((ver, binding, p.generation))
         })
         .await?;
 
@@ -246,30 +294,36 @@ impl PluginService {
             )
         };
         let data_dir = state.store.data_dir().to_path_buf();
-        let ver_val = ver.clone();
-        let tid_val = task_id.to_string();
-        run_blocking(move || {
-            validate_task_declared_and_input_sync(
-                &data_dir,
-                &ver_val,
-                &tid_val,
-                &effective_input,
-                false,
-            )
+        let tid = task_id.to_string();
+        let run = run_blocking(move || {
+            validate_task_declared_and_input_sync(&data_dir, &ver, &tid, &effective_input, false)?;
+            Ok(ValidatedRun {
+                plugin_id: ver.plugin_id,
+                task_id: tid,
+                package_hash: ver.package_hash,
+                generation,
+                binding_snapshot: existing_binding.map(|b| (b.binding_id, b.definition_revision)),
+                input: effective_input,
+            })
         })
         .await?;
 
-        let run_input = input.input.clone();
-        let (binding, claim) =
-            match begin_and_claim_run_task(state, plugin_id, task_id, input, ver.package_hash)
-                .await?
-            {
-                OpBegin::Replayed(view) => return Ok(*view),
-                OpBegin::Proceed(pair) => pair,
-            };
-
-        let s = state.clone();
-        run_blocking(move || dispatch_task_run_blocking(&s, &binding, &claim, run_input)).await
+        let worker = state.clone();
+        run_app_write(state, move |_| {
+            // Reserve admission before accepting the operation. The app and Jobs
+            // writers are acquired separately and only for their own commits.
+            let reservation = worker.jobs.reserve()?;
+            match begin_and_claim_run_task(&worker, &run, input)? {
+                OpBegin::Replayed(view) => {
+                    drop(reservation);
+                    replay_task_run(&worker, *view)
+                }
+                OpBegin::Proceed(active) => {
+                    dispatch_task_run_blocking(&worker, reservation, &active, run)
+                }
+            }
+        })
+        .await
     }
 
     pub async fn list_task_receipts(
@@ -311,35 +365,37 @@ impl PluginService {
     }
 }
 
-async fn begin_and_claim_run_task(
+struct ValidatedRun {
+    plugin_id: String,
+    task_id: String,
+    package_hash: String,
+    generation: i64,
+    binding_snapshot: Option<(Uuid, i64)>,
+    input: serde_json::Value,
+}
+
+struct ActiveRun {
+    binding: store::plugins::PluginTaskBinding,
+    operation_id: Uuid,
+    _guard: ActiveStagedOpGuard,
+}
+
+fn begin_and_claim_run_task(
     state: &ApiState,
-    plugin_id: &str,
-    task_id: &str,
+    run: &ValidatedRun,
     input: RunTaskInput,
-    expected_hash: String,
-) -> Result<
-    OpBegin<(
-        store::plugins::PluginTaskBinding,
-        store::plugins::PluginCommandClaim,
-    )>,
-    PluginServiceError,
-> {
-    let pid = plugin_id.to_string();
-    let tid = task_id.to_string();
-    let run_input_write = input.input;
-    let expected_rev = input.expected_revision;
-    let actor = input.actor_user_id;
-    let idem = input.idempotency_key;
-    let req = input.request;
-    run_app_write_tx(state, move |app| {
+) -> Result<OpBegin<ActiveRun>, PluginServiceError> {
+    let pid = &run.plugin_id;
+    let tid = &run.task_id;
+    app_write_service(&state.store, |app| {
         let p = app
-            .get_plugin(&pid)?
+            .get_plugin(pid)?
             .ok_or_else(|| PluginServiceError::not_found("plugin.missing", "plugin not found"))?;
         let accepted = app.accept_plugin_operation(&AcceptPluginOperation {
             plugin_id: Some(pid.clone()),
-            subject: PluginSubject::User(actor),
-            idempotency_key: idem,
-            request: req,
+            subject: PluginSubject::User(input.actor_user_id),
+            idempotency_key: input.idempotency_key,
+            request: input.request,
             kind: "task-run".into(),
             expected_revision: Some(p.revision),
             expected_generation: None,
@@ -351,10 +407,10 @@ async fn begin_and_claim_run_task(
                 app, op_id,
             )?)));
         }
-        if p.package_hash != expected_hash {
+        if p.package_hash != run.package_hash || p.generation != run.generation {
             return Err(PluginServiceError::conflict(
                 "plugin.revision_conflict",
-                "plugin package changed",
+                "plugin package or generation changed",
             ));
         }
         if p.lifecycle != PluginLifecycle::Enabled || !p.desired_enabled {
@@ -363,65 +419,64 @@ async fn begin_and_claim_run_task(
                 "plugin must be enabled to run tasks",
             ));
         }
-        let binding = match app.get_plugin_task_binding(&pid, &tid)? {
-            Some(b) => {
-                if b.definition_revision != expected_rev {
-                    return Err(PluginServiceError::conflict(
-                        "plugin.revision_conflict",
-                        "task definition revision mismatch",
-                    ));
-                }
-                if !b.definition.enabled {
-                    return Err(PluginServiceError::conflict(
-                        "plugin.conflict",
-                        "task must be enabled before running",
-                    ));
-                }
-                b
+        let binding = app.get_plugin_task_binding(pid, tid)?;
+        if binding.as_ref().map_or(0, |b| b.definition_revision) != input.expected_revision
+            || binding
+                .as_ref()
+                .map(|b| (b.binding_id, b.definition_revision))
+                != run.binding_snapshot
+        {
+            return Err(PluginServiceError::conflict(
+                "plugin.revision_conflict",
+                "task definition revision mismatch",
+            ));
+        }
+        let binding = match binding {
+            Some(binding) if !binding.definition.enabled || binding.generation != p.generation => {
+                return Err(PluginServiceError::conflict(
+                    "plugin.conflict",
+                    "task must be enabled before running",
+                ));
             }
-            None => {
-                if expected_rev != 0 {
-                    return Err(PluginServiceError::conflict(
-                        "plugin.revision_conflict",
-                        "task definition revision mismatch",
-                    ));
-                }
-                let has_override = !run_input_write.is_null()
-                    && !run_input_write.as_object().is_some_and(|m| m.is_empty());
-                let saved_cfg = if has_override {
-                    run_input_write
-                } else {
-                    serde_json::json!({})
-                };
-                app.save_plugin_task_binding(
-                    &p,
-                    &tid,
-                    0,
-                    &PluginTaskDefinition {
-                        enabled: true,
-                        interval_secs: Some(300),
-                        public_config: saved_cfg,
-                    },
-                )?
-            }
+            Some(binding) => binding,
+            // A first run needs an identity, not a timer. Keep the override
+            // out of public_config and leave periodic scheduling opt-in.
+            None => app.save_plugin_task_binding(
+                &p,
+                tid,
+                0,
+                &PluginTaskDefinition {
+                    enabled: true,
+                    interval_secs: None,
+                    public_config: serde_json::json!({}),
+                },
+            )?,
         };
-        let claim =
-            app.claim_plugin_command(op_id, accepted.operation.revision, None, 0, now_unix())?;
-        Ok(OpBegin::Proceed((binding, claim)))
+        app.claim_plugin_command(op_id, accepted.operation.revision, None, 0, now_unix())?;
+        // Let a live local dispatcher finish. The Jobs slot, not this guard,
+        // orders closure vs. dispatch across processes.
+        let guard = state.plugins.try_acquire_staged_op(op_id).ok_or_else(|| {
+            PluginServiceError::conflict("plugin.conflict", "task dispatch already active")
+        })?;
+        Ok(OpBegin::Proceed(ActiveRun {
+            binding,
+            operation_id: op_id,
+            _guard: guard,
+        }))
     })
-    .await
 }
 
 fn task_admin_view(
     b: store::plugins::PluginTaskBinding,
     children_by_def: &HashMap<JobDefId, jobs::JobChildren>,
+    last_jobs: &HashMap<PluginTaskBindingId, JobId>,
 ) -> TaskAdminView {
     let def_id = b
         .job_def_id
         .as_deref()
         .and_then(|s| JobDefId::from_str(s).ok());
     let children = def_id.and_then(|id| children_by_def.get(&id));
-    let next_run_after = if !b.definition.enabled {
+    let next_run_after = if !b.definition.enabled || b.definition.interval_secs.is_none() {
         None
     } else {
         children.and_then(|ch| {
@@ -440,14 +495,9 @@ fn task_admin_view(
                 })
         })
     };
-    let last_job = children
-        .and_then(|ch| {
-            ch.last
-                .as_ref()
-                .or(ch.live.as_ref())
-                .map(|j| j.id.to_string())
-        })
-        .or(b.job_def_id);
+    let last_job = last_jobs
+        .get(&PluginTaskBindingId::from_uuid(b.binding_id))
+        .map(ToString::to_string);
     TaskAdminView {
         id: b.task_id,
         binding_id: b.binding_id,
@@ -465,66 +515,123 @@ fn task_admin_view(
 }
 
 fn dispatch_task_run_blocking(
-    s: &ApiState,
-    binding: &store::plugins::PluginTaskBinding,
-    claim: &store::plugins::PluginCommandClaim,
-    run_input: serde_json::Value,
+    state: &ApiState,
+    reservation: crate::JobsReservation<'_>,
+    active: &ActiveRun,
+    run: ValidatedRun,
 ) -> Result<OperationAdminView, PluginServiceError> {
-    let op_id = claim.operation_id();
-    let res = (|| -> Result<Option<domain::JobId>, PluginServiceError> {
-        sync_task_binding_with_handles(&s.store, &s.jobs, binding)?;
-        let reservation = s.jobs.reserve()?;
-        let queue = reservation.acquire()?;
-        let bid = domain::PluginTaskBindingId::from_uuid(binding.binding_id);
-        let identity = jobs::JobIdentity::plugin_task(bid);
-        let created = queue.ensure_scheduled_identity(0, identity)?;
-        let target_job = match created.into_iter().next() {
-            Some(j) => Some(j),
-            None => queue
-                .def_for_identity(identity)?
-                .and_then(|d| queue.get_live_child(d.id).ok().flatten()),
-        };
-        let has_override =
-            !run_input.is_null() && !run_input.as_object().is_some_and(|m| m.is_empty());
-        if let Some(job) = &target_job
-            && job.status == jobs::JobStatus::Queued
-            && let Ok(mut obj) = serde_json::from_str::<serde_json::Value>(&job.payload)
-            && let Some(map) = obj.as_object_mut()
-        {
-            let changed = if has_override {
-                map.insert("input".into(), run_input);
-                true
-            } else {
-                map.remove("input").is_some()
-            };
-            if changed && let Ok(updated_payload) = serde_json::to_string(&obj) {
-                queue.set_queued_job_payload(job.id, &updated_payload)?;
+    let id = active.operation_id;
+    let binding = &active.binding;
+    let result = enqueue_manual_task(&reservation, id, binding, run.input);
+    drop(reservation);
+    let dispatch = match result {
+        Ok((job_id, projected)) => {
+            if let Some(def_id) = projected {
+                super::tasks::acknowledge_projection(&state.store, binding, Some(def_id))?;
             }
+            Some((PluginTaskBindingId::from_uuid(binding.binding_id), job_id))
         }
-        Ok(target_job.map(|j| j.id))
-    })();
-    match res {
-        Ok(job_id) => {
-            let result_bytes = serde_json::to_vec(&serde_json::json!({
-                "binding_id": binding.binding_id,
-                "job_id": job_id.map(|j| j.to_string()),
-            }))
-            .map_err(|e| PluginServiceError::Io(e.to_string()))?;
-            complete_foreground_non_staged_op_with_result(
-                &s,
-                claim,
-                true,
-                "dispatched",
-                Some(result_bytes),
-            )?;
-            load_operation_admin_view(&s.store, op_id)
-        }
-        Err(err) => {
-            if !super::recovery::is_transient_or_admission_err(&err) {
-                let _ = complete_foreground_non_staged_op(&s, claim, false, "dispatch-failed");
+        Err(PluginServiceError::Jobs(jobs::JobError::PluginTaskDispatchClosed)) => None,
+        Err(PluginServiceError::Jobs(jobs::JobError::Conflict(_))) => {
+            let dispatch = prove_task_dispatch(state, id)?;
+            if let Some(pending) = state.store.plugin_command_status(id)? {
+                settle_task_run(state, &pending, dispatch)?;
             }
-            Err(err)
+            return Err(PluginServiceError::conflict(
+                "plugin.revision_conflict",
+                "task changed during dispatch",
+            ));
         }
+        // An ambiguous failure is not proof of no dispatch. Leave the op for
+        // replay or reconciliation, which orders it against the Jobs writer.
+        Err(err) => return Err(err),
+    };
+    if let Some(pending) = state.store.plugin_command_status(id)?
+        && !pending.operation.state.is_terminal()
+    {
+        settle_task_run(state, &pending, dispatch)?;
+    }
+    load_operation_admin_view(&state.store, id)
+}
+
+fn prove_task_dispatch(
+    state: &ApiState,
+    id: Uuid,
+) -> Result<Option<(PluginTaskBindingId, JobId)>, PluginServiceError> {
+    let id = PluginOperationId::from_uuid(id);
+    // An existing receipt is immutable. An empty reader snapshot is not proof
+    // of absence: a stale lease holder can still commit to Jobs.
+    if let Some(dispatch) =
+        crate::jobs_readers::read(&state.jobs_readers, |q| q.plugin_manual_dispatch(id))
+            .map_err(map_jobs_read_error)?
+    {
+        return Ok(Some(dispatch));
+    }
+    state
+        .jobs
+        .acquire()?
+        .close_plugin_manual_dispatch(id)
+        .map_err(|err| match err {
+            jobs::JobError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                store::StoreError::WriteBusy.into()
+            }
+            other => other.into(),
+        })
+}
+
+fn replay_task_run(
+    state: &ApiState,
+    view: OperationAdminView,
+) -> Result<OperationAdminView, PluginServiceError> {
+    if view.state.is_terminal() {
+        return Ok(view);
+    }
+    if let Some(pending) = state.store.plugin_command_status(view.operation_id)? {
+        reconcile_task_run(state, &pending)?;
+    }
+    load_operation_admin_view(&state.store, view.operation_id)
+}
+
+/// Task dispatch has no external effect to probe: its receipt is committed
+/// atomically with the one-shot Job. Never re-enqueue on a missing ack.
+pub(super) fn reconcile_task_run(
+    state: &ApiState,
+    pending: &PluginPendingCommand,
+) -> Result<bool, PluginServiceError> {
+    let op = &pending.operation;
+    if op.kind != "task-run"
+        || op.generation.is_some()
+        || !matches!(
+            op.state,
+            PluginOperationState::Running | PluginOperationState::Unknown
+        )
+    {
+        return Ok(false);
+    }
+    let Some(_guard) = state.plugins.try_acquire_staged_op(op.operation_id) else {
+        return Ok(true);
+    };
+    let dispatch = prove_task_dispatch(state, op.operation_id)?;
+    settle_task_run(state, pending, dispatch)?;
+    Ok(true)
+}
+
+fn settle_task_run(
+    state: &ApiState,
+    pending: &PluginPendingCommand,
+    dispatch: Option<(PluginTaskBindingId, JobId)>,
+) -> Result<(), PluginServiceError> {
+    match state
+        .store
+        .app_write(|app| app.settle_plugin_task_dispatch(pending, dispatch))
+    {
+        Ok(_) | Err(store::StoreError::Plugin(PluginError::Conflict)) => Ok(()),
+        Err(err) => Err(err.into()),
     }
 }
 

@@ -10,10 +10,9 @@ use store::plugins::{
 
 use super::idempotency::{ResumeIdempotencyCtx, settle_resume_idempotency_in_app};
 use super::install_ops::{seed_manifest_task_bindings_in_app, validate_grant_targets};
-use super::lifecycle_ops::drain_plugin_sync_mode;
+use super::lifecycle_drain::drain_plugin_sync_mode;
 use super::reauth::now_unix;
 use super::recovery_lifecycle::recover_interrupted_lifecycle_plugins;
-pub(crate) use super::recovery_lifecycle::settle_interrupted_lifecycle_operation;
 use super::recovery_rollforward::try_roll_forward_preserve_upgrade;
 use super::service::run_foreground_app_tx;
 use super::staging::{

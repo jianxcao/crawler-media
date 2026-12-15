@@ -84,6 +84,7 @@ struct HandleResolveInput {
 #[derive(Deserialize)]
 struct IndexerCachedInput {
     search_operation_id: Uuid,
+    cursor: Option<String>,
     limit: Option<usize>,
 }
 
@@ -343,13 +344,14 @@ impl PluginService {
                     .await
             }
             "indexer.cached" => {
-                require_any_ui_cap(caps, &["read:catalog", "read:sites"])?;
+                require_any_ui_cap(caps, &["read:sites"])?;
                 let q: IndexerCachedInput = parse_input(input)?;
                 super::ui_indexer::query_indexer_cached(
                     state,
                     plugin,
                     actor_user_id,
                     q.search_operation_id,
+                    q.cursor.as_deref(),
                     validate_limit(q.limit)?,
                 )
                 .await
@@ -406,6 +408,13 @@ impl PluginService {
                 Some("torrent"),
                 h,
             )?;
+            super::ui_indexer::validate_cached_torrent_handle(
+                state,
+                plugin,
+                actor_user_id,
+                &v.entity_id,
+            )
+            .await?;
             target_kind = Some(v.entity_kind);
             target_id = Some(v.entity_id);
         }
@@ -520,7 +529,24 @@ impl PluginService {
         let kind = q.kind.trim().to_string();
         require_handle_kind_cap(caps, &kind)?;
         let raw_id = q.id.trim().to_string();
-        let revision = resolve_entity_revision(state, plugin_id, &kind, &raw_id).await?;
+        let site = if kind == "site" {
+            let sid = SiteId::from_str(&raw_id).map_err(|_| {
+                PluginServiceError::invalid("plugin.invalid_input", "invalid site id")
+            })?;
+            Some(
+                run_app_read(state, move |store| Ok(store.observe_site(sid)?))
+                    .await?
+                    .ok_or_else(|| {
+                        PluginServiceError::not_found("site.missing", "site not found")
+                    })?,
+            )
+        } else {
+            None
+        };
+        let revision = match site.as_ref() {
+            Some(site) => site.revision(),
+            None => resolve_entity_revision(state, plugin_id, &kind, &raw_id).await?,
+        };
         if let Some(exp) = expected_rev
             && exp != revision
         {
@@ -530,9 +556,14 @@ impl PluginService {
             ));
         }
         let uid = actor_user_id.to_string();
-        let (handle, expires_at) = self
-            .ui_handles()
-            .mint(plugin_id, generation, &uid, &kind, &raw_id, revision)?;
+        let (handle, expires_at) = match site.as_ref() {
+            Some(site) => self
+                .ui_handles()
+                .mint_site(plugin_id, generation, &uid, site)?,
+            None => self
+                .ui_handles()
+                .mint(plugin_id, generation, &uid, &kind, &raw_id, revision)?,
+        };
         Ok(json!({
             "handle": handle,
             "kind": kind,
@@ -606,15 +637,6 @@ async fn resolve_entity_revision(
     raw_id: &str,
 ) -> Result<i64, PluginServiceError> {
     match kind {
-        "site" => {
-            let sid = SiteId::from_str(raw_id).map_err(|_| {
-                PluginServiceError::invalid("plugin.invalid_input", "invalid site id")
-            })?;
-            let obs = run_app_read(state, move |store| Ok(store.observe_site(sid)?))
-                .await?
-                .ok_or_else(|| PluginServiceError::not_found("site.missing", "site not found"))?;
-            Ok(obs.revision())
-        }
         "downloader" => {
             let did = DownloaderId::from_str(raw_id).map_err(|_| {
                 PluginServiceError::invalid("plugin.invalid_input", "invalid downloader id")

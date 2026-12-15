@@ -51,22 +51,28 @@ fn build_invocation(
     Ok(inv)
 }
 
-fn resolve_task_credential_epoch(
+fn bind_task_site(
     state: &ApiState,
-    authority: &PluginStateAuthority,
-) -> Result<Option<String>, String> {
+    task: &PluginTaskInvocation,
+    inv: &mut Invocation,
+) -> Result<(), String> {
     state
         .store
-        .validate_plugin_state_authority(authority)
+        .validate_plugin_state_authority(&task.authority)
         .map_err(|e| e.to_string())?;
-    let Some(sid) = authority.site_id() else {
-        return Ok(None);
-    };
-    Ok(state
-        .store
-        .observe_site(sid)
-        .map_err(|e| e.to_string())?
-        .map(|obs| obs.credential_epoch().storage_key().to_string()))
+    if let Some(bound) = task.authority.site_id()
+        && task.site.as_ref().map(|obs| obs.site().id) != Some(bound)
+    {
+        return Err("task Site does not match its authority".into());
+    }
+    // A task can share global KV yet select one Site. Preserve the exact
+    // observation from dispatch across component loading and guest calls.
+    if let Some(obs) = &task.site {
+        inv.site_id = Some(obs.site().id.to_string());
+        inv.site_revision = Some(obs.revision());
+        inv.credential_epoch = Some(obs.credential_epoch().storage_key().to_string());
+    }
+    Ok(())
 }
 
 fn resolve_task_component(
@@ -247,13 +253,7 @@ impl PluginTaskRunner for WasmTaskRunner {
         )?;
         guest_inv.trust = trust;
         guest_inv.role = GuestRole::Task;
-        guest_inv.credential_epoch = resolve_task_credential_epoch(state, &invocation.authority)?;
-        if guest_inv.site_id.is_none() {
-            guest_inv.site_id = invocation
-                .site
-                .as_ref()
-                .map(|obs| obs.site().id.to_string());
-        }
+        bind_task_site(state, invocation, &mut guest_inv)?;
         let _flight = state
             .plugins
             .in_flight()

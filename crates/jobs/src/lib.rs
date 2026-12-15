@@ -4,6 +4,7 @@ mod kinds;
 pub use change_state::JobChangeState;
 pub use identity::{JobIdentity, JobScope};
 mod media_refs;
+mod plugin_manual;
 mod plugin_operations;
 mod plugin_tasks;
 mod queue;
@@ -18,6 +19,7 @@ mod subscribe_config;
 mod types;
 
 pub use kinds::{JobKind, Schedule};
+pub use plugin_manual::NewPluginManualJob;
 pub use plugin_operations::{
     NewPluginOperationJob, PluginOperationProjection, PluginOperationReceipt,
 };

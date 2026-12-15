@@ -88,6 +88,7 @@ pub(crate) fn recover_interrupted_lifecycle_plugins(
                 plugin.lifecycle,
                 PluginLifecycle::Enabling | PluginLifecycle::Draining
             ) && let Some(op_id) = plugin.active_operation_id
+                && let Some(_guard) = state.plugins.try_acquire_staged_op(op_id)
             {
                 let succeeded = plugin.lifecycle == PluginLifecycle::Draining;
                 let obs = PluginLifecycleObservation {
@@ -100,7 +101,10 @@ pub(crate) fn recover_interrupted_lifecycle_plugins(
                     validation_succeeded: succeeded,
                 };
                 let reason = (!succeeded).then_some("startup-interrupted");
-                match state.store.finalize_plugin_lifecycle_checked(&obs, reason) {
+                match state
+                    .store
+                    .app_write(|app| app.finalize_interrupted_plugin_lifecycle(&obs, reason))
+                {
                     Ok(_) => {
                         state
                             .plugins
@@ -108,17 +112,6 @@ pub(crate) fn recover_interrupted_lifecycle_plugins(
                             .close_dispatch(&plugin.plugin_id, plugin.generation.saturating_add(1));
                         let _ = sync_all_plugin_tasks(state, &plugin.plugin_id);
                         let _ = super::registry_sync::sync_registry_snapshot(state, true);
-                        let settle_phase = if succeeded {
-                            "disabled"
-                        } else {
-                            "startup-interrupted"
-                        };
-                        let _ = settle_interrupted_lifecycle_operation(
-                            &state.store,
-                            op_id,
-                            succeeded,
-                            settle_phase,
-                        );
                     }
                     Err(StoreError::Plugin(store::plugins::PluginError::NotDrained))
                         if plugin.lifecycle == PluginLifecycle::Draining =>
@@ -162,6 +155,9 @@ fn settle_orphaned_management_operations(state: &ApiState) -> Result<(), PluginS
             {
                 continue;
             }
+            let Some(_guard) = state.plugins.try_acquire_staged_op(op.operation_id) else {
+                continue;
+            };
             if let Some(pid) = op.plugin_id.as_deref()
                 && let Some(p) = state.store.get_plugin(pid)?
                 && p.active_operation_id == Some(op.operation_id)

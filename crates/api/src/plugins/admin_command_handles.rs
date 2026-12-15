@@ -1,9 +1,9 @@
 use std::str::FromStr;
 
 use domain::{DownloaderId, SiteId, UserId};
-use serde_json::Value;
+use serde_json::{Value, json};
 use store::Store;
-use store::plugins::{PluginCommandTarget, PluginRecord};
+use store::plugins::{PluginCommandTarget, PluginIndexerSearchSiteBinding, PluginRecord};
 
 use super::types::PluginServiceError;
 use crate::management::ApiState;
@@ -24,12 +24,28 @@ fn verify_owned_download_handle(
     Ok(verified.entity_id)
 }
 
+fn observe_enabled_site(
+    store: &Store,
+    sid: SiteId,
+) -> Result<store::SiteObservation, PluginServiceError> {
+    let obs = store.observe_site(sid)?.ok_or_else(|| {
+        PluginServiceError::not_found("site.missing", "target site does not exist")
+    })?;
+    if !obs.site().enabled {
+        return Err(PluginServiceError::conflict(
+            "plugin.site_disabled",
+            "target site is disabled",
+        ));
+    }
+    Ok(obs)
+}
+
 fn verify_site_ui_handle(
     state: &ApiState,
     plugin: &PluginRecord,
     actor_user_id: UserId,
     handle: &str,
-) -> Result<SiteId, PluginServiceError> {
+) -> Result<store::SiteObservation, PluginServiceError> {
     let verified = state.plugins.verify_ui_handle(
         &plugin.plugin_id,
         plugin.generation,
@@ -37,9 +53,26 @@ fn verify_site_ui_handle(
         Some("site"),
         handle,
     )?;
-    SiteId::from_str(&verified.entity_id).map_err(|_| {
+    let sid = SiteId::from_str(&verified.entity_id).map_err(|_| {
         PluginServiceError::invalid("plugin.invalid_handle", "invalid site handle target")
-    })
+    })?;
+    let obs = state
+        .store
+        .observe_site(sid)?
+        .ok_or_else(super::ui_indexer::stale_site)?;
+    if verified.revision != obs.revision()
+        || verified.site_version.as_deref()
+            != Some(state.plugins.ui_handles().site_version(&obs).as_str())
+    {
+        return Err(super::ui_indexer::stale_site());
+    }
+    if !obs.site().enabled {
+        return Err(PluginServiceError::conflict(
+            "plugin.site_disabled",
+            "target site is disabled",
+        ));
+    }
+    Ok(obs)
 }
 
 fn resolve_indexer_search_handles(
@@ -48,6 +81,12 @@ fn resolve_indexer_search_handles(
     actor_user_id: UserId,
     obj: &mut serde_json::Map<String, Value>,
 ) -> Result<(), PluginServiceError> {
+    if obj.contains_key("site_bindings") {
+        return Err(PluginServiceError::invalid(
+            "plugin.invalid_input",
+            "site_bindings are reserved for the host",
+        ));
+    }
     if obj.contains_key("sites") && obj.contains_key("site_handle") {
         return Err(PluginServiceError::invalid(
             "plugin.invalid_input",
@@ -62,40 +101,82 @@ fn resolve_indexer_search_handles(
             "cannot combine opaque site handles with raw site_id/site_ids",
         ));
     }
-    if let Some(handles_val) = obj.remove("sites") {
+
+    let bindings = if let Some(handles_val) = obj.remove("sites") {
         let arr = handles_val.as_array().ok_or_else(|| {
             PluginServiceError::invalid("plugin.invalid_handle", "sites must be an array")
         })?;
-        if arr.is_empty() {
+        if arr.is_empty() || arr.len() > 200 {
             return Err(PluginServiceError::invalid(
                 "plugin.invalid_input",
-                "sites must not be empty",
+                "sites must not be empty or contain more than 200 handles",
             ));
         }
-        let mut ids = Vec::with_capacity(arr.len());
+        let mut bindings = Vec::<PluginIndexerSearchSiteBinding>::with_capacity(arr.len());
         for item in arr {
             let handle = item.as_str().ok_or_else(|| {
                 PluginServiceError::invalid("plugin.invalid_handle", "sites items must be strings")
             })?;
-            let sid = verify_site_ui_handle(state, plugin, actor_user_id, handle)?;
-            let s = sid.to_string();
-            if !ids.iter().any(|v: &Value| v.as_str() == Some(s.as_str())) {
-                ids.push(Value::String(s));
+            let observation = verify_site_ui_handle(state, plugin, actor_user_id, handle)?;
+            let binding = PluginIndexerSearchSiteBinding::from_observation(&observation);
+            if !bindings.iter().any(|v| v.site_id == binding.site_id) {
+                bindings.push(binding);
             }
         }
-        if let Some(first) = ids.first().cloned() {
-            obj.insert("site_id".into(), first);
-        }
-        obj.insert("site_ids".into(), Value::Array(ids));
+        bindings
     } else if let Some(handle_val) = obj.remove("site_handle") {
         let handle = handle_val.as_str().ok_or_else(|| {
             PluginServiceError::invalid("plugin.invalid_handle", "site_handle must be a string")
         })?;
-        let sid = verify_site_ui_handle(state, plugin, actor_user_id, handle)?;
-        let s = sid.to_string();
-        obj.insert("site_id".into(), Value::String(s.clone()));
-        obj.insert("site_ids".into(), Value::Array(vec![Value::String(s)]));
-    }
+        let observation = verify_site_ui_handle(state, plugin, actor_user_id, handle)?;
+        vec![PluginIndexerSearchSiteBinding::from_observation(
+            &observation,
+        )]
+    } else {
+        let parse = |raw: &Value| {
+            raw.as_str()
+                .and_then(|s| s.parse::<SiteId>().ok())
+                .ok_or_else(|| {
+                    PluginServiceError::invalid("plugin.invalid_input", "invalid site ID")
+                })
+        };
+        let ids = match obj.get("site_ids") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(ids)) if ids.len() <= 200 => {
+                ids.iter().map(parse).collect::<Result<Vec<_>, _>>()?
+            }
+            Some(_) => {
+                return Err(PluginServiceError::invalid(
+                    "plugin.invalid_input",
+                    "site_ids must be an array of up to 200 IDs",
+                ));
+            }
+        };
+        let ids = if ids.is_empty() {
+            let raw = obj.get("site_id").ok_or_else(|| {
+                PluginServiceError::invalid(
+                    "plugin.invalid_input",
+                    "site_handle, sites, or site_id is required",
+                )
+            })?;
+            vec![parse(raw)?]
+        } else {
+            ids
+        };
+        let mut bindings = Vec::<PluginIndexerSearchSiteBinding>::with_capacity(ids.len());
+        for sid in ids {
+            if !bindings.iter().any(|binding| binding.site_id == sid) {
+                let obs = observe_enabled_site(&state.store, sid)?;
+                bindings.push(PluginIndexerSearchSiteBinding::from_observation(&obs));
+            }
+        }
+        bindings
+    };
+
+    let ids: Vec<_> = bindings.iter().map(|binding| binding.site_id).collect();
+    obj.insert("site_id".into(), json!(ids.first()));
+    obj.insert("site_ids".into(), json!(ids));
+    obj.insert("site_bindings".into(), json!(bindings));
     Ok(())
 }
 
@@ -159,6 +240,12 @@ pub(super) fn resolve_ui_command_handles(
     payload: &mut Value,
 ) -> Result<(), PluginServiceError> {
     let Some(obj) = payload.as_object_mut() else {
+        if kind == "indexer.search" {
+            return Err(PluginServiceError::invalid(
+                "plugin.invalid_input",
+                "indexer.search payload must be an object",
+            ));
+        }
         return Ok(());
     };
     match kind {
@@ -175,7 +262,8 @@ pub(super) fn resolve_ui_command_handles(
                         "site_handle must be a string",
                     )
                 })?;
-                let sid = verify_site_ui_handle(state, plugin, actor_user_id, handle)?;
+                let observed = verify_site_ui_handle(state, plugin, actor_user_id, handle)?;
+                let sid = observed.site().id;
                 if let Some(existing) = obj.get("site_id").and_then(Value::as_str)
                     && existing != sid.to_string()
                 {
@@ -184,7 +272,33 @@ pub(super) fn resolve_ui_command_handles(
                         "site_handle does not match site_id",
                     ));
                 }
+                // The handle supplies the frozen Site observation. Explicit
+                // client preconditions may narrow it, never be overwritten.
+                if obj
+                    .get("expected_site_revision")
+                    .filter(|value| !value.is_null())
+                    .is_some_and(|value| value.as_i64() != Some(observed.revision()))
+                    || obj
+                        .get("expected_credential_epoch")
+                        .filter(|value| !value.is_null())
+                        .is_some_and(|value| {
+                            value.as_str() != Some(observed.credential_epoch().storage_key())
+                        })
+                {
+                    return Err(PluginServiceError::conflict(
+                        "plugin.site_changed",
+                        "site preconditions do not match the approved site handle",
+                    ));
+                }
                 obj.insert("site_id".into(), Value::String(sid.to_string()));
+                obj.insert(
+                    "expected_site_revision".into(),
+                    Value::from(observed.revision()),
+                );
+                obj.insert(
+                    "expected_credential_epoch".into(),
+                    Value::String(observed.credential_epoch().storage_key().to_owned()),
+                );
             }
         }
         "indexer.search" => resolve_indexer_search_handles(state, plugin, actor_user_id, obj)?,

@@ -14,6 +14,7 @@ use store::plugins::PluginGrantScope;
 use super::plugin_command_cleanup::{execute_delete_files, execute_prepare_cleanup};
 use super::plugin_command_delete::execute_staged_delete_task;
 use super::plugin_command_verify::verify_remote_boost_target;
+use super::task_delete_boost::{ObservedStorageRoot, parse_delete_intent, verify_storage_roots};
 use crate::delivery;
 use crate::management::ApiState;
 use crate::plugins::boost::{expand_protection_sets_off_lock, extract_plan_paths, path_is_in_set};
@@ -267,12 +268,29 @@ pub(crate) fn is_active_boost_task_state(state: BoostTaskState) -> bool {
     )
 }
 
+#[derive(Default)]
+pub(crate) struct ActiveSiblings {
+    pub(crate) hashes: Vec<(DownloaderId, String)>,
+    // None for any task makes the whole disabled downloader unbounded.
+    roots: std::collections::HashMap<DownloaderId, Option<Vec<ObservedStorageRoot>>>,
+}
+
+fn original_active_roots(task: &BoostTaskFactRecord) -> Option<Vec<ObservedStorageRoot>> {
+    let (_, intent) = parse_delete_intent(task)?;
+    let evidence = intent.host_evidence?;
+    (intent.status == "pending"
+        && intent.ownership_tag == task.ownership_tag
+        && intent.info_hash.eq_ignore_ascii_case(&task.info_hash)
+        && evidence.has_verified_host_binding())
+    .then_some(evidence.roots)
+}
+
 pub(crate) fn collect_db_sibling_paths(
     all_tasks: &[BoostTaskFactRecord],
     exclude_ids: &HashSet<String>,
-) -> (HashSet<String>, Vec<(DownloaderId, String)>) {
+) -> (HashSet<String>, ActiveSiblings) {
     let mut set = HashSet::new();
-    let mut active_hashes = Vec::new();
+    let mut active = ActiveSiblings::default();
     for t in all_tasks {
         if t.state == BoostTaskState::Cleaned || exclude_ids.contains(&t.task_fact_id) {
             continue;
@@ -282,12 +300,21 @@ pub(crate) fn collect_db_sibling_paths(
         }
         if is_active_boost_task_state(t.state) {
             let h = t.info_hash.trim().to_ascii_lowercase();
-            if !h.is_empty() {
-                active_hashes.push((t.downloader_id, h));
+            let roots = active
+                .roots
+                .entry(t.downloader_id)
+                .or_insert_with(|| Some(Vec::new()));
+            if let Some(current) = roots {
+                if let Some(observed) = original_active_roots(t) {
+                    current.extend(observed);
+                } else {
+                    *roots = None;
+                }
             }
+            active.hashes.push((t.downloader_id, h));
         }
     }
-    (set, active_hashes)
+    (set, active)
 }
 
 pub(crate) fn normalize_task_file_path(
@@ -298,36 +325,130 @@ pub(crate) fn normalize_task_file_path(
     super::task_file_paths::resolve_task_file_path_lossy(save_path, file, path_maps)
 }
 
+/// A disabled Downloader must not be contacted, but an active task on
+/// it can still use any file beneath its mapped roots. No roots is not
+/// evidence that the sibling has no files.
+#[derive(Default)]
+pub(crate) struct ProtectedSiblingRoots {
+    roots: HashSet<String>,
+    unknown: bool,
+}
+
+impl ProtectedSiblingRoots {
+    pub(crate) fn protect(&mut self, row: Option<&store::DownloaderRow>, active: &ActiveSiblings) {
+        let Some(row) = row.filter(|row| !row.path_maps.is_empty()) else {
+            self.unknown = true;
+            return;
+        };
+        // Stopping a downloader can also replace its maps. Only a complete
+        // pre-detach observation proves the task's old roots. Current maps
+        // may add protection, never narrow the original one. No RPC here.
+        let Some(Some(original)) = active.roots.get(&row.id) else {
+            self.unknown = true;
+            return;
+        };
+        if verify_storage_roots(original).is_err() {
+            self.unknown = true;
+            return;
+        }
+        self.roots.extend(
+            original
+                .iter()
+                .map(|root| store::path_key::normalize_path_key(&root.canonical_path)),
+        );
+        for map in &row.path_maps {
+            let remote = std::path::Path::new(&map.from);
+            if !remote.is_absolute()
+                || !map.to.is_absolute()
+                || remote
+                    .components()
+                    .chain(map.to.components())
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                self.unknown = true;
+                return;
+            }
+            let Ok(canonical) = map.to.canonicalize() else {
+                self.unknown = true;
+                return;
+            };
+            if canonical.parent().is_none() || !canonical.is_dir() {
+                self.unknown = true;
+                return;
+            }
+            for path in [&map.to, &canonical] {
+                let Some(path) = path.to_str() else {
+                    self.unknown = true;
+                    return;
+                };
+                self.roots.insert(store::path_key::normalize_path_key(path));
+            }
+        }
+    }
+
+    pub(crate) fn overlaps(&self, paths: &[String]) -> bool {
+        self.unknown
+            || paths.iter().any(|path| {
+                path_is_in_set(path, &self.roots)
+                    || std::path::Path::new(path)
+                        .parent()
+                        .and_then(std::path::Path::to_str)
+                        .is_some_and(|parent| path_is_in_set(parent, &self.roots))
+            })
+    }
+}
+
 pub(crate) fn extend_sibling_paths_from_live_downloaders(
     state: &ApiState,
     downloader_ids: &[DownloaderId],
     excluded_target_hashes: &HashSet<(DownloaderId, String)>,
-    db_active_sibling_hashes: &[(DownloaderId, String)],
+    active: &ActiveSiblings,
     sibling_paths: &mut HashSet<String>,
-) -> Result<(), downloader::DownloaderError> {
+) -> Result<ProtectedSiblingRoots, downloader::DownloaderError> {
+    let mut protected = ProtectedSiblingRoots::default();
     for &dl_id in downloader_ids {
         let dl_row = state
             .store
             .get_downloader(dl_id)
             .map_err(|e| downloader::DownloaderError::Message(e.to_string()))?;
-        if dl_row.as_ref().is_some_and(|r| !r.enabled) {
+        let has_active = active.hashes.iter().any(|(id, hash)| {
+            *id == dl_id && !excluded_target_hashes.contains(&(dl_id, hash.clone()))
+        });
+        let is_nil_fallback = dl_id.as_uuid().is_nil() && dl_row.is_none();
+        if !is_nil_fallback && dl_row.as_ref().is_none_or(|row| !row.enabled) {
+            if has_active {
+                protected.protect(dl_row.as_ref(), active);
+            }
             continue;
         }
-        let client =
-            match delivery::client_for_store_id(&state.store, &state.downloader, Some(dl_id)) {
-                Ok(client) => client,
-                Err(err) if dl_row.as_ref().is_some_and(|r| r.enabled) => return Err(err),
-                Err(_) => continue,
-            };
-        let is_nil_fallback = dl_id.as_uuid().is_nil() && dl_row.is_none();
-        let path_maps = dl_row.map(|r| r.path_maps).unwrap_or_default();
-        let mut other_hashes: std::collections::HashMap<String, (String, bool)> =
+        let client = match delivery::frozen_client_for_store_id(
+            &state.store,
+            &state.downloader,
+            Some(dl_id),
+        ) {
+            Ok(client) => client,
+            Err(err) if dl_row.as_ref().is_some_and(|r| r.enabled) => return Err(err),
+            Err(_) => {
+                if has_active {
+                    protected.protect(None, active);
+                }
+                continue;
+            }
+        };
+        let path_maps = client
+            .path_maps()
+            .or_else(|| dl_row.as_ref().map(|r| r.path_maps.as_slice()))
+            .unwrap_or(&[]);
+        let mut other_hashes: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         let snaps = match client.task_snapshots() {
             Ok(snaps) => snaps,
             Err(err)
                 if is_nil_fallback && err.to_string().contains("missing default Downloader") =>
             {
+                if has_active {
+                    protected.protect(None, active);
+                }
                 continue;
             }
             Err(err) => return Err(err),
@@ -335,45 +456,43 @@ pub(crate) fn extend_sibling_paths_from_live_downloaders(
         for snap in snaps {
             let h = snap.info_hash.trim().to_ascii_lowercase();
             if !h.is_empty() && !excluded_target_hashes.contains(&(dl_id, h.clone())) {
-                other_hashes.insert(h, (snap.name, true));
+                other_hashes.insert(h, snap.name);
             }
         }
-        for (sib_dl, sib_h) in db_active_sibling_hashes {
-            if *sib_dl == dl_id && !excluded_target_hashes.contains(&(dl_id, sib_h.clone())) {
-                other_hashes
-                    .entry(sib_h.clone())
-                    .or_insert_with(|| (String::new(), false));
+        for (sib_dl, sib_h) in &active.hashes {
+            if *sib_dl == dl_id
+                && !sib_h.is_empty()
+                && !excluded_target_hashes.contains(&(dl_id, sib_h.clone()))
+            {
+                other_hashes.entry(sib_h.clone()).or_default();
             }
         }
-        for (hash, (snap_name, from_live_snapshot)) in other_hashes {
-            let fset = match client.task_files_by_hash(&hash) {
-                Ok(Some(fset)) => fset,
-                Ok(None) => continue,
-                Err(err) if from_live_snapshot => return Err(err),
-                Err(_) => continue,
+        for (hash, snap_name) in other_hashes {
+            let Some(fset) = client.task_files_by_hash(&hash)? else {
+                continue;
             };
             if !fset.files.is_empty() {
                 for file in &fset.files {
                     sibling_paths.insert(normalize_task_file_path(
                         &fset.save_path,
                         &file.path,
-                        &path_maps,
+                        path_maps,
                     ));
                 }
             } else if !fset.save_path.trim().is_empty() && !snap_name.trim().is_empty() {
                 let joined = std::path::Path::new(&fset.save_path).join(snap_name.trim());
-                let mapped = downloader::apply_maps(&joined, &path_maps);
+                let mapped = downloader::apply_maps(&joined, path_maps);
                 sibling_paths.insert(mapped.to_string_lossy().into_owned());
             }
         }
     }
-    Ok(())
+    Ok(protected)
 }
 
 pub(super) fn sibling_paths_for(
     store: &store::Store,
     exclude_task_fact_id: &str,
-) -> Result<(HashSet<String>, Vec<(DownloaderId, String)>), store::StoreError> {
+) -> Result<(HashSet<String>, ActiveSiblings), store::StoreError> {
     let all = store.list_active_boost_task_facts()?;
     let exclude = HashSet::from([exclude_task_fact_id.to_string()]);
     Ok(collect_db_sibling_paths(&all, &exclude))

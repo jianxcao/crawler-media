@@ -786,3 +786,6 @@ async fn permissions_grant_revoke_cascade() {
     assert_eq!(after_rev.lifecycle, PluginLifecycle::Disabled);
     assert!(after_rev.effective_grants.is_empty());
 }
+
+#[path = "plugin_p1c_lifecycle/ack_atomicity.rs"]
+mod ack_atomicity;

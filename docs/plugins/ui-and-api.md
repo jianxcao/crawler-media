@@ -244,8 +244,8 @@ GET operation 纯读不推进工作；轮询页面可见时进行，按服务端
 | POST `/plugin-operations/:id/cancel` | `reason?` | 202 同一 Op | A / Operation |
 | POST `/plugin-operations/:id/resume` | `evidence_ref?` | 202 同一 Op；不重复已有副作用 | A / Operation |
 | GET `/plugins/:id/tasks` | `cursor?,limit?` | 200 Task[] | A |
-| POST `/plugins/:id/tasks/:taskId/update` | `enabled,schedule:{interval_secs},config` | 202 Op；app期望配置与Jobs独立同步 | A / Task |
-| POST `/plugins/:id/tasks/:taskId/run` | `input` | 202 Op；关联Job | A / Task |
+| POST `/plugins/:id/tasks/:taskId/update` | `enabled,schedule:{interval_secs},config`；`interval_secs` 必填，整数 60–86400 秒或 `null`（无周期） | 202 Op；App 期望配置与 Jobs 独立同步 | A / Task |
+| POST `/plugins/:id/tasks/:taskId/run` | `input` 仅用于本次运行 | 202 Op；每个操作关联独立 Job，不创建或提前周期排期；已禁用的任务返回 409 | A / Task |
 | GET `/plugins/:id/tasks/:taskId/receipts` | `cursor?,limit?` | 200 Receipt[] | A |
 | GET `/plugins/:id/brush-state` | `site_id?,downloader_id?` | 200 占用/预留/上传/归属/保护快照 | A |
 | GET `/plugins/:id/brush-cleanup-preview` | `task_ids[]`或已有`plan_handle`，二者互斥 | 200 预览；task_ids仅只读概览，plan_handle返回同一持久计划/版本与确认token | A；UI来源另查清理grant/包代次 |

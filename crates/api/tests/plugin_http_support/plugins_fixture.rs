@@ -628,7 +628,11 @@ pub fn boost_scope_site(site_id: SiteId) -> PluginGrantScope {
     PluginGrantScope::Site(site_id)
 }
 
+/// Fixtures that bypass downloader removal must still record the same original
+/// file and root observations as the real adapter would before detaching.
 pub fn cleanup_plan_json_with_identities(
+    store: &Store,
+    task_id: &str,
     save_path: &std::path::Path,
     roots: &[&std::path::Path],
     paths: &[&std::path::Path],
@@ -685,11 +689,49 @@ pub fn cleanup_plan_json_with_identities(
             }
         })
         .collect();
+    let task = store.get_boost_task_fact(task_id).unwrap().unwrap();
+    let observed: Vec<_> = roots
+        .iter()
+        .map(|root| {
+            let canonical = root.canonicalize().unwrap();
+            #[cfg(unix)]
+            let (dev, ino) = {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::metadata(&canonical).unwrap();
+                (Some(meta.dev()), Some(meta.ino()))
+            };
+            #[cfg(not(unix))]
+            let (dev, ino): (Option<u64>, Option<u64>) = (None, None);
+            json!({"canonical_path":canonical, "device":dev, "inode":ino})
+        })
+        .collect();
+    let files: Vec<_> = identities
+        .iter()
+        .cloned()
+        .map(|mut file| {
+            assert_eq!(file["present"], true);
+            let path = std::path::Path::new(file["canonical_path"].as_str().unwrap());
+            let root = observed
+                .iter()
+                .find(|r| path.starts_with(r["canonical_path"].as_str().unwrap()))
+                .unwrap();
+            file["root_canonical_path"] = root["canonical_path"].clone();
+            file
+        })
+        .collect();
     json!({
         "save_path": save_path,
         "allowed_roots": roots,
         "paths": paths,
         "file_identities": identities,
+        "delete_intent": {
+            "status":"completed", "delete_files":false, "ownership_tag":task.ownership_tag,
+            "info_hash":task.info_hash, "expected_retained_bytes":task.occupied_bytes,
+            "host_evidence": {
+                "host_path_binding_version":1, "manifest_complete":true,
+                "total_files":files.len(), "roots":observed, "files":files,
+            }
+        }
     })
     .to_string()
 }

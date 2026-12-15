@@ -5,7 +5,7 @@ use store::{
     ReserveBoostProvisionalInput, TransitionDownloadOperationInput,
 };
 
-use super::helpers::{self, map_store_error};
+use super::helpers::map_store_error;
 use super::source::PreparedSubmissionPayload;
 use crate::management::ApiState;
 use crate::plugins::boost::config::BoostConfig;
@@ -35,8 +35,11 @@ fn reject_boost_reservation_op(
             submit_tags: None,
             requested_paused: None,
             info_hash: Some(prepared.info_hash.clone()),
-            bytes_digest: prepared.bytes_digest.clone(),
-            verified_bytes: prepared.verified_bytes,
+            bytes_digest: prepared
+                .bytes_digest
+                .clone()
+                .filter(|d| !d.trim().is_empty()),
+            verified_bytes: prepared.verified_bytes.filter(|bytes| *bytes >= 0),
             outcome_code: Some(outcome_code.to_string()),
             error_message: Some(reason.to_string()),
             submitted_at: None,
@@ -115,12 +118,25 @@ fn validate_boost_payload_guards(
     current_op: &DownloadOperationRecord,
     plugin_id: &str,
     frozen_dl_id: DownloaderId,
-    verified_bytes: i64,
+    prepared: &PreparedSubmissionPayload,
     cfg: &BoostConfig,
     limits: &super::BoostLimits,
-    save_path: Option<&str>,
-    category: Option<&str>,
-) -> Result<(), (&'static str, &'static str)> {
+    final_view: &plugin_api::DownloadPlanView,
+) -> Result<(i64, String), (&'static str, &'static str)> {
+    // A normal Plugin submission can also carry a budget key. Do not
+    // manufacture zero bytes or a digest from the info hash for a magnet.
+    let (Some(verified_bytes), Some(bytes_digest)) = (
+        prepared.verified_bytes.filter(|bytes| *bytes >= 0),
+        prepared
+            .bytes_digest
+            .as_ref()
+            .filter(|digest| !digest.trim().is_empty()),
+    ) else {
+        return Err((
+            "unverified_boost_payload",
+            "budgeted submission requires verified torrent size and digest",
+        ));
+    };
     let min_free = cfg.min_free_disk_bytes.max(limits.min_free_disk_bytes);
     if let Some(rejection) = check_boost_payload_guards(
         state,
@@ -132,12 +148,12 @@ fn validate_boost_payload_guards(
         verified_bytes,
         min_free,
         limits.extra_reserved_bytes,
-        save_path,
-        category,
+        final_view.relative_directory.as_deref(),
+        final_view.category.as_deref(),
     ) {
         return Err(rejection);
     }
-    Ok(())
+    Ok((verified_bytes, bytes_digest.clone()))
 }
 
 fn load_boost_config(
@@ -182,6 +198,51 @@ pub(super) fn effective_boost_quota(
     (budget_bytes, max_active)
 }
 
+fn effective_hourly_limit(cfg: &BoostConfig, limits: &super::BoostLimits) -> i64 {
+    // Another add can consume an hourly slot after the cycle's snapshot.
+    // Recheck the command's tighter ceiling in the atomic final reservation.
+    limits
+        .max_adds_per_hour
+        .map_or(cfg.max_adds_per_hour, |cap| {
+            cfg.max_adds_per_hour.min(cap.max(0))
+        })
+}
+
+fn boost_quota_context(
+    state: &ApiState,
+    plan: &FrozenDownloadPlan,
+    op: &DownloadOpContext,
+    current_op: &DownloadOperationRecord,
+    frozen_dl_id: DownloaderId,
+    resolved_endpoint: Option<&str>,
+    now: i64,
+) -> Result<Option<(String, String, BoostConfig)>, DownloadSubmitError> {
+    let Some(plugin_id) = op.plugin_id.clone().or_else(|| {
+        plan.budget_key
+            .as_deref()
+            .and_then(|k| k.rsplit_once(':').map(|(p, _)| p.to_string()))
+            .filter(|p| !p.trim().is_empty())
+    }) else {
+        return Ok(None);
+    };
+    let quota_key = plan
+        .budget_key
+        .clone()
+        .unwrap_or_else(|| crate::plugins::boost::config::quota_key(&plugin_id, frozen_dl_id));
+    let cfg = load_boost_config(state, &plugin_id).inspect_err(|err| {
+        super::source::fail_intent_operation(
+            state,
+            current_op,
+            frozen_dl_id,
+            resolved_endpoint.map(str::to_owned),
+            "boost_config_error",
+            err.to_string(),
+            now,
+        );
+    })?;
+    Ok(Some((plugin_id, quota_key, cfg)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_boost_reservation(
     state: &ApiState,
@@ -209,56 +270,40 @@ pub(super) fn prepare_boost_reservation(
             now,
         )
     };
-    let Some(plugin_id) = op.plugin_id.clone().or_else(|| {
-        plan.budget_key
-            .as_deref()
-            .and_then(|k| k.rsplit_once(':').map(|(p, _)| p.to_string()))
-            .filter(|p| !p.trim().is_empty())
-    }) else {
+    let Some((plugin_id, quota_key, cfg)) = boost_quota_context(
+        state,
+        plan,
+        op,
+        current_op,
+        frozen_dl_id,
+        resolved_endpoint.as_deref(),
+        now,
+    )?
+    else {
         return Ok(Err(reject(
             "missing_boost_plugin",
             "boost submission requires plugin_id",
         )));
     };
-    let quota_key = plan
-        .budget_key
-        .clone()
-        .unwrap_or_else(|| crate::plugins::boost::config::quota_key(&plugin_id, frozen_dl_id));
-    let cfg = load_boost_config(state, &plugin_id).inspect_err(|err| {
-        super::source::fail_intent_operation(
-            state,
-            current_op,
-            frozen_dl_id,
-            resolved_endpoint.clone(),
-            "boost_config_error",
-            err.to_string(),
-            now,
-        );
-    })?;
-    let verified_bytes = prepared.verified_bytes.unwrap_or(0);
-    if let Err((code, reason)) = validate_boost_payload_guards(
+    let (verified_bytes, bytes_digest) = match validate_boost_payload_guards(
         state,
         client,
         plan,
         current_op,
         &plugin_id,
         frozen_dl_id,
-        verified_bytes,
+        prepared,
         &cfg,
         &limits,
-        final_view.relative_directory.as_deref(),
-        final_view.category.as_deref(),
+        final_view,
     ) {
-        return Ok(Err(reject(code, reason)));
-    }
+        Ok(proof) => proof,
+        Err((code, reason)) => return Ok(Err(reject(code, reason))),
+    };
     let (budget_bytes, max_active) = effective_boost_quota(&cfg, &limits);
     if budget_bytes <= 0 {
         return Ok(Err(reject("quota_exceeded", "boost quota exceeded")));
     }
-    let bytes_digest = prepared
-        .bytes_digest
-        .clone()
-        .unwrap_or_else(|| helpers::sha256_hex(prepared.info_hash.as_bytes()));
 
     let (res, newly_reserved) = match reserve_provisional_or_reject(
         state,
@@ -276,13 +321,6 @@ pub(super) fn prepare_boost_reservation(
         Err(rejected) => return Ok(Err(rejected)),
     };
 
-    // Another add can consume an hourly slot after the cycle's snapshot.
-    // Recheck the command's tighter ceiling in the atomic final reservation.
-    let max_add_per_hour = limits
-        .max_adds_per_hour
-        .map_or(cfg.max_adds_per_hour, |cap| {
-            cfg.max_adds_per_hour.min(cap.max(0))
-        });
     match state
         .store
         .commit_boost_final_reservation(&CommitBoostFinalInput {
@@ -292,7 +330,7 @@ pub(super) fn prepare_boost_reservation(
             bytes_digest,
             verified_bytes,
             budget_bytes,
-            max_add_per_hour: Some(max_add_per_hour),
+            max_add_per_hour: Some(effective_hourly_limit(&cfg, &limits)),
             max_active,
             endpoint_fingerprint: resolved_endpoint,
             submit_tags: Some(submit_tags),

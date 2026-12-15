@@ -464,8 +464,9 @@ test("PluginTasksTab toggles task enable/run and PluginAppPage renders shell act
     );
   }) as typeof fetch;
 
-  try {
-    render(
+  function TaskFixture() {
+    const [enabled, setEnabled] = React.useState(false);
+    return (
       <PluginTasksTab
         pluginId="cm.checkin"
         tasks={[
@@ -473,8 +474,8 @@ test("PluginTasksTab toggles task enable/run and PluginAppPage renders shell act
             id: "check-in",
             binding_id: "b1",
             plugin_id: "cm.checkin",
-            definition_revision: 1,
-            enabled: false,
+            definition_revision: enabled ? 2 : 1,
+            enabled,
             schedule: { interval_secs: 86400 },
             config: {},
             last_job: null,
@@ -485,12 +486,22 @@ test("PluginTasksTab toggles task enable/run and PluginAppPage renders shell act
         receiptsByTask={{}}
         onReceiptsLoaded={() => {}}
         busyAction={null}
-      />,
+        onTasksChanged={() => setEnabled(true)}
+      />
     );
+  }
+
+  try {
+    render(<TaskFixture />);
+    const run = () => screen.getByRole<HTMLButtonElement>("button", { name: "立即运行" });
+    assert.equal(run().disabled, true);
+    fireEvent.click(run());
+    assert.equal(taskUrls.length, 0);
     fireEvent.click(screen.getByRole("button", { name: "启用" }));
-    await waitFor(() => assert.ok(taskUrls.some((u) => u.endsWith("/tasks/check-in/update"))));
-    fireEvent.click(screen.getByRole("button", { name: "立即运行" }));
+    await waitFor(() => assert.equal(run().disabled, false));
+    fireEvent.click(run());
     await waitFor(() => assert.ok(taskUrls.some((u) => u.endsWith("/tasks/check-in/run"))));
+    assert.equal(taskUrls.filter((url) => url.endsWith("/tasks/check-in/update")).length, 1);
     cleanup();
 
     let actionClicks = 0;

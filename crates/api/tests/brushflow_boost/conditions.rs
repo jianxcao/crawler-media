@@ -732,12 +732,9 @@ async fn hold_bypass_eviction_clears_hold_for_cleanup_and_expired_retained_conve
     );
     let ret_file = env.stage_dir().join("RetExpHold.mkv");
     std::fs::write(&ret_file, b"old-ret").unwrap();
-    let pjson = json!({
-        "save_path": env.stage_dir().to_string_lossy(),
-        "allowed_roots": [env.stage_dir().to_string_lossy()],
-        "paths": [ret_file.to_string_lossy()],
-    })
-    .to_string();
+    let pjson = super::support::base_support::plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities(
+        &env.http.state.store(), &tid_ret, &env.stage_dir(), &[&env.stage_dir()], &[&ret_file],
+    );
     env.http
         .state
         .store()

@@ -495,6 +495,37 @@ fn labelless_delete_rejects_mismatched_instance_and_stages_intent_before_pinned_
     assert!(!intent.delete_files);
 }
 
+pub(super) fn retained_json(store: &Store, task_id: &str, root: &Path, files: &[&Path]) -> String {
+    let tf = store.get_boost_task_fact(task_id).unwrap().unwrap();
+    let fset = TaskFileSet {
+        save_path: root.to_str().unwrap().into(),
+        files: files
+            .iter()
+            .map(|p| TaskFileEntry {
+                path: p.to_path_buf(),
+                length: p.metadata().unwrap().len(),
+                complete: true,
+            })
+            .collect(),
+        total_bytes: 1024,
+        claimed_by_app: false,
+        tags: vec![tf.ownership_tag.clone()],
+        category: None,
+    };
+    let manifest = super::task_delete_boost::build_delete_manifest(
+        &fset,
+        &[PathMap::new(root.to_str().unwrap(), root)],
+    );
+    assert!(manifest.evidence.manifest_complete);
+    json!({
+        "save_path": manifest.save_path, "allowed_roots":manifest.allowed_roots,
+        "paths":manifest.paths, "delete_intent":{
+            "status":"completed","delete_files":false,"expected_retained_bytes":tf.occupied_bytes,
+            "ownership_tag":tf.ownership_tag,"info_hash":tf.info_hash,"host_evidence":manifest.evidence,
+        }
+    }).to_string()
+}
+
 #[test]
 fn prepare_cleanup_and_delete_files_reject_replaced_file_identity_toctou() {
     let stage_dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -517,12 +548,7 @@ fn prepare_cleanup_and_delete_files_reject_replaced_file_identity_toctou() {
         None,
         None,
     );
-    let paths_json = json!({
-        "save_path": stage_dir.path(),
-        "allowed_roots": [stage_dir.path()],
-        "paths": [&victim],
-    })
-    .to_string();
+    let paths_json = retained_json(&state.store, "tf-toctou", stage_dir.path(), &[&victim]);
     let ret = state
         .store
         .mark_boost_task_retained_with_paths("tf-toctou", 1, 1024, Some(&paths_json), 150)

@@ -235,6 +235,8 @@ export type SecretWriteAction =
   | { action: "clear" }
   | { action: "replace"; value: string };
 
+export type PluginTaskRevision = Pick<PluginTaskView, "binding_id" | "definition_revision"> & { task_id: string };
+
 export interface PluginConfigView {
   plugin_id: string;
   revision: number;
@@ -242,6 +244,7 @@ export interface PluginConfigView {
   schema_revision: string;
   values: Record<string, unknown>;
   secrets: Record<string, SecretConfiguredStatus>;
+  task_revision_change?: PluginTaskRevision & { previous_definition_revision: number };
 }
 
 export interface GrantView {
@@ -551,8 +554,10 @@ export function enablePlugin(pluginId: string, expectedRevision: number | string
   return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/enable`, {}, { expectedRevision });
 }
 
-export function disablePlugin(pluginId: string, expectedRevision: number | string, reason?: string): Promise<OperationAdminView> {
-  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/disable`, { reason: reason ?? null }, { expectedRevision });
+export function disablePlugin(pluginId: string, expectedRevision: number | string, reason?: string,
+  expectedTasks?: PluginTaskRevision[]): Promise<OperationAdminView> {
+  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/disable`,
+    { reason: reason ?? null, expected_tasks: expectedTasks }, { expectedRevision });
 }
 
 export function uninstallPlugin(
@@ -563,14 +568,19 @@ export function uninstallPlugin(
   return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/uninstall`, { remove_private_data: removePrivateData }, { expectedRevision });
 }
 
-export function listPluginTasks(pluginId: string): Promise<{ items: PluginTaskView[]; next_cursor: string | null }> {
-  return unwrapPaged(request<ApiEnvelope<PluginTaskView[]>>(`/plugins/${encodeURIComponent(pluginId)}/tasks?limit=50`));
+export function listPluginTasks(
+  pluginId: string,
+  cursor?: string | null,
+): Promise<{ items: PluginTaskView[]; next_cursor: string | null }> {
+  const query = new URLSearchParams(cursor ? { limit: "50", cursor } : { limit: "50" });
+  return unwrapPaged(request<ApiEnvelope<PluginTaskView[]>>(`/plugins/${encodeURIComponent(pluginId)}/tasks?${query}`));
 }
 
 export function updatePluginTask(
   pluginId: string,
   taskId: string,
-  body: { enabled: boolean; schedule: { interval_secs: number }; config: Record<string, unknown> },
+  body: { enabled: boolean; schedule: { interval_secs: number | null }; config: Record<string, unknown>;
+    restore_precondition?: { binding_id: string; generation: number } },
   expectedRevision: number | string,
   idempotencyKey?: string,
   attribution?: { packageHash: string; generation: number },

@@ -10,11 +10,8 @@ use super::idempotency::{
     OpBegin, is_consent_stale_err, is_reauth_invalid_err, load_app_operation_admin_view,
 };
 use super::install_ops::{validate_grant_targets, validate_grants_within_manifest};
-use super::lifecycle_ops::{
-    check_management_replay, check_management_replay_after_write, drain_plugin_sync,
-    settle_drain_failure,
-};
-use super::op_settlement::complete_foreground_non_staged_op;
+use super::lifecycle_drain::drain_claimed_management_op_sync;
+use super::lifecycle_ops::{check_management_replay, check_management_replay_after_write};
 use super::reauth::{ConsentPayload, now_unix};
 use super::service::{PluginService, run_app_read, run_blocking};
 use super::staging::gc_unreferenced_artifacts_with_store;
@@ -493,18 +490,9 @@ async fn ensure_drained_for_switch(
             draining.revision.saturating_add(1),
         );
         let s = state.clone();
-        let pid = plugin_id.to_string();
-        let op_id = claim.operation_id();
         let drained = run_blocking(move || {
             let _guard = _op_guard;
-            let res = match drain_plugin_sync(&s.plugins, &s, &pid, op_id, &draining, None) {
-                Ok(r) => r,
-                Err(err) => {
-                    settle_drain_failure(&s, &claim, &err);
-                    return Err(err);
-                }
-            };
-            complete_foreground_non_staged_op(&s, &claim, true, "disabled")?;
+            let res = drain_claimed_management_op_sync(&s, &draining, &claim, None, "disabled")?;
             super::registry_sync::sync_registry_snapshot(&s, true)?;
             Ok(res)
         })

@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use store::download_operations::BoostTaskFactRecord;
+use store::download_operations::{BoostTaskFactRecord, BoostTaskState};
 
 use super::plugin_command_cleanup::validate_path_inside_roots;
-use super::task_delete_boost::{HostFileEvidence, parse_delete_intent};
+use super::task_delete_boost::{
+    HostFileEvidence, ObservedHostFile, parse_delete_intent, verify_storage_roots,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct PlannedFileIdentity {
@@ -56,14 +58,20 @@ pub(super) fn classify_file_kind(meta: &std::fs::Metadata) -> Result<&'static st
     }
 }
 
-pub(super) fn capture_planned_file_identities(
-    paths: &[String],
-    roots: &[PathBuf],
+fn capture_planned_file_identities(
+    evidence: &HostFileEvidence,
 ) -> Result<Vec<PlannedFileIdentity>, &'static str> {
-    let mut identities = Vec::with_capacity(paths.len());
-    for raw_path in paths {
-        let (safe_target, _) = validate_path_inside_roots(Path::new(raw_path), roots)?;
-        let canonical_path = safe_target.to_string_lossy().into_owned();
+    let mut identities = Vec::with_capacity(evidence.files.len());
+    for original in &evidence.files {
+        let raw_path = &original.path;
+        let (safe_target, _) = validate_path_inside_roots(
+            Path::new(raw_path),
+            &[PathBuf::from(&original.root_canonical_path)],
+        )?;
+        if safe_target != Path::new(&original.canonical_path) {
+            return Err("file-identity-mismatch");
+        }
+        let canonical_path = original.canonical_path.clone();
         match std::fs::symlink_metadata(&safe_target) {
             Ok(meta) => {
                 let kind = classify_file_kind(&meta)?;
@@ -97,44 +105,35 @@ pub(super) fn capture_planned_file_identities(
     Ok(identities)
 }
 
-pub(super) fn parse_planned_file_identities(meta: &Value) -> Option<Vec<PlannedFileIdentity>> {
+fn parse_planned_file_identities(meta: &Value) -> Option<Vec<PlannedFileIdentity>> {
     let arr = meta.get("file_identities")?;
     serde_json::from_value(arr.clone()).ok()
 }
 
-pub(super) fn parse_prior_deleted_paths(
+fn parse_prior_deleted_paths(
     meta: &Value,
     progress_json: Option<&str>,
-) -> HashSet<String> {
-    let mut set = HashSet::new();
-    if let Some(arr) = meta.get("prior_deleted_paths").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                set.insert(s.to_string());
-            }
+) -> Result<HashSet<String>, &'static str> {
+    // Invalid progress must never silently become an empty completed set:
+    // an already removed name cannot be reclaimed by a later retry.
+    let mut paths = match meta.get("prior_deleted_paths") {
+        None => HashSet::new(),
+        Some(value) => serde_json::from_value::<HashSet<String>>(value.clone())
+            .map_err(|_| "manual-cleanup-required")?,
+    };
+    if let Some(raw) = progress_json {
+        #[derive(Deserialize)]
+        struct Progress {
+            deleted_paths: Vec<String>,
         }
+        let progress =
+            serde_json::from_str::<Progress>(raw).map_err(|_| "manual-cleanup-required")?;
+        paths.extend(progress.deleted_paths);
     }
-    if let Some(arr) = progress_json
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .and_then(|v| v.get("deleted_paths")?.as_array().cloned())
-    {
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                set.insert(s.to_string());
-            }
-        }
-    }
-    set
+    Ok(paths)
 }
 
-fn identity_matches_observed(id: &PlannedFileIdentity, ev: &HostFileEvidence) -> bool {
-    let Some(obs) = ev
-        .files
-        .iter()
-        .find(|f| f.canonical_path == id.canonical_path)
-    else {
-        return false;
-    };
+fn identity_matches_observed(id: &PlannedFileIdentity, obs: &ObservedHostFile) -> bool {
     id.kind.as_deref() == Some(obs.kind.as_str())
         && id.size_bytes == obs.size_bytes
         && id.device == obs.device
@@ -142,67 +141,153 @@ fn identity_matches_observed(id: &PlannedFileIdentity, ev: &HostFileEvidence) ->
         && id.mtime_ns == obs.mtime_ns
 }
 
-/// Validate freshly captured prepare-time identities against any previously recorded
-/// deletion progress, prior plan identities (expired `CleanupPlanned` re-prepare),
-/// and original `delete_intent.host_evidence` from torrent removal.
-pub(super) fn validate_prepare_identities(
+pub(super) struct VerifiedCleanup {
+    pub(super) meta: Value,
+    pub(super) evidence: HostFileEvidence,
+    pub(super) root_boundaries: HashSet<PathBuf>,
+    pub(super) files: Vec<PlannedFileIdentity>,
+    pub(super) prior_deleted: HashSet<String>,
+}
+
+/// Match the frozen client used at detach time. The effective default may use
+/// ENV instead of the DB row. Choose one mapping, never their union; do not
+/// contact the endpoint to resolve the configured host boundaries.
+fn cleanup_maps(
+    state: &crate::management::ApiState,
+    row: Option<&store::DownloaderRow>,
+) -> Result<Option<Vec<downloader::PathMap>>, &'static str> {
+    use crate::runtime_downloader::{ChosenDownloader, choose_downloader_from_default_row};
+    let Some(row) = row else { return Ok(None) };
+    if row.enabled && row.is_default {
+        if let Some(dynamic) = state
+            .downloader
+            .as_any()
+            .and_then(|any| any.downcast_ref::<crate::dynamic_downloader::DynamicDownloader>())
+        {
+            let chosen = choose_downloader_from_default_row(Some(row.clone()), dynamic.env())
+                .map_err(|_| "storage-root-changed")?;
+            return match chosen {
+                ChosenDownloader::Qbittorrent(config) => Ok(Some(config.path_maps)),
+                ChosenDownloader::Transmission(config) => Ok(Some(config.path_maps)),
+                _ => Err("storage-root-changed"),
+            };
+        }
+        if let Some(maps) = state.downloader.path_maps() {
+            return Ok(Some(maps.to_vec()));
+        }
+    }
+    Ok((!row.path_maps.is_empty()).then(|| row.path_maps.clone()))
+}
+
+/// No new authorization is created here: every target, even an absent one,
+/// must be bound to a complete, original pre-removal observation. Both
+/// prepare and execute use this check, including for an already-issued plan.
+pub(super) fn verified_cleanup(
+    state: &crate::management::ApiState,
     tf: &BoostTaskFactRecord,
-    existing_meta: &Value,
-    captured: &[PlannedFileIdentity],
-    prior_deleted: &HashSet<String>,
-    has_explicit_path_maps: bool,
-) -> Result<(), &'static str> {
-    if existing_meta.get("cleanup_blocked_reason").is_some() {
+    paths: &[String],
+    dl_row: Option<&store::DownloaderRow>,
+) -> Result<VerifiedCleanup, &'static str> {
+    let (meta, intent) = parse_delete_intent(tf).ok_or("manual-cleanup-required")?;
+    if meta.get("cleanup_blocked_reason").is_some()
+        || intent.delete_files
+        || intent.status != "completed"
+        || intent.ownership_tag != tf.ownership_tag
+        || !intent.info_hash.eq_ignore_ascii_case(&tf.info_hash)
+    {
         return Err("manual-cleanup-required");
     }
-    if let Some((_, intent)) = parse_delete_intent(tf) {
-        if intent.delete_files {
-            return Err("manual-cleanup-required");
-        }
-        if let Some(ev) = intent.host_evidence.as_ref() {
-            let unmapped_local_only = !has_explicit_path_maps
-                && ev.files.is_empty()
-                && !ev.unverifiable.is_empty()
-                && ev
-                    .unverifiable
-                    .iter()
-                    .all(|u| u.reason == "unmapped-container-path");
-            if !unmapped_local_only {
-                for id in captured {
-                    if id.present && !identity_matches_observed(id, ev) {
-                        return Err("file-identity-mismatch");
-                    }
-                }
-            }
-        }
+    let evidence = intent.host_evidence.ok_or("manual-cleanup-required")?;
+    if !evidence.has_verified_host_binding()
+        || evidence.total_files != paths.len()
+        || evidence.files.iter().zip(paths).any(|(f, p)| &f.path != p)
+    {
+        return Err("file-identity-mismatch");
     }
-    for id in captured {
-        if prior_deleted.contains(&id.canonical_path) && id.present {
+    verify_storage_roots(&evidence.roots)?;
+    // An updated mapping may restrict cleanup but never grant it. When
+    // the Downloader is gone, the frozen binding remains authoritative.
+    let maps = cleanup_maps(state, dl_row)?;
+    let mut root_boundaries: HashSet<PathBuf> = maps
+        .iter()
+        .flatten()
+        .filter(|m| m.to.is_absolute())
+        .filter_map(|m| m.to.canonicalize().ok())
+        .collect();
+    if maps.is_some()
+        && evidence
+            .roots
+            .iter()
+            .any(|r| !root_boundaries.contains(Path::new(&r.canonical_path)))
+    {
+        return Err("storage-root-changed");
+    }
+    // DB-only roots are pruning barriers, not cleanup authorization.
+    root_boundaries.extend(
+        dl_row
+            .into_iter()
+            .flat_map(|row| &row.path_maps)
+            .filter(|m| m.to.is_absolute())
+            .filter_map(|m| m.to.canonicalize().ok()),
+    );
+    root_boundaries.extend(
+        evidence
+            .roots
+            .iter()
+            .map(|r| PathBuf::from(&r.canonical_path)),
+    );
+    let files = capture_planned_file_identities(&evidence)?;
+    let prior_deleted = parse_prior_deleted_paths(&meta, tf.cleanup_progress_json.as_deref())?;
+    let prior = parse_planned_file_identities(&meta);
+    if prior.is_none()
+        && (tf.state == BoostTaskState::CleanupPlanned || meta.get("file_identities").is_some())
+    {
+        return Err("manual-cleanup-required");
+    }
+    validate_prepare_identities(&evidence, &files, &prior_deleted, prior.as_deref())?;
+    verify_storage_roots(&evidence.roots)?;
+    Ok(VerifiedCleanup {
+        meta,
+        evidence,
+        root_boundaries,
+        files,
+        prior_deleted,
+    })
+}
+
+fn validate_prepare_identities(
+    evidence: &HostFileEvidence,
+    captured: &[PlannedFileIdentity],
+    prior_deleted: &HashSet<String>,
+    prior: Option<&[PlannedFileIdentity]>,
+) -> Result<(), &'static str> {
+    if prior.is_some_and(|ids| ids.len() != captured.len()) {
+        return Err("file-identity-mismatch");
+    }
+    let mut seen = HashSet::new();
+    for (idx, (id, original)) in captured.iter().zip(&evidence.files).enumerate() {
+        if !seen.insert(id.canonical_path.as_str())
+            || (id.present
+                && (prior_deleted.contains(&id.canonical_path)
+                    || !identity_matches_observed(id, original)))
+        {
             return Err("file-identity-mismatch");
         }
-    }
-    if let Some(prior_ids) = parse_planned_file_identities(existing_meta) {
-        for id in captured {
-            let Some(prev) = prior_ids
-                .iter()
-                .find(|p| p.canonical_path == id.canonical_path)
-            else {
-                if id.present {
-                    return Err("file-identity-mismatch");
-                }
-                continue;
-            };
-            if id.present
-                && (!prev.present
-                    || id.kind != prev.kind
-                    || id.size_bytes != prev.size_bytes
-                    || id.device != prev.device
-                    || id.inode != prev.inode
-                    || id.mtime_ns != prev.mtime_ns)
+        if let Some(previous) = prior {
+            let prev = &previous[idx];
+            if prev.path != id.path
+                || prev.canonical_path != id.canonical_path
+                || (id.present && prev != id)
             {
                 return Err("file-identity-mismatch");
             }
         }
+    }
+    if !prior_deleted
+        .iter()
+        .all(|path| seen.contains(path.as_str()))
+    {
+        return Err("file-identity-mismatch");
     }
     Ok(())
 }
@@ -249,57 +334,32 @@ pub(super) fn build_cleanup_progress_json(
 
 pub(super) fn build_cleanup_plan_json(
     tf: &BoostTaskFactRecord,
-    existing_meta: &Value,
-    dl_row: Option<store::DownloaderRow>,
+    checked: &VerifiedCleanup,
     paths: &[String],
-    file_identities: &[PlannedFileIdentity],
-    prior_deleted: &HashSet<String>,
     reason: String,
 ) -> String {
-    let save_path = existing_meta
-        .get("save_path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let allowed_roots: Vec<String> = existing_meta
-        .get("allowed_roots")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .filter(|v: &Vec<String>| !v.is_empty())
-        .unwrap_or_else(|| {
-            dl_row
-                .map(|row| {
-                    row.path_maps
-                        .into_iter()
-                        .map(|m| m.to.to_string_lossy().into_owned())
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
-    let mut plan = json!({
+    let mut sorted: Vec<_> = checked.prior_deleted.iter().collect();
+    sorted.sort();
+    let roots: Vec<_> = checked
+        .evidence
+        .roots
+        .iter()
+        .map(|r| r.canonical_path.as_str())
+        .collect();
+    // The original root identities and file-to-root bindings stay in the
+    // delete intent, covered by the plan digest on every re-prepare.
+    json!({
         "task_fact_id": tf.task_fact_id,
         "downloader_id": tf.downloader_id.to_string(),
         "info_hash": tf.info_hash,
-        "save_path": save_path,
-        "allowed_roots": allowed_roots,
+        "save_path": checked.meta["save_path"],
+        "allowed_roots": roots,
+        "delete_intent":checked.meta["delete_intent"],
         "paths": paths,
-        "file_identities": file_identities,
+        "file_identities": checked.files,
+        "prior_deleted_paths":sorted,
         "retained_bytes": tf.retained_bytes,
         "reason": reason,
-    });
-    if let Some(obj) = plan.as_object_mut() {
-        if let Some(intent) = existing_meta.get("delete_intent") {
-            obj.insert("delete_intent".into(), intent.clone());
-        }
-        if !prior_deleted.is_empty() {
-            let mut sorted: Vec<&String> = prior_deleted.iter().collect();
-            sorted.sort();
-            obj.insert("prior_deleted_paths".into(), json!(sorted));
-        }
-    }
-    plan.to_string()
+    })
+    .to_string()
 }

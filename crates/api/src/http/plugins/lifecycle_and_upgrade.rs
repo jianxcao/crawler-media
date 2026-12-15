@@ -51,7 +51,7 @@ pub(super) async fn disable_plugin(
 ) -> Response {
     match state
         .plugins()
-        .disable_plugin(
+        .disable_plugin_with_task_snapshot(
             &state,
             &id,
             DisablePluginInput {
@@ -61,6 +61,7 @@ pub(super) async fn disable_plugin(
                 idempotency_key: w.idempotency_key,
                 request: w.request,
             },
+            w.body.expected_tasks,
         )
         .await
     {

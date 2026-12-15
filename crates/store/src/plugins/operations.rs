@@ -291,6 +291,16 @@ fn accept(
     } else if input.expected_revision.is_some() || input.expected_generation.is_some() || runtime {
         return Err(PluginError::Invalid("management scope fence mismatch").into());
     }
+    // Only new runtime admissions are bound. Replays keep the canonical
+    // request digest and original operation even if the Site has changed.
+    let site_payload = if runtime && super::is_site_maintenance_command_kind(&input.kind) {
+        Some(super::site_maintenance_commands::bind_site_command_payload(
+            app, targets, payload,
+        )?)
+    } else {
+        None
+    };
+    let payload = site_payload.as_deref().unwrap_or(payload);
     let operation = insert_operation_rows(
         app,
         &tx,

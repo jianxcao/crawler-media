@@ -3,7 +3,7 @@ use super::*;
 use crate::{App, Store, StoreError};
 use rusqlite::params;
 
-fn update(
+pub(super) fn update(
     app: &App<'_>,
     id: uuid::Uuid,
     state: PluginOperationState,
@@ -133,6 +133,56 @@ impl App<'_> {
         tx.commit()?;
         Ok(result)
     }
+    /// Settle the host's dispatch only, not execution of the resulting task.
+    /// The caller has a durable Jobs receipt or has closed the dispatch slot
+    /// in Jobs, which prevents a late enqueue even from a different process.
+    pub fn settle_plugin_task_dispatch(
+        &self,
+        observed: &PluginPendingCommand,
+        dispatch: Option<(domain::PluginTaskBindingId, domain::JobId)>,
+    ) -> Result<PluginOperation, StoreError> {
+        let tx = crate::write_tx(self.app)?;
+        let id = observed.operation.operation_id;
+        let op = operation_rows::get(self, id)?.ok_or(PluginError::NotFound)?;
+        let cmd = operation_rows::command(self, id)?;
+        if op.kind != "task-run"
+            || op.generation.is_some()
+            || cmd.class != "management"
+            || cmd.scope.is_some()
+            || op.revision != observed.operation.revision
+            || op.revision == i64::MAX
+            || cmd.revision != observed.command_revision
+            || cmd.attempt != observed.attempt
+            || !matches!(
+                (op.state, cmd.effect),
+                (
+                    PluginOperationState::Running,
+                    PluginEffectObservation::NoEffect
+                ) | (
+                    PluginOperationState::Unknown,
+                    PluginEffectObservation::Unknown
+                )
+            )
+        {
+            return Err(PluginError::Conflict.into());
+        }
+        let (state, phase) = if let Some((binding_id, job_id)) = dispatch {
+            let result = serde_json::json!({ "binding_id": binding_id, "job_id": job_id });
+            self.put_setting(
+                &super::staged_operations::result_key(id),
+                &result.to_string(),
+            )?;
+            (PluginOperationState::Succeeded, "dispatched")
+        } else if matches!(op.phase.as_str(), "cancel-requested" | "authority-closed") {
+            (PluginOperationState::Cancelled, "cancelled")
+        } else {
+            (PluginOperationState::Failed, "dispatch-failed")
+        };
+        let result = update(self, id, state, phase, "none")?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// Host effect reconciliation only. It may settle an old generation while draining.
     pub fn reconcile_plugin_command(
         &self,
@@ -159,6 +209,11 @@ impl App<'_> {
             );
         if !unknown && !confirmed {
             return Err(PluginError::Conflict.into());
+        }
+        // Site commands require their own receipt proof and scoped result in
+        // the same transaction; a generic adapter disposition is insufficient.
+        if cmd.class == "runtime" && super::is_site_maintenance_command_kind(&op.kind) {
+            return Err(PluginError::UnknownEffect.into());
         }
         if confirmed && observed.outcome == PluginReconciliationOutcome::ConfirmedNoEffect {
             return Err(PluginError::EffectDispositionRequired.into());

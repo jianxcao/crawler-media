@@ -335,14 +335,6 @@ async fn narrow_downloader_grant_rejects_target_mismatch_across_all_downloader_c
         "dl1-t",
         "1111000011111111111111111111111111111111",
     );
-    let tf_dl2 = seed_plugin_task(
-        store.as_ref(),
-        pid,
-        dl_2,
-        site_id,
-        "dl2-t",
-        "2222000011111111111111111111111111111111",
-    );
     let tf_ret2 = seed_retained_task(
         store.as_ref(),
         pid,
@@ -363,6 +355,15 @@ async fn narrow_downloader_grant_rejects_target_mismatch_across_all_downloader_c
     );
     let tok = fetch_cleanup_token(&env, pid, "plan-dl2").await;
 
+    // An unconfigured active sibling must block preview; seed it after obtaining a valid token.
+    let tf_dl2 = seed_plugin_task(
+        store.as_ref(),
+        pid,
+        dl_2,
+        site_id,
+        "dl2-t",
+        "2222000011111111111111111111111111111111",
+    );
     let tgts = json!([{ "kind": "downloader", "id": dl_1.to_string() }]);
     for (idem, kind, payload) in [
         (
@@ -477,13 +478,13 @@ fn queue_cmd_direct(
     targets: Vec<PluginCommandTarget>,
     payload: Value,
     idem: &str,
-) -> PluginOperationId {
+) -> Result<PluginOperationId, (u16, &'static str)> {
     let p = state.store().get_plugin(pid).unwrap().unwrap();
     let auth = state
         .store()
         .issue_plugin_state_authority(&p, None)
         .unwrap();
-    let op = api::submit_plugin_command_for_test(
+    let op = api::plugins::submit_command(
         state,
         SubmitPluginCommand {
             role: PluginInvocationRole::Management,
@@ -502,9 +503,9 @@ fn queue_cmd_direct(
             payload: serde_json::to_vec(&payload).unwrap(),
         },
     )
-    .unwrap()
+    .map_err(|err| err.status_and_code())?
     .operation;
-    PluginOperationId::from_uuid(op.operation_id)
+    Ok(PluginOperationId::from_uuid(op.operation_id))
 }
 
 fn exec_mismatch_grants(site_1: SiteId, dl_1: DownloaderId) -> Vec<PluginGrant> {
@@ -600,17 +601,18 @@ async fn execution_rejects_ctx_targets_mismatch_if_command_queued_with_mismatche
             "ex-df",
         ),
     ] {
-        let op_id = queue_cmd_direct(&env.state, pid, kind, tgts, payload, idem);
+        let queued = queue_cmd_direct(&env.state, pid, kind, tgts, payload, idem);
+        if kind == "site.maintenance" {
+            assert_eq!(queued, Err((403, "plugin.forbidden")));
+            continue;
+        }
+        let op_id = queued.unwrap();
         api::run_plugin_command_for_test(&env.state, op_id).unwrap();
         let op = store
             .get_plugin_operation(&PluginSubject::User(admin_id()), op_id.as_uuid())
             .unwrap()
             .unwrap();
-        assert_eq!(
-            op.state,
-            PluginOperationState::Rejected,
-            "kind={kind} op={op:?}"
-        );
+        assert_eq!(op.state, PluginOperationState::Rejected, "{kind}: {op:?}");
         assert_eq!(op.phase, "target-mismatch", "kind={kind} op={op:?}");
     }
     assert!(victim_dl2.exists());
@@ -782,7 +784,8 @@ async fn delete_task_rejects_foreign_live_torrent_missing_ownership_tag() {
         vec![PluginCommandTarget::Downloader(dl_id)],
         json!({ "task_id": tf_id }),
         "del-foreign-live",
-    );
+    )
+    .unwrap();
     api::run_plugin_command_for_test(&env.state, op_id).unwrap();
     let op = env
         .state

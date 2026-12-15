@@ -345,7 +345,7 @@ test("ensureOperationSucceeded, PluginManagerView, and PluginDetailView surface 
     assert.equal(screen.queryByText(/已启动 Ext Plugin/), null);
     cleanup();
 
-    // 2. PluginDetailView failed uninstall must NOT navigate away, failed task auto-enable must NOT call /run
+    // 2. PluginDetailView failed uninstall must NOT navigate away, disabled task must not update its schedule or call /run
     render(
       <MemoryRouter initialEntries={["/settings/plugins/org.example.ext?tab=tasks"]}>
         <FeedbackProvider>
@@ -363,12 +363,12 @@ test("ensureOperationSucceeded, PluginManagerView, and PluginDetailView surface 
     );
 
     const runBtn = await waitFor(() => screen.getByRole("button", { name: "立即运行" }));
+    assert.equal((runBtn as HTMLButtonElement).disabled, true);
     fireEvent.click(runBtn);
-    await waitFor(() => assert.ok(screen.getByText("后台操作执行失败")));
     assert.equal(
-      seenCalls.some((c) => c.url.endsWith("/tasks/sync-task/run")),
+      seenCalls.some((call) => /\/tasks\/sync-task\/(run|update)$/.test(call.url)),
       false,
-      "Failed task auto-enable must not proceed to /run with bumped defRev",
+      "A disabled task must not change its schedule or start a run",
     );
 
     fireEvent.click(screen.getByRole("button", { name: "卸载" }));

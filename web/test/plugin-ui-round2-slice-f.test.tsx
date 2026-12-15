@@ -619,11 +619,9 @@ test("Defect 4: AppShell guards malformed URI in navIdFromPath and plugin route 
   }
 });
 
-test("Defect 5: sdk.tasks.run awaits auto-enable terminal state before /run, and sdk.downloads.cleanup rejects multiple handles", async () => {
-  let pollCount = 0;
-  let shouldSucceed = false;
+test("Defect 5: sdk.tasks.run leaves disabled tasks unchanged, and sdk.downloads.cleanup rejects multiple handles", async () => {
   let taskEnabled = false;
-  let taskRev = 1;
+  const taskRev = 1;
   const runCalls: string[] = [];
   let confirmCalls = 0;
 
@@ -651,35 +649,7 @@ test("Defect 5: sdk.tasks.run awaits auto-enable terminal state before /run, and
       );
     }
     if (url.endsWith("/tasks/sync-task/update") && method === "POST") {
-      pollCount = 0;
-      return new Response(
-        JSON.stringify({ ok: true, data: { operation_id: "op-auto-en", state: "queued" } }),
-        { status: 202, headers: { "Content-Type": "application/json" } },
-      );
-    }
-    if (url.endsWith("/plugin-operations/op-auto-en")) {
-      pollCount += 1;
-      if (pollCount === 1) {
-        return new Response(
-          JSON.stringify({ ok: true, data: { operation_id: "op-auto-en", state: "running", revision: 1 } }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (shouldSucceed) {
-        taskEnabled = true;
-        taskRev = 2;
-        return new Response(
-          JSON.stringify({ ok: true, data: { operation_id: "op-auto-en", state: "succeeded", revision: 2 } }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          data: { operation_id: "op-auto-en", state: "failed", revision: 2, error: "policy denied enable" },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
+      assert.fail("Manual run must not update the task schedule");
     }
     if (url.endsWith("/tasks/sync-task/run") && method === "POST") {
       runCalls.push(headers.get("If-Match") ?? "");
@@ -708,20 +678,15 @@ test("Defect 5: sdk.tasks.run awaits auto-enable terminal state before /run, and
   });
 
   try {
-    // 5a. Queued -> running -> failed auto-enable MUST throw request-failed and NOT call /run
     await assert.rejects(
-      () => host.sdk.tasks.run("sync-task", {}, { expectedRevision: "0", idempotencyKey: "k-en-fail" }),
-      (err: unknown) =>
-        isSdkError(err) && err.code === "request-failed" && /policy denied enable/.test(err.message),
+      () => host.sdk.tasks.run("sync-task", {}, { expectedRevision: "0", idempotencyKey: "disabled" }),
+      (error) => isSdkError(error) && error.code === "request-failed" && /已停用/.test(error.message),
     );
-    assert.equal(runCalls.length, 0, "Failed auto-enable must not proceed to /run");
-    assert.ok(pollCount >= 2, "Must poll operations.get until terminal state");
-
-    // Queued -> running -> succeeded auto-enable proceeds to /run with updated revision "2"
-    shouldSucceed = true;
-    const okRef = await host.sdk.tasks.run("sync-task", {}, { expectedRevision: "0", idempotencyKey: "k-en-ok" });
+    assert.deepEqual(runCalls, []);
+    taskEnabled = true;
+    const okRef = await host.sdk.tasks.run("sync-task", {}, { expectedRevision: "0", idempotencyKey: "enabled" });
     assert.equal(okRef.operation_id, "op-run-ok");
-    assert.deepEqual(runCalls, ['"2"']);
+    assert.deepEqual(runCalls, ['"1"']);
 
     // 5b. Multi-handle cleanup rejected upfront in both modes without prompting confirm
     for (const mode of ["task-only", "files"] as const) {

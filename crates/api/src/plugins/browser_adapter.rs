@@ -114,14 +114,7 @@ fn load_gated_browser_site(
         ));
     }
     let current_epoch = obs.credential_epoch().storage_key().to_string();
-    if let Some(inv_ep) = inv.credential_epoch.as_deref()
-        && inv_ep != current_epoch
-    {
-        return Err(api_err(
-            ErrorCode::StaleGeneration,
-            "site credential epoch changed",
-        ));
-    }
+    super::ports::validate_invocation_site_version(inv, &obs)?;
     if obs
         .site()
         .proxy
@@ -229,6 +222,7 @@ pub(super) fn open_browser_session(
         site_url: obs.site().url.clone(),
         site_origin: site_norm.origin,
         credential_epoch: current_epoch,
+        site_revision: inv.site_revision,
         purpose,
         deadline: inv.deadline,
         lease,

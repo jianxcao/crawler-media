@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
 
 use domain::{PluginTaskBindingId, UserId};
 use store::StoreError;
@@ -11,10 +11,11 @@ use uuid::Uuid;
 
 use super::config_ops::{run_app_write_tx, validate_config_for_enable};
 use super::idempotency::{OpBegin, load_app_operation_admin_view};
+use super::lifecycle_drain::drain_claimed_management_op_sync;
 use super::op_settlement::complete_non_staged_app_op;
 pub(crate) use super::op_settlement::{
     check_management_replay, check_management_replay_after_write, complete_non_staged_op,
-    load_operation_admin_view, op_to_admin_view, settle_drain_failure,
+    load_operation_admin_view, op_to_admin_view,
 };
 use super::reauth::now_unix;
 use super::service::{PluginService, run_app_read, run_blocking, run_foreground_app_tx};
@@ -22,12 +23,47 @@ use super::staging::gc_unreferenced_artifacts_with_store;
 use super::tasks::sync_task_binding_with_handles;
 use super::types::{
     DisablePluginInput, EnablePluginInput, OperationAdminView, PluginServiceError,
-    UninstallPluginInput,
+    PluginTaskRevision, UninstallPluginInput,
 };
 use super::wasm_runner::validate_installed_components;
 use crate::management::ApiState;
 
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+// This runs only on the App writer of the disabling transaction. It must
+// match the complete binding set (including disabled tasks), not just the
+// caller's previously enabled subset. Pagination bounds each SQLite query.
+fn matches_task_snapshot(
+    app: &store::App<'_>,
+    plugin_id: &str,
+    expected: &[PluginTaskRevision],
+) -> Result<bool, StoreError> {
+    let mut remaining: HashMap<_, _> = expected
+        .iter()
+        .map(|row| {
+            (
+                row.task_id.as_str(),
+                (row.binding_id, row.definition_revision),
+            )
+        })
+        .collect();
+    if remaining.len() != expected.len() {
+        return Ok(false);
+    }
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = app.list_plugin_task_bindings(plugin_id, cursor.as_deref(), Some(200))?;
+        for binding in page.items {
+            if remaining.remove(binding.task_id.as_str())
+                != Some((binding.binding_id, binding.definition_revision))
+            {
+                return Ok(false);
+            }
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok(remaining.is_empty()),
+        }
+    }
+}
 
 pub(crate) fn sync_all_plugin_tasks(
     state: &ApiState,
@@ -68,91 +104,6 @@ pub(crate) fn has_active_plugin_job(state: &ApiState, plugin_id: &str) -> bool {
             .flatten()
             .is_some_and(|b| b.plugin_id == plugin_id)
     })
-}
-
-pub(crate) fn drain_plugin_sync(
-    service: &PluginService,
-    state: &ApiState,
-    plugin_id: &str,
-    op_id: Uuid,
-    draining_plugin: &PluginRecord,
-    failure_reason: Option<&str>,
-) -> Result<PluginRecord, PluginServiceError> {
-    drain_plugin_sync_mode(
-        service,
-        state,
-        plugin_id,
-        op_id,
-        draining_plugin,
-        failure_reason,
-        true,
-    )
-}
-
-pub(crate) fn drain_plugin_sync_mode(
-    service: &PluginService,
-    state: &ApiState,
-    plugin_id: &str,
-    op_id: Uuid,
-    draining_plugin: &PluginRecord,
-    failure_reason: Option<&str>,
-    foreground: bool,
-) -> Result<PluginRecord, PluginServiceError> {
-    service
-        .in_flight()
-        .close_dispatch(plugin_id, draining_plugin.generation + 1);
-    let _ = super::registry_sync::sync_registry_snapshot(state, true);
-    sync_all_plugin_tasks(state, plugin_id)?;
-
-    let deadline = Instant::now() + DRAIN_TIMEOUT;
-    let in_flight_ok = service.in_flight().wait_drained(
-        plugin_id,
-        deadline.saturating_duration_since(Instant::now()),
-    );
-    let runtime_ok = service.maybe_runtime().is_none_or(|rt| {
-        rt.wait_plugin_drained(
-            plugin_id,
-            deadline.saturating_duration_since(Instant::now()),
-        )
-    });
-
-    while Instant::now() < deadline && has_active_plugin_job(state, plugin_id) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let jobs_ok = !has_active_plugin_job(state, plugin_id);
-
-    let _ = super::reconcile::reconcile_drain_effects(state, now_unix());
-    let unresolved = state
-        .store
-        .unresolved_plugin_commands(None, Some(200))?
-        .into_iter()
-        .any(|p| {
-            p.operation.plugin_id.as_deref() == Some(plugin_id) && p.operation.operation_id != op_id
-        });
-
-    let workers_exited = in_flight_ok && runtime_ok && jobs_ok;
-    if !workers_exited || unresolved {
-        return Err(PluginServiceError::conflict(
-            "plugin.not_drained",
-            "plugin still has active workers or unresolved effects",
-        ));
-    }
-    let finalized = run_foreground_app_tx(state, foreground, |app| {
-        Ok(app.finalize_plugin_lifecycle_checked(
-            &PluginLifecycleObservation {
-                plugin_id: plugin_id.to_string(),
-                operation_id: op_id,
-                revision: draining_plugin.revision,
-                generation: draining_plugin.generation,
-                workers_exited: true,
-                unknown_effects_reconciled: true,
-                validation_succeeded: true,
-            },
-            failure_reason,
-        )?)
-    })?;
-    sync_all_plugin_tasks(state, plugin_id)?;
-    Ok(finalized)
 }
 
 fn finalize_enable_in_store(
@@ -451,10 +402,12 @@ impl PluginService {
                 )
             })?;
             if activated {
+                // Enabled is already durable, so this generation may have
+                // admitted work before the foreground request resumes here.
                 service_state
                     .plugins
                     .in_flight()
-                    .close_dispatch(&pid, enabling_gen);
+                    .seed_generation_floor(&pid, enabling_gen);
                 let _ = sync_all_plugin_tasks(&service_state, &pid);
                 if let Err(err) = super::registry_sync::sync_registry_snapshot(&service_state, true)
                 {
@@ -476,6 +429,17 @@ impl PluginService {
         state: &ApiState,
         plugin_id: &str,
         input: DisablePluginInput,
+    ) -> Result<OperationAdminView, PluginServiceError> {
+        self.disable_plugin_with_task_snapshot(state, plugin_id, input, None)
+            .await
+    }
+
+    pub(crate) async fn disable_plugin_with_task_snapshot(
+        &self,
+        state: &ApiState,
+        plugin_id: &str,
+        input: DisablePluginInput,
+        expected_tasks: Option<Vec<PluginTaskRevision>>,
     ) -> Result<OperationAdminView, PluginServiceError> {
         if let Some(replayed) = check_management_replay(
             state,
@@ -542,6 +506,14 @@ impl PluginService {
                     app, op_id,
                 )?)));
             }
+            if let Some(expected) = expected_tasks
+                && !matches_task_snapshot(app, &pid, &expected)?
+            {
+                return Err(PluginServiceError::conflict(
+                    "plugin.revision_conflict",
+                    "plugin task definitions changed before disable",
+                ));
+            }
             let draining = app.begin_plugin_lifecycle(&pid, expected_rev, op_id, false)?;
             let claim =
                 app.claim_plugin_command(op_id, accepted.operation.revision, None, 0, now_unix())?;
@@ -559,18 +531,11 @@ impl PluginService {
         }
 
         let s = state.clone();
-        let pid = plugin_id.to_string();
         let reason = input.reason.clone();
         let op_id = claim.operation_id();
         run_blocking(move || {
             let _guard = _op_guard;
-            if let Err(err) =
-                drain_plugin_sync(&s.plugins, &s, &pid, op_id, &draining, reason.as_deref())
-            {
-                settle_drain_failure(&s, &claim, &err);
-                return Err(err);
-            }
-            super::op_settlement::complete_foreground_non_staged_op(&s, &claim, true, "disabled")?;
+            drain_claimed_management_op_sync(&s, &draining, &claim, reason.as_deref(), "disabled")?;
             super::registry_sync::sync_registry_snapshot(&s, true)?;
             load_operation_admin_view(&s.store, op_id)
         })
@@ -696,18 +661,9 @@ async fn ensure_drained_for_uninstall(
                 .close_dispatch(plugin_id, draining.generation);
         }
         let s = state.clone();
-        let pid = plugin_id.to_string();
-        let op_id = claim.operation_id();
         let drained = run_blocking(move || {
             let _guard = _op_guard;
-            let res = match drain_plugin_sync(&s.plugins, &s, &pid, op_id, &draining, None) {
-                Ok(r) => r,
-                Err(err) => {
-                    settle_drain_failure(&s, &claim, &err);
-                    return Err(err);
-                }
-            };
-            super::op_settlement::complete_foreground_non_staged_op(&s, &claim, true, "disabled")?;
+            let res = drain_claimed_management_op_sync(&s, &draining, &claim, None, "disabled")?;
             super::registry_sync::sync_registry_snapshot(&s, true)?;
             Ok(res)
         })

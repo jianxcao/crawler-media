@@ -31,6 +31,8 @@ pub enum MaintenanceError {
     BlockedUnknown(String),
     #[error("站点维护正在进行中，请稍后重试")]
     InFlight,
+    #[error("站点或凭据已变更，请重新提交")]
+    SiteChanged,
     #[error("{0}")]
     Unknown(String),
     #[error("{0}")]
@@ -257,7 +259,7 @@ pub fn execute_receipt_maintenance(
         explicit_provider_id,
         now_utc,
         job_id,
-        false,
+        MaintenanceOrigin::Background,
     )
     .unwrap_or_else(|_| {
         Err(MaintenanceError::Failed(
@@ -281,7 +283,7 @@ pub(crate) fn execute_foreground_receipt_maintenance(
         explicit_provider_id,
         now_utc,
         job_id,
-        true,
+        MaintenanceOrigin::Foreground,
     )
 }
 
@@ -295,6 +297,13 @@ fn with_maintenance_store<T>(
     } else {
         Ok(work(&state.store))
     }
+}
+
+#[derive(Clone, Copy)]
+enum MaintenanceOrigin<'a> {
+    Background,
+    Foreground,
+    Command(&'a store::plugins::PluginCommandClaim),
 }
 
 enum ReceiptClaimStep {
@@ -311,7 +320,7 @@ fn claim_window_receipt(
     provider_id: String,
     generation: i64,
     now_utc: i64,
-    foreground: bool,
+    origin: MaintenanceOrigin<'_>,
 ) -> Result<Result<ReceiptClaimStep, MaintenanceError>, axum::response::Response> {
     let site = observed.site();
     let window = match crate::maintenance_window::compute_window(&site.timezone, now_utc) {
@@ -331,10 +340,19 @@ fn claim_window_receipt(
         generation,
         credential_epoch: observed.credential_epoch().storage_key().to_string(),
     };
-    let claim = match with_maintenance_store(state, foreground, |s| {
-        s.claim_site_maintenance_receipt(&claim_input)
+    let foreground = matches!(origin, MaintenanceOrigin::Foreground);
+    let claim = match with_maintenance_store(state, foreground, |s| match origin {
+        MaintenanceOrigin::Command(command) => {
+            s.claim_site_maintenance_for_command(&claim_input, command)
+        }
+        _ => s.claim_site_maintenance_receipt(&claim_input),
     })? {
         Ok(c) => c,
+        Err(store::StoreError::Plugin(store::plugins::PluginError::StaleAuthority))
+            if matches!(origin, MaintenanceOrigin::Command(_)) =>
+        {
+            return Ok(Err(MaintenanceError::SiteChanged));
+        }
         Err(e) => return Ok(Err(MaintenanceError::Failed(e.to_string()))),
     };
     match claim {
@@ -396,13 +414,13 @@ fn execute_receipt_maintenance_inner(
     explicit_provider_id: Option<&str>,
     now_utc: i64,
     job_id: &str,
-    foreground: bool,
+    origin: MaintenanceOrigin<'_>,
 ) -> Result<Result<MaintenanceExecutionResult, MaintenanceError>, axum::response::Response> {
+    let foreground = matches!(origin, MaintenanceOrigin::Foreground);
     let site = observed.site().clone();
     if action == MaintenanceAction::CheckIn
-        && explicit_provider_id.is_none()
         && let Some(profile) = state.indexer.profile(&site.profile_id)
-        && crate::check_in::uses_api_check_in(&profile, &site)
+        && crate::check_in::select_native_check_in(&profile, &site, explicit_provider_id)
     {
         let receipt = match claim_window_receipt(
             state,
@@ -412,7 +430,7 @@ fn execute_receipt_maintenance_inner(
             site.profile_id.clone(),
             1,
             now_utc,
-            foreground,
+            origin,
         )? {
             Ok(ReceiptClaimStep::Immediate(res)) => return Ok(Ok(res)),
             Ok(ReceiptClaimStep::Claimed(r)) => r,
@@ -439,7 +457,7 @@ fn execute_receipt_maintenance_inner(
         provider_id,
         generation,
         now_utc,
-        foreground,
+        origin,
     )? {
         Ok(ReceiptClaimStep::Immediate(res)) => return Ok(Ok(res)),
         Ok(ReceiptClaimStep::Claimed(r)) => r,
@@ -450,7 +468,11 @@ fn execute_receipt_maintenance_inner(
         generation: u64::try_from(generation).unwrap_or(1),
         fetcher: state.indexer.as_ref(),
     };
-    let run_res = provider.run(&ctx, &site, action, job_id);
+    let version = indexer::ProviderSiteVersion {
+        revision: observed.revision(),
+        credential_epoch: observed.credential_epoch().storage_key(),
+    };
+    let run_res = provider.run_at_site_version(&ctx, &site, action, job_id, version);
     let done_now = store::unix_now();
     finalize_maintenance_run(
         state, observed, action, receipt, run_res, done_now, foreground,

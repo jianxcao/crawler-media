@@ -17,6 +17,7 @@ pub(crate) struct VerifiedUiHandle {
     pub entity_kind: String,
     pub entity_id: String,
     pub revision: i64,
+    pub site_version: Option<String>,
     pub exp_ms: i64,
 }
 
@@ -29,6 +30,8 @@ struct HandleClaims<'a> {
     i: &'a str,
     r: i64,
     e: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +43,8 @@ struct OwnedHandleClaims {
     i: String,
     r: i64,
     e: i64,
+    #[serde(default)]
+    v: Option<String>,
 }
 
 pub(crate) struct UiHandleSigner {
@@ -92,6 +97,61 @@ impl UiHandleSigner {
         revision: i64,
         now_ms: i64,
     ) -> Result<(String, String), PluginServiceError> {
+        self.sign_at(
+            plugin_id,
+            generation,
+            user_id,
+            entity_kind,
+            entity_id,
+            revision,
+            now_ms,
+            None,
+        )
+    }
+
+    pub(crate) fn site_version(&self, observed: &store::SiteObservation) -> String {
+        // Claims are signed, not encrypted. A separate keyed stamp binds this
+        // handle to the epoch without making the epoch a public handle field.
+        let context = format!(
+            "site-version:{}:{}:{}",
+            observed.site().id,
+            observed.revision(),
+            observed.credential_epoch().storage_key(),
+        );
+        URL_SAFE_NO_PAD.encode(hmac_sha256(&self.key, context.as_bytes()))
+    }
+
+    pub(crate) fn mint_site(
+        &self,
+        plugin_id: &str,
+        generation: i64,
+        user_id: &str,
+        observed: &store::SiteObservation,
+    ) -> Result<(String, String), PluginServiceError> {
+        self.sign_at(
+            plugin_id,
+            generation,
+            user_id,
+            "site",
+            &observed.site().id.to_string(),
+            observed.revision(),
+            now_unix().saturating_mul(1000),
+            Some(&self.site_version(observed)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_at(
+        &self,
+        plugin_id: &str,
+        generation: i64,
+        user_id: &str,
+        entity_kind: &str,
+        entity_id: &str,
+        revision: i64,
+        now_ms: i64,
+        site_version: Option<&str>,
+    ) -> Result<(String, String), PluginServiceError> {
         let exp_ms = now_ms.saturating_add(UI_HANDLE_TTL_MS);
         let claims = HandleClaims {
             p: plugin_id,
@@ -101,6 +161,7 @@ impl UiHandleSigner {
             i: entity_id,
             r: revision,
             e: exp_ms,
+            v: site_version,
         };
         let payload_json =
             serde_json::to_vec(&claims).map_err(|e| PluginServiceError::Io(e.to_string()))?;
@@ -220,6 +281,7 @@ impl UiHandleSigner {
             entity_id: claims.i,
             revision: claims.r,
             exp_ms: claims.e,
+            site_version: claims.v,
         })
     }
 }

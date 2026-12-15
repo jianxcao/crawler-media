@@ -239,22 +239,8 @@ async fn task_with_empty_site_id_runs_cleanly() {
     )
     .await;
     let run_view = assert_ok(st_run, &b_run, StatusCode::ACCEPTED);
-    let job_id: domain::JobId = run_view["job_id"]
-        .as_str()
-        .or_else(|| run_view["result"]["job_id"].as_str())
-        .unwrap()
-        .parse()
-        .unwrap();
-    let job = env
-        .state
-        .jobs()
-        .acquire()
-        .unwrap()
-        .get(job_id)
-        .unwrap()
-        .unwrap();
-    api::plugins::run_task_job(&env.state, &job)
-        .expect("empty config.site_id and whitespace input.site_id must run cleanly");
+    let job = manual_job(&env, &run_view);
+    assert_unbound_site_task(&env, &job);
 
     let fb_pid = "cm.checkin.fallback";
     support::plugin_http_support::plugins_fixture::install_cm_checkin_with_id(
@@ -294,22 +280,69 @@ async fn task_with_empty_site_id_runs_cleanly() {
     )
     .await;
     let run_view2 = assert_ok(st_run2, &b_run2, StatusCode::ACCEPTED);
-    let job_id2: domain::JobId = run_view2["job_id"]
-        .as_str()
-        .or_else(|| run_view2["result"]["job_id"].as_str())
-        .unwrap()
-        .parse()
+    let job2 = manual_job(&env, &run_view2);
+    api::plugins::run_task_job(&env.state, &job2)
+        .expect("whitespace input.site_id must fall back to config.site_id cleanly");
+    let pending = env
+        .state
+        .store()
+        .unresolved_plugin_commands(None, None)
         .unwrap();
-    let job2 = env
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].operation.plugin_id.as_deref(), Some(fb_pid));
+    assert_eq!(
+        pending[0].targets,
+        vec![store::plugins::PluginGrantScope::Site(site_a)]
+    );
+}
+
+fn manual_job(env: &HttpEnv, view: &Value) -> jobs::Job {
+    let id = view["job_id"].as_str().unwrap().parse().unwrap();
+    let job = env
         .state
         .jobs()
         .acquire()
         .unwrap()
-        .get(job_id2)
+        .get(id)
         .unwrap()
         .unwrap();
-    api::plugins::run_task_job(&env.state, &job2)
-        .expect("whitespace input.site_id must fall back to config.site_id cleanly");
+    assert!(job.def_id.is_none());
+    job
+}
+
+fn assert_unbound_site_task(env: &HttpEnv, job: &jobs::Job) {
+    #[derive(Default)]
+    struct Capture(parking_lot::Mutex<Vec<Option<domain::SiteId>>>);
+    impl api::plugins::PluginTaskRunner for Capture {
+        fn run_task(
+            &self,
+            _: &api::ApiState,
+            inv: &api::plugins::PluginTaskInvocation,
+        ) -> Result<(), String> {
+            self.0.lock().push(inv.site.as_ref().map(|s| s.site().id));
+            Ok(())
+        }
+    }
+    let capture = Arc::new(Capture::default());
+    let state = env.state.clone().with_plugin_task_runner(capture.clone());
+    api::plugins::run_task_job(&state, job).expect("empty site must reach the unbound task runner");
+    assert_eq!(*capture.0.lock(), vec![None]);
+
+    // The fixture submits a Site maintenance command for "global" when the
+    // task has no selected Site. Maintenance, unlike dispatch, needs an ID.
+    let err = api::plugins::run_task_job(&env.state, job)
+        .expect_err("global maintenance must not pick an arbitrary Site");
+    assert!(
+        err.contains("InvalidArgument") && err.contains("Site maintenance"),
+        "{err}"
+    );
+    assert!(
+        env.state
+            .store()
+            .unresolved_plugin_commands(None, None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 struct MixedStub {

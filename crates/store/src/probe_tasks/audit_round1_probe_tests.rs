@@ -237,6 +237,45 @@ fn round1_audit_has_pending_initial_season_captures_handles_multi_unit_force_and
     );
 }
 
+fn finish_deferred_unit(store: &Store, job: &str, file: &str, context: &str) {
+    let deferred_plan = serde_json::json!({
+        "sampling_mode": "adaptive",
+        "selected_samples": ["s1"],
+        "policy": marker::SamplingPolicy::default(),
+        "searches": [{
+            "kind": "intro",
+            "windows": [{"start_ms": 0, "end_ms": 180000}],
+            "pending": null,
+            "pending_phase": null,
+            "terminal_reason": null,
+            "deferred_for_siblings": true
+        }]
+    })
+    .to_string();
+    let outcome = serde_json::json!({ "status": "uncertain" }).to_string();
+    store
+        .with_library_write(|db| {
+            db.library.execute(
+                "UPDATE probe_job_units SET stage='analysis',analysis_context_json=?3
+                 WHERE job_id=?1 AND file_id=?2",
+                rusqlite::params![job, file, context],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        store
+            .put_probe_sampling_plan(job, file, &deferred_plan)
+            .unwrap()
+    );
+    assert!(
+        store
+            .put_probe_detection_outcome(job, file, &outcome)
+            .unwrap()
+    );
+    assert!(store.finish_probe_unit(job, file, true, None).unwrap().1);
+}
+
 #[test]
 fn round1_audit_requeue_deferred_season_analysis_unblocks_after_sibling_failure() {
     let dir = tempfile::tempdir().unwrap();
@@ -264,38 +303,8 @@ fn round1_audit_requeue_deferred_season_analysis_unblocks_after_sibling_failure(
             )
             .unwrap()
     );
-    let deferred_plan = serde_json::json!({
-        "sampling_mode": "adaptive",
-        "selected_samples": ["s1"],
-        "policy": marker::SamplingPolicy::default(),
-        "searches": [{
-            "kind": "intro",
-            "windows": [{"start_ms": 0, "end_ms": 180000}],
-            "pending": null,
-            "pending_phase": null,
-            "terminal_reason": null,
-            "deferred_for_siblings": true
-        }]
-    })
-    .to_string();
-    let outcome = serde_json::json!({ "status": "uncertain" }).to_string();
     let ctx = serde_json::json!({ "context_key": "ctx-1" }).to_string();
-    store
-        .with_library_write(|db| {
-            db.library.execute(
-                "UPDATE probe_job_units
-                 SET stage='analysis', status='succeeded',
-                     sampling_plan_json=?2, detection_outcome_json=?3, analysis_context_json=?4
-                 WHERE job_id='ep1-deferred' AND file_id=?1",
-                rusqlite::params![&files[0], &deferred_plan, &outcome, &ctx],
-            )?;
-            db.library.execute(
-                "UPDATE probe_jobs SET status='succeeded' WHERE id='ep1-deferred'",
-                [],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    finish_deferred_unit(&store, "ep1-deferred", &files[0], &ctx);
 
     assert!(
         store
@@ -342,11 +351,11 @@ fn round1_audit_requeue_deferred_season_analysis_unblocks_after_sibling_failure(
     assert_eq!(store.requeue_deferred_season_analysis(media, 1).unwrap(), 0);
 }
 
-#[test]
-fn round2_deferred_requeue_preserves_explicit_overwrite_in_auto_off_library_and_sweeps() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("data")).unwrap();
-    let (media, files) = seed_tv_season(dir.path(), &store);
+#[path = "audit_round1_probe_tests/round31.rs"]
+mod round31;
+
+fn seed_blocked_deferred(dir: &std::path::Path, store: &Store) -> (MediaId, Vec<String>) {
+    let (media, files) = seed_tv_season(dir, store);
     let lib_id = store
         .file_coverage_by_id(files[0].parse().unwrap())
         .unwrap()
@@ -371,38 +380,8 @@ fn round2_deferred_requeue_preserves_explicit_overwrite_in_auto_off_library_and_
             )
             .unwrap()
     );
-    let deferred_plan = serde_json::json!({
-        "sampling_mode": "adaptive",
-        "selected_samples": ["s1"],
-        "policy": marker::SamplingPolicy::default(),
-        "searches": [{
-            "kind": "intro",
-            "windows": [{"start_ms": 0, "end_ms": 180000}],
-            "pending": null,
-            "pending_phase": null,
-            "terminal_reason": null,
-            "deferred_for_siblings": true
-        }]
-    })
-    .to_string();
-    let outcome = serde_json::json!({ "status": "uncertain" }).to_string();
     let ctx = serde_json::json!({ "context_key": "ctx-exp" }).to_string();
-    store
-        .with_library_write(|db| {
-            db.library.execute(
-                "UPDATE probe_job_units
-                 SET stage='analysis', status='succeeded',
-                     sampling_plan_json=?2, detection_outcome_json=?3, analysis_context_json=?4
-                 WHERE job_id='ep1-explicit-def' AND file_id=?1",
-                rusqlite::params![&files[0], &deferred_plan, &outcome, &ctx],
-            )?;
-            db.library.execute(
-                "UPDATE probe_jobs SET status='succeeded' WHERE id='ep1-explicit-def'",
-                [],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    finish_deferred_unit(store, "ep1-explicit-def", &files[0], &ctx);
 
     // Ep2 is an active explicit recapture job -> blocks sweep initially.
     assert!(
@@ -423,6 +402,15 @@ fn round2_deferred_requeue_preserves_explicit_overwrite_in_auto_off_library_and_
             .unwrap()
             .is_empty()
     );
+
+    (media, files)
+}
+
+#[test]
+fn round2_deferred_requeue_preserves_explicit_overwrite_in_auto_off_library_and_sweeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("data")).unwrap();
+    let (media, files) = seed_blocked_deferred(dir.path(), &store);
 
     // Admin cancels Ep2 via cancel_fingerprint_probe_work -> sweep MUST requeue Ep1 even in auto-off lib!
     store
@@ -570,39 +558,9 @@ fn round3_retired_deferred_unit_does_not_match_reader_sweep() {
             )
             .unwrap()
     );
-    let deferred_plan = serde_json::json!({
-        "sampling_mode": "adaptive",
-        "selected_samples": ["s1"],
-        "policy": marker::SamplingPolicy::default(),
-        "searches": [{
-            "kind": "intro",
-            "windows": [{"start_ms": 0, "end_ms": 180000}],
-            "pending": null,
-            "pending_phase": null,
-            "terminal_reason": null,
-            "deferred_for_siblings": true
-        }]
-    })
-    .to_string();
-    let outcome = serde_json::json!({ "status": "uncertain" }).to_string();
     let retired_ctx =
         serde_json::json!({ "context_key": "ctx-ret", "marker_target_retired": 1 }).to_string();
-    store
-        .with_library_write(|db| {
-            db.library.execute(
-                "UPDATE probe_job_units
-                 SET stage='analysis', status='succeeded',
-                     sampling_plan_json=?2, detection_outcome_json=?3, analysis_context_json=?4
-                 WHERE job_id='ep1-retired-def' AND file_id=?1",
-                rusqlite::params![&files[0], &deferred_plan, &outcome, &retired_ctx],
-            )?;
-            db.library.execute(
-                "UPDATE probe_jobs SET status='succeeded' WHERE id='ep1-retired-def'",
-                [],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    finish_deferred_unit(&store, "ep1-retired-def", &files[0], &retired_ctx);
 
     // Reader sweep must skip retired deferred unit cleanly and return empty.
     assert!(

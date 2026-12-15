@@ -8,8 +8,8 @@ use domain::{SiteId, UserId};
 use indexer::MaintenanceAction;
 use serde::Deserialize;
 use serde_json::json;
-use store::SiteMaintenanceReceiptFilter;
-use store::plugins::{PluginLifecycle, PluginRecord};
+use store::plugins::{PluginError, PluginLifecycle, PluginRecord};
+use store::{SiteMaintenanceReceiptFilter, StoreError};
 
 use crate::http::err;
 use crate::http::plugins::extractors::CanonicalWrite;
@@ -17,7 +17,7 @@ use crate::http::plugins::{accepted_op, ok_with_etag, service_error_response};
 use crate::http::store_wait::store_read;
 use crate::management::ApiState;
 use crate::plugins::builtins::BUILTIN_NEXUSPHP_MAINTENANCE_PLUGIN_ID;
-use crate::plugins::{SubmitAdminCommandInput, op_settlement};
+use crate::plugins::{PluginServiceError, SubmitAdminCommandInput, op_settlement};
 
 const OFFICIAL_CHECKIN_PLUGIN_ID: &str = "cm.checkin";
 
@@ -123,7 +123,7 @@ fn resolve_site_plugin_providers(
     let profile = reg.profile(&site.profile_id);
     let check_in_provider = if profile
         .as_ref()
-        .is_some_and(|p| crate::check_in::uses_api_check_in(p, site))
+        .is_some_and(|p| crate::check_in::select_native_check_in(p, site, None))
     {
         Some(json!({
             "plugin_id": "native.api",
@@ -215,12 +215,16 @@ async fn check_site_action_replay(
     state: &ApiState,
     user_id: UserId,
     w: &CanonicalWrite<SitePluginActionRequest>,
-) -> Result<Option<crate::plugins::OperationAdminView>, crate::plugins::PluginServiceError> {
+) -> Result<Option<crate::plugins::OperationAdminView>, PluginServiceError> {
+    // The user key is shared across plugins, but either of these hosts may
+    // own this route's operation. An exact match still checks the subject,
+    // canonical method/path, body digest and command kind.
+    let mut conflict = None;
     for candidate in [
         OFFICIAL_CHECKIN_PLUGIN_ID,
         BUILTIN_NEXUSPHP_MAINTENANCE_PLUGIN_ID,
     ] {
-        if let Some(op) = op_settlement::check_management_replay(
+        match op_settlement::check_management_replay(
             state,
             user_id,
             Some(candidate),
@@ -228,12 +232,24 @@ async fn check_site_action_replay(
             &w.request,
             "site.maintenance",
         )
-        .await?
+        .await
         {
-            return Ok(Some(op));
+            Ok(Some(op)) => return Ok(Some(op)),
+            Ok(None) => {}
+            Err(
+                error @ PluginServiceError::Store(StoreError::Plugin(
+                    PluginError::IdempotencyConflict,
+                )),
+            ) => {
+                conflict = Some(error);
+            }
+            Err(error) => return Err(error),
         }
     }
-    Ok(None)
+    match conflict {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
 }
 
 pub(crate) async fn plugin_actions(
@@ -289,12 +305,17 @@ pub(crate) async fn plugin_actions(
         );
     }
     let api_check_in_supported = maint_action == MaintenanceAction::CheckIn
-        && w.body.provider_id.is_none()
         && state
             .indexer
             .snapshot()
             .profile(&observed.site().profile_id)
-            .is_some_and(|p| crate::check_in::uses_api_check_in(&p, observed.site()));
+            .is_some_and(|p| {
+                crate::check_in::select_native_check_in(
+                    &p,
+                    observed.site(),
+                    w.body.provider_id.as_deref(),
+                )
+            });
     if !api_check_in_supported
         && let Err(error) = crate::site_maintenance::resolve_maintenance_provider(
             &state,

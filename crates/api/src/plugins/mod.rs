@@ -23,6 +23,7 @@ pub mod hooks_runtime;
 mod idempotency;
 mod in_flight;
 mod install_ops;
+mod lifecycle_drain;
 mod lifecycle_ops;
 pub(crate) mod op_settlement;
 mod policy_ops;

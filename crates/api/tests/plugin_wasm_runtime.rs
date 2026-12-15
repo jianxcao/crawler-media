@@ -86,16 +86,9 @@ fn read_state(
         .map(|entry| entry.value.as_bytes().to_vec())
 }
 
-#[test]
-fn wasm_task_executes_via_jobs_tick_isolates_kv_blob_and_submits_command() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut effects = FakeEffects::new(FakeEffectMode::Succeed);
-    effects.supported_kinds.push("site.check-in".into());
-    let effects = Arc::new(effects);
-    let state = build_state(tmp.path(), effects.clone(), None);
-
+fn site_task(state: &ApiState) -> (PluginRecord, domain::Site, PluginTaskBinding) {
     let installed = register_plugin(
-        &state,
+        state,
         "org.example.task",
         "plugins/pkg/org.example.task/v1/component.wasm",
         include_bytes!("../../plugin-host/tests/fixtures/task_fixture.wasm"),
@@ -118,8 +111,15 @@ fn wasm_task_executes_via_jobs_tick_isolates_kv_blob_and_submits_command() {
             sensitive: false,
         })
         .collect::<Vec<_>>();
-    let enabled = grant_and_enable(&state, &configured, &grants);
-    state
+    let enabled = grant_and_enable(state, &configured, &grants);
+    // A maintenance command must name the Site selected by the host. Keep
+    // the fixture's KV/Blob authority global and its effect fully in memory.
+    let target = domain::Site {
+        cookie: None,
+        ..site()
+    };
+    state.store().insert_site(&target).unwrap();
+    let binding = state
         .store()
         .save_plugin_task_binding(
             &enabled,
@@ -128,11 +128,73 @@ fn wasm_task_executes_via_jobs_tick_isolates_kv_blob_and_submits_command() {
             &PluginTaskDefinition {
                 enabled: true,
                 interval_secs: Some(60),
-                public_config: serde_json::json!({"action": "submit-and-state"}),
+                public_config: serde_json::json!({"action": "submit-and-state", "site_id": target.id}),
             },
         )
         .unwrap();
 
+    (enabled, target, binding)
+}
+
+#[test]
+fn round31_site_wasm_task_keeps_the_original_site_even_with_global_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut effects = FakeEffects::new(FakeEffectMode::Succeed);
+    effects.supported_kinds.push("site.check-in".into());
+    let effects = Arc::new(effects);
+    let state = build_state(tmp.path(), effects.clone(), None);
+    let (plugin, mut target, binding) = site_task(&state);
+    let store = state.store();
+    let auth = store.issue_plugin_state_authority(&plugin, None).unwrap();
+    for replace_account in [true, false] {
+        let invocation = api::plugins::PluginTaskInvocation {
+            binding: binding.clone(),
+            plugin: plugin.clone(),
+            authority: auth.clone(),
+            site: store.observe_site(target.id).unwrap(),
+            job_id: domain::JobId::new(),
+            attempt: 0,
+            cause: PluginCommandCause::root("site-task-version"),
+            input_override: None,
+        };
+        let write = if replace_account {
+            target.cookie = Some("account=fixture".into());
+            ManualCredentialWrite::Replace
+        } else {
+            target.name.push_str(" renamed");
+            ManualCredentialWrite::Unchanged
+        };
+        assert!(store.save_site(&target, write).unwrap());
+        let error = state
+            .plugins()
+            .task_runner()
+            .run_task(&state, &invocation)
+            .expect_err("the stale task must not run against the current Site");
+        assert!(error.contains("site version changed"), "{error}");
+    }
+    let subject = PluginSubject::Task {
+        plugin_id: plugin.plugin_id,
+        task_id: binding.task_id,
+    };
+    assert!(
+        store
+            .list_plugin_operations(&subject, None, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(read_state(&state, &auth, PluginStateKind::Kv, "k/a").is_none());
+    assert_eq!(effects.calls(), 0);
+}
+
+#[test]
+fn wasm_task_executes_via_jobs_tick_isolates_kv_blob_and_submits_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut effects = FakeEffects::new(FakeEffectMode::Succeed);
+    effects.supported_kinds.push("site.check-in".into());
+    let effects = Arc::new(effects);
+    let state = build_state(tmp.path(), effects.clone(), None);
+
+    let (enabled, _, _) = site_task(&state);
     reconcile_pending(&state, 5).unwrap();
     tick(&state, 10);
     tick(&state, 15);

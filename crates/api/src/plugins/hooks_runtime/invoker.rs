@@ -302,12 +302,30 @@ impl PluginInvoker for WasmPolicyInvoker {
 
     fn notify_typed_result(&self, event: &Event) -> Result<(), Failure> {
         let host = self.plugins.wasm_host()?;
-        let Some((guest_inv, _guard)) = self.prepare_invocation(
-            GuestRole::Notify,
-            PluginInvocationRole::Notify,
-            &event.context,
-        )?
-        else {
+        // Recheck grants and authority immediately before dispatch. The read scope
+        // preserves admission failures even when a nested port maps them to denial;
+        // no reader lease or read scope crosses the actual guest invocation.
+        let prepared = self
+            .deps
+            .store
+            .with_read_scope(
+                Duration::from_millis(self.default_timeout_ms.max(100)),
+                || {
+                    self.prepare_invocation(
+                        GuestRole::Notify,
+                        PluginInvocationRole::Notify,
+                        &event.context,
+                    )
+                },
+            )
+            .map_err(|err| match err {
+                StoreError::ReadBusy
+                | StoreError::ReadClosed
+                | StoreError::ReadDeadline
+                | StoreError::ReadCancelled => Failure::Busy,
+                other => Failure::Guest(map_store_error(other)),
+            })??;
+        let Some((guest_inv, _guard)) = prepared else {
             return Err(Failure::Guest(api_err(
                 plugin_api::ErrorCode::PermissionDenied,
                 "event delivery grant or authority unavailable",
@@ -329,16 +347,20 @@ pub(crate) fn resolve_wasm_hook_invoker(
     deps: &HostDeps,
     host: &plugin_host::PluginHost,
     plugin: &PluginRecord,
+    version: &PluginVersionMetadata,
     comp: &plugin_package::ComponentManifest,
     hook_id: &str,
     authority_mode: PolicyAuthority,
     trust: plugin_api::PluginTrust,
     timeout_ms: u64,
 ) -> Option<Arc<dyn hooks::PluginInvoker>> {
+    if version.plugin_id != plugin.plugin_id || version.package_hash != plugin.package_hash {
+        return None;
+    }
     let Ok(compiled) =
         plugins
             .cache()
-            .get_or_load_policy_from_store(&deps.store, host, plugin, &comp.entry)
+            .get_or_load_policy(deps.store.data_dir(), host, version, &comp.entry)
     else {
         tracing::warn!(
             plugin_id = %plugin.plugin_id,
@@ -365,7 +387,7 @@ pub(crate) fn resolve_hook_invoker(
     state: &ApiState,
     host: &plugin_host::PluginHost,
     plugin: &PluginRecord,
-    _version: &PluginVersionMetadata,
+    version: &PluginVersionMetadata,
     comp: &plugin_package::ComponentManifest,
     hook_id: &str,
     authority_mode: PolicyAuthority,
@@ -378,6 +400,7 @@ pub(crate) fn resolve_hook_invoker(
         &deps,
         host,
         plugin,
+        version,
         comp,
         hook_id,
         authority_mode,
@@ -563,6 +586,78 @@ mod tests {
                 now_utc: now,
             })
             .unwrap();
+    }
+
+    #[test]
+    fn round31_notify_grant_read_failure_is_retryable_but_actual_denial_is_permanent() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let state = ApiState::new_arc(
+            Arc::new(store::Store::open(dir.path().join("data")).unwrap()),
+            "tok".into(),
+            indexer::RegistrySnapshot::builtin().unwrap(),
+            Arc::new(DummyFetcher),
+            Arc::new(downloader::MemoryDownloader::new(dir.path().join("dl"))),
+        )
+        .unwrap();
+        let plugin = enable_policy_plugin(&state.store, "org.example.notify", false);
+        let authority = state
+            .store
+            .issue_plugin_state_authority(&plugin, None)
+            .unwrap();
+        let invoker = WasmPolicyInvoker {
+            plugins: state.plugins.clone(),
+            deps: HostDeps::from_state(&state),
+            plugin,
+            hook_id: "download.after".into(),
+            allowed_permissions: HashSet::from([
+                "hooks:download.after".into(),
+                "events:download.after".into(),
+            ]),
+            authority_mode: PolicyAuthority::Fixed {
+                authority,
+                credential_epoch: None,
+            },
+            compiled: state
+                .plugins
+                .wasm_host()
+                .unwrap()
+                .load(
+                    include_bytes!("../../../../plugin-host/tests/fixtures/policy.wasm"),
+                    plugin_api::HOOK_WORLD,
+                )
+                .unwrap(),
+            trust: plugin_api::PluginTrust::Untrusted,
+            default_timeout_ms: 500,
+        };
+        let event = Event {
+            schema_version: 1,
+            context: crate::plugins::hooks_runtime::base_hook_context(None, None, 500),
+            id: "event-notify-read".into(),
+            kind: "download.after".into(),
+            occurred_at: 1,
+            handles: vec![],
+            revision: 1,
+            payload: plugin_api::EventPayload::DownloadAfter(plugin_api::DownloadAfterEvent {
+                operation_id: "op-notify-read".into(),
+                downloader_id: None,
+                info_hash: None,
+                outcome: "submitted".into(),
+                verified_total_bytes: None,
+            }),
+        };
+        // The plugin really lacks the event grant. A read outage, however, is
+        // not proof of that denial and must not be checkpointed as permanent.
+        let denied = invoker.notify_typed_result(&event).unwrap_err();
+        assert!(matches!(
+            hooks::classify_notify_failure(&denied),
+            hooks::NotifyErrorDisposition::Permanent
+        ));
+        state.store.reader_pool(store::Db::App).close();
+        let unreadable = invoker.notify_typed_result(&event).unwrap_err();
+        assert!(matches!(
+            hooks::classify_notify_failure(&unreadable),
+            hooks::NotifyErrorDisposition::Retryable { .. }
+        ));
     }
 
     #[test]

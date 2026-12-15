@@ -325,7 +325,7 @@ async fn task_update_run_receipts_and_trust_key_list_queries() {
             UpdateTaskInput {
                 actor_user_id: actor,
                 enabled: true,
-                interval_secs: 180,
+                interval_secs: Some(180),
                 config: serde_json::json!({"action": "ok"}),
                 expected_revision: rev,
                 idempotency_key: uk,
@@ -432,7 +432,7 @@ async fn run_task_cas_disabled_guard_input_override_job_id_and_list_tasks_next_r
             UpdateTaskInput {
                 actor_user_id: actor,
                 enabled: true,
-                interval_secs: 300,
+                interval_secs: Some(300),
                 config: serde_json::json!({"action": "submit-and-state"}),
                 expected_revision: tasks0.items[0].definition_revision,
                 idempotency_key: uk,

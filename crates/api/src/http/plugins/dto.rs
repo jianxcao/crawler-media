@@ -5,7 +5,7 @@ use serde::Deserialize;
 use store::plugins::PluginGrant;
 use uuid::Uuid;
 
-use crate::plugins::ReauthPurpose;
+use crate::plugins::{PluginTaskRestorePrecondition, PluginTaskRevision, ReauthPurpose};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,6 +117,7 @@ pub(super) struct RevokePermissionsRequest {
 pub(super) struct DisablePluginRequest {
     #[serde(default)]
     pub reason: Option<String>,
+    pub expected_tasks: Option<Vec<PluginTaskRevision>>,
 }
 
 #[derive(Deserialize)]
@@ -258,7 +259,10 @@ pub(super) struct ResumeOperationRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TaskScheduleRequest {
-    pub interval_secs: i64,
+    // null explicitly removes the timer; omitting this field is not a request
+    // to replace the schedule and must still be rejected.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub interval_secs: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -267,6 +271,7 @@ pub(super) struct UpdateTaskRequest {
     pub enabled: bool,
     pub schedule: TaskScheduleRequest,
     pub config: serde_json::Value,
+    pub restore_precondition: Option<PluginTaskRestorePrecondition>,
 }
 
 fn empty_json_object() -> serde_json::Value {

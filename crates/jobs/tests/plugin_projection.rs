@@ -385,7 +385,7 @@ fn clearing_periodic_schedule_at_same_generation_cancels_queued_child_job() {
         .project_plugin_task(&task_spec(binding, 1, 1, true, "periodic"))
         .unwrap();
     let def_id = p1.fence.def_id.unwrap();
-    let queued = q.ensure_scheduled_for(0, def_id).unwrap().remove(0);
+    let queued = q.get_live_child(def_id).unwrap().unwrap();
     assert_eq!(queued.status, JobStatus::Queued);
 
     let mut manual_spec = task_spec(binding, 1, 2, true, "manual-only");
@@ -510,3 +510,6 @@ fn delete_def_closes_open_plugin_task_fence_against_same_generation_resurrection
         .unwrap();
     assert!(p_next_gen.applied && !p_next_gen.fence.closed);
 }
+
+#[path = "plugin_projection/round31.rs"]
+mod round31;

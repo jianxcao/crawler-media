@@ -334,7 +334,7 @@ test("TaskCenterView shows five tabs, renders ProbeQueueCard in active/all, and 
   });
 });
 
-test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast instead of native alert", async () => {
+test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast instead of native alert", async (t) => {
   const scheduledSource = readFileSync(
     new URL("../components/scheduled-jobs-view.tsx", import.meta.url),
     "utf8",
@@ -342,7 +342,11 @@ test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast inst
   assert.doesNotMatch(scheduledSource, /\balert\s*\(/);
 
   const toastErrors = [];
+  const runIds = [];
   const { ScheduledJobsView } = loadTsModule("../components/scheduled-jobs-view.tsx", {
+    "react-router-dom": {
+      Link: ({ to, children }) => React.createElement("a", { href: to }, children),
+    },
     "@/components/feedback": {
       useToast: () => ({
         success() {},
@@ -368,8 +372,17 @@ test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast inst
           last_report: null,
           payload: null,
         },
+        {
+          id: "plugin-nightly",
+          kind: "plugin_task",
+          name: "插件签到",
+          enabled: true,
+          schedule: { interval_secs: 3600 },
+          last_status: "succeeded",
+        },
       ],
-      runJob: async () => {
+      runJob: async (id) => {
+        runIds.push(id);
         throw new Error("服务维护中");
       },
       toggleJob: async () => ({ id: "job-rss", enabled: false }),
@@ -382,21 +395,26 @@ test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast inst
   await act(async () => {
     renderer = create(React.createElement(ScheduledJobsView, { embedded: true }));
   });
+  t.after(async () => {
+    await act(async () => renderer.unmount());
+  });
   assert.equal(renderer.root.findAllByType("h1").length, 0);
   const content = collectText(renderer.toJSON());
   assert.match(content, /RSS 订阅巡检/);
 
-  const runBtn = renderer.root
+  assert.match(content, /插件签到/);
+  assert.equal(renderer.root.findByProps({ href: "/settings/plugins" }).type, "a");
+  const runButtons = renderer.root
     .findAllByType("button")
-    .find((node) => collectText(node) === "立即执行");
+    .filter((node) => collectText(node) === "立即执行");
+  assert.equal(runButtons.length, 1);
+  const [runBtn] = runButtons;
   await act(async () => {
     await runBtn.props.onClick();
   });
   assert.equal(toastErrors.length, 1);
   assert.match(toastErrors[0], /服务维护中/);
-  await act(async () => {
-    renderer.unmount();
-  });
+  assert.deepEqual(runIds, ["job-rss"]);
 });
 
 test("ProbeSettingsCard surfaces a shortcut link to /activity?view=active", async () => {

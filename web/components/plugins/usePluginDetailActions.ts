@@ -320,7 +320,7 @@ function usePluginTaskActions(args: DetailActionsArgs) {
         task.id,
         {
           enabled: !task.enabled,
-          schedule: { interval_secs: task.schedule.interval_secs ?? 3600 },
+          schedule: { interval_secs: task.schedule.interval_secs },
           config: task.config ?? {},
         },
         task.definition_revision,
@@ -337,26 +337,13 @@ function usePluginTaskActions(args: DetailActionsArgs) {
   }
 
   async function handleRunTask(task: PluginTaskView) {
+    if (!task.enabled) {
+      toast.error("任务已停用，请先启用再运行");
+      return;
+    }
     args.setBusyAction(`task:${task.id}`);
     try {
-      let defRev = task.definition_revision;
-      if (!task.enabled) {
-        const key = newIdempotencyKey();
-        const enOp = await updatePluginTask(
-          pluginId,
-          task.id,
-          {
-            enabled: true,
-            schedule: { interval_secs: task.schedule.interval_secs ?? 3600 },
-            config: task.config ?? {},
-          },
-          defRev,
-          `${key}:enable`,
-        );
-        ensureOperationSucceeded(await waitOperationTerminal(enOp));
-        defRev += 1;
-      }
-      const op = await runPluginTask(pluginId, task.id, {}, defRev, newIdempotencyKey());
+      const op = await runPluginTask(pluginId, task.id, {}, task.definition_revision, newIdempotencyKey());
       if (!["failed", "rejected", "cancelled"].includes(op.state)) {
         toast.info(`已触发任务 ${task.id} (${op.state})`);
       }

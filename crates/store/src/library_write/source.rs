@@ -120,6 +120,8 @@ pub(crate) fn cancel_stale_probe_work(
 ) -> Result<(), StoreError> {
     if change.changes_assignment() {
         crate::probe_tasks::retire_marker_targets_for_file(tx, file_id)?;
+    } else if matches!(change, ProbeFileChange::SourceReplaced) {
+        crate::probe_analysis::deferred::forget(tx, file_id)?;
     }
     // A raw disk observation may have already retired the unit. A later
     // committed replacement still invalidates its active refresh's snapshot.

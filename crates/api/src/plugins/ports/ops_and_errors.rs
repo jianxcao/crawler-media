@@ -126,6 +126,27 @@ pub(super) fn commands_submit(
         .transpose()
         .map_err(|_| api_err(ErrorCode::InvalidArgument, "revision out of range"))?;
     let body_digest: [u8; 32] = Sha256::digest(&payload).into();
+    // Bind any account already selected by the host invocation, without
+    // changing the guest's canonical request or idempotency identity.
+    let payload = if store::plugins::is_site_maintenance_command_kind(&kind)
+        && let super::ActiveAuth::Runtime {
+            invocation_site: Some((_, epoch)),
+            ..
+        } = &ctx.auth
+    {
+        let mut bound: serde_json::Value = serde_json::from_slice(&payload)
+            .map_err(|e| api_err(ErrorCode::InvalidArgument, &e.to_string()))?;
+        if let Some(epoch) = epoch {
+            bound["expected_credential_epoch"] = epoch.clone().into();
+        }
+        if let Some(revision) = inv.site_revision {
+            bound["expected_site_revision"] = revision.into();
+        }
+        serde_json::to_vec(&bound)
+            .map_err(|e| api_err(ErrorCode::InvalidArgument, &e.to_string()))?
+    } else {
+        payload
+    };
     let path = format!("/plugins/{}/commands/{kind}", authority.plugin_id());
     let accepted = crate::plugins::commands::submit_command_with_deps(
         &ctx.deps.store,
@@ -333,6 +354,12 @@ pub(super) fn resolve_command_payload(
         | plugin_api::CommandAction::DownloaderDeleteFiles { .. } => {
             super::boost_download::resolve_downloader_command(store, plugin_id, bound_site, action)
         }
+        // The WIT fallback carries only a debug summary, not the original site
+        // targets or query. Never queue it as a supported UI search command.
+        plugin_api::CommandAction::Other { kind, .. } if kind == "indexer.search" => Err(api_err(
+            ErrorCode::Unsupported,
+            "indexer.search is unavailable for guest commands",
+        )),
         plugin_api::CommandAction::Other { kind, summary } => {
             let payload = serde_json::to_vec(&serde_json::json!({
                 "kind": kind,

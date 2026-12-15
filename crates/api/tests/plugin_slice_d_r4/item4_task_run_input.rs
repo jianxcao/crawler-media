@@ -95,7 +95,7 @@ async fn slice_d_r4_item4_run_task_effective_input_default_object_and_stale_over
         json!({ "input": null }),
     )
     .await;
-    assert_ok(st_opt, &b_opt, StatusCode::ACCEPTED);
+    let manual = assert_ok(st_opt, &b_opt, StatusCode::ACCEPTED);
     let opt_binding = store
         .get_plugin_task_binding(pid, "opt-sync")
         .unwrap()
@@ -106,7 +106,37 @@ async fn slice_d_r4_item4_run_task_effective_input_default_object_and_stale_over
         "None branch must save empty JSON object, never Value::Null"
     );
 
+    assert_eq!(opt_binding.definition.interval_secs, None);
+    let next = read_manual_payload(&env, &manual);
+    assert_eq!(next["input"], json!({}));
+    let (st, op) = post_write(
+        &env,
+        format!("/api/v1/plugins/{pid}/tasks/opt-sync/run"),
+        0,
+        "r4-ti-opt-null",
+        json!({ "input": null }),
+    )
+    .await;
+    assert_eq!(
+        assert_ok(st, &op, StatusCode::ACCEPTED)["job_id"],
+        manual["job_id"]
+    );
     assert_configured_task_and_queued_override_cleanup(&env, pid).await;
+}
+
+fn read_manual_payload(env: &HttpEnv, op: &Value) -> Value {
+    let id = op["job_id"].as_str().unwrap().parse().unwrap();
+    let job = env
+        .state
+        .jobs()
+        .acquire()
+        .unwrap()
+        .get(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.def_id, None);
+    assert_eq!(job.status, jobs::JobStatus::Queued);
+    serde_json::from_str(&job.payload).unwrap()
 }
 
 async fn assert_configured_task_and_queued_override_cleanup(env: &HttpEnv, pid: &str) {
@@ -139,9 +169,9 @@ async fn assert_configured_task_and_queued_override_cleanup(env: &HttpEnv, pid: 
         json!({ "input": {} }),
     )
     .await;
-    assert_ok(st_r1, &b_r1, StatusCode::ACCEPTED);
+    let default = assert_ok(st_r1, &b_r1, StatusCode::ACCEPTED);
 
-    // 4. `POST .../run` with override sets `"input"` on Queued job, then subsequent `{}` clears `"input"`!
+    // 4. Distinct manual overrides must not bleed into each other or the timer.
     let (st_r2, b_r2) = post_write(
         env,
         format!("/api/v1/plugins/{pid}/tasks/req-sync/run"),
@@ -150,24 +180,7 @@ async fn assert_configured_task_and_queued_override_cleanup(env: &HttpEnv, pid: 
         json!({ "input": { "target": "one-shot-override" } }),
     )
     .await;
-    assert_ok(st_r2, &b_r2, StatusCode::ACCEPTED);
-
-    let read_queued_payload = || -> Value {
-        let jobs_writer = env.state.jobs();
-        let queue = jobs_writer.acquire().unwrap();
-        let bid = domain::PluginTaskBindingId::from_uuid(binding.binding_id);
-        let def = queue
-            .def_for_identity(jobs::JobIdentity::plugin_task(bid))
-            .unwrap()
-            .unwrap();
-        let live = queue.get_live_child(def.id).unwrap().unwrap();
-        assert_eq!(live.status, jobs::JobStatus::Queued);
-        serde_json::from_str(&live.payload).unwrap()
-    };
-    assert_eq!(
-        read_queued_payload()["input"],
-        json!({ "target": "one-shot-override" })
-    );
+    let overridden = assert_ok(st_r2, &b_r2, StatusCode::ACCEPTED);
 
     let (st_r3, b_r3) = post_write(
         env,
@@ -177,9 +190,32 @@ async fn assert_configured_task_and_queued_override_cleanup(env: &HttpEnv, pid: 
         json!({}),
     )
     .await;
-    assert_ok(st_r3, &b_r3, StatusCode::ACCEPTED);
+    let latest = assert_ok(st_r3, &b_r3, StatusCode::ACCEPTED);
+    assert_ne!(default["job_id"], overridden["job_id"]);
+    assert_ne!(overridden["job_id"], latest["job_id"]);
+    for op in [&default, &latest] {
+        assert_eq!(
+            read_manual_payload(env, op)["input"],
+            binding.definition.public_config
+        );
+    }
+    assert_eq!(
+        read_manual_payload(env, &overridden)["input"],
+        json!({"target": "one-shot-override"})
+    );
+    let def = binding.job_def_id.unwrap().parse().unwrap();
+    let live = env
+        .state
+        .jobs()
+        .acquire()
+        .unwrap()
+        .get_live_child(def)
+        .unwrap()
+        .unwrap();
     assert!(
-        read_queued_payload().get("input").is_none(),
-        "subsequent non-override run_task must remove stale `input` from Queued job payload"
+        serde_json::from_str::<Value>(&live.payload)
+            .unwrap()
+            .get("input")
+            .is_none()
     );
 }

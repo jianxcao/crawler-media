@@ -1,3 +1,5 @@
+#[path = "builtin_boost/round31_budget.rs"]
+mod round31_budget;
 #[path = "builtin_boost/support.rs"]
 mod support;
 
@@ -395,7 +397,8 @@ fn seed_expired_plan_task(
     );
     let stale_file = stage.join("StaleCleanup.mkv");
     std::fs::write(&stale_file, b"gone").unwrap();
-    let exp_json = json!({ "save_path": stage, "allowed_roots": [stage], "paths": [stale_file.to_string_lossy()] }).to_string();
+    use plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities as plan_json;
+    let exp_json = plan_json(store, &exp_tf, stage, &[stage], &[&stale_file]);
     let ret = store
         .mark_boost_task_retained_with_paths(&exp_tf, 1, 2048, Some(&exp_json), 1_700_000_020)
         .unwrap();

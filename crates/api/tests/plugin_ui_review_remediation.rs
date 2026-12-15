@@ -1,3 +1,5 @@
+#[path = "plugin_ui_review_remediation/indexer_pages.rs"]
+mod indexer_pages;
 #[path = "plugin_http_support/mod.rs"]
 mod plugin_http_support;
 

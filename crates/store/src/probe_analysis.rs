@@ -1,5 +1,6 @@
 //! Durable capture-to-analysis ownership on existing probe units.
 mod connection;
+pub(crate) mod deferred;
 mod evidence;
 mod history;
 mod publication;

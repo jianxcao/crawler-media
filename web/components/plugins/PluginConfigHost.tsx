@@ -23,7 +23,7 @@ import {
   type SecretWriteAction,
   type UiDescriptorView,
 } from "@/lib/api/plugins";
-import { PluginConfigRestartError } from "@/lib/api/plugin-workflows";
+import { isPluginConfigConflict, PluginConfigRestartError } from "@/lib/api/plugin-workflows";
 import { listConfiguredSites } from "@/lib/api/sites";
 import { evictPluginFederationCache } from "@/lib/plugins/federation-loader";
 import { useOptionalSession } from "@/lib/session";
@@ -320,7 +320,7 @@ export function PluginConfigHost({
       }
       savingRef.current = true;
       setSaving(true);
-      let saved = false;
+      let refresh = isRunning;
       try {
         const updated = await savePluginConfigLive(
           pluginId,
@@ -341,22 +341,22 @@ export function PluginConfigHost({
         );
         applyConfigSnapshot(updated);
         toast.success(isRunning ? "配置已保存并自动生效" : "插件配置已保存");
-        saved = true;
+        refresh = true;
       } catch (err) {
-        if (err instanceof PluginConfigRestartError) {
-          if (err.savedConfig) {
-            applyConfigSnapshot(err.savedConfig);
-          }
-          if (opts?.toastOnRestartError) {
-            toast.error(err.message);
-          }
-          throw err;
+        // Reloading a newer config after a conflict would discard the user's draft.
+        if (isPluginConfigConflict(err)) refresh = false;
+        if (err instanceof PluginConfigRestartError && err.savedConfig) {
+          applyConfigSnapshot(err.savedConfig);
+        }
+        if (opts?.toastOnRestartError && err instanceof Error &&
+            (err instanceof PluginConfigRestartError || isPluginConfigConflict(err))) {
+          toast.error(err.message);
         }
         throw err;
       } finally {
         savingRef.current = false;
         setSaving(false);
-        if (saved || isRunning) {
+        if (refresh) {
           onSaved?.();
         }
       }

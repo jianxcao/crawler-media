@@ -273,7 +273,7 @@ async function runDefaultTaskAction(
       task.id,
       {
         enabled: !task.enabled,
-        schedule: { interval_secs: task.schedule.interval_secs ?? 3600 },
+        schedule: { interval_secs: task.schedule.interval_secs },
         config: task.config ?? {},
       },
       task.definition_revision,
@@ -283,24 +283,8 @@ async function runDefaultTaskAction(
     onTasksChanged?.();
     return;
   }
-  let defRev = task.definition_revision;
-  if (!task.enabled) {
-    const key = newIdempotencyKey();
-    const enOp = await updatePluginTask(
-      pluginId,
-      task.id,
-      {
-        enabled: true,
-        schedule: { interval_secs: task.schedule.interval_secs ?? 3600 },
-        config: task.config ?? {},
-      },
-      defRev,
-      `${key}:enable`,
-    );
-    ensureOperationSucceeded(await waitOperationTerminal(enOp));
-    defRev += 1;
-  }
-  const runOp = await runPluginTask(pluginId, task.id, {}, defRev, newIdempotencyKey());
+  if (!task.enabled) return;
+  const runOp = await runPluginTask(pluginId, task.id, {}, task.definition_revision, newIdempotencyKey());
   ensureOperationSucceeded(await waitOperationTerminal(runOp));
   onTasksChanged?.();
 }
@@ -379,7 +363,8 @@ export function PluginTasksTab({
                 </button>
                 <button
                   type="button"
-                  disabled={isBusy}
+                  disabled={isBusy || !task.enabled}
+                  title={task.enabled ? undefined : "任务已停用，请先启用再运行"}
                   onClick={() => void trigger(task, "run")}
                   className="btn-accent rounded-full px-3.5 py-1.5 text-caption font-semibold"
                 >

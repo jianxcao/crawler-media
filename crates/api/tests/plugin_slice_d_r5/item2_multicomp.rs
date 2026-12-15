@@ -186,27 +186,27 @@ fn assert_undeclared_task_fails_closed(
             },
         )
         .unwrap();
-    let job = jobs::Job {
-        id: domain::JobId::new(),
-        def_id: None,
-        kind: jobs::JobKind::PluginTask,
-        scope: jobs::JobScope::PluginTask(domain::PluginTaskBindingId::from_uuid(
-            rogue_binding.binding_id,
-        )),
-        status: jobs::JobStatus::Running,
-        attempt: 1,
-        payload: "{}".into(),
-        run_after: 0,
-        started_at: Some(1_700_000_000),
-        finished_at: None,
-        error: None,
-        progress: None,
-        concurrency_key: None,
-        timeout_secs: None,
-    };
+    // Model an invalid persisted binding while still going through normal
+    // scheduling. A missing dispatch fence would only test the earlier guard.
+    api::plugins::reconcile_pending(&env.state, 1_700_000_000).unwrap();
+    let scope = jobs::JobScope::PluginTask(domain::PluginTaskBindingId::from_uuid(
+        rogue_binding.binding_id,
+    ));
+    let job = env
+        .state
+        .jobs()
+        .acquire()
+        .unwrap()
+        .claim(1_700_000_000, 16)
+        .unwrap()
+        .into_iter()
+        .find(|job| job.def_id.is_some() && job.scope == scope)
+        .unwrap();
+    let err = api::plugins::run_task_job(&env.state, &job)
+        .expect_err("undeclared task_id must not inherit task-priv permissions");
     assert!(
-        api::plugins::run_task_job(&env.state, &job).is_err(),
-        "undeclared task_id must fail closed instead of inheriting task-priv permissions"
+        err.contains("task `undeclared-task` not declared in manifest"),
+        "expected manifest-based rejection, got {err}"
     );
     assert!(
         store

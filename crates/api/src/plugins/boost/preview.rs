@@ -10,7 +10,7 @@ use super::snapshot::{
     expand_path_set_off_lock, expand_protection_sets_off_lock, extract_plan_paths, path_is_in_set,
 };
 use crate::download_service::plugin_command_ops::{
-    collect_db_sibling_paths, extend_sibling_paths_from_live_downloaders,
+    ProtectedSiblingRoots, collect_db_sibling_paths, extend_sibling_paths_from_live_downloaders,
     is_active_boost_task_state,
 };
 use crate::http::store_wait::store_read;
@@ -116,8 +116,8 @@ fn sibling_active_paths(
     selected_tasks: &[BoostTaskFactRecord],
     all_tasks: &[BoostTaskFactRecord],
     exclude_ids: &HashSet<String>,
-) -> Result<HashSet<String>, PluginServiceError> {
-    let (mut set, db_active_hashes) = collect_db_sibling_paths(all_tasks, exclude_ids);
+) -> Result<(HashSet<String>, ProtectedSiblingRoots), PluginServiceError> {
+    let (mut set, active) = collect_db_sibling_paths(all_tasks, exclude_ids);
     let mut dl_ids = Vec::new();
     let mut excluded_hashes = HashSet::new();
     for tf in selected_tasks {
@@ -131,7 +131,7 @@ fn sibling_active_paths(
             }
         }
     }
-    for (sib_dl, _) in &db_active_hashes {
+    for (sib_dl, _) in &active.hashes {
         if !dl_ids.contains(sib_dl) {
             dl_ids.push(*sib_dl);
         }
@@ -148,16 +148,16 @@ fn sibling_active_paths(
             dl_ids.push(nil_id);
         }
     }
-    extend_sibling_paths_from_live_downloaders(
+    let protected_roots = extend_sibling_paths_from_live_downloaders(
         state,
         &dl_ids,
         &excluded_hashes,
-        &db_active_hashes,
+        &active,
         &mut set,
     )
     .map_err(|e| PluginServiceError::Io(format!("live downloader sibling probe failed: {e}")))?;
     expand_path_set_off_lock(&mut set);
-    Ok(set)
+    Ok((set, protected_roots))
 }
 
 async fn load_preview_context(
@@ -241,7 +241,8 @@ fn build_preview_tasks(
         .iter()
         .map(|t| t.task_fact_id.clone())
         .collect();
-    let sibling_paths = sibling_active_paths(state, selected_tasks, all_tasks, &selected_ids)?;
+    let (sibling_paths, protected_roots) =
+        sibling_active_paths(state, selected_tasks, all_tasks, &selected_ids)?;
 
     let mut tasks_dto = Vec::with_capacity(selected_tasks.len());
     let mut total_retained_bytes = 0u64;
@@ -249,7 +250,12 @@ fn build_preview_tasks(
     let mut blocked_count = 0usize;
     for tf in selected_tasks {
         let paths = extract_plan_paths(tf);
-        let blocked = evaluate_task_cleanup_block(tf, &paths, protections, &sibling_paths, now);
+        let blocked = evaluate_task_cleanup_block(tf, &paths, protections, &sibling_paths, now)
+            .or_else(|| {
+                protected_roots
+                    .overlaps(&paths)
+                    .then(|| "shared-with-active-task".into())
+            });
         let eligible = blocked.is_none();
         if eligible {
             eligible_count += 1;

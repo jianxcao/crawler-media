@@ -529,7 +529,38 @@ impl MaintenanceProvider for BuiltinNexusPhpMaintenanceProvider {
         action: MaintenanceAction,
         _job_id: &str,
     ) -> Result<MaintenanceOutcome, IndexerError> {
+        self.run_maintenance(ctx, site, action, None)
+    }
+
+    fn run_at_site_version(
+        &self,
+        ctx: &MaintenanceCallContext<'_>,
+        site: &Site,
+        action: MaintenanceAction,
+        _job_id: &str,
+        version: indexer::ProviderSiteVersion<'_>,
+    ) -> Result<MaintenanceOutcome, IndexerError> {
+        self.run_maintenance(ctx, site, action, Some(version))
+    }
+}
+
+impl BuiltinNexusPhpMaintenanceProvider {
+    fn run_maintenance(
+        &self,
+        ctx: &MaintenanceCallContext<'_>,
+        site: &Site,
+        action: MaintenanceAction,
+        version: Option<indexer::ProviderSiteVersion<'_>>,
+    ) -> Result<MaintenanceOutcome, IndexerError> {
         let initial_obs = self.ensure_live_authority_and_site(site)?;
+        if version.is_some_and(|version| {
+            initial_obs.revision() != version.revision
+                || initial_obs.credential_epoch().storage_key() != version.credential_epoch
+        }) {
+            return Err(IndexerError::Fetch(
+                "Site changed during maintenance".into(),
+            ));
+        }
         let (policy, check_in_path) = self.profile_policy(site);
         let bus = HookPipeline::new();
         let creds = CapturedSiteCredentials::new(site.clone());

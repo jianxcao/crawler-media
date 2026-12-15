@@ -591,14 +591,7 @@ fn prepare_site_relative(
     }
     let current_epoch = obs.credential_epoch().storage_key().to_string();
 
-    if let Some(inv_epoch) = inv.credential_epoch.as_deref()
-        && inv_epoch != current_epoch
-    {
-        return Err(api_err(
-            ErrorCode::StaleGeneration,
-            "site credential epoch changed",
-        ));
-    }
+    super::site::validate_invocation_site_version(inv, &obs)?;
     if obs
         .site()
         .proxy

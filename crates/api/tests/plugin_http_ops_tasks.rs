@@ -550,3 +550,9 @@ async fn audit_remains_readable_after_plugin_uninstall() {
         .await;
     assert_err(st_miss, &b_miss, StatusCode::NOT_FOUND, "plugin.missing");
 }
+
+#[path = "plugin_http_ops_tasks/round31.rs"]
+mod round31;
+
+#[path = "plugin_http_ops_tasks/live_save.rs"]
+mod live_save;

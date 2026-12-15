@@ -11,8 +11,8 @@ use super::idempotency::{check_idempotent_replay, validate_idempotency_input};
 use super::service::{PluginService, run_app_read, run_app_write};
 use super::task_ops::{PLUGIN_TASK_MAX_INTERVAL_SECS, PLUGIN_TASK_MIN_INTERVAL_SECS};
 use super::types::{
-    ConfigValidationView, PluginConfigSchemaView, PluginConfigView, PluginServiceError,
-    UpdateConfigInput, ValidateConfigInput, map_package_err,
+    ConfigValidationView, PluginConfigSchemaView, PluginConfigTaskChange, PluginConfigView,
+    PluginServiceError, UpdateConfigInput, ValidateConfigInput, map_package_err,
 };
 use crate::management::ApiState;
 
@@ -317,7 +317,8 @@ fn sync_interval_secs_task_binding_in_app(
     app: &App<'_>,
     plugin: &store::plugins::PluginRecord,
     public_values: &serde_json::Value,
-) -> Result<Option<store::plugins::PluginTaskBinding>, PluginServiceError> {
+) -> Result<Option<(store::plugins::PluginTaskBinding, PluginConfigTaskChange)>, PluginServiceError>
+{
     let Some(secs) = public_values
         .get("interval_secs")
         .and_then(|v| {
@@ -360,7 +361,13 @@ fn sync_interval_secs_task_binding_in_app(
         binding.definition_revision,
         &next_def,
     )?;
-    Ok(Some(saved))
+    let change = PluginConfigTaskChange {
+        task_id: saved.task_id.clone(),
+        binding_id: saved.binding_id,
+        previous_definition_revision: binding.definition_revision,
+        definition_revision: saved.definition_revision,
+    };
+    Ok(Some((saved, change)))
 }
 
 fn apply_config_update_tx(
@@ -438,7 +445,11 @@ fn apply_config_update_tx(
             &secret_updates,
         )?
     };
-    let updated_binding = sync_interval_secs_task_binding_in_app(app, &updated, &public_values)?;
+    let (updated_binding, task_revision_change) =
+        match sync_interval_secs_task_binding_in_app(app, &updated, &public_values)? {
+            Some((binding, change)) => (Some(binding), Some(change)),
+            None => (None, None),
+        };
     let after_summary = app.get_plugin_config_summary(pid)?;
     let after_keys = live_configured_secret_keys_for_redaction(
         app,
@@ -455,6 +466,7 @@ fn apply_config_update_tx(
             schema_revision: schema.schema_revision().to_string(),
             values: redacted.values,
             secrets: redacted.secrets,
+            task_revision_change,
         },
         updated_binding,
     ))
@@ -559,6 +571,7 @@ impl PluginService {
                 schema_revision: schema.schema_revision().to_string(),
                 values: redacted.values,
                 secrets: redacted.secrets,
+                task_revision_change: None,
             })
         })
         .await

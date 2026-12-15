@@ -1,3 +1,5 @@
+#[path = "boost_cleanup_safety/round31.rs"]
+mod round31;
 #[path = "builtin_boost/support.rs"]
 mod support;
 #[path = "boost_cleanup_safety/target_mismatch.rs"]
@@ -306,6 +308,8 @@ async fn admin_delete_files_rejects_from_plugin_and_binds_and_consumes_token() {
     );
     let plan_json =
         support::plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities(
+            &env.state.store(),
+            &tf_id,
             &stage,
             &[&stage],
             &[&victim],

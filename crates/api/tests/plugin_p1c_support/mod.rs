@@ -497,7 +497,7 @@ pub async fn update_task_req(
             UpdateTaskInput {
                 actor_user_id: admin_id(),
                 enabled: true,
-                interval_secs: 120,
+                interval_secs: Some(120),
                 config,
                 expected_revision,
                 idempotency_key: uk,

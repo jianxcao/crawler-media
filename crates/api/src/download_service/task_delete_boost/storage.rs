@@ -81,6 +81,23 @@ fn observe_storage_root(candidate_root: &Path) -> Result<ObservedStorageRoot, &'
     })
 }
 
+/// A missing path proves nothing if the original volume is no longer mounted.
+/// Re-open the recorded canonical path, not a replacement mapping or save path.
+pub(crate) fn verify_storage_roots(roots: &[ObservedStorageRoot]) -> Result<(), &'static str> {
+    if roots.is_empty() {
+        return Err("storage-root-missing");
+    }
+    for root in roots {
+        if root.device.is_none()
+            || root.inode.is_none()
+            || &observe_storage_root(Path::new(&root.canonical_path))? != root
+        {
+            return Err("storage-root-changed");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DeleteFileManifest {
     pub(crate) save_path: String,

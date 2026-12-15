@@ -306,8 +306,18 @@ impl ProbeManager {
         if self.fingerprint_dispatch_paused() {
             return;
         }
-        match self.store.requeue_all_ready_deferred_seasons() {
-            Ok(woken) if !woken.is_empty() => {
+        let after = self.deferred_cursor.lock().clone();
+        match self.store.requeue_deferred_season_page(after.as_deref()) {
+            Ok((woken, next)) => {
+                {
+                    let mut cursor = self.deferred_cursor.lock();
+                    if *cursor == after {
+                        *cursor = next;
+                    }
+                }
+                if woken.is_empty() {
+                    return;
+                }
                 let dirty_at = self.clock.lock().now_ms();
                 for (media_id, season) in woken {
                     if let Err(error) = super::analysis::observe_dirty(
@@ -320,7 +330,6 @@ impl ProbeManager {
                 }
                 self.wake.notify_waiters();
             }
-            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(%error, "扫描延迟同季分析单元失败");
             }

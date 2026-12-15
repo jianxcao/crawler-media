@@ -554,8 +554,6 @@ fn accept_admin_command_in_store(
     if !state.plugins.effects().supports_kind(&kind) {
         return Err(PluginServiceError::UnsupportedCommand(kind));
     }
-    let payload_bytes = serde_json::to_vec(&input.payload)
-        .map_err(|e| PluginServiceError::invalid("plugin.invalid_input", e.to_string()))?;
     super::command_targets::validate_admin_command_for_targets(
         state,
         input.actor_user_id,
@@ -578,6 +576,21 @@ fn accept_admin_command_in_store(
                 .unwrap_or_else(|| format!("admin-cmd:{pid}")),
         ),
     };
+    if accept_input.kind == "indexer.search" {
+        let bindings = super::ui_indexer::search_site_bindings(&input.payload)?;
+        let payload_bytes = store::plugins::encode_plugin_indexer_search_payload(&input.payload)?;
+        return store
+            .app_write(|app| {
+                if !app.indexer_search_bindings_current(&bindings)? {
+                    return Ok(None);
+                }
+                app.accept_plugin_command(&command_auth, &accept_input, &payload_bytes)
+                    .map(Some)
+            })?
+            .ok_or_else(super::ui_indexer::stale_site);
+    }
+    let payload_bytes = serde_json::to_vec(&input.payload)
+        .map_err(|e| PluginServiceError::invalid("plugin.invalid_input", e.to_string()))?;
     Ok(store.accept_plugin_command(&command_auth, &accept_input, &payload_bytes)?)
 }
 

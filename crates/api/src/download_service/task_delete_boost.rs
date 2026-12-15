@@ -4,7 +4,6 @@
 //! quota billed as `RetainedOnly` with a usable host-file manifest, and never wipes
 //! pre-existing `RetainedOnly` or `CleanupPlanned` rows on duplicate deletes.
 
-use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -27,7 +26,7 @@ use crate::plugins::ExternalEffectStep;
 
 mod storage;
 
-pub(crate) use storage::{DeleteFileManifest, build_delete_manifest};
+pub(crate) use storage::{DeleteFileManifest, build_delete_manifest, verify_storage_roots};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ObservedStorageRoot {
@@ -75,7 +74,20 @@ const EXPLICIT_PATH_BINDING_VERSION: u8 = 1;
 
 impl HostFileEvidence {
     pub(crate) fn has_verified_host_binding(&self) -> bool {
-        self.host_path_binding_version == EXPLICIT_PATH_BINDING_VERSION && self.manifest_complete
+        self.host_path_binding_version == EXPLICIT_PATH_BINDING_VERSION
+            && self.manifest_complete
+            && self.total_files > 0
+            && self.files.len() == self.total_files
+            && self.unverifiable.is_empty()
+            && !self.roots.is_empty()
+            && self.files.iter().all(|file| {
+                file.device.is_some()
+                    && file.inode.is_some()
+                    && self
+                        .roots
+                        .iter()
+                        .any(|root| root.canonical_path == file.root_canonical_path)
+            })
     }
 }
 
@@ -128,51 +140,20 @@ fn effective_path_maps(
 }
 
 pub(crate) fn verify_host_files_absent(evidence: &HostFileEvidence) -> HostAbsenceProof {
-    if !evidence.has_verified_host_binding()
-        || evidence.total_files == 0
-        || evidence.files.len() != evidence.total_files
-        || !evidence.unverifiable.is_empty()
-        || evidence.roots.is_empty()
-        || evidence.files.iter().any(|entry| {
-            !evidence
-                .roots
-                .iter()
-                .any(|root| root.canonical_path == entry.root_canonical_path)
-        })
-    {
+    if !evidence.has_verified_host_binding() {
         return HostAbsenceProof::UnverifiableOrReplaced;
     }
-
-    let mut verified_roots: HashMap<&str, PathBuf> = HashMap::with_capacity(evidence.roots.len());
-    for root in &evidence.roots {
-        let Ok(canon) = std::fs::canonicalize(&root.canonical_path) else {
-            return HostAbsenceProof::RetryableObservation;
-        };
-        if canon.parent().is_none() || canon.to_string_lossy().as_ref() != root.canonical_path {
-            return HostAbsenceProof::RetryableObservation;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&canon) else {
-            return HostAbsenceProof::RetryableObservation;
-        };
-        if !meta.is_dir() {
-            return HostAbsenceProof::RetryableObservation;
-        }
-        let (dev, ino, _) = extract_disk_identity(&meta);
-        if dev != root.device || ino != root.inode {
-            return HostAbsenceProof::RetryableObservation;
-        }
-        verified_roots.insert(root.canonical_path.as_str(), canon);
+    if verify_storage_roots(&evidence.roots).is_err() {
+        return HostAbsenceProof::RetryableObservation;
     }
 
     let mut any_original_still_present = false;
     let mut any_retryable = false;
     for entry in &evidence.files {
-        let Some(root_buf) = verified_roots.get(entry.root_canonical_path.as_str()) else {
-            return HostAbsenceProof::UnverifiableOrReplaced;
-        };
+        let root_buf = PathBuf::from(&entry.root_canonical_path);
         let safe_target = match validate_path_inside_roots(
             Path::new(&entry.path),
-            std::slice::from_ref(root_buf),
+            std::slice::from_ref(&root_buf),
         ) {
             Ok((safe_target, _)) => safe_target,
             Err("manual-cleanup-required") => {
@@ -205,7 +186,7 @@ pub(crate) fn verify_host_files_absent(evidence: &HostFileEvidence) -> HostAbsen
         }
     }
 
-    if any_retryable {
+    if any_retryable || verify_storage_roots(&evidence.roots).is_err() {
         HostAbsenceProof::RetryableObservation
     } else if any_original_still_present {
         HostAbsenceProof::OriginalStillPresent

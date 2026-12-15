@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,12 +11,12 @@ use domain::SiteId;
 use net_guard::TargetPolicy;
 use plugin_api::HOOK_WORLD;
 use plugin_package::PluginManifest;
-use store::Store;
 use store::plugin_events::{
     ClaimDueDeliveriesInput, ClaimedOutboxDelivery, OutboxDb, OutboxEventCursor, OutboxEventRecord,
     SeedSubscriberDeliveriesInput,
 };
 use store::plugins::{PluginGrant, PluginLifecycle};
+use store::{Store, StoreError};
 
 pub(crate) use super::event_builders::{
     build_download_after_event, build_site_checkin_after_event, build_transfer_completed_event,
@@ -241,11 +242,16 @@ pub(crate) async fn drain_once(state: &ApiState, now_ms: i64) -> bool {
 
 async fn drain_ctx(ctx: &EventDispatchContext, now_ms: i64) -> bool {
     let fanout_store = ctx.store.clone();
-    if let Err(err) =
-        tokio::task::spawn_blocking(move || fanout_pending_events(&fanout_store, now_ms)).await
-    {
-        tracing::warn!(error = %err, "Plugin event fanout worker panicked");
-    }
+    let mut any_retry =
+        match tokio::task::spawn_blocking(move || fanout_pending_events(&fanout_store, now_ms))
+            .await
+        {
+            Ok(retry) => retry,
+            Err(err) => {
+                tracing::warn!(error = %err, "Plugin event fanout worker panicked");
+                true
+            }
+        };
 
     let claim_store = ctx.store.clone();
     let grouped = match tokio::task::spawn_blocking(move || {
@@ -256,17 +262,17 @@ async fn drain_ctx(ctx: &EventDispatchContext, now_ms: i64) -> bool {
         Ok(Ok(grouped)) => grouped,
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "Failed to claim plugin event deliveries");
-            return false;
+            return true;
         }
         Err(err) => {
             tracing::warn!(error = %err, "Plugin event claim worker panicked");
-            return false;
+            return true;
         }
     };
 
     if grouped.is_empty() {
         maybe_prune_delivered_outbox(ctx, now_ms).await;
-        return false;
+        return any_retry;
     }
 
     let mut set = tokio::task::JoinSet::new();
@@ -284,7 +290,6 @@ async fn drain_ctx(ctx: &EventDispatchContext, now_ms: i64) -> bool {
         });
     }
 
-    let mut any_retry = false;
     while let Some(res) = set.join_next().await {
         match res {
             Ok(retry) => any_retry |= retry,
@@ -329,17 +334,14 @@ struct EligibleSubscriber {
     manifest_has_hook: Vec<String>,
 }
 
-fn load_enabled_plugins_snapshot(store: &Store) -> Vec<EligibleSubscriber> {
-    let Ok(items) = super::PluginService::list_all_plugins(store, Some(PluginLifecycle::Enabled))
-    else {
-        return Vec::new();
-    };
+fn load_enabled_plugins_snapshot(store: &Store) -> Result<Vec<EligibleSubscriber>, StoreError> {
+    let items = super::PluginService::list_all_plugins(store, Some(PluginLifecycle::Enabled))?;
     let mut out = Vec::with_capacity(items.len());
     for plugin in items {
         if plugin.lifecycle != PluginLifecycle::Enabled || !plugin.desired_enabled {
             continue;
         }
-        let Ok(Some(version)) = store.get_plugin_version(&plugin.plugin_id, &plugin.package_hash)
+        let Some(version) = store.get_plugin_version(&plugin.plugin_id, &plugin.package_hash)?
         else {
             continue;
         };
@@ -374,7 +376,7 @@ fn load_enabled_plugins_snapshot(store: &Store) -> Vec<EligibleSubscriber> {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn extract_event_scope(
@@ -441,28 +443,85 @@ pub(super) fn plugin_holds_dual_event_grants_for_event(
     store: &Store,
     plugin_id: &str,
     event: &OutboxEventRecord,
-) -> bool {
-    let Ok(grants) = store.get_plugin_grants(plugin_id) else {
-        return false;
-    };
+) -> Result<bool, StoreError> {
+    let grants = store.get_plugin_grants(plugin_id)?;
     let (site_id, library_id, subscribe_id) = extract_event_scope(event);
-    grants_cover_event_scope(
+    Ok(grants_cover_event_scope(
         &grants,
         &event.event_kind,
         site_id.as_deref(),
         library_id.as_deref(),
         subscribe_id.as_deref(),
-    )
+    ))
 }
 
-fn fanout_pending_events(store: &Store, now_ms: i64) {
+#[derive(Default)]
+struct FanoutSnapshot {
+    subscribers: Vec<EligibleSubscriber>,
+    grants: HashMap<String, Vec<PluginGrant>>,
+    sites: HashMap<SiteId, bool>,
+}
+
+impl FanoutSnapshot {
+    // Seeding is irreversible, even for an empty list. Never cache a failed read
+    // as absence, or return only the successfully resolved subset of subscribers.
+    fn recipients(
+        &mut self,
+        store: &Store,
+        event: &OutboxEventRecord,
+    ) -> Result<Vec<String>, StoreError> {
+        let (site_id, library_id, subscribe_id) = extract_event_scope(event);
+        let mut plugin_ids = Vec::new();
+        for sub in &self.subscribers {
+            let pid = &sub.plugin_id;
+            if !sub.manifest_has_hook.contains(&event.event_kind) || plugin_ids.contains(pid) {
+                continue;
+            }
+            if sub.credential_bound {
+                let Some(sid) = site_id
+                    .as_deref()
+                    .and_then(|raw| SiteId::from_str(strip_site_prefix(raw)).ok())
+                else {
+                    continue;
+                };
+                let enabled = match self.sites.entry(sid) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => *entry.insert(
+                        store
+                            .observe_site(sid)?
+                            .is_some_and(|obs| obs.site().enabled),
+                    ),
+                };
+                if !enabled {
+                    continue;
+                }
+            }
+            let grants = match self.grants.entry(pid.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(store.get_plugin_grants(pid)?),
+            };
+            if grants_cover_event_scope(
+                grants,
+                &event.event_kind,
+                site_id.as_deref(),
+                library_id.as_deref(),
+                subscribe_id.as_deref(),
+            ) {
+                plugin_ids.push(pid.clone());
+            }
+        }
+        Ok(plugin_ids)
+    }
+}
+
+fn fanout_pending_events(store: &Store, now_ms: i64) -> bool {
     let clamped_now = now_ms.max(0);
-    let mut cached_subscribers: Option<Vec<EligibleSubscriber>> = None;
-    let mut plugin_grants_cache: HashMap<String, Vec<PluginGrant>> = HashMap::new();
-    let mut site_exists_cache: HashMap<String, bool> = HashMap::new();
+    let mut cached = None;
+    let mut retry = false;
 
     for db in OUTBOX_DBS {
         let mut cursor: Option<OutboxEventCursor> = None;
+        let mut deferred = HashSet::new();
         loop {
             let page = match store.list_pending_fanout_events(
                 db,
@@ -472,6 +531,7 @@ fn fanout_pending_events(store: &Store, now_ms: i64) {
                 Ok(page) => page,
                 Err(err) => {
                     tracing::warn!(db = db.as_str(), error = %err, "Failed to list pending outbox fanout");
+                    retry = true;
                     break;
                 }
             };
@@ -479,63 +539,46 @@ fn fanout_pending_events(store: &Store, now_ms: i64) {
             if pending.is_empty() {
                 break;
             }
-            let subs =
-                cached_subscribers.get_or_insert_with(|| load_enabled_plugins_snapshot(store));
+            let snapshot = match &mut cached {
+                Some(snapshot) => snapshot,
+                None => match load_enabled_plugins_snapshot(store) {
+                    Ok(subscribers) => cached.insert(FanoutSnapshot {
+                        subscribers,
+                        ..Default::default()
+                    }),
+                    Err(err) => {
+                        tracing::warn!(db = db.as_str(), error = %err, "Deferring plugin event fanout: subscriber list unavailable");
+                        return true;
+                    }
+                },
+            };
             for event in &pending {
-                let (site_id, library_id, subscribe_id) = extract_event_scope(event);
-                let mut plugin_ids: Vec<String> = Vec::new();
-                for sub in subs.iter() {
-                    if !sub.manifest_has_hook.iter().any(|h| h == &event.event_kind) {
-                        continue;
-                    }
-                    if sub.credential_bound {
-                        let Some(raw_site) = site_id.as_deref() else {
-                            continue;
-                        };
-                        let resolvable = *site_exists_cache
-                            .entry(raw_site.to_string())
-                            .or_insert_with(|| {
-                                SiteId::from_str(strip_site_prefix(raw_site))
-                                    .ok()
-                                    .and_then(|sid| store.observe_site(sid).ok().flatten())
-                                    .is_some_and(|obs| obs.site().enabled)
-                            });
-                        if !resolvable {
-                            continue;
-                        }
-                    }
-                    let pid = &sub.plugin_id;
-                    if plugin_ids.iter().any(|existing| existing == pid) {
-                        continue;
-                    }
-                    let grants = plugin_grants_cache
-                        .entry(pid.clone())
-                        .or_insert_with(|| store.get_plugin_grants(pid).unwrap_or_default());
-                    if grants_cover_event_scope(
-                        grants,
-                        &event.event_kind,
-                        site_id.as_deref(),
-                        library_id.as_deref(),
-                        subscribe_id.as_deref(),
-                    ) {
-                        plugin_ids.push(pid.clone());
-                    }
+                // Do not let a later event for the same entity overtake this one
+                // before the per-subscriber queue has a row enforcing its order.
+                let key = (event.entity_type.clone(), event.entity_id.clone());
+                if deferred.contains(&key) {
+                    continue;
                 }
-                if let Err(err) = store.seed_event_fanout(
-                    db,
-                    &SeedSubscriberDeliveriesInput {
-                        event_id: event.event_id.clone(),
-                        plugin_ids,
-                        next_attempt_at: clamped_now,
-                        now_ms: clamped_now,
-                    },
-                ) {
+                let result = snapshot.recipients(store, event).and_then(|plugin_ids| {
+                    store.seed_event_fanout(
+                        db,
+                        &SeedSubscriberDeliveriesInput {
+                            event_id: event.event_id.clone(),
+                            plugin_ids,
+                            next_attempt_at: clamped_now,
+                            now_ms: clamped_now,
+                        },
+                    )
+                });
+                if let Err(err) = result {
                     tracing::warn!(
                         db = db.as_str(),
                         event_id = %event.event_id,
                         error = %err,
-                        "Failed to seed outbox fanout deliveries"
+                        "Unable to seed complete subscriber list; keeping event pending"
                     );
+                    deferred.insert(key);
+                    retry = true;
                 }
             }
             cursor = pending.last().map(|e| OutboxEventCursor {
@@ -547,6 +590,7 @@ fn fanout_pending_events(store: &Store, now_ms: i64) {
             }
         }
     }
+    retry
 }
 
 fn claim_due_grouped_by_plugin(

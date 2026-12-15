@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::str::FromStr;
 
-use domain::{JobDefId, PluginTaskBindingId};
+use domain::{JobDefId, JobId, PluginTaskBindingId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{JobDef, JobError, JobIdentity, JobKind, JobScope, NewDef, Queue, QueueRead, Schedule};
@@ -42,7 +43,7 @@ fn validate_fence_coords(generation: i64, definition_revision: i64) -> Result<()
     Ok(())
 }
 
-fn read_fence(
+pub(super) fn read_fence(
     conn: &Connection,
     binding_id: PluginTaskBindingId,
 ) -> Result<Option<PluginTaskFence>, JobError> {
@@ -172,6 +173,37 @@ fn upsert_task_def(
     Ok(created.id)
 }
 
+// Re-projection is not a manual trigger. Keep both the timer's deadline
+// and retry state, including when an attempt is currently running.
+fn seed_periodic(tx: &Connection, spec: &PluginTaskSpec, def_id: JobDefId) -> Result<(), JobError> {
+    if spec.enabled
+        && spec.schedule.is_some()
+        && crate::schedule::get_live_child(tx, def_id)?.is_none()
+    {
+        crate::store::insert_job(
+            tx,
+            Some(def_id),
+            JobIdentity::plugin_task(spec.binding_id),
+            &spec.payload,
+            0,
+            spec.concurrency_key.as_deref(),
+            spec.timeout_secs,
+        )?;
+    }
+    Ok(())
+}
+
+// A newer projection revokes queued one-shots, never rebinds their input.
+// A concurrently claimed Job must also be checked by the execution path.
+fn cancel_manual(tx: &Connection, binding_id: PluginTaskBindingId) -> Result<(), JobError> {
+    tx.execute(
+        "UPDATE jobs SET status='cancelled',finished_at=strftime('%s','now')
+         WHERE kind='plugin_task' AND scope_key=?1 AND def_id IS NULL AND status='queued'",
+        [JobScope::PluginTask(binding_id).to_string()],
+    )?;
+    Ok(())
+}
+
 impl Queue {
     /// Atomically project a plugin task definition under its generation/revision fence.
     pub fn project_plugin_task(
@@ -203,14 +235,17 @@ impl Queue {
                 if spec.generation == fence.generation
                     && spec.definition_revision == fence.definition_revision
                 {
-                    if let Some(def) = find_existing_def(&tx, existing, spec.binding_id)?
-                        && !matches_spec(&def, spec)
-                    {
+                    let def =
+                        find_existing_def(&tx, existing, spec.binding_id)?.ok_or_else(|| {
+                            JobError::Conflict("missing plugin task definition".into())
+                        })?;
+                    if fence.def_id != Some(def.id) || !matches_spec(&def, spec) {
                         return Err(JobError::Conflict(format!(
                             "plugin task definition mismatch for {} at {}:{}",
                             spec.binding_id, spec.generation, spec.definition_revision
                         )));
                     }
+                    seed_periodic(&tx, spec, def.id)?;
                     tx.commit()?;
                     return Ok(PluginTaskProjection {
                         fence,
@@ -218,6 +253,7 @@ impl Queue {
                     });
                 }
             }
+            cancel_manual(&tx, spec.binding_id)?;
             let def_id = upsert_task_def(&tx, existing, spec)?;
             let fence = PluginTaskFence {
                 binding_id: spec.binding_id,
@@ -227,6 +263,7 @@ impl Queue {
                 def_id: Some(def_id),
             };
             write_fence(&tx, fence)?;
+            seed_periodic(&tx, spec, def_id)?;
             tx.commit()?;
             Ok(PluginTaskProjection {
                 fence,
@@ -260,6 +297,7 @@ impl Queue {
                     applied: false,
                 });
             }
+            cancel_manual(&tx, binding_id)?;
             let def_id = find_existing_def(&tx, existing, binding_id)?.map(|def| def.id);
             if let Some(id) = def_id {
                 crate::store::set_def_enabled_by_id(&tx, id, false)?;
@@ -289,6 +327,47 @@ impl Queue {
 }
 
 impl QueueRead<'_> {
+    /// The current attempt, latest pending manual request, or last outcome.
+    /// A future periodic child is a fallback, never a manual deadline.
+    pub fn last_plugin_task_jobs(
+        &self,
+        bindings: &[PluginTaskBindingId],
+    ) -> Result<HashMap<PluginTaskBindingId, JobId>, JobError> {
+        self.with_connection(|conn| {
+            let mut jobs = HashMap::with_capacity(bindings.len());
+            for chunk in bindings.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let mut statement = conn.prepare(&format!(
+                    "WITH ranked AS (
+                         SELECT scope_key,id,ROW_NUMBER() OVER (
+                             PARTITION BY scope_key
+                             ORDER BY CASE
+                                 WHEN status='running' THEN 0
+                                 WHEN status='queued' AND def_id IS NULL THEN 1
+                                 WHEN status='queued' THEN 3
+                                 ELSE 2
+                             END,finished_at DESC,rowid DESC
+                         ) AS rn FROM jobs
+                         WHERE kind='plugin_task' AND scope_key IN ({placeholders})
+                     ) SELECT scope_key,id FROM ranked WHERE rn=1"
+                ))?;
+                let keys = chunk.iter().map(|id| JobScope::PluginTask(*id).to_string());
+                let mut rows = statement.query(rusqlite::params_from_iter(keys))?;
+                while let Some(row) = rows.next()? {
+                    let key: String = row.get(0)?;
+                    let JobScope::PluginTask(binding) = JobScope::from_str(&key)? else {
+                        return Err(JobError::Identity(key));
+                    };
+                    let raw_id: String = row.get(1)?;
+                    let job =
+                        JobId::from_str(&raw_id).map_err(|e| JobError::Identity(e.to_string()))?;
+                    jobs.insert(binding, job);
+                }
+            }
+            Ok(jobs)
+        })
+    }
+
     pub fn plugin_task_fence(
         &self,
         binding_id: PluginTaskBindingId,

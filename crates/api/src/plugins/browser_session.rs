@@ -22,6 +22,7 @@ pub(super) struct ObscuraBrowserSession {
     pub(super) site_url: String,
     pub(super) site_origin: Origin,
     pub(super) credential_epoch: String,
+    pub(super) site_revision: Option<i64>,
     pub(super) purpose: BrowserPurpose,
     pub(super) deadline: Instant,
     pub(super) lease: PluginBrowserLease,
@@ -54,10 +55,13 @@ impl ObscuraBrowserSession {
             .observe_site(self.site_id)
             .map_err(map_store_error)?
             .ok_or_else(|| api_err(ErrorCode::StaleGeneration, "bound site not found"))?;
-        if !obs.site().enabled || obs.credential_epoch().storage_key() != self.credential_epoch {
+        if !obs.site().enabled
+            || obs.credential_epoch().storage_key() != self.credential_epoch
+            || self.site_revision.is_some_and(|rev| rev != obs.revision())
+        {
             return Err(api_err(
                 ErrorCode::StaleGeneration,
-                "bound site disabled or credential epoch changed",
+                "bound site disabled or version changed",
             ));
         }
         Ok(obs)

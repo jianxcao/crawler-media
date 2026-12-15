@@ -21,6 +21,7 @@ pub fn insert_job(
     let job = Job {
         id: JobId::new(),
         def_id,
+        periodic_task_claim: None,
         kind: identity.kind,
         scope: identity.scope,
         payload: payload.to_string(),
@@ -137,8 +138,14 @@ pub fn claim(conn: &Connection, now: i64, limit: usize) -> Result<Vec<Job>, JobE
             params![now, job.id.to_string()],
         )?;
         if changed == 1
-            && let Some(taken) = get_job(c, job.id)?
+            && let Some(mut taken) = get_job(c, job.id)?
         {
+            // Only the writer changing queued -> running can bind a periodic
+            // attempt to the projection it actually claimed. Leave its stored
+            // payload, due time, and retry state untouched.
+            if let (Some(_), crate::JobScope::PluginTask(binding)) = (taken.def_id, taken.scope) {
+                taken.periodic_task_claim = crate::plugin_tasks::read_fence(c, binding)?;
+            }
             claimed.push(taken);
         }
     }

@@ -43,7 +43,13 @@ pub(crate) fn op_to_admin_view(
         progress,
         blocked_reason,
         error,
-        result,
+        // Indexer results have their own owner- and site-bound cache read.
+        // Operation status and all idempotency/replay paths expose metadata only.
+        result: if op.kind == "indexer.search" {
+            None
+        } else {
+            result
+        },
         next_run_at: op.next_run_at.map(format_rfc3339),
         retry_after_ms,
         created_at: format_rfc3339(op.created_at),

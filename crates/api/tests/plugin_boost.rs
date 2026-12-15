@@ -673,7 +673,10 @@ async fn boost_downloader_commands_cleanup_and_protections_end_to_end() {
             password: None,
             api_key: None,
             category: None,
-            path_maps: vec![],
+            path_maps: vec![downloader::PathMap::new(
+                env._dir.path().join("stage").to_str().unwrap(),
+                env._dir.path().join("stage"),
+            )],
             is_default: true,
             enabled: true,
         })

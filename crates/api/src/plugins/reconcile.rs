@@ -1,18 +1,14 @@
-use domain::{PluginOperationId, SiteId};
+use domain::PluginOperationId;
+use store::StoreError;
 use store::plugins::{
-    PluginError, PluginGrantScope, PluginLifecycle, PluginLifecycleObservation, PluginOperation,
+    PluginError, PluginLifecycle, PluginLifecycleObservation, PluginOperation,
     PluginOperationState, PluginPendingCommand, PluginReconciliationObservation,
-    PluginReconciliationOutcome,
-};
-use store::{
-    SiteMaintenanceAction, SiteMaintenanceReceipt, SiteMaintenanceReceiptFilter,
-    SiteMaintenanceState, StoreError,
+    is_site_maintenance_command_kind as is_site_maintenance_kind,
 };
 
 use super::commands::{needs_reconcile, project_command_job, project_reconcile_job};
 use super::errors::PluginServiceError;
 use super::lifecycle_ops::{has_active_plugin_job, sync_all_plugin_tasks};
-use super::recovery::settle_interrupted_lifecycle_operation;
 use super::tasks::{is_plugin_active_for_binding, sync_task_binding};
 use crate::jobs_writer::JobsMutationError;
 use crate::management::ApiState;
@@ -23,11 +19,11 @@ const FLOOR_PREFIX: &str = "plugin.generation_floor.";
 
 pub fn recover_startup(state: &ApiState) -> Result<(), PluginServiceError> {
     seed_in_flight_generation_floors(state)?;
+    interrupt_running_commands(state)?;
     super::recovery::recover_all_staged_operations(state)?;
     seed_in_flight_generation_floors(state)?;
     recover_task_syncs(state, false)?;
     recover_task_syncs(state, true)?;
-    interrupt_running_commands(state)?;
     let _ =
         crate::download_service::reconcile_pending_operations(state, crate::job_loop::unix_now());
     reconcile_pending(state, crate::job_loop::unix_now())?;
@@ -43,11 +39,17 @@ fn seed_in_flight_generation_floors(state: &ApiState) -> Result<(), PluginServic
             && let Ok(floor) = raw.parse::<i64>()
             && floor > 0
         {
-            state.plugins.in_flight().close_dispatch(pid, floor);
+            state.plugins.in_flight().seed_generation_floor(pid, floor);
         }
     }
     for plugin in super::PluginService::list_all_plugins(&state.store, None)? {
-        let min_open = if plugin.lifecycle == PluginLifecycle::Enabled && plugin.desired_enabled {
+        // App still denies dispatch while Enabling, but its exact generation
+        // must remain available if a live validation completes successfully.
+        let min_open = if matches!(
+            plugin.lifecycle,
+            PluginLifecycle::Enabled | PluginLifecycle::Enabling
+        ) && plugin.desired_enabled
+        {
             plugin.generation
         } else {
             plugin.generation.saturating_add(1)
@@ -55,7 +57,7 @@ fn seed_in_flight_generation_floors(state: &ApiState) -> Result<(), PluginServic
         state
             .plugins
             .in_flight()
-            .close_dispatch(&plugin.plugin_id, min_open);
+            .seed_generation_floor(&plugin.plugin_id, min_open);
     }
     Ok(())
 }
@@ -82,6 +84,25 @@ fn recover_task_syncs(state: &ApiState, active_only: bool) -> Result<(), PluginS
     Ok(())
 }
 
+fn reconcile_task_run_in_scan(
+    state: &ApiState,
+    pending: &PluginPendingCommand,
+) -> Result<bool, PluginServiceError> {
+    match super::task_ops::reconcile_task_run(state, pending) {
+        Err(error) if super::recovery::is_transient_or_admission_err(&error) => {
+            // A busy Jobs writer is expected at takeover. Leave this dispatch
+            // unresolved for the next tick without skipping other startup work.
+            tracing::warn!(
+                operation_id = %pending.operation.operation_id,
+                %error,
+                "Plugin task dispatch reconciliation deferred"
+            );
+            Ok(true)
+        }
+        result => result,
+    }
+}
+
 fn interrupt_running_commands(state: &ApiState) -> Result<(), PluginServiceError> {
     let mut after = None;
     loop {
@@ -91,6 +112,9 @@ fn interrupt_running_commands(state: &ApiState) -> Result<(), PluginServiceError
         let next_after = batch.last().map(|p| p.operation.operation_id);
         let len = batch.len();
         for pending in batch {
+            if reconcile_task_run_in_scan(state, &pending)? {
+                continue;
+            }
             if pending.operation.state != PluginOperationState::Running
                 || pending.operation.generation.is_none()
             {
@@ -161,18 +185,17 @@ fn reconcile_enabling_plugins_step(state: &ApiState) -> Result<(), PluginService
             unknown_effects_reconciled: true,
             validation_succeeded: false,
         };
-        let finalized = state.store.app_write(|app| {
+        let finalized = match state.store.app_write(|app| {
             if state.plugins.is_op_active_in_process(op_id) {
                 return Ok(false);
             }
-            match app.finalize_plugin_lifecycle_checked(&obs, Some("lifecycle-interrupted")) {
-                Ok(_) => Ok(true),
-                Err(StoreError::Plugin(PluginError::Conflict | PluginError::NotDrained)) => {
-                    Ok(false)
-                }
-                Err(err) => Err(err),
-            }
-        })?;
+            app.finalize_interrupted_plugin_lifecycle(&obs, Some("lifecycle-interrupted"))?;
+            Ok(true)
+        }) {
+            Ok(finalized) => finalized,
+            Err(StoreError::Plugin(PluginError::Conflict | PluginError::NotDrained)) => false,
+            Err(error) => return Err(error.into()),
+        };
         if finalized {
             any_finalized = true;
             state
@@ -180,12 +203,6 @@ fn reconcile_enabling_plugins_step(state: &ApiState) -> Result<(), PluginService
                 .in_flight()
                 .close_dispatch(&plugin.plugin_id, plugin.generation.saturating_add(1));
             let _ = sync_all_plugin_tasks(state, &plugin.plugin_id);
-            let _ = settle_interrupted_lifecycle_operation(
-                &state.store,
-                op_id,
-                false,
-                "lifecycle-interrupted",
-            );
         }
     }
     if any_finalized {
@@ -197,9 +214,8 @@ fn reconcile_enabling_plugins_step(state: &ApiState) -> Result<(), PluginService
 fn reconcile_draining_plugins_step(state: &ApiState) -> Result<(), PluginServiceError> {
     let items =
         super::PluginService::list_all_plugins(&state.store, Some(PluginLifecycle::Draining))?;
-    let any_draining = !items.is_empty();
     let mut any_finalized = false;
-    for plugin in items {
+    for plugin in &items {
         let Some(op_id) = plugin.active_operation_id else {
             continue;
         };
@@ -235,7 +251,13 @@ fn reconcile_draining_plugins_step(state: &ApiState) -> Result<(), PluginService
                 continue;
             }
             super::recovery::recover_one_staged_operation(state, admin_op)?;
-            any_finalized = true;
+            any_finalized |= state
+                .store
+                .get_plugin(&plugin.plugin_id)?
+                .is_none_or(|current| {
+                    current.lifecycle != PluginLifecycle::Draining
+                        || current.active_operation_id != Some(op_id)
+                });
             continue;
         }
         let obs = PluginLifecycleObservation {
@@ -247,45 +269,42 @@ fn reconcile_draining_plugins_step(state: &ApiState) -> Result<(), PluginService
             unknown_effects_reconciled: true,
             validation_succeeded: true,
         };
-        let finalized_admin = state.store.app_write(|app| {
+        let finalized = match state.store.app_write(|app| {
             let cur_admin = app.get_plugin_operation_admin(op_id)?;
-            if cur_admin
-                .as_ref()
-                .is_some_and(|a| a.operation.state == PluginOperationState::Running)
-                && state.plugins.is_op_active_in_process(op_id)
+            if cur_admin.as_ref().is_some_and(|a| a.intent.is_some())
+                || (cur_admin
+                    .as_ref()
+                    .is_some_and(|a| a.operation.state == PluginOperationState::Running)
+                    && state.plugins.is_op_active_in_process(op_id))
             {
-                return Ok(None);
+                return Ok(false);
             }
-            match app.finalize_plugin_lifecycle_checked(&obs, None) {
-                Ok(_) => Ok(Some(cur_admin)),
-                Err(StoreError::Plugin(PluginError::Conflict | PluginError::NotDrained)) => {
-                    Ok(None)
-                }
-                Err(err) => Err(err),
-            }
-        })?;
-        if let Some(cur_admin) = finalized_admin {
+            app.finalize_interrupted_plugin_lifecycle(&obs, None)?;
+            Ok(true)
+        }) {
+            Ok(finalized) => finalized,
+            Err(StoreError::Plugin(PluginError::Conflict | PluginError::NotDrained)) => false,
+            Err(error) => return Err(error.into()),
+        };
+        if finalized {
             any_finalized = true;
             state
                 .plugins
                 .in_flight()
                 .close_dispatch(&plugin.plugin_id, plugin.generation.saturating_add(1));
             let _ = sync_all_plugin_tasks(state, &plugin.plugin_id);
-            if cur_admin.is_some_and(|a| a.intent.is_some()) {
-                let _ = super::op_settlement::settle_failed_staged_operation_mode(
-                    state,
-                    op_id,
-                    "recovery-aborted",
-                    false,
-                );
-            } else {
-                let _ =
-                    settle_interrupted_lifecycle_operation(&state.store, op_id, true, "disabled");
-            }
         }
     }
-    if any_draining || any_finalized {
-        let _ = super::registry_sync::sync_registry_snapshot(state, true);
+    let sync = if any_finalized {
+        super::registry_sync::sync_registry_snapshot(state, true)
+    } else if !items.is_empty() {
+        let draining_ids: Vec<_> = items.iter().map(|p| p.plugin_id.as_str()).collect();
+        super::registry_sync::sync_registry_for_draining_plugins(state, &draining_ids)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = sync {
+        tracing::warn!(%error, "could not publish registry after draining plugins");
     }
     Ok(())
 }
@@ -351,6 +370,18 @@ fn reconcile_unresolved_step(state: &ApiState) -> Result<(), PluginServiceError>
     *state.plugins.unresolved_cursor().lock() =
         batch.last().map(|item| item.operation.operation_id);
     for item in batch {
+        if reconcile_task_run_in_scan(state, &item)? {
+            continue;
+        }
+        // An outcome write can fail after the receipt commits. Recover only
+        // the proven result; never project a replacement execution.
+        if item.operation.state == PluginOperationState::Running
+            && is_site_maintenance_kind(&item.operation.kind)
+        {
+            // Errors are logged by the helper; the next scan can retry.
+            let _ = reconcile_site_maintenance_command(state, &item);
+            continue;
+        }
         if !needs_reconcile(&item.operation) {
             continue;
         }
@@ -390,204 +421,40 @@ pub(crate) fn reconcile_pending_in_loop(
     }
 }
 
-const SITE_MAINT_PENDING_GRACE_SECS: i64 = 60;
-
-fn is_site_maintenance_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "site.maintenance" | "site.check-in" | "site.verify-session"
-    )
-}
-
 fn is_plugin_draining(state: &ApiState, plugin_id: Option<&str>) -> bool {
-    plugin_id
-        .and_then(|pid| state.store.get_plugin(pid).ok().flatten())
-        .is_some_and(|p| p.lifecycle == PluginLifecycle::Draining)
-}
-
-fn site_scope_ids(targets: &[PluginGrantScope]) -> Vec<SiteId> {
-    targets
-        .iter()
-        .filter_map(|scope| match scope {
-            PluginGrantScope::Site(id) => Some(*id),
-            PluginGrantScope::Object { kind, id } if kind.trim() == "site" => {
-                id.trim().parse::<SiteId>().ok()
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn load_command_payload_json(
-    state: &ApiState,
-    operation_id: uuid::Uuid,
-) -> Option<serde_json::Value> {
-    use rusqlite::{OptionalExtension, params};
-    let bytes: Option<Vec<u8>> = state
-        .store
-        .with_read(store::Db::App, |conn| {
-            conn.query_row(
-                "SELECT payload FROM plugin_command_payloads WHERE operation_id = ?1",
-                params![operation_id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
-        })
-        .ok()
-        .flatten();
-    bytes.and_then(|raw| serde_json::from_slice(&raw).ok())
-}
-
-fn resolve_site_maintenance_target(
-    op_kind: &str,
-    targets: &[PluginGrantScope],
-    payload: Option<&serde_json::Value>,
-) -> Option<(SiteId, SiteMaintenanceAction)> {
-    let payload_site_id = payload
-        .and_then(|v| v.get("site_id"))
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.trim().parse::<SiteId>().ok());
-    let target_site_ids = site_scope_ids(targets);
-    let site_id = match payload_site_id {
-        Some(sid) => {
-            if !target_site_ids.is_empty() && !target_site_ids.contains(&sid) {
-                return None;
-            }
-            sid
+    let Some(pid) = plugin_id else { return false };
+    match state.store.get_plugin(pid) {
+        Ok(plugin) => plugin.is_some_and(|p| p.lifecycle == PluginLifecycle::Draining),
+        Err(error) => {
+            tracing::error!(plugin_id = pid, %error, "Site command drain check remains pending");
+            false
         }
-        None if target_site_ids.len() == 1 => target_site_ids[0],
-        None => return None,
-    };
-    let action = match op_kind {
-        "site.check-in" => SiteMaintenanceAction::CheckIn,
-        "site.verify-session" => SiteMaintenanceAction::VerifySession,
-        "site.maintenance" => {
-            let raw_action = payload
-                .and_then(|v| v.get("action"))
-                .and_then(|v| v.as_str())?
-                .trim()
-                .to_ascii_lowercase();
-            match raw_action.as_str() {
-                "checkin" | "check-in" => SiteMaintenanceAction::CheckIn,
-                "verify" | "verify-session" => SiteMaintenanceAction::VerifySession,
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    Some((site_id, action))
-}
-
-fn match_receipts_in_window<'a>(
-    receipts: &'a [SiteMaintenanceReceipt],
-    site_id: SiteId,
-    action: SiteMaintenanceAction,
-    op: &PluginOperation,
-) -> Vec<&'a SiteMaintenanceReceipt> {
-    let by_created: Vec<&SiteMaintenanceReceipt> = receipts
-        .iter()
-        .filter(|r| {
-            r.site_id == site_id
-                && r.action == action
-                && r.window_start_utc <= op.created_at
-                && op.created_at < r.window_end_utc
-        })
-        .collect();
-    if !by_created.is_empty() {
-        return by_created;
     }
-    receipts
-        .iter()
-        .filter(|r| {
-            r.site_id == site_id
-                && r.action == action
-                && r.window_start_utc <= op.updated_at
-                && op.updated_at < r.window_end_utc
-        })
-        .collect()
 }
 
 fn reconcile_site_maintenance_command(
     state: &ApiState,
     pending: &PluginPendingCommand,
-) -> Option<PluginReconciliationOutcome> {
-    let op = &pending.operation;
-    if !is_site_maintenance_kind(&op.kind) {
-        return None;
-    }
-    let now = crate::job_loop::unix_now();
-    let draining = is_plugin_draining(state, op.plugin_id.as_deref());
-    let payload = load_command_payload_json(state, op.operation_id);
-    let Some((site_id, action)) =
-        resolve_site_maintenance_target(&op.kind, &pending.targets, payload.as_ref())
-    else {
-        if !draining && now.saturating_sub(op.updated_at) < SITE_MAINT_PENDING_GRACE_SECS {
-            return None;
-        }
-        tracing::info!(
-            operation_id = %op.operation_id,
-            kind = %op.kind,
-            phase = %op.phase,
-            "reconciled-unconfirmed: converging site maintenance operation without receipt target to Failed"
-        );
-        return Some(PluginReconciliationOutcome::Failed);
+) -> Result<Option<PluginOperation>, String> {
+    let id = pending.operation.operation_id;
+    let Some(_active) = state.plugins.try_acquire_staged_op(id) else {
+        return Ok(None);
     };
-    let filter = SiteMaintenanceReceiptFilter {
-        site_id: Some(site_id),
-        action: Some(action),
-        state: None,
-    };
-    let receipts = state
+    match state
         .store
-        .list_site_maintenance_receipts(&filter, None, Some(20))
-        .ok()
-        .map(|page| page.items)
-        .unwrap_or_default();
-    let matching = match_receipts_in_window(&receipts, site_id, action, op);
-    if matching
-        .iter()
-        .any(|r| r.state == SiteMaintenanceState::Completed)
+        .reconcile_site_maintenance_command(pending, crate::job_loop::unix_now())
     {
-        return Some(PluginReconciliationOutcome::Succeeded);
-    }
-    if matching
-        .iter()
-        .any(|r| r.state == SiteMaintenanceState::Failed)
-    {
-        return Some(PluginReconciliationOutcome::Failed);
-    }
-    if matching
-        .iter()
-        .any(|r| r.state == SiteMaintenanceState::Unknown)
-    {
-        if !draining {
-            return None;
+        Ok(result) => Ok(result),
+        Err(StoreError::Plugin(PluginError::Conflict)) => state
+            .store
+            .plugin_command_status(id)
+            .map(|p| p.map(|x| x.operation))
+            .map_err(|e| e.to_string()),
+        Err(error) => {
+            tracing::error!(operation_id = %id, %error, "Site command reconciliation remains pending");
+            Err(error.to_string())
         }
-        tracing::info!(
-            operation_id = %op.operation_id,
-            kind = %op.kind,
-            phase = %op.phase,
-            "reconciled-unconfirmed: converging Unknown site maintenance receipt to Failed during plugin drain"
-        );
-        return Some(PluginReconciliationOutcome::Failed);
     }
-    let has_fresh_pending = matching.iter().any(|r| {
-        r.state == SiteMaintenanceState::Pending
-            && now.saturating_sub(r.updated_at) < SITE_MAINT_PENDING_GRACE_SECS
-    });
-    let within_missing_grace =
-        matching.is_empty() && now.saturating_sub(op.updated_at) < SITE_MAINT_PENDING_GRACE_SECS;
-    if (has_fresh_pending || within_missing_grace) && !draining {
-        return None;
-    }
-    tracing::info!(
-        operation_id = %op.operation_id,
-        kind = %op.kind,
-        phase = %op.phase,
-        "reconciled-unconfirmed: converging unconfirmed site maintenance operation to Failed"
-    );
-    Some(PluginReconciliationOutcome::Failed)
 }
 
 pub fn reconcile_operation(
@@ -599,6 +466,18 @@ pub fn reconcile_operation(
         .plugin_command_status(op_id.as_uuid())
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("plugin operation {op_id} not found"))?;
+    if super::task_ops::reconcile_task_run(state, &pending).map_err(|e| e.to_string())? {
+        return state
+            .store
+            .plugin_command_status(op_id.as_uuid())
+            .map_err(|e| e.to_string())
+            .map(|p| p.map(|x| x.operation));
+    }
+    if pending.operation.state == PluginOperationState::Running
+        && is_site_maintenance_kind(&pending.operation.kind)
+    {
+        return reconcile_site_maintenance_command(state, &pending);
+    }
     if pending.operation.state.is_terminal() || !needs_reconcile(&pending.operation) {
         return Ok(Some(pending.operation));
     }
@@ -617,6 +496,9 @@ pub fn reconcile_operation(
             .plugin_command_status(op_id.as_uuid())
             .map_err(|e| e.to_string())
             .map(|p| p.map(|x| x.operation));
+    }
+    if is_site_maintenance_kind(&pending.operation.kind) {
+        return reconcile_site_maintenance_command(state, &pending);
     }
     let outcome = state
         .plugins
@@ -641,8 +523,7 @@ pub fn reconcile_operation(
                 )
             })
             .flatten()
-        })
-        .or_else(|| reconcile_site_maintenance_command(state, &pending));
+        });
     let Some(outcome) = outcome else {
         return Ok(None);
     };

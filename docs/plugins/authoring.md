@@ -221,7 +221,7 @@ KV/blob key 为非空 UTF-8 字符串，最多256字节。每条状态按 key �
 | `boost.snapshot` | scoped Site/Downloader集 → `{revision,used_bytes,reserved_bytes,retained_file_bytes,reservations,tasks,disk:{available_bytes?,observed_at,status}}` | stale-handle,permission-denied | 宿主持久事实与有时效磁盘证据，未知非0；分页按通用Page / T/E |
 | `history.query` | kind、实体 handle、时间范围、分页 → HistoryView | invalid-argument | 无 / 全部；不能查询其他用户观看历史 |
 | `catalog.lookup` | 已知 Media/外部 ID → 缓存 CatalogView | not-found | 无 / 全部；缓存 miss 不隐式发网 |
-| `indexer.cached` | 已完成 search_operation_id、分页 → TorrentView | stale-handle | 无 / T/E；不内联再调用 Provider |
+| `indexer-cache.cached` | WIT 预留接口 | unsupported | 当前 T/E 不提供搜索缓存；UI 查询见 [frontend.md](frontend.md) |
 | `operations.get/list` | operation_id / scope 过滤 → OperationView | not-found | 无 / 全部；看不到别的主体操作 |
 | `http.fetch` | HttpRequest → HttpResponse | blocked-address,body-too-large | 外部 HTTP / 全部；F/G 仅 GET，仍需相应授权 |
 | `http.fetch-many` | 1–8 个 HttpRequest → 按输入顺序的 result 列表 | 同 fetch | 有界并行，全部共享剩余预算 / 全部 |
@@ -261,11 +261,13 @@ KV/blob key 为非空 UTF-8 字符串，最多256字节。每条状态按 key �
 
 ### 4.3 Command：所有业务写入统一异步
 
-`commands.submit(CommandRequest{kind,payload,idempotency_key,expected_revision?}) → Accepted{operation_id}` 仅在 `T/E` 可用。维护导出的 session proposal 由宿主在调用结束后作为既有 maintenance operation 的持久阶段执行，不开放任意 cookie 写入口。任务需要立即搜索时也提交 `indexer.search`，不能在 WASM import 内同步重入其他 Provider。
+`commands.submit(CommandRequest{kind,payload,idempotency_key,expected_revision?}) → Accepted{operation_id}` 仅在 `T/E` 可用。维护导出的 session proposal 由宿主在调用结束后作为既有 maintenance operation 的持久阶段执行，不开放任意 cookie 写入口。WASM import 不能同步重入其他 Provider。
+
+插件 UI 可通过管理 API 提交 `indexer.search`：`page` 默认为 1，范围限制在 1–100；每次操作最多缓存 50 条。用 `search.results` 返回的 `next_cursor` 读取同一操作的剩余结果，不会再次访问站点。 站点配置或凭据变更后，旧游标及候选句柄失效，需要重新搜索。
 
 | command kind | payload 核心字段 → 成功结果 | 权限/实际副作用 |
 |---|---|---|
-| `indexer.search` / `indexer.rss` | sites、query、page → candidate_batch_handle | 对 Site 发请求、运行完整搜索 Hook；不自动下载 |
+| `indexer.search` / `indexer.rss` | WIT 预留命令 | 当前 T/E 不支持，不入队、不发起站点请求 |
 | `site.maintenance` | site_handle、action → maintenance_outcome | 独立 worker 调 maintenance-plugin，允许更新验证过的会话 |
 | `site.create/update/delete` | 非秘密Site草案/handle+revision → Site/删除receipt | 需独立command授权，沿Site前置Hook；不能创建grants/凭据，未知新目的地保持停用待Admin批准 |
 | `downloader.add` | candidate_handle、downloader_handle、options → submission_outcome | 同一 DownloadService，执行全部 Gate 与额度检查 |
@@ -400,7 +402,7 @@ traffic-cycle(config, job):
   通过boost.snapshot读取权威已预留/已占用/残留文件字节、磁盘证据和归属快照
   先对账 unknown add/delete；存在未解决 unknown 时保留占用额度
   校验 free 截止时间、HR、最小做种、活动数、磁盘预算/余量和全局限制
-  无新鲜候选则 submit indexer.search/rss，记录 operation_id，本轮结束
+  无新鲜候选则本轮结束；任务不能通过 WIT 发起站点搜索
   有候选则按免费时长、seeders、size 等打分，选择预算内的候选
   dry_run 时输出原因和计划；否则逐项 submit downloader.add，保存返回 operation_id
   下轮查询提交结果，不把 accepted 当成功，不把异常当作未添加

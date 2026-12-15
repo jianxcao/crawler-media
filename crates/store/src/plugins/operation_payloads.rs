@@ -1,6 +1,88 @@
 use super::*;
-use crate::{App, Store, StoreError};
+use crate::{App, SiteObservation, Store, StoreError};
+use domain::SiteId;
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+// Before binding existed, admin requests could persist unrecognized JSON
+// fields. A non-JSON marker distinguishes host-authored payloads at rollout
+// without changing the App schema or trusting any legacy JSON field.
+const INDEXER_SEARCH_PAYLOAD_V1: &[u8] = b"\0cm-indexer-search-v1\n";
+
+pub fn encode_plugin_indexer_search_payload(
+    payload: &serde_json::Value,
+) -> Result<Vec<u8>, StoreError> {
+    let mut bytes = INDEXER_SEARCH_PAYLOAD_V1.to_vec();
+    serde_json::to_writer(&mut bytes, payload)?;
+    Ok(bytes)
+}
+
+pub fn plugin_indexer_search_payload_json(payload: &[u8]) -> Option<&[u8]> {
+    payload.strip_prefix(INDEXER_SEARCH_PAYLOAD_V1)
+}
+
+/// The authoritative site configuration selected by a host indexer.search command.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginIndexerSearchSiteBinding {
+    pub site_id: SiteId,
+    pub revision: i64,
+    pub credential_epoch: String,
+}
+
+impl PluginIndexerSearchSiteBinding {
+    pub fn from_observation(observed: &SiteObservation) -> Self {
+        Self {
+            site_id: observed.site().id,
+            revision: observed.revision(),
+            credential_epoch: observed.credential_epoch().storage_key().to_owned(),
+        }
+    }
+
+    pub fn matches(&self, observed: &SiteObservation) -> bool {
+        observed.site().enabled
+            && self.site_id == observed.site().id
+            && self.revision == observed.revision()
+            && self.credential_epoch == observed.credential_epoch().storage_key()
+    }
+}
+
+pub enum PluginIndexerSearchCache {
+    Missing,
+    WrongSubject,
+    StaleGeneration,
+    NotReady,
+    Unsuccessful,
+    StaleSite,
+    Ready(serde_json::Value),
+}
+
+#[derive(Deserialize)]
+struct SearchBindings {
+    site_bindings: Vec<PluginIndexerSearchSiteBinding>,
+}
+
+/// Use only inside an existing App transaction. Legacy payloads without host
+/// bindings are intentionally stale, never rebound to the current site.
+pub(super) fn indexer_search_sites_current(
+    app: &App<'_>,
+    op_id: Uuid,
+    scope: Option<&PluginSecurityScope>,
+) -> Result<bool, StoreError> {
+    let Some(payload) = load_claim_payload(app.app, op_id, scope.cloned())? else {
+        return Ok(false);
+    };
+    let Some(json) = plugin_indexer_search_payload_json(&payload.bytes) else {
+        return Ok(false);
+    };
+    let Ok(SearchBindings { site_bindings }) = serde_json::from_slice(json) else {
+        return Ok(false);
+    };
+    if site_bindings.is_empty() {
+        return Ok(false);
+    }
+    app.indexer_search_bindings_current(&site_bindings)
+}
 
 fn result(
     app: &App<'_>,
@@ -40,6 +122,76 @@ fn load_claim_payload(
 }
 
 impl App<'_> {
+    /// Called from admission's App write transaction to reject a change racing
+    /// handle verification. The search itself never runs in this transaction.
+    pub fn indexer_search_bindings_current(
+        &self,
+        bindings: &[PluginIndexerSearchSiteBinding],
+    ) -> Result<bool, StoreError> {
+        for binding in bindings {
+            let observed = self.observe_site(binding.site_id)?;
+            if !observed.as_ref().is_some_and(|obs| binding.matches(obs)) {
+                return Ok(false);
+            }
+        }
+        Ok(!bindings.is_empty())
+    }
+
+    /// Read the result only for the current owner, generation, command grants,
+    /// and observed sites, all in the same App read snapshot. The raw command
+    /// payload and its site bindings never leave this read.
+    pub fn get_plugin_indexer_search_cache(
+        &self,
+        subject: &PluginSubject,
+        plugin_id: &str,
+        generation: i64,
+        id: Uuid,
+    ) -> Result<PluginIndexerSearchCache, StoreError> {
+        use PluginIndexerSearchCache as Cache;
+        let _tx = crate::read_tx(self.app)?;
+        let Some(op) = super::operation_rows::get(self, id)?
+            .filter(|op| op.kind == "indexer.search" && op.plugin_id.as_deref() == Some(plugin_id))
+        else {
+            return Ok(Cache::Missing);
+        };
+        if self.get_plugin_operation(subject, id)?.is_none() {
+            return Ok(Cache::WrongSubject);
+        }
+        if op.generation != Some(generation)
+            || !self.get_plugin(plugin_id)?.is_some_and(|p| {
+                p.generation == generation
+                    && p.lifecycle == PluginLifecycle::Enabled
+                    && p.desired_enabled
+            })
+        {
+            return Ok(Cache::StaleGeneration);
+        }
+        if !op.state.is_terminal() {
+            return Ok(Cache::NotReady);
+        }
+        if op.state != PluginOperationState::Succeeded {
+            return Ok(Cache::Unsuccessful);
+        }
+
+        let cmd = super::operation_rows::command(self, id)?;
+        let Some(scope) = cmd.scope.as_ref().filter(|_| cmd.class == "runtime") else {
+            return Ok(Cache::StaleSite);
+        };
+        if !indexer_search_sites_current(self, id, Some(scope))? {
+            return Ok(Cache::StaleSite);
+        }
+        super::commands::validate_command(self, &op, &cmd)?;
+        let bytes: Option<Vec<u8>> = self.app.query_row(
+            "SELECT result FROM plugin_operation_results WHERE operation_id=?1 AND security_scope=?2",
+            params![id.to_string(), scope.key()?],
+            |r| r.get(0),
+        ).optional()?;
+        let Some(json) = bytes.and_then(|raw| serde_json::from_slice(&raw).ok()) else {
+            return Ok(Cache::Unsuccessful);
+        };
+        Ok(Cache::Ready(json))
+    }
+
     pub fn inspect_claimed_plugin_command(
         &self,
         claim: &PluginCommandClaim,
@@ -111,6 +263,18 @@ impl App<'_> {
     }
 }
 impl Store {
+    pub fn get_plugin_indexer_search_cache(
+        &self,
+        subject: &PluginSubject,
+        plugin_id: &str,
+        generation: i64,
+        id: Uuid,
+    ) -> Result<PluginIndexerSearchCache, StoreError> {
+        self.with_app_read(|app| {
+            app.get_plugin_indexer_search_cache(subject, plugin_id, generation, id)
+        })
+    }
+
     pub fn inspect_claimed_plugin_command(
         &self,
         claim: &PluginCommandClaim,

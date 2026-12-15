@@ -362,6 +362,16 @@ impl Queue {
         if let Some(job) = store::get_job(&tx, id)?
             && job.status == JobStatus::Queued
         {
+            if job.kind == crate::JobKind::PluginTask
+                && job.def_id.is_none()
+                && serde_json::from_str::<serde_json::Value>(&job.payload)?
+                    .get("manual")
+                    .is_some()
+            {
+                return Err(JobError::Conflict(
+                    "manual task payload is immutable".into(),
+                ));
+            }
             crate::JobIdentity {
                 kind: job.kind,
                 scope: job.scope,

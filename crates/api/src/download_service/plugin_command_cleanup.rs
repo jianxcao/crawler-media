@@ -12,9 +12,8 @@ use store::plugins::{
 use uuid::Uuid;
 
 use super::plugin_command_cleanup_identity::{
-    PlannedFileIdentity, build_cleanup_plan_json, build_cleanup_progress_json,
-    capture_planned_file_identities, parse_planned_file_identities, parse_prior_deleted_paths,
-    validate_prepare_identities, verify_file_identity_before_delete,
+    VerifiedCleanup, build_cleanup_plan_json, build_cleanup_progress_json, verified_cleanup,
+    verify_file_identity_before_delete,
 };
 use super::plugin_command_delete::has_pending_delete_intent;
 use super::plugin_command_ops::{
@@ -22,6 +21,9 @@ use super::plugin_command_ops::{
     collect_prepare_cleanup_items, extend_sibling_paths_from_live_downloaders,
     find_task_for_plugin, is_active_boost_task_state, parse_opt_dl_scope_checked, sanitize_phase,
     sibling_paths_for,
+};
+use super::task_delete_boost::{
+    HostAbsenceProof, build_delete_manifest, verify_host_files_absent, verify_storage_roots,
 };
 use crate::management::ApiState;
 use crate::plugins::boost::{
@@ -71,7 +73,9 @@ pub(super) fn execute_prepare_cleanup(
             phase: "pending-delete-intent".into(),
         };
     }
-    let Ok((protections, sibling_paths, dl_row)) = read_protection_context(state, &tf) else {
+    let Ok((protections, sibling_paths, protected_roots, dl_row)) =
+        read_protection_context(state, &tf)
+    else {
         return ExternalEffectStep::Failed {
             phase: "read-protection-failed".into(),
         };
@@ -83,6 +87,9 @@ pub(super) fn execute_prepare_cleanup(
             phase: "manual-cleanup-required".into(),
         };
     }
+    if protected_roots.overlaps(&paths) {
+        return reject("protection-denied:shared-path");
+    }
     if let Err(phase) =
         check_protection_eligible(&tf, &paths, &protections, &sibling_paths, now, false)
     {
@@ -91,52 +98,14 @@ pub(super) fn execute_prepare_cleanup(
         };
     }
 
-    let existing_meta: Value = tf
-        .cleanup_plan_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| json!({}));
-    let roots = resolve_host_roots(&existing_meta, dl_row.as_ref());
-    if roots.is_empty() {
-        return ExternalEffectStep::Rejected {
-            phase: "manual-cleanup-required".into(),
-        };
-    }
-    let file_identities = match capture_planned_file_identities(&paths, &roots) {
-        Ok(identities) => identities,
-        Err(phase) => {
-            return ExternalEffectStep::Rejected {
-                phase: phase.into(),
-            };
-        }
+    let checked = match verified_cleanup(state, &tf, &paths, dl_row.as_ref()) {
+        Ok(checked) => checked,
+        Err(phase) => return reject(phase),
     };
-    let has_explicit_path_maps = dl_row.as_ref().is_some_and(|r| !r.path_maps.is_empty());
-    let prior_deleted =
-        parse_prior_deleted_paths(&existing_meta, tf.cleanup_progress_json.as_deref());
-    if let Err(phase) = validate_prepare_identities(
-        &tf,
-        &existing_meta,
-        &file_identities,
-        &prior_deleted,
-        has_explicit_path_maps,
-    ) {
-        return ExternalEffectStep::Rejected {
-            phase: phase.into(),
-        };
-    }
-
     let plan_handle = Uuid::new_v4().to_string();
     let ttl_secs = req.ttl_secs.unwrap_or(600).clamp(1, 600);
     let reason = req.reason.unwrap_or_else(|| "boost-cleanup".into());
-    let plan_json = build_cleanup_plan_json(
-        &tf,
-        &existing_meta,
-        dl_row,
-        &paths,
-        &file_identities,
-        &prior_deleted,
-        reason,
-    );
+    let plan_json = build_cleanup_plan_json(&tf, &checked, &paths, reason);
 
     match state
         .store
@@ -171,13 +140,14 @@ fn read_protection_context(
     (
         store::download_operations::BoostProtectionSets,
         HashSet<String>,
+        super::plugin_command_ops::ProtectedSiblingRoots,
         Option<store::DownloaderRow>,
     ),
     store::StoreError,
 > {
     let task_fact_id = tf.task_fact_id.as_str();
     let downloader_id = tf.downloader_id;
-    let (mut prot, (mut siblings, db_active_hashes), dl_row, all_dls) = state
+    let (mut prot, (mut siblings, active), dl_row, all_dls) = state
         .store
         .with_read_snapshot(
             &[Db::Library, Db::App, Db::Subscribe],
@@ -192,7 +162,7 @@ fn read_protection_context(
         )
         .and_then(|r| r)?;
     let mut dl_ids = vec![downloader_id];
-    for (sib_dl, _) in &db_active_hashes {
+    for (sib_dl, _) in &active.hashes {
         if !dl_ids.contains(sib_dl) {
             dl_ids.push(*sib_dl);
         }
@@ -215,47 +185,23 @@ fn read_protection_context(
             excluded_hashes.insert((downloader_id, h));
         }
     }
-    extend_sibling_paths_from_live_downloaders(
+    let protected_roots = extend_sibling_paths_from_live_downloaders(
         state,
         &dl_ids,
         &excluded_hashes,
-        &db_active_hashes,
+        &active,
         &mut siblings,
     )
     .map_err(|e| store::StoreError::Protected(e.to_string()))?;
     expand_protection_sets_off_lock(&mut prot);
     expand_path_set_off_lock(&mut siblings);
-    Ok((prot, siblings, dl_row))
+    Ok((prot, siblings, protected_roots, dl_row))
 }
 
-fn resolve_host_roots(meta: &Value, dl_row: Option<&store::DownloaderRow>) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = dl_row
-        .map(|r| r.path_maps.iter().map(|m| m.to.clone()).collect())
-        .unwrap_or_default();
-    if roots.is_empty()
-        && let Some(arr) = meta.get("allowed_roots").and_then(|v| v.as_array())
-    {
-        for item in arr {
-            if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
-                roots.push(PathBuf::from(s));
-            }
-        }
+fn reject(phase: &str) -> ExternalEffectStep {
+    ExternalEffectStep::Rejected {
+        phase: phase.into(),
     }
-    if roots.is_empty()
-        && let Some(sp) = meta.get("save_path").and_then(|v| v.as_str())
-        && !sp.trim().is_empty()
-    {
-        let p = PathBuf::from(sp);
-        if p.is_absolute() && p.parent().is_some() {
-            roots.push(p);
-        }
-    }
-    roots
-        .into_iter()
-        .filter(|r| r.is_dir())
-        .filter_map(|r| std::fs::canonicalize(r).ok())
-        .filter(|c| c.parent().is_some())
-        .collect()
 }
 
 fn resolve_missing_parent_via_ancestor(parent: &Path) -> Result<PathBuf, &'static str> {
@@ -317,9 +263,11 @@ pub(super) fn validate_path_inside_roots(
     Ok((canon_parent.join(name), matching_root.clone()))
 }
 
-pub(super) fn prune_empty_parents(start: &Path, root: &Path) {
+// A second mapping may own a nested directory even if our file
+// was mapped through its parent. Never prune another mount point.
+fn prune_empty_parents(start: &Path, root: &Path, boundaries: &HashSet<PathBuf>) {
     let mut cur = start;
-    while cur != root && cur.starts_with(root) {
+    while cur != root && cur.starts_with(root) && !boundaries.contains(cur) {
         if std::fs::remove_dir(cur).is_err() {
             break;
         }
@@ -330,109 +278,78 @@ pub(super) fn prune_empty_parents(start: &Path, root: &Path) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The batch preflight in verified_cleanup runs before the first progress
+/// write. Recheck the pinned root and file again immediately before unlink.
 fn run_host_fs_deletions(
     state: &ApiState,
     plan_handle: &str,
     expected_rev: i64,
-    paths: &[String],
-    roots: &[PathBuf],
-    identities: &[PlannedFileIdentity],
-    prior_deleted: &HashSet<String>,
+    checked: &VerifiedCleanup,
     now: i64,
 ) -> Result<Vec<String>, ExternalEffectStep> {
-    if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty()) {
-        return Err(ExternalEffectStep::Rejected {
-            phase: "manual-cleanup-required".into(),
-        });
-    }
-    if identities.len() != paths.len() {
-        return Err(ExternalEffectStep::Rejected {
-            phase: "file-identity-mismatch".into(),
-        });
-    }
-    let mut verified_targets = Vec::with_capacity(paths.len());
-    for (idx, raw_path) in paths.iter().enumerate() {
-        let p = PathBuf::from(raw_path);
-        match validate_path_inside_roots(&p, roots) {
-            Ok((safe_target, canon_root)) => {
-                verified_targets.push((safe_target, canon_root, &identities[idx]));
-            }
-            Err(phase) => {
-                return Err(ExternalEffectStep::Rejected {
-                    phase: phase.into(),
-                });
-            }
-        }
-    }
-
-    let mut deleted_paths: Vec<String> = prior_deleted.iter().cloned().collect();
-    let init_progress =
-        build_cleanup_progress_json("deleting", &deleted_paths, verified_targets.len());
-    if let Err(err) =
+    let persist = |deleted: &[String]| {
+        let progress = build_cleanup_progress_json("deleting", deleted, checked.files.len());
         state
             .store
-            .record_boost_cleanup_progress(plan_handle, expected_rev, &init_progress, now)
-    {
-        return Err(ExternalEffectStep::Failed {
-            phase: sanitize_phase("record-cleanup-progress-failed", err),
-        });
-    }
-
-    for (safe_target, canon_root, expected) in &verified_targets {
-        match std::fs::symlink_metadata(safe_target) {
+            .record_boost_cleanup_progress(plan_handle, expected_rev, &progress, now)
+            .map_err(|err| ExternalEffectStep::Failed {
+                phase: sanitize_phase("record-cleanup-progress-failed", err),
+            })
+    };
+    let mut deleted_paths: Vec<_> = checked.prior_deleted.iter().cloned().collect();
+    persist(&deleted_paths)?;
+    for (id, original) in checked.files.iter().zip(&checked.evidence.files) {
+        let root = checked
+            .evidence
+            .roots
+            .iter()
+            .find(|r| r.canonical_path == original.root_canonical_path)
+            .ok_or_else(|| reject("storage-root-missing"))?;
+        let target = Path::new(&id.canonical_path);
+        let roots = std::slice::from_ref(root);
+        let (safe_target, canon_root) =
+            validate_path_inside_roots(Path::new(&id.path), &[PathBuf::from(&root.canonical_path)])
+                .map_err(reject)?;
+        if safe_target != target {
+            return Err(reject("file-identity-mismatch"));
+        }
+        verify_storage_roots(roots).map_err(reject)?;
+        match std::fs::symlink_metadata(target) {
             Ok(meta) => {
-                if let Err(phase) =
-                    verify_file_identity_before_delete(safe_target, &meta, expected, prior_deleted)
-                {
-                    return Err(ExternalEffectStep::Rejected {
-                        phase: phase.into(),
-                    });
-                }
-                if let Err(err) = std::fs::remove_file(safe_target) {
-                    return Err(ExternalEffectStep::Failed {
-                        phase: sanitize_phase("host-fs-delete-failed", err),
-                    });
-                }
-                match std::fs::symlink_metadata(safe_target) {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        let deleted = safe_target.to_string_lossy().into_owned();
-                        if !deleted_paths.contains(&deleted) {
-                            deleted_paths.push(deleted);
-                        }
-                        let progress = build_cleanup_progress_json(
-                            "deleting",
-                            &deleted_paths,
-                            verified_targets.len(),
-                        );
-                        if let Err(err) = state.store.record_boost_cleanup_progress(
-                            plan_handle,
-                            expected_rev,
-                            &progress,
-                            now,
-                        ) {
-                            return Err(ExternalEffectStep::Failed {
-                                phase: sanitize_phase("record-cleanup-progress-failed", err),
-                            });
-                        }
-                    }
-                    _ => {
-                        return Err(ExternalEffectStep::Failed {
-                            phase: "host-fs-delete-unverified".into(),
-                        });
-                    }
-                }
-                if let Some(parent) = safe_target.parent() {
-                    prune_empty_parents(parent, canon_root);
-                }
+                verify_file_identity_before_delete(target, &meta, id, &checked.prior_deleted)
+                    .map_err(reject)?
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                verify_storage_roots(roots).map_err(reject)?;
+                continue;
+            }
             Err(err) => {
                 return Err(ExternalEffectStep::Failed {
                     phase: sanitize_phase("host-fs-stat-failed", err),
                 });
             }
         }
+        std::fs::remove_file(target).map_err(|err| ExternalEffectStep::Failed {
+            phase: sanitize_phase("host-fs-delete-failed", err),
+        })?;
+        match std::fs::symlink_metadata(target) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                verify_storage_roots(roots).map_err(reject)?;
+                deleted_paths.push(id.canonical_path.clone());
+                persist(&deleted_paths)?;
+            }
+            _ => {
+                return Err(ExternalEffectStep::Failed {
+                    phase: "host-fs-delete-unverified".into(),
+                });
+            }
+        }
+        if let Some(parent) = target.parent() {
+            prune_empty_parents(parent, &canon_root, &checked.root_boundaries);
+        }
+    }
+    if verify_host_files_absent(&checked.evidence) != HostAbsenceProof::ProvenAbsent {
+        return Err(reject("host-fs-delete-unverified"));
     }
     Ok(deleted_paths)
 }
@@ -550,7 +467,9 @@ fn execute_delete_files_inner(
         return step;
     }
 
-    let Ok((protections, sibling_paths, dl_row)) = read_protection_context(state, &tf) else {
+    let Ok((protections, sibling_paths, protected_roots, dl_row)) =
+        read_protection_context(state, &tf)
+    else {
         return ExternalEffectStep::Failed {
             phase: "read-protection-failed".into(),
         };
@@ -561,6 +480,9 @@ fn execute_delete_files_inner(
             phase: "manual-cleanup-required".into(),
         };
     }
+    if protected_roots.overlaps(&paths) {
+        return reject("protection-denied:shared-path");
+    }
     if let Err(phase) =
         check_protection_eligible(&tf, &paths, &protections, &sibling_paths, ctx.now, false)
     {
@@ -569,41 +491,18 @@ fn execute_delete_files_inner(
         };
     }
 
-    let meta: Value = tf
-        .cleanup_plan_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| json!({}));
-    let roots = resolve_host_roots(&meta, dl_row.as_ref());
-    if roots.is_empty() {
-        return ExternalEffectStep::Rejected {
-            phase: "manual-cleanup-required".into(),
-        };
-    }
+    let checked = match verified_cleanup(state, &tf, &paths, dl_row.as_ref()) {
+        Ok(checked) => checked,
+        Err(phase) => return reject(phase),
+    };
     if !plugin_live_for_cleanup(&state.store, plugin_id, ctx.generation) {
-        return ExternalEffectStep::Rejected {
-            phase: "authority-rejected".into(),
-        };
+        return reject("authority-rejected");
     }
-    let Some(identities) = parse_planned_file_identities(&meta) else {
-        return ExternalEffectStep::Rejected {
-            phase: "manual-cleanup-required".into(),
+    let deleted_paths =
+        match run_host_fs_deletions(state, plan_handle, expected_rev, &checked, ctx.now) {
+            Ok(paths) => paths,
+            Err(step) => return step,
         };
-    };
-    let prior_deleted = parse_prior_deleted_paths(&meta, tf.cleanup_progress_json.as_deref());
-    let deleted_paths = match run_host_fs_deletions(
-        state,
-        plan_handle,
-        expected_rev,
-        &paths,
-        &roots,
-        &identities,
-        &prior_deleted,
-        ctx.now,
-    ) {
-        Ok(paths) => paths,
-        Err(step) => return step,
-    };
 
     match state
         .store
@@ -633,9 +532,8 @@ pub(crate) fn precheck_auto_cleanup_prerequisites(
     state: &ApiState,
     plugin: &PluginRecord,
     dl_id: domain::DownloaderId,
-    dl_row: Option<&store::DownloaderRow>,
-    save_path: &str,
-    paths: &[String],
+    files: &downloader::TaskFileSet,
+    path_maps: &[downloader::PathMap],
 ) -> Result<(), &'static str> {
     let auth = state
         .store
@@ -650,34 +548,11 @@ pub(crate) fn precheck_auto_cleanup_prerequisites(
         .store
         .authorize_plugin_command(&auth, "downloader.delete-files", &targets)
         .map_err(|_| "missing-delete-files-grant")?;
-    if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty()) {
+    let manifest = build_delete_manifest(files, path_maps);
+    if !manifest.evidence.has_verified_host_binding() {
         return Err("manual-cleanup-required");
     }
-    let allowed_roots: Vec<String> = dl_row
-        .map(|row| {
-            row.path_maps
-                .iter()
-                .map(|m| m.to.to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    let meta = json!({
-        "save_path": save_path,
-        "allowed_roots": allowed_roots,
-    });
-    let roots = resolve_host_roots(&meta, dl_row);
-    if roots.is_empty() {
-        return Err("manual-cleanup-required");
-    }
-    for raw_path in paths {
-        let (safe_target, _) = validate_path_inside_roots(Path::new(raw_path), &roots)?;
-        match std::fs::symlink_metadata(&safe_target) {
-            Ok(m) if m.is_dir() => return Err("directory-entry-refused"),
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("host-fs-stat-failed"),
-        }
-    }
+    verify_storage_roots(&manifest.evidence.roots)?;
     Ok(())
 }
 

@@ -319,25 +319,29 @@ pub(crate) fn check_boost_payload_guards(
             "downloader free disk space unavailable for boost torrent",
         ));
     };
-    let db_reserved: u64 = state
+    let Ok(snap) = state
         .store
         .get_boost_snapshot_for_plugin(plugin_id, &[], &[dl_id])
-        .map(|snap| {
-            snap.reservations
-                .iter()
-                .filter(|r| {
-                    r.operation_id != current_op_id
-                        && matches!(
-                            r.stage,
-                            store::BoostReservationStage::Provisional
-                                | store::BoostReservationStage::Final
-                                | store::BoostReservationStage::UnknownHeld
-                        )
-                })
-                .map(|r| u64::try_from(r.reserved_bytes.max(0)).unwrap_or(0))
-                .fold(0u64, u64::saturating_add)
+    else {
+        return Some((
+            "reservation_unavailable",
+            "cannot verify existing boost disk reservations",
+        ));
+    };
+    let db_reserved = snap
+        .reservations
+        .iter()
+        .filter(|r| {
+            r.operation_id != current_op_id
+                && matches!(
+                    r.stage,
+                    store::BoostReservationStage::Provisional
+                        | store::BoostReservationStage::Final
+                        | store::BoostReservationStage::UnknownHeld
+                )
         })
-        .unwrap_or(0);
+        .map(|r| u64::try_from(r.reserved_bytes.max(0)).unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
     let reserved = db_reserved.saturating_add(extra_reserved_bytes);
     let needed = reserved.saturating_add(verified_u64);
     if needed > free_bytes || free_bytes.saturating_sub(needed) < min_free_u64 {

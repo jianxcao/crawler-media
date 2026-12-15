@@ -316,12 +316,13 @@ async fn slice_e_r4_item2_live_downloader_tasks_block_cleanup_and_preview() {
         None,
     );
     for (tid, f, sz) in [(&tf_plan, &file_plan, 19), (&tf_ret, &file_ret, 18)] {
-        let pjson = json!({
-            "save_path": stage,
-            "allowed_roots": [stage],
-            "paths": [f],
-        })
-        .to_string();
+        let pjson = plugins_fixture::cleanup_plan_json_with_identities(
+            &env.state.store(),
+            tid,
+            &stage,
+            &[&stage],
+            &[f],
+        );
         env.state
             .store()
             .mark_boost_task_retained_with_paths(tid, 1, sz, Some(&pjson), 1_700_000_010)
@@ -490,12 +491,13 @@ async fn slice_e_r4_item3_symlinked_ancestor_deletes_target_and_prunes_empty_sub
         Some(false),
         None,
     );
-    let pjson = json!({
-        "save_path": sym_mount,
-        "allowed_roots": [real_root],
-        "paths": [sym_target],
-    })
-    .to_string();
+    let pjson = plugins_fixture::cleanup_plan_json_with_identities(
+        &env.state.store(),
+        &tf_id,
+        &sym_mount,
+        &[&real_root],
+        &[&sym_target],
+    );
     env.state
         .store()
         .mark_boost_task_retained_with_paths(&tf_id, 1, 11, Some(&pjson), 1_700_000_010)

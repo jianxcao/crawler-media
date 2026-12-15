@@ -36,6 +36,7 @@ pub fn map_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     Ok(Job {
         id: parse_id(row, 0, JobId::from_str)?,
         def_id: optional_id(row, 1, JobDefId::from_str)?,
+        periodic_task_claim: None,
         kind,
         scope,
         payload,

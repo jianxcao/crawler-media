@@ -25,6 +25,13 @@ fn retire_marker_targets(
         ),
         params![identity],
     )?;
+    tx.execute(
+        &format!(
+            "DELETE FROM reference_recovery_cursors WHERE kind IN (
+                 SELECT 'probe.deferred:'||file_id FROM library_files WHERE {predicate})"
+        ),
+        params![identity],
+    )?;
     Ok(())
 }
 

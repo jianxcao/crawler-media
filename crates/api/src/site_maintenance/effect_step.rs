@@ -2,8 +2,9 @@ use domain::SiteId;
 use hooks::HookPipeline;
 use indexer::MaintenanceAction;
 use serde::Deserialize;
+use store::plugins::PluginCommandClaim;
 
-use super::{MaintenanceError, execute_receipt_maintenance, perform_login};
+use super::{MaintenanceError, MaintenanceExecutionResult, perform_login};
 use crate::management::ApiState;
 use crate::plugins::{ExternalEffectStep, PluginEffectContext, PluginServiceError};
 
@@ -79,6 +80,12 @@ fn map_maintenance_error_step(
                 phase: "invalid-timezone".into(),
             }
         }
+        MaintenanceError::SiteChanged => {
+            tracing::warn!(%site_id, %operation_id, "Site changed before receipt claim");
+            ExternalEffectStep::Rejected {
+                phase: "site-changed".into(),
+            }
+        }
         MaintenanceError::InFlight => {
             tracing::warn!(
                 %site_id,
@@ -114,11 +121,36 @@ pub(crate) fn parse_payload_site_id(
     Ok(parsed.site_id)
 }
 
+fn execute_command_maintenance(
+    state: &ApiState,
+    observed: &store::SiteObservation,
+    action: MaintenanceAction,
+    provider_id: Option<&str>,
+    ctx: &PluginEffectContext<'_>,
+    claim: &PluginCommandClaim,
+) -> Result<MaintenanceExecutionResult, MaintenanceError> {
+    super::execute_receipt_maintenance_inner(
+        state,
+        observed,
+        action,
+        provider_id,
+        ctx.now,
+        &ctx.operation_id.to_string(),
+        super::MaintenanceOrigin::Command(claim),
+    )
+    .unwrap_or_else(|_| {
+        Err(MaintenanceError::Failed(
+            "Site maintenance write admission closed".into(),
+        ))
+    })
+}
+
 fn execute_login_effect_step(
     state: &ApiState,
     ctx: &PluginEffectContext<'_>,
     req: &SiteMaintenanceCommandPayload,
     observed: &store::SiteObservation,
+    claim: &PluginCommandClaim,
 ) -> ExternalEffectStep {
     let resolved = super::resolve_maintenance_provider(
         state,
@@ -145,13 +177,13 @@ fn execute_login_effect_step(
             .profile(&observed.site().profile_id)
             .is_none();
     if use_provider {
-        return match execute_receipt_maintenance(
+        return match execute_command_maintenance(
             state,
             observed,
             MaintenanceAction::VerifySession,
             req.provider_id.as_deref(),
-            ctx.now,
-            &ctx.operation_id.to_string(),
+            ctx,
+            claim,
         ) {
             Ok(res) => ExternalEffectStep::Succeeded {
                 result: serde_json::to_vec(&serde_json::json!({
@@ -201,6 +233,7 @@ fn execute_login_effect_step(
 pub(crate) fn execute_effect_step(
     state: &ApiState,
     ctx: &PluginEffectContext<'_>,
+    claim: &PluginCommandClaim,
 ) -> ExternalEffectStep {
     let Some(raw) = ctx.payload else {
         return ExternalEffectStep::Rejected {
@@ -222,18 +255,29 @@ pub(crate) fn execute_effect_step(
         "site.verify-session" => "verify-session",
         _ => req.action.as_deref().unwrap_or("check-in"),
     };
-    let Some(observed) = state.store.observe_site(req.site_id).ok().flatten() else {
-        return ExternalEffectStep::Failed {
-            phase: "site-missing".into(),
-        };
+    let observed = match state.store.observe_site(req.site_id) {
+        Ok(Some(observed)) => observed,
+        Ok(None) => {
+            return ExternalEffectStep::Rejected {
+                phase: "site-changed".into(),
+            };
+        }
+        Err(error) => {
+            tracing::error!(
+                site_id = %req.site_id,
+                operation_id = %ctx.operation_id,
+                %error,
+                "Cannot verify Site before maintenance"
+            );
+            return ExternalEffectStep::Failed {
+                phase: "site-load-failed".into(),
+            };
+        }
     };
-    if req
-        .expected_site_revision
-        .is_some_and(|rev| observed.revision() != rev)
-        || req
-            .expected_credential_epoch
-            .as_deref()
-            .is_some_and(|epoch| observed.credential_epoch().storage_key() != epoch)
+    if !observed.site().enabled
+        || req.expected_site_revision != Some(observed.revision())
+        || req.expected_credential_epoch.as_deref()
+            != Some(observed.credential_epoch().storage_key())
     {
         tracing::warn!(
             site_id = %req.site_id,
@@ -246,7 +290,7 @@ pub(crate) fn execute_effect_step(
     }
 
     if matches!(action_str, "login") {
-        return execute_login_effect_step(state, ctx, &req, &observed);
+        return execute_login_effect_step(state, ctx, &req, &observed, claim);
     }
 
     let action = match action_str {
@@ -259,13 +303,13 @@ pub(crate) fn execute_effect_step(
         }
     };
 
-    let outcome = execute_receipt_maintenance(
+    let outcome = execute_command_maintenance(
         state,
         &observed,
         action,
         req.provider_id.as_deref(),
-        ctx.now,
-        &ctx.operation_id.to_string(),
+        ctx,
+        claim,
     );
 
     match outcome {

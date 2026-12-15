@@ -405,28 +405,17 @@ async fn assert_disabled_site_checkin_rejected(
         })
         .unwrap();
     let b_id = save_checkin_config_and_enable_task(store, disabled_site);
-    let task_job = jobs::Job {
-        id: domain::JobId::new(),
-        def_id: None,
-        kind: jobs::JobKind::PluginTask,
-        scope: jobs::JobScope::PluginTask(b_id),
-        status: jobs::JobStatus::Running,
-        attempt: 1,
-        payload: json!({
-            "binding_id": b_id,
-            "plugin_id": "cm.checkin",
-            "task_id": "check-in",
-            "input": {}
-        })
-        .to_string(),
-        run_after: 0,
-        started_at: Some(1_700_000_000),
-        finished_at: None,
-        error: None,
-        progress: None,
-        concurrency_key: None,
-        timeout_secs: Some(60),
-    };
+    api::plugins::reconcile_pending(&env.state, 1_700_000_000).unwrap();
+    let task_job = env
+        .state
+        .jobs()
+        .acquire()
+        .unwrap()
+        .claim(1_700_000_000, 16)
+        .unwrap()
+        .into_iter()
+        .find(|job| job.def_id.is_some() && job.scope == jobs::JobScope::PluginTask(b_id))
+        .unwrap();
     tokio::task::spawn_blocking({
         let st = env.state.clone();
         move || api::plugins::run_task_job(&st, &task_job)

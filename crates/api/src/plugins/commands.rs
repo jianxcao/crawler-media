@@ -144,6 +144,17 @@ pub fn run_command_job(state: &ApiState, job: &jobs::Job) -> Result<(), String> 
     ) {
         return Ok(());
     }
+    // Cancellation can mark an operation Unknown while its worker is still
+    // finalizing the receipt. This guard owns only an ID, not a lock over I/O.
+    let _active_site = if store::plugins::is_site_maintenance_command_kind(&pending.operation.kind)
+    {
+        let Some(active) = state.plugins.try_acquire_staged_op(op_id.as_uuid()) else {
+            return Ok(());
+        };
+        Some(active)
+    } else {
+        None
+    };
     let Some(claim) = claim_for_execution(state, op_id, &pending, now)? else {
         return Ok(());
     };
@@ -163,12 +174,16 @@ pub fn run_command_job(state: &ApiState, job: &jobs::Job) -> Result<(), String> 
         canonical_method: &claimed.canonical_method,
         targets: &claimed.targets,
         cause: &claimed.cause,
-        payload: claimed.payload.as_ref().map(|p| p.as_bytes()),
+        payload: if store::plugins::is_site_maintenance_command_kind(&claimed.operation.kind) {
+            claimed.bound_site_maintenance_payload()
+        } else {
+            claimed.payload.as_ref().map(|p| p.as_bytes())
+        },
         now,
     };
     let step = match state.plugins.effects().execute(&ctx) {
         ExternalEffectStep::Rejected { ref phase } if phase == "delegate-site-maintenance" => {
-            crate::site_maintenance::execute_effect_step(state, &ctx)
+            crate::site_maintenance::execute_effect_step(state, &ctx, &claim)
         }
         ExternalEffectStep::Rejected { ref phase }
             if phase == "delegate-downloader-add" || phase == "delegate-downloader-command" =>

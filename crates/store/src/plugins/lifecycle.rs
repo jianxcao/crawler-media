@@ -324,6 +324,46 @@ impl App<'_> {
         Ok(updated)
     }
 
+    /// Recover the exact active App-only lifecycle transition and its operation
+    /// together. Staged operations still own their separate package transition.
+    pub fn finalize_interrupted_plugin_lifecycle(
+        &self,
+        observed: &PluginLifecycleObservation,
+        failure_reason: Option<&str>,
+    ) -> Result<PluginRecord, StoreError> {
+        let tx = crate::write_tx(self.app)?;
+        let updated = self.finalize_plugin_lifecycle_checked(observed, failure_reason)?;
+        if let Some(op) = super::operation_rows::get(self, observed.operation_id)?
+            && !op.state.is_terminal()
+            && super::staged_operations::load_intent(self, op.operation_id)?.is_none()
+        {
+            let cmd = super::operation_rows::command(self, op.operation_id)?;
+            let (state, phase) = match op.kind.as_str() {
+                "enable" => (
+                    PluginOperationState::Failed,
+                    failure_reason.unwrap_or("lifecycle-interrupted"),
+                ),
+                "disable" => (PluginOperationState::Succeeded, "disabled"),
+                "revoke-permissions" => (PluginOperationState::Succeeded, "revoked"),
+                _ => return Err(PluginError::Conflict.into()),
+            };
+            if op.plugin_id.as_deref() != Some(observed.plugin_id.as_str())
+                || op.generation.is_some()
+                || op.revision == i64::MAX
+                || updated.lifecycle != PluginLifecycle::Disabled
+                || cmd.class != "management"
+                || cmd.scope.is_some()
+                || cmd.effect != PluginEffectObservation::NoEffect
+                || !super::commands::valid_phase(phase)
+            {
+                return Err(PluginError::Conflict.into());
+            }
+            super::reconciliation::update(self, op.operation_id, state, phase, "none")?;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     pub fn list_active_plugins_for_trust_key(
         &self,
         key_id: &str,

@@ -143,7 +143,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
   };
 
   const handleRunNow = async (job: JobView) => {
-    if (runningJobId === job.id || job.last_status === "running") {
+    if (job.kind === "plugin_task" || runningJobId === job.id || job.last_status === "running") {
       return;
     }
     try {
@@ -441,16 +441,18 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                 </div>
               </div>
 
-              <div className="mt-4 flex items-center justify-end gap-3 border-t border-white/5 pt-4">
-                <button
-                  type="button"
-                  onClick={() => void handleRunNow(job)}
-                  disabled={isRunning}
-                  className="rounded-lg bg-[var(--info)]/15 px-3.5 py-1.5 text-xs font-semibold text-[var(--info)] transition hover:bg-[var(--info)]/25 disabled:opacity-50"
-                >
-                  {isRunning ? "正在执行..." : "立即执行"}
-                </button>
-              </div>
+              {!pluginManaged && (
+                <div className="mt-4 flex items-center justify-end gap-3 border-t border-white/5 pt-4">
+                  <button
+                    type="button"
+                    onClick={() => void handleRunNow(job)}
+                    disabled={isRunning}
+                    className="rounded-lg bg-[var(--info)]/15 px-3.5 py-1.5 text-xs font-semibold text-[var(--info)] transition hover:bg-[var(--info)]/25 disabled:opacity-50"
+                  >
+                    {isRunning ? "正在执行..." : "立即执行"}
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}

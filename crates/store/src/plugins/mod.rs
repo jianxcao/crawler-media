@@ -46,10 +46,17 @@ mod command_authority;
 mod commands;
 pub use command_authority::{PluginCommandAuthority, PluginCommandTarget};
 mod operation_payloads;
+pub use operation_payloads::{
+    PluginIndexerSearchCache, PluginIndexerSearchSiteBinding, encode_plugin_indexer_search_payload,
+    plugin_indexer_search_payload_json,
+};
 mod operation_rows;
 mod operation_types;
 mod operations;
 mod reconciliation;
+mod site_maintenance_commands;
+pub use site_maintenance_commands::is_site_maintenance_command_kind;
+pub(crate) use site_maintenance_commands::record_site_receipt_transition;
 mod task_types;
 mod tasks;
 mod types;

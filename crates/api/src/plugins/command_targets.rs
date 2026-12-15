@@ -124,13 +124,7 @@ pub(crate) fn validate_admin_command_for_targets(
         "boost.run" => crate::plugins::boost::cycle::validate_admin_boost_run_targets(
             state, plugin, targets, payload,
         ),
-        "indexer.search" => super::ui_indexer::validate_indexer_search_command(
-            state,
-            actor_user_id,
-            plugin,
-            targets,
-            payload,
-        ),
+        "indexer.search" => super::ui_indexer::validate_indexer_search_command(targets, payload),
         _ => Ok(()),
     }
 }

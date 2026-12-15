@@ -266,35 +266,38 @@ fn seed_cleanup_planned_task(
             now_utc: now,
         })
         .unwrap();
-    let canon_victim = std::fs::canonicalize(victim).unwrap();
-    let meta = std::fs::symlink_metadata(&canon_victim).unwrap();
-    #[cfg(unix)]
-    let (dev, ino, mtime_ns) = {
-        use std::os::unix::fs::MetadataExt;
-        (
-            Some(meta.dev()),
-            Some(meta.ino()),
-            meta.mtime()
-                .saturating_mul(1_000_000_000)
-                .saturating_add(meta.mtime_nsec()),
-        )
-    };
-    #[cfg(not(unix))]
-    let (dev, ino, mtime_ns): (Option<u64>, Option<u64>, i64) = (None, None, 0);
+    // Capture the same pre-detach evidence as production for this temporary file.
+    let manifest = crate::download_service::task_delete_boost::build_delete_manifest(
+        &downloader::TaskFileSet {
+            save_path: stage.to_string_lossy().into_owned(),
+            files: vec![downloader::TaskFileEntry {
+                path: victim.file_name().unwrap().into(),
+                length: 7,
+                complete: true,
+            }],
+            total_bytes: 7,
+            claimed_by_app: false,
+            tags: vec![tf.ownership_tag.clone()],
+            category: None,
+        },
+        &[downloader::PathMap::new(stage.to_str().unwrap(), stage)],
+    );
+    assert!(manifest.evidence.has_verified_host_binding());
+    let mut file = serde_json::to_value(&manifest.evidence.files[0]).unwrap();
+    file["present"] = true.into();
     let plan_json = serde_json::json!({
-        "save_path": stage.to_string_lossy(),
-        "allowed_roots": [stage.to_string_lossy()],
-        "paths": [victim.to_string_lossy()],
-        "file_identities": [{
-            "path": victim.to_string_lossy(),
-            "canonical_path": canon_victim.to_string_lossy(),
-            "present": true,
-            "kind": "regular_file",
-            "size_bytes": meta.len(),
-            "device": dev,
-            "inode": ino,
-            "mtime_ns": mtime_ns,
-        }],
+        "save_path": manifest.save_path,
+        "allowed_roots": manifest.allowed_roots,
+        "paths": manifest.paths,
+        "file_identities": [file],
+        "delete_intent": {
+            "status": "completed",
+            "delete_files": false,
+            "expected_retained_bytes": tf.occupied_bytes,
+            "ownership_tag": tf.ownership_tag,
+            "info_hash": tf.info_hash,
+            "host_evidence": manifest.evidence,
+        },
     })
     .to_string();
     let ret = store
@@ -369,7 +372,11 @@ fn guest_task_command_delete_files_succeeds_without_confirmation_token() {
         .get_plugin_operation(&ports.lookup(&inv).unwrap().subject, op_id.parse().unwrap())
         .unwrap()
         .unwrap();
-    assert_eq!(op.state, store::plugins::PluginOperationState::Succeeded);
+    assert_eq!(
+        op.state,
+        store::plugins::PluginOperationState::Succeeded,
+        "{op:?}"
+    );
     assert!(!victim.exists());
 }
 
