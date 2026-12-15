@@ -173,6 +173,8 @@ pub(super) fn submit_boost_candidates(
         };
         let boost_policy = BoostSubmitPolicy {
             budget_cap: cfg.budget_bytes,
+            max_active: i64::try_from(cfg.max_active).ok(),
+            max_adds_per_hour: Some(cfg.max_adds_per_hour),
             min_free_disk_bytes: Some(cfg.min_free_disk_bytes),
             extra_reserved_bytes: round_committed_bytes,
         };
@@ -257,6 +259,8 @@ pub(crate) fn check_boost_payload_guards(
     verified_bytes: i64,
     min_free_disk_bytes: i64,
     extra_reserved_bytes: u64,
+    save_path: Option<&str>,
+    category: Option<&str>,
 ) -> Option<(&'static str, &'static str)> {
     if let Some(advertised) = advertised_size
         && advertised > 0
@@ -275,22 +279,41 @@ pub(crate) fn check_boost_payload_guards(
     if verified_u64 == 0 && min_free_u64 == 0 {
         return None;
     }
-    let free_bytes = match client.disk_free_space() {
-        Ok(downloader::DiskSpaceInfo {
-            status: downloader::DiskSpaceStatus::Available,
-            available_bytes: Some(bytes),
-            ..
-        }) => Some(bytes),
-        Ok(downloader::DiskSpaceInfo {
-            status: downloader::DiskSpaceStatus::Unknown,
-            root_path,
-            ..
-        }) => root_path
-            .as_deref()
-            .and_then(super::snapshot::statvfs_available_bytes),
-        _ => None,
+    let readings = match client.disk_free_space_for_submit(save_path, category) {
+        Ok(readings) if !readings.is_empty() => readings,
+        _ => {
+            return Some((
+                "insufficient_disk_space",
+                "downloader free disk space unavailable for boost torrent",
+            ));
+        }
     };
-    let Some(free_bytes) = free_bytes else {
+    let mut min_available: Option<u64> = None;
+    for reading in readings {
+        let reading_free = match reading {
+            downloader::DiskSpaceInfo {
+                status: downloader::DiskSpaceStatus::Available,
+                available_bytes: Some(bytes),
+                ..
+            } => Some(bytes),
+            downloader::DiskSpaceInfo {
+                status: downloader::DiskSpaceStatus::Unknown,
+                root_path,
+                ..
+            } => root_path
+                .as_deref()
+                .and_then(super::snapshot::statvfs_available_bytes),
+            _ => None,
+        };
+        let Some(reading_free) = reading_free else {
+            return Some((
+                "insufficient_disk_space",
+                "downloader free disk space unavailable for boost torrent",
+            ));
+        };
+        min_available = Some(min_available.map_or(reading_free, |m| m.min(reading_free)));
+    }
+    let Some(free_bytes) = min_available else {
         return Some((
             "insufficient_disk_space",
             "downloader free disk space unavailable for boost torrent",
@@ -354,19 +377,27 @@ fn handle_submit_outcome(
         }
         Ok(DownloadOutcome::Rejected { ref reason, .. }) if reason.contains("disk") => {
             summary.skipped_disk = true;
-            tracing::debug!(plugin_id = %plugin.plugin_id, enclosure, %reason, "boost candidate rejected for disk space");
+            let safe_enclosure = hooks::redact_urls(enclosure);
+            let safe_reason = hooks::sanitize_reason(reason);
+            tracing::debug!(plugin_id = %plugin.plugin_id, enclosure = %safe_enclosure, reason = %safe_reason, "boost candidate rejected for disk space");
             SubmitFollowUp::Continue
         }
         Ok(DownloadOutcome::Rejected { ref reason, .. }) => {
-            tracing::debug!(plugin_id = %plugin.plugin_id, enclosure, %reason, "boost candidate rejected");
+            let safe_enclosure = hooks::redact_urls(enclosure);
+            let safe_reason = hooks::sanitize_reason(reason);
+            tracing::debug!(plugin_id = %plugin.plugin_id, enclosure = %safe_enclosure, reason = %safe_reason, "boost candidate rejected");
             SubmitFollowUp::Continue
         }
         Ok(DownloadOutcome::Deferred { ref reason, .. }) => {
-            tracing::debug!(plugin_id = %plugin.plugin_id, enclosure, %reason, "boost candidate deferred");
+            let safe_enclosure = hooks::redact_urls(enclosure);
+            let safe_reason = hooks::sanitize_reason(reason);
+            tracing::debug!(plugin_id = %plugin.plugin_id, enclosure = %safe_enclosure, reason = %safe_reason, "boost candidate deferred");
             SubmitFollowUp::Continue
         }
         Ok(DownloadOutcome::Unknown { ref reason, .. }) => {
-            tracing::warn!(plugin_id = %plugin.plugin_id, enclosure, %reason, "boost candidate outcome unknown");
+            let safe_enclosure = hooks::redact_urls(enclosure);
+            let safe_reason = hooks::sanitize_reason(reason);
+            tracing::warn!(plugin_id = %plugin.plugin_id, enclosure = %safe_enclosure, reason = %safe_reason, "boost candidate outcome unknown");
             SubmitFollowUp::Continue
         }
         Err(DownloadSubmitError::Cancelled) => {
@@ -374,7 +405,9 @@ fn handle_submit_outcome(
             SubmitFollowUp::Stop
         }
         Err(err) => {
-            tracing::warn!(plugin_id = %plugin.plugin_id, enclosure, error = %err, "boost candidate submission failed");
+            let safe_enclosure = hooks::redact_urls(enclosure);
+            let safe_err = hooks::sanitize_reason(&err.to_string());
+            tracing::warn!(plugin_id = %plugin.plugin_id, enclosure = %safe_enclosure, error = %safe_err, "boost candidate submission failed");
             SubmitFollowUp::Continue
         }
     }

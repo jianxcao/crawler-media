@@ -8,6 +8,8 @@ pub(in crate::probe_manager) struct KindSearch {
     #[serde(default)]
     pub pending_phase: Option<String>,
     pub terminal_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_for_siblings: bool,
 }
 impl KindSearch {
     pub fn new(kind: SegmentKind, window: SampleWindow, phase: &str) -> Self {
@@ -17,6 +19,7 @@ impl KindSearch {
             pending: Some(window),
             pending_phase: Some(phase.to_string()),
             terminal_reason: None,
+            deferred_for_siblings: false,
         }
     }
     pub fn record(&mut self, window: SampleWindow) {

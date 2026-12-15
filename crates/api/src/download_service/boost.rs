@@ -118,6 +118,8 @@ fn validate_boost_payload_guards(
     verified_bytes: i64,
     cfg: &BoostConfig,
     limits: &super::BoostLimits,
+    save_path: Option<&str>,
+    category: Option<&str>,
 ) -> Result<(), (&'static str, &'static str)> {
     let min_free = cfg.min_free_disk_bytes.max(limits.min_free_disk_bytes);
     if let Some(rejection) = check_boost_payload_guards(
@@ -130,6 +132,8 @@ fn validate_boost_payload_guards(
         verified_bytes,
         min_free,
         limits.extra_reserved_bytes,
+        save_path,
+        category,
     ) {
         return Err(rejection);
     }
@@ -159,17 +163,22 @@ fn load_boost_config(
     BoostConfig::from_layers(&[&values]).map_err(DownloadSubmitError::InvalidPlan)
 }
 
-fn effective_boost_quota(cfg: &BoostConfig, limits: &super::BoostLimits) -> (i64, Option<i64>) {
+pub(super) fn effective_boost_quota(
+    cfg: &BoostConfig,
+    limits: &super::BoostLimits,
+) -> (i64, Option<i64>) {
     let budget_bytes = match (cfg.budget_bytes, limits.budget_bytes) {
         (Some(cfg_b), Some(cap_b)) => cfg_b.min(cap_b.max(0)),
         (Some(cfg_b), None) => cfg_b,
         (None, Some(cap_b)) => cap_b.max(0),
         (None, None) => i64::MAX / 2,
     };
-    let max_active = limits.max_active.map(|cap| {
-        let cfg_max_active = i64::try_from(cfg.max_active).unwrap_or(i64::MAX);
-        cfg_max_active.min(cap.max(0))
-    });
+    let cfg_max_active = i64::try_from(cfg.max_active).unwrap_or(i64::MAX);
+    let max_active = Some(
+        limits
+            .max_active
+            .map_or(cfg_max_active, |cap| cfg_max_active.min(cap.max(0))),
+    );
     (budget_bytes, max_active)
 }
 
@@ -237,6 +246,8 @@ pub(super) fn prepare_boost_reservation(
         verified_bytes,
         &cfg,
         &limits,
+        final_view.relative_directory.as_deref(),
+        final_view.category.as_deref(),
     ) {
         return Ok(Err(reject(code, reason)));
     }

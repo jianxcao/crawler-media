@@ -82,6 +82,8 @@ pub struct ApiDownloadService {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BoostSubmitPolicy {
     pub budget_cap: Option<i64>,
+    pub max_active: Option<i64>,
+    pub max_adds_per_hour: Option<i64>,
     pub min_free_disk_bytes: Option<i64>,
     pub extra_reserved_bytes: u64,
 }
@@ -163,9 +165,10 @@ impl ApiDownloadService {
             op,
             BoostLimits {
                 budget_bytes: boost_policy.budget_cap,
+                max_active: boost_policy.max_active,
+                max_adds_per_hour: boost_policy.max_adds_per_hour,
                 min_free_disk_bytes: boost_policy.min_free_disk_bytes.unwrap_or(0).max(0),
                 extra_reserved_bytes: boost_policy.extra_reserved_bytes,
-                ..Default::default()
             },
         )
     }
@@ -602,6 +605,7 @@ fn submit_prepared_to_client(
             r.ownership_state == DownloadOwnershipState::Owned
                 && r.ownership_tag != current_op.ownership_tag
                 && (!qbit_route || outcome::qbit_reuse_matches_frozen_owner(&current_op, r))
+                && (current_op.plugin_id.is_none() || r.plugin_id == current_op.plugin_id)
         })
         .collect();
     let existing_owned_tags: Vec<String> = existing_owned_rows
@@ -766,3 +770,8 @@ impl DownloadSubmitter for ApiDownloadService {
             .map_err(|e| DownloadSubmitError::Storage(e.to_string()))?
     }
 }
+
+#[cfg(test)]
+mod audit_round1_boost_tests;
+#[cfg(test)]
+mod audit_round1_tests;

@@ -515,6 +515,7 @@ pub(super) fn reconcile_operation_detailed(
             .filter(|r| {
                 r.ownership_state == DownloadOwnershipState::Owned
                     && r.ownership_tag != op.ownership_tag
+                    && (op.plugin_id.is_none() || r.plugin_id == op.plugin_id)
             })
             .collect(),
         Err(err) => return ReconcileOpOutcome::StoreError(err),

@@ -336,6 +336,13 @@ impl Downloader for BoostTestDownloader {
         self.inner
             .set_task_limits(info_hash, upload_limit, download_limit)
     }
+    fn disk_free_space_for_submit(
+        &self,
+        _save_path: Option<&str>,
+        _category: Option<&str>,
+    ) -> Result<Vec<DiskSpaceInfo>, DownloaderError> {
+        self.disk_free_space().map(|r| vec![r])
+    }
     fn disk_free_space(&self) -> Result<DiskSpaceInfo, DownloaderError> {
         Ok(self.disk.lock().unwrap().clone())
     }

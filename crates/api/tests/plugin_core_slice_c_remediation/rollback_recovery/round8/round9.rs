@@ -318,6 +318,13 @@ impl CrashAtSubmitBoostDownloader {
 }
 
 impl Downloader for CrashAtSubmitBoostDownloader {
+    fn disk_free_space_for_submit(
+        &self,
+        save_path: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<downloader::DiskSpaceInfo>, DownloaderError> {
+        self.inner.disk_free_space_for_submit(save_path, category)
+    }
     fn disk_free_space(&self) -> Result<downloader::DiskSpaceInfo, DownloaderError> {
         self.inner.disk_free_space()
     }

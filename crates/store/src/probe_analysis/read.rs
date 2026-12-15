@@ -164,46 +164,53 @@ impl Store {
         media_id: domain::MediaId,
         season: u32,
     ) -> Result<bool, StoreError> {
-        use rusqlite::OptionalExtension;
         self.with_library_read(|db| {
-            let pending: Option<i64> = db
-                .library
-                .query_row(
-                    "SELECT 1
-                     FROM probe_job_units u
-                     JOIN probe_jobs j ON j.id = u.job_id
-                     JOIN library_files f ON f.file_id = u.file_id
-                     JOIN library_file_units lfu ON lfu.file_id = f.file_id
-                     JOIN libraries l ON l.library_id = f.library_id
-                     JOIN library_roots r ON r.root_id = f.root_id AND r.enabled = 1
-                     WHERE lfu.media_id = ?1
-                       AND lfu.season = ?2
-                       AND lfu.episode > 0
-                       AND u.stage IN ('metadata', 'fingerprint')
-                       AND u.status IN ('queued', 'running')
-                       AND j.status IN ('queued', 'running')
-                       AND f.presence_state = 'present'
-                       AND f.publication_state = 'published'
-                       AND l.lifecycle_state = 'ready'
-                       AND l.detect_intros = 1
-                       AND l.enable_fingerprint = 1
-                       AND NOT EXISTS (
-                           SELECT 1 FROM library_removals lr WHERE lr.library_id = f.library_id
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM fingerprint_samples fs
-                           WHERE fs.file_id = f.file_id
-                             AND fs.source_version = f.source_version
-                             AND fs.kind = 'intro'
-                       )
-                     LIMIT 1",
-                    rusqlite::params![media_id.to_string(), i64::from(season)],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            Ok(pending.is_some())
+            has_pending_initial_season_captures_in_conn(db.library, media_id, season)
         })
     }
+}
+
+pub(super) fn has_pending_initial_season_captures_in_conn(
+    conn: &rusqlite::Connection,
+    media_id: domain::MediaId,
+    season: u32,
+) -> Result<bool, StoreError> {
+    use rusqlite::OptionalExtension;
+    let pending: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM probe_job_units u
+             JOIN probe_jobs j ON j.id = u.job_id
+             JOIN library_files f ON f.file_id = u.file_id
+             JOIN library_file_units lfu ON lfu.file_id = f.file_id
+             JOIN libraries l ON l.library_id = f.library_id
+             JOIN library_roots r ON r.root_id = f.root_id AND r.enabled = 1
+             WHERE lfu.media_id = ?1
+               AND lfu.season = ?2
+               AND lfu.episode > 0
+               AND (SELECT COUNT(*) FROM library_file_units c WHERE c.file_id = f.file_id) = 1
+               AND u.stage IN ('metadata', 'fingerprint')
+               AND u.status IN ('queued', 'running')
+               AND j.status IN ('queued', 'running')
+               AND f.presence_state = 'present'
+               AND f.publication_state = 'published'
+               AND l.lifecycle_state = 'ready'
+               AND (u.force_fingerprint != 0 OR (l.detect_intros = 1 AND l.enable_fingerprint = 1))
+               AND NOT EXISTS (
+                   SELECT 1 FROM library_removals lr WHERE lr.library_id = f.library_id
+               )
+               AND (u.reuse_fingerprint_cache = 0 OR NOT EXISTS (
+                   SELECT 1 FROM fingerprint_samples fs
+                   WHERE fs.file_id = f.file_id
+                     AND fs.source_version = f.source_version
+                     AND fs.kind = 'intro'
+               ))
+             LIMIT 1",
+            rusqlite::params![media_id.to_string(), i64::from(season)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(pending.is_some())
 }
 
 pub(super) fn prepare_participant(

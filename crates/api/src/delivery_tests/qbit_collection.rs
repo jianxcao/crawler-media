@@ -146,6 +146,13 @@ fn qbit_transfer_collects_metadata_from_confirmed_owner() {
 }
 
 fn qbit_historical_task(previous_endpoint: Option<String>) -> (SourceFixture, String) {
+    qbit_historical_task_with_plugin(previous_endpoint, None)
+}
+
+fn qbit_historical_task_with_plugin(
+    previous_endpoint: Option<String>,
+    plugin_id: Option<&str>,
+) -> (SourceFixture, String) {
     use store::{DownloadOwnershipState, DownloadProvenanceKind, RecordDownloadOwnershipInput};
 
     let tags = Arc::new(Mutex::new(String::new()));
@@ -173,7 +180,7 @@ fn qbit_historical_task(previous_endpoint: Option<String>) -> (SourceFixture, St
             info_hash: Some(HASH.into()),
             operation_id: prior.clone(),
             subscribe_id: None,
-            plugin_id: None,
+            plugin_id: plugin_id.map(str::to_string),
             subject: "fixture".into(),
             site_id: Some(site),
             enclosure: enclosure.clone(),
@@ -332,7 +339,7 @@ fn qbit_owner_at_a_previous_endpoint_does_not_admit_duplicate_on_current_endpoin
 
 #[test]
 fn qbit_same_endpoint_boost_reuse_works_without_a_subscribe() {
-    let (fixture, _) = qbit_historical_task(None);
+    let (fixture, _) = qbit_historical_task_with_plugin(None, Some("cm.boost"));
     let (op, result) = submit_qbit_reuse(&fixture, SubmissionPurpose::Boost);
     assert!(matches!(
         result.outcome,
@@ -356,4 +363,30 @@ fn qbit_same_endpoint_boost_reuse_works_without_a_subscribe() {
         .unwrap();
     assert_eq!(snapshot.tasks.len(), 1);
     assert_eq!(snapshot.tasks[0].ownership_tag, TRANSFER_OWNER);
+}
+
+#[test]
+fn qbit_boost_does_not_reuse_non_plugin_or_other_plugin_owner() {
+    for prior_plugin in [None, Some("other.plugin")] {
+        let (fixture, _) = qbit_historical_task_with_plugin(None, prior_plugin);
+        let (_op, result) = submit_qbit_reuse(&fixture, SubmissionPurpose::Boost);
+        assert!(
+            matches!(result.outcome, downloader::DownloadOutcome::Rejected { .. }),
+            "prior_plugin={prior_plugin:?} must not be reused by cm.boost, got {:?}",
+            result.outcome
+        );
+        let snapshot = fixture
+            .state
+            .store
+            .get_boost_snapshot_for_plugin(
+                "cm.boost",
+                &[],
+                &[fixture.pending.downloader_id.unwrap()],
+            )
+            .unwrap();
+        assert!(
+            snapshot.tasks.is_empty(),
+            "cross-owner boost submission must not create zombie boost_task_facts"
+        );
+    }
 }

@@ -28,7 +28,7 @@ pub(crate) fn record_scan_metadata_ack(
     Ok(())
 }
 
-pub(super) fn preserve_cancelled_queued_metadata(
+pub(in crate::probe_tasks) fn preserve_cancelled_queued_metadata(
     tx: &rusqlite::Connection,
     cancelled_job_id: &str,
     file_id: &str,

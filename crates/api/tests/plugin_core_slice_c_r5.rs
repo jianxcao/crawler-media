@@ -565,6 +565,13 @@ async fn delete_subscription_tombstones_piggybacked_idem_keys_and_cleans_boost_f
 struct BlindIdentityDownloader(MemoryDownloader);
 
 impl Downloader for BlindIdentityDownloader {
+    fn disk_free_space_for_submit(
+        &self,
+        save_path: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<downloader::DiskSpaceInfo>, DownloaderError> {
+        self.0.disk_free_space_for_submit(save_path, category)
+    }
     fn disk_free_space(&self) -> Result<downloader::DiskSpaceInfo, DownloaderError> {
         self.0.disk_free_space()
     }

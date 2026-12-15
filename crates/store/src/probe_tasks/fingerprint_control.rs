@@ -7,7 +7,7 @@ use super::{ProbeJob, ProbeJobUnit, Store, StoreError, counters, map_probe_job, 
 
 #[path = "fingerprint_control/metadata_handoff.rs"]
 mod metadata_handoff;
-use metadata_handoff::preserve_cancelled_queued_metadata;
+pub(super) use metadata_handoff::preserve_cancelled_queued_metadata;
 pub(crate) use metadata_handoff::record_scan_metadata_ack;
 
 pub(crate) const FINGERPRINT_HANDOFF_CANCEL_PREFIX: &str = "fingerprint_handoff_cancelled:";

@@ -242,6 +242,17 @@ impl Store {
         })?;
         self.with_library_write(|db| db.refresh_probe_analysis_targets(page, &state, &wanted, &ids))
     }
+
+    /// Requeue season episodes whose adaptive search previously deferred expanding
+    /// windows while sibling episodes had pending initial captures, once no sibling
+    /// initial captures remain.
+    pub fn requeue_deferred_season_analysis(
+        &self,
+        media_id: domain::MediaId,
+        season: u32,
+    ) -> Result<usize, StoreError> {
+        self.with_library_write(|db| db.requeue_deferred_season_analysis(media_id, season))
+    }
 }
 
 impl crate::LibraryConnection<'_> {
@@ -371,5 +382,126 @@ impl crate::LibraryConnection<'_> {
             )?;
         }
         Ok(true)
+    }
+
+    fn requeue_deferred_season_analysis(
+        &self,
+        media_id: domain::MediaId,
+        season: u32,
+    ) -> Result<usize, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        if super::read::has_pending_initial_season_captures_in_conn(&tx, media_id, season)? {
+            return Ok(0);
+        }
+        let rows: Vec<(String, i64, String, String, String)> = tx
+            .prepare(
+                "SELECT f.file_id, f.file_revision, f.source_version,
+                        u.analysis_context_json, u.sampling_plan_json
+                 FROM library_files f
+                 JOIN library_file_units lfu ON lfu.file_id = f.file_id
+                 JOIN libraries l ON l.library_id = f.library_id
+                 JOIN library_roots r ON r.root_id = f.root_id AND r.enabled = 1
+                 JOIN probe_job_units u ON u.rowid = (
+                     SELECT rowid FROM probe_job_units
+                     WHERE file_id = f.file_id
+                       AND file_revision = f.file_revision
+                       AND source_version = f.source_version
+                     ORDER BY rowid DESC LIMIT 1
+                 )
+                 WHERE lfu.media_id = ?1
+                   AND lfu.season = ?2
+                   AND lfu.episode > 0
+                   AND (SELECT COUNT(*) FROM library_file_units c WHERE c.file_id = f.file_id) = 1
+                   AND f.presence_state = 'present'
+                   AND f.publication_state = 'published'
+                   AND l.lifecycle_state = 'ready'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM library_removals lr WHERE lr.library_id = f.library_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM probe_job_units act
+                       WHERE act.file_id = f.file_id AND act.status IN ('queued', 'running')
+                   )
+                   AND u.stage = 'analysis'
+                   AND u.status IN ('succeeded', 'partial')
+                   AND u.analysis_context_json IS NOT NULL
+                   AND u.sampling_plan_json IS NOT NULL
+                   AND json_extract(u.analysis_context_json, '$.marker_target_retired') IS NULL
+                   AND CASE WHEN json_valid(u.detection_outcome_json) THEN
+                        json_extract(u.detection_outcome_json, '$.status') IN ('uncertain', 'partial')
+                       ELSE 0 END",
+            )?
+            .query_map(params![media_id.to_string(), i64::from(season)], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut requeued = 0usize;
+        for (file_id, file_revision, source_version, context_json, plan_json) in rows {
+            let Ok(mut plan_val) = serde_json::from_str::<serde_json::Value>(&plan_json) else {
+                continue;
+            };
+            let Some(searches) = plan_val.get_mut("searches").and_then(|v| v.as_array_mut()) else {
+                continue;
+            };
+            let mut was_deferred = false;
+            for search in searches.iter_mut() {
+                if let Some(obj) = search.as_object_mut()
+                    && obj.get("deferred_for_siblings").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    obj.remove("deferred_for_siblings");
+                    was_deferred = true;
+                }
+            }
+            if !was_deferred {
+                continue;
+            }
+            let cleared_plan = serde_json::to_string(&plan_val)?;
+            let job_id = uuid::Uuid::new_v4().to_string();
+            let spec = crate::ProbeJobUnitSpec {
+                ledger_id: &file_id,
+                kind: "tv",
+                force_fingerprint: true,
+                reuse_fingerprint_cache: true,
+                overwrite_markers: false,
+                reuse_media_info_cache: true,
+            };
+            if !self.create_probe_job(
+                &job_id,
+                "fingerprint_probe",
+                &media_id.to_string(),
+                Some(season),
+                &format!("ledger:{file_id}"),
+                &[spec],
+            )? {
+                continue;
+            }
+            tx.execute(
+                "UPDATE probe_job_units
+                 SET stage = 'analysis',
+                     analysis_context_json = ?3,
+                     file_revision = ?4,
+                     source_version = ?5,
+                     sampling_plan_json = ?6
+                 WHERE job_id = ?1 AND file_id = ?2",
+                params![
+                    job_id,
+                    file_id,
+                    context_json,
+                    file_revision,
+                    source_version,
+                    cleared_plan,
+                ],
+            )?;
+            requeued += 1;
+        }
+        tx.commit()?;
+        Ok(requeued)
     }
 }

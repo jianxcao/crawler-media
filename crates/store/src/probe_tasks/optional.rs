@@ -55,6 +55,10 @@ fn cancel_optional_library_work(tx: &rusqlite::Connection, id: &str) -> Result<(
         super::fingerprint_control::cancel_stage_state_for_unit(tx, &file, &job, reason, now)?;
         if stage == "analysis" {
             crate::probe_analysis::transfer_reconciliation(tx, &job, &file)?;
+        } else if stage == "metadata" {
+            super::fingerprint_control::preserve_cancelled_queued_metadata(
+                tx, &job, &file, reason, now,
+            )?;
         }
         jobs.insert(job);
     }
@@ -73,3 +77,7 @@ fn cancel_optional_library_work(tx: &rusqlite::Connection, id: &str) -> Result<(
 
 #[path = "optional/connection.rs"]
 mod connection;
+
+#[cfg(test)]
+#[path = "audit_round1_probe_tests.rs"]
+mod audit_round1_probe_tests;

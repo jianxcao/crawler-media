@@ -81,6 +81,23 @@ impl Downloader for FailingTaskFilesDownloader {
         self.inner
             .set_task_limits(info_hash, upload_limit, download_limit)
     }
+    fn endpoint(&self) -> Option<String> {
+        self.inner.endpoint()
+    }
+    fn query_task_status(
+        &self,
+        info_hash: &str,
+        ownership_tag: &str,
+    ) -> Result<downloader::ClientTaskQuery, DownloaderError> {
+        self.inner.query_task_status(info_hash, ownership_tag)
+    }
+    fn disk_free_space_for_submit(
+        &self,
+        save_path: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<DiskSpaceInfo>, DownloaderError> {
+        self.inner.disk_free_space_for_submit(save_path, category)
+    }
     fn disk_free_space(&self) -> Result<DiskSpaceInfo, DownloaderError> {
         self.inner.disk_free_space()
     }
@@ -496,6 +513,17 @@ async fn delete_task_aborts_fail_closed_on_task_files_error_or_missing_task() {
 
     let h_err = "eeee000011111111111111111111111111111111";
     let h_miss = "ffff000011111111111111111111111111111111";
+    dl.submit_verified(
+        &SubmitPayload::Magnet {
+            uri: format!("magnet:?xt=urn:btih:{h_err}"),
+            info_hash: h_err.into(),
+        },
+        &SubmitOptions {
+            ownership_tag: "err-tag".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let tf_err = seed_boost_task(
         env.state.store().as_ref(),
         dl_id,

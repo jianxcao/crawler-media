@@ -76,6 +76,7 @@ pub(super) fn qbit_reuse_matches_frozen_owner(
         && prior.info_hash == op.info_hash
         && prior.endpoint_fingerprint == op.endpoint_fingerprint
         && prior.ownership_tag != op.ownership_tag
+        && (op.plugin_id.is_none() || prior.plugin_id == op.plugin_id)
         && prior
             .ownership_tag
             .strip_prefix("cm-op:")

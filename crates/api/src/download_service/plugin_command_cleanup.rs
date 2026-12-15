@@ -11,6 +11,10 @@ use store::plugins::{
 };
 use uuid::Uuid;
 
+use super::plugin_command_cleanup_identity::{
+    PlannedFileIdentity, build_cleanup_progress_json, capture_planned_file_identities,
+    parse_planned_file_identities, parse_prior_deleted_paths, verify_file_identity_before_delete,
+};
 use super::plugin_command_ops::{
     AdminDeleteFilesPayload, AdminPrepareCleanupPayload, check_protection_eligible,
     collect_prepare_cleanup_items, extend_sibling_paths_from_live_downloaders,
@@ -29,6 +33,7 @@ fn build_cleanup_plan_json(
     tf: &BoostTaskFactRecord,
     dl_row: Option<store::DownloaderRow>,
     paths: &[String],
+    file_identities: Option<&[PlannedFileIdentity]>,
     reason: String,
 ) -> String {
     let existing_meta: Value = tf
@@ -60,7 +65,7 @@ fn build_cleanup_plan_json(
                 })
                 .unwrap_or_default()
         });
-    json!({
+    let mut plan = json!({
         "task_fact_id": tf.task_fact_id,
         "downloader_id": tf.downloader_id.to_string(),
         "info_hash": tf.info_hash,
@@ -69,8 +74,13 @@ fn build_cleanup_plan_json(
         "paths": paths,
         "retained_bytes": tf.retained_bytes,
         "reason": reason,
-    })
-    .to_string()
+    });
+    if let Some(identities) = file_identities
+        && let Some(obj) = plan.as_object_mut()
+    {
+        obj.insert("file_identities".into(), json!(identities));
+    }
+    plan.to_string()
 }
 
 pub(super) fn execute_prepare_cleanup(
@@ -128,10 +138,30 @@ pub(super) fn execute_prepare_cleanup(
         };
     }
 
+    let existing_meta: Value = tf
+        .cleanup_plan_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| json!({}));
+    let roots = resolve_host_roots(&existing_meta, dl_row.as_ref());
+    let file_identities = if !roots.is_empty() {
+        match capture_planned_file_identities(&paths, &roots) {
+            Ok(identities) => Some(identities),
+            Err(phase) => {
+                return ExternalEffectStep::Rejected {
+                    phase: phase.into(),
+                };
+            }
+        }
+    } else {
+        None
+    };
+
     let plan_handle = Uuid::new_v4().to_string();
     let ttl_secs = req.ttl_secs.unwrap_or(600).clamp(1, 600);
     let reason = req.reason.unwrap_or_else(|| "boost-cleanup".into());
-    let plan_json = build_cleanup_plan_json(&tf, dl_row, &paths, reason);
+    let plan_json =
+        build_cleanup_plan_json(&tf, dl_row, &paths, file_identities.as_deref(), reason);
 
     match state
         .store
@@ -325,20 +355,35 @@ pub(super) fn prune_empty_parents(start: &Path, root: &Path) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_host_fs_deletions(
+    state: &ApiState,
+    plan_handle: &str,
+    expected_rev: i64,
     paths: &[String],
     roots: &[PathBuf],
+    identities: Option<&[PlannedFileIdentity]>,
+    prior_deleted: &HashSet<String>,
+    now: i64,
 ) -> Result<Vec<String>, ExternalEffectStep> {
     if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty()) {
         return Err(ExternalEffectStep::Rejected {
             phase: "manual-cleanup-required".into(),
         });
     }
+    if identities.is_some_and(|ids| ids.len() != paths.len()) {
+        return Err(ExternalEffectStep::Rejected {
+            phase: "file-identity-mismatch".into(),
+        });
+    }
     let mut verified_targets = Vec::with_capacity(paths.len());
-    for raw_path in paths {
+    for (idx, raw_path) in paths.iter().enumerate() {
         let p = PathBuf::from(raw_path);
         match validate_path_inside_roots(&p, roots) {
-            Ok((safe_target, canon_root)) => verified_targets.push((safe_target, canon_root)),
+            Ok((safe_target, canon_root)) => {
+                let expected = identities.and_then(|ids| ids.get(idx));
+                verified_targets.push((safe_target, canon_root, expected));
+            }
             Err(phase) => {
                 return Err(ExternalEffectStep::Rejected {
                     phase: phase.into(),
@@ -347,13 +392,27 @@ fn run_host_fs_deletions(
         }
     }
 
-    let mut deleted_paths = Vec::new();
-    for (safe_target, canon_root) in &verified_targets {
+    let mut deleted_paths: Vec<String> = prior_deleted.iter().cloned().collect();
+    let init_progress =
+        build_cleanup_progress_json("deleting", &deleted_paths, verified_targets.len());
+    if let Err(err) =
+        state
+            .store
+            .record_boost_cleanup_progress(plan_handle, expected_rev, &init_progress, now)
+    {
+        return Err(ExternalEffectStep::Failed {
+            phase: sanitize_phase("record-cleanup-progress-failed", err),
+        });
+    }
+
+    for (safe_target, canon_root, expected) in &verified_targets {
         match std::fs::symlink_metadata(safe_target) {
             Ok(meta) => {
-                if meta.is_dir() {
+                if let Err(phase) =
+                    verify_file_identity_before_delete(safe_target, &meta, *expected, prior_deleted)
+                {
                     return Err(ExternalEffectStep::Rejected {
-                        phase: "directory-entry-refused".into(),
+                        phase: phase.into(),
                     });
                 }
                 if let Err(err) = std::fs::remove_file(safe_target) {
@@ -363,7 +422,21 @@ fn run_host_fs_deletions(
                 }
                 match std::fs::symlink_metadata(safe_target) {
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        deleted_paths.push(safe_target.to_string_lossy().into_owned());
+                        let deleted = safe_target.to_string_lossy().into_owned();
+                        if !deleted_paths.contains(&deleted) {
+                            deleted_paths.push(deleted);
+                        }
+                        let progress = build_cleanup_progress_json(
+                            "deleting",
+                            &deleted_paths,
+                            verified_targets.len(),
+                        );
+                        let _ = state.store.record_boost_cleanup_progress(
+                            plan_handle,
+                            expected_rev,
+                            &progress,
+                            now,
+                        );
                     }
                     _ => {
                         return Err(ExternalEffectStep::Failed {
@@ -534,7 +607,18 @@ fn execute_delete_files_inner(
             phase: "authority-rejected".into(),
         };
     }
-    let deleted_paths = match run_host_fs_deletions(&paths, &roots) {
+    let identities = parse_planned_file_identities(&meta);
+    let prior_deleted = parse_prior_deleted_paths(tf.cleanup_progress_json.as_deref());
+    let deleted_paths = match run_host_fs_deletions(
+        state,
+        plan_handle,
+        expected_rev,
+        &paths,
+        &roots,
+        identities.as_deref(),
+        &prior_deleted,
+        ctx.now,
+    ) {
         Ok(paths) => paths,
         Err(step) => return step,
     };

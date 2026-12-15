@@ -79,6 +79,13 @@ impl Downloader for ContainerMappedDownloader {
         fset.save_path = self.container_save_path.clone();
         Ok(Some(fset))
     }
+    fn disk_free_space_for_submit(
+        &self,
+        save_path: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<DiskSpaceInfo>, DownloaderError> {
+        self.inner.disk_free_space_for_submit(save_path, category)
+    }
     fn disk_free_space(&self) -> Result<DiskSpaceInfo, DownloaderError> {
         self.inner.disk_free_space()
     }

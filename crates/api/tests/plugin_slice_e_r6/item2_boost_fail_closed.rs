@@ -65,6 +65,13 @@ impl Downloader for FailingSnapshotsDownloader {
     fn task_files_by_hash(&self, h: &str) -> Result<Option<TaskFileSet>, DownloaderError> {
         self.inner.task_files_by_hash(h)
     }
+    fn disk_free_space_for_submit(
+        &self,
+        save_path: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<DiskSpaceInfo>, DownloaderError> {
+        self.inner.disk_free_space_for_submit(save_path, category)
+    }
     fn disk_free_space(&self) -> Result<DiskSpaceInfo, DownloaderError> {
         self.inner.disk_free_space()
     }

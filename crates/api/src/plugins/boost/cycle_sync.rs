@@ -6,6 +6,10 @@ use store::{
 };
 
 use crate::delivery;
+use crate::download_service::client_matches_expected_endpoint;
+use crate::download_service::task_delete_boost::{
+    parse_delete_intent, settle_deleted_boost_fact_from_intent,
+};
 use crate::management::ApiState;
 
 fn resolve_synced_protection(
@@ -150,7 +154,7 @@ fn mark_externally_deleted_ownership(state: &ApiState, tf: &BoostTaskFactRecord,
     }
 }
 
-pub(super) fn sync_live_task_facts(
+pub(crate) fn sync_live_task_facts(
     state: &ApiState,
     dl_id: DownloaderId,
     tasks: &[BoostTaskFactRecord],
@@ -161,11 +165,74 @@ pub(super) fn sync_live_task_facts(
     let snaps = client.as_ref().and_then(|c| c.task_snapshots().ok());
     let mut updated = 0usize;
     for tf in tasks {
+        if tf.state == BoostTaskState::RetainedOnly
+            && let Some((meta, intent)) = parse_delete_intent(tf)
+            && intent.delete_files
+            && intent.status == "awaiting_file_removal"
+        {
+            match settle_deleted_boost_fact_from_intent(&state.store, tf, meta, intent, true, now) {
+                Ok(after) if after.state != tf.state || after.revision != tf.revision => {
+                    if after.state == BoostTaskState::Cleaned {
+                        mark_externally_deleted_ownership(state, tf, now);
+                    }
+                    updated += 1;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        task_fact_id = %tf.task_fact_id,
+                        info_hash = %tf.info_hash,
+                        error = %err,
+                        "failed to settle awaiting boost delete intent during sync"
+                    );
+                }
+            }
+        }
         let Some((next_state, next_occupied, next_retained)) =
             next_live_state(client.as_deref(), supports_labels, tf, snaps.as_deref())
         else {
             continue;
         };
+        if next_state == BoostTaskState::Cleaned
+            && let Some((meta, intent)) = parse_delete_intent(tf)
+            && intent.status == "pending"
+        {
+            let Some(live_client) = client.as_deref() else {
+                continue;
+            };
+            if !client_matches_expected_endpoint(
+                live_client,
+                intent.endpoint_fingerprint.as_deref(),
+            ) {
+                continue;
+            }
+            let effective_delete_files = intent.delete_files;
+            match settle_deleted_boost_fact_from_intent(
+                &state.store,
+                tf,
+                meta,
+                intent,
+                effective_delete_files,
+                now,
+            ) {
+                Ok(after) => {
+                    if after.state == BoostTaskState::Cleaned {
+                        mark_externally_deleted_ownership(state, tf, now);
+                    }
+                    updated += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        task_fact_id = %tf.task_fact_id,
+                        info_hash = %tf.info_hash,
+                        error = %err,
+                        "failed to settle pending boost delete intent during sync"
+                    );
+                }
+            }
+            continue;
+        }
         let (next_prot, next_reason) = resolve_synced_protection(tf, now);
         if next_state != tf.state
             || next_occupied != tf.occupied_bytes

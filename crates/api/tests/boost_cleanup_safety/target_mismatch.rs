@@ -791,6 +791,6 @@ async fn delete_task_rejects_foreign_live_torrent_missing_ownership_tag() {
         .unwrap()
         .unwrap();
     assert_eq!(op.state, PluginOperationState::Rejected, "op={op:?}");
-    assert_eq!(op.phase, "foreign-task", "op={op:?}");
+    assert_eq!(op.phase, "downloader-task-foreign", "op={op:?}");
     assert!(dl.deleted_tasks().is_empty());
 }

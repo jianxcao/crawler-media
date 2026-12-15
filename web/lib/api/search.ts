@@ -477,12 +477,26 @@ export async function streamSearchTorrents(
     async onopen(response) {
       if (response.ok) return;
       // 把非 2xx 收敛成 HttpError（401 走统一跳登录），并停止重连。
+      // Self API error envelope: { ok: false, error: { code, message } }.
       let message = `Request failed with status ${response.status}`;
       let details: unknown = null;
       try {
         details = await response.json();
-        if (details && typeof details === "object" && "message" in details) {
-          message = String((details as { message: unknown }).message);
+        if (details && typeof details === "object") {
+          const nested =
+            "error" in details &&
+            details.error &&
+            typeof details.error === "object" &&
+            "message" in details.error
+              ? String((details.error as { message?: unknown }).message ?? "")
+              : "";
+          const top =
+            "message" in details
+              ? String((details as { message?: unknown }).message ?? "")
+              : "";
+          if (nested || top) {
+            message = nested || top;
+          }
         }
       } catch {
         // 非 JSON 错误体，保留默认 message

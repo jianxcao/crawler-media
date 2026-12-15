@@ -227,25 +227,28 @@ impl downloader::Downloader for DrainBoostOnDiskProbe {
     ) -> Result<downloader::ClientSubmitResult, downloader::DownloaderError> {
         self.inner.submit_verified(payload, options)
     }
-
     fn completed_files(
         &self,
         torrent: &domain::Torrent,
     ) -> Result<Vec<std::path::PathBuf>, downloader::DownloaderError> {
         self.inner.completed_files(torrent)
     }
-
     fn task_snapshots(&self) -> Result<Vec<downloader::TaskSnapshot>, downloader::DownloaderError> {
         self.inner.task_snapshots()
     }
-
     fn task_files_by_hash(
         &self,
         info_hash: &str,
     ) -> Result<Option<downloader::TaskFileSet>, downloader::DownloaderError> {
         self.inner.task_files_by_hash(info_hash)
     }
-
+    fn disk_free_space_for_submit(
+        &self,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<Vec<downloader::DiskSpaceInfo>, downloader::DownloaderError> {
+        self.disk_free_space().map(|r| vec![r])
+    }
     fn disk_free_space(&self) -> Result<downloader::DiskSpaceInfo, downloader::DownloaderError> {
         if let Ok(Some(rec)) = self.store.get_plugin("cm.boost")
             && rec.lifecycle == store::plugins::PluginLifecycle::Enabled

@@ -341,6 +341,14 @@ impl Downloader for DynamicDownloader {
         )
     }
 
+    fn disk_free_space_for_submit(
+        &self,
+        save_path: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<downloader::DiskSpaceInfo>, DownloaderError> {
+        delegate!(self, disk_free_space_for_submit(save_path, category))
+    }
+
     fn disk_free_space(&self) -> Result<downloader::DiskSpaceInfo, DownloaderError> {
         delegate!(self, disk_free_space())
     }

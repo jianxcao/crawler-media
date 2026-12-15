@@ -28,6 +28,7 @@ pub const BUILTIN_SITE_PROFILE_IDS: &[&str] = &[
     "keepfrds",
     "agsvpt",
     "audiences",
+    "btschool",
     "hdarea",
     "hdhome",
     "hdtime",

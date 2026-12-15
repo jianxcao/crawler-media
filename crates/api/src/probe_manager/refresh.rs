@@ -293,18 +293,29 @@ impl ProbeManager {
             return Err(ProbeEnqueueError::Persistence);
         }
 
+        let pause_epoch = self.pause_epoch();
         let is_tv = kind == MediaKind::Tv;
         let batches = build_item_refresh_batches(media_id, is_tv, units);
         self.persist_item_refresh_batches(media_id, &batches, admitted)?;
+        let mut batch_exempt = Vec::with_capacity(batches.len());
+        let mut any_exempt = false;
         for batch in &batches {
-            self.mark_job_paused_exempt(batch.job_id.clone());
+            let exempt = self.mark_explicit_if_current(&batch.job_id, pause_epoch);
+            any_exempt |= exempt;
+            batch_exempt.push(exempt);
+        }
+        if !any_exempt && self.background_is_paused() {
+            return Ok(0);
         }
 
         let mut queued = 0;
         let mut total = 0;
         let mut overflowed = false;
         let mut seasons = HashSet::new();
-        for mut batch in batches {
+        for (mut batch, exempt) in batches.into_iter().zip(batch_exempt) {
+            if !exempt && self.background_is_paused() {
+                continue;
+            }
             let refresh_id = batch
                 .is_marker
                 .then(|| self.next_marker_refresh_id.fetch_add(1, Ordering::Relaxed));
@@ -422,7 +433,15 @@ impl ProbeManager {
                             &batch.scope,
                             &specs,
                         ) {
-                            Ok(true) => {}
+                            Ok(true) => {
+                                for (old, ledger) in &cancelled {
+                                    if ledger_ids.iter().any(|id| id == ledger) {
+                                        store
+                                            .transfer_scan_metadata_ack(old, &batch.job_id, ledger)
+                                            .map_err(map_store_err)?;
+                                    }
+                                }
+                            }
                             Ok(false) => {
                                 let conflict = specs.iter().any(|spec| {
                                     store
@@ -540,3 +559,7 @@ fn make_item_refresh_batch(
         units,
     }
 }
+
+#[cfg(test)]
+#[path = "refresh_tests.rs"]
+mod tests;

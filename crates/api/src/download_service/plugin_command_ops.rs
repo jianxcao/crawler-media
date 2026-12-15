@@ -7,11 +7,13 @@ use serde_json::json;
 use store::Db;
 use store::download_operations::{
     BoostProtectionSets, BoostProtectionState, BoostTaskFactRecord, BoostTaskState,
-    DownloadOwnershipState, UpsertBoostTaskFactInput,
+    DownloadOwnershipRecord, DownloadOwnershipState, UpsertBoostTaskFactInput,
 };
 use store::plugins::PluginGrantScope;
 
 use super::plugin_command_cleanup::{execute_delete_files, execute_prepare_cleanup};
+use super::plugin_command_delete::execute_staged_delete_task;
+use super::plugin_command_verify::verify_remote_boost_target;
 use crate::delivery;
 use crate::management::ApiState;
 use crate::plugins::boost::{expand_protection_sets_off_lock, extract_plan_paths, path_is_in_set};
@@ -154,7 +156,9 @@ pub(super) fn find_task_for_plugin(
         if dl_opt.is_none_or(|dl| dl == tf.downloader_id) {
             return Ok(Some(tf));
         }
-        return Ok(None);
+        if tf.task_fact_id == raw {
+            return Ok(None);
+        }
     }
     if let Some(dl_id) = dl_opt {
         return store.get_boost_task_fact_by_hash(plugin_id, dl_id, raw);
@@ -166,7 +170,7 @@ pub(super) fn verify_owned_task(
     store: &store::Store,
     tf: &BoostTaskFactRecord,
     plugin_id: &str,
-) -> Result<(), &'static str> {
+) -> Result<DownloadOwnershipRecord, &'static str> {
     if tf.plugin_id != plugin_id {
         return Err("foreign-task");
     }
@@ -186,7 +190,7 @@ pub(super) fn verify_owned_task(
     {
         return Err("foreign-or-broken-task");
     }
-    Ok(())
+    Ok(own)
 }
 
 pub(super) fn check_protection_eligible(
@@ -208,7 +212,7 @@ pub(super) fn check_protection_eligible(
     )
 }
 
-fn check_protection_eligible_with_hold(
+pub(super) fn check_protection_eligible_with_hold(
     tf: &BoostTaskFactRecord,
     paths: &[String],
     protections: &BoostProtectionSets,
@@ -256,38 +260,6 @@ fn check_protection_eligible_with_hold(
     Ok(())
 }
 
-fn verify_live_downloader_ownership(
-    client: &dyn downloader::Downloader,
-    tf: &BoostTaskFactRecord,
-    fset_tags: Option<&[String]>,
-) -> Result<(), ExternalEffectStep> {
-    if !client.supports_labels() {
-        return Ok(());
-    }
-    let expected = tf.ownership_tag.trim();
-    if expected.is_empty() {
-        return Err(rejected("foreign-task"));
-    }
-    if fset_tags.is_some_and(|tags| tags.iter().any(|t| t.trim() == expected)) {
-        return Ok(());
-    }
-    match client.query_task_status(&tf.info_hash, expected) {
-        Ok(q) if q.exists && q.owned_by_tag => Ok(()),
-        Ok(q) if !q.exists => Err(rejected("downloader-task-missing")),
-        Ok(_) => Err(rejected("foreign-task")),
-        Err(_) if fset_tags.is_some() => Err(rejected("foreign-task")),
-        Err(_) => match client.task_files_by_hash(&tf.info_hash) {
-            Ok(Some(fset)) if fset.tags.iter().any(|t| t.trim() == expected) => Ok(()),
-            Ok(Some(_)) => Err(rejected("foreign-task")),
-            Ok(None) => Err(rejected("downloader-task-missing")),
-            Err(err) => Err(failed(sanitize_phase(
-                "downloader-ownership-check-failed",
-                err,
-            ))),
-        },
-    }
-}
-
 pub(crate) fn is_active_boost_task_state(state: BoostTaskState) -> bool {
     matches!(
         state,
@@ -323,14 +295,7 @@ pub(crate) fn normalize_task_file_path(
     file: &std::path::Path,
     path_maps: &[downloader::PathMap],
 ) -> String {
-    let base = if file.is_relative() {
-        std::path::Path::new(save_path).join(file)
-    } else {
-        file.to_path_buf()
-    };
-    downloader::apply_maps(&base, path_maps)
-        .to_string_lossy()
-        .into_owned()
+    super::task_file_paths::resolve_task_file_path_lossy(save_path, file, path_maps)
 }
 
 pub(crate) fn extend_sibling_paths_from_live_downloaders(
@@ -442,7 +407,7 @@ fn resolve_control_task(
     plugin_id: &str,
     targets: &[PluginGrantScope],
     req: &AdminControlPayload,
-) -> Result<BoostTaskFactRecord, ExternalEffectStep> {
+) -> Result<(BoostTaskFactRecord, DownloadOwnershipRecord), ExternalEffectStep> {
     let dl_opt = parse_opt_dl_scope_checked(req.downloader_id.as_deref(), targets)?;
     let handle = req
         .task_fact_id
@@ -452,16 +417,20 @@ fn resolve_control_task(
     let Ok(Some(tf)) = find_task_for_plugin(&state.store, plugin_id, handle, dl_opt) else {
         return Err(rejected("task-not-found"));
     };
-    if let Err(phase) = verify_owned_task(&state.store, &tf, plugin_id) {
-        return Err(rejected(phase));
-    }
+    let own = match verify_owned_task(&state.store, &tf, plugin_id) {
+        Ok(own) => own,
+        Err(phase) => return Err(rejected(phase)),
+    };
     if !grant_scopes_cover_downloader(targets, tf.downloader_id) {
         return Err(rejected("target-mismatch"));
     }
     if req.expected_revision.is_some_and(|rev| rev != tf.revision) {
         return Err(rejected("revision-conflict"));
     }
-    Ok(tf)
+    if !is_active_boost_task_state(tf.state) {
+        return Err(rejected("invalid-task-state"));
+    }
+    Ok((tf, own))
 }
 
 fn execute_control(
@@ -474,8 +443,8 @@ fn execute_control(
     let Ok(req) = serde_json::from_slice::<AdminControlPayload>(raw) else {
         return rejected("invalid-payload");
     };
-    let tf = match resolve_control_task(state, plugin_id, targets, &req) {
-        Ok(tf) => tf,
+    let (tf, own) = match resolve_control_task(state, plugin_id, targets, &req) {
+        Ok(pair) => pair,
         Err(step) => return step,
     };
     let action = req.action.trim().to_ascii_lowercase();
@@ -498,7 +467,7 @@ fn execute_control(
     ) else {
         return failed("downloader-unavailable");
     };
-    if let Err(step) = verify_live_downloader_ownership(client.as_ref(), &tf, None) {
+    if let Err(step) = verify_remote_boost_target(client.as_ref(), &tf, &own) {
         return step;
     }
     let res = match action.as_str() {
@@ -566,6 +535,7 @@ fn load_delete_task_context(
 ) -> Result<
     (
         BoostTaskFactRecord,
+        DownloadOwnershipRecord,
         BoostProtectionSets,
         Option<store::DownloaderRow>,
     ),
@@ -583,9 +553,10 @@ fn load_delete_task_context(
     let Ok(Some(tf)) = find_task_for_plugin(&state.store, plugin_id, handle, dl_opt) else {
         return Err(rejected("task-not-found"));
     };
-    if let Err(phase) = verify_owned_task(&state.store, &tf, plugin_id) {
-        return Err(rejected(phase));
-    }
+    let own = match verify_owned_task(&state.store, &tf, plugin_id) {
+        Ok(own) => own,
+        Err(phase) => return Err(rejected(phase)),
+    };
     if !grant_scopes_cover_downloader(targets, tf.downloader_id) {
         return Err(rejected("target-mismatch"));
     }
@@ -611,80 +582,7 @@ fn load_delete_task_context(
         return Err(failed("read-protection-failed"));
     };
     expand_protection_sets_off_lock(&mut protections);
-    Ok((tf, protections, dl_row))
-}
-
-fn resolve_and_verify_delete_task_files(
-    client: &dyn downloader::Downloader,
-    tf: &BoostTaskFactRecord,
-    protections: &BoostProtectionSets,
-    path_maps: &[downloader::PathMap],
-    now: i64,
-    bypass_hold_active: bool,
-) -> Result<(String, Vec<String>), ExternalEffectStep> {
-    let fset = match client.task_files_by_hash(&tf.info_hash) {
-        Ok(Some(fset)) => fset,
-        Ok(None) => return Err(rejected("downloader-task-missing")),
-        Err(err) => return Err(failed(sanitize_phase("downloader-task-files-failed", err))),
-    };
-    if fset.claimed_by_app {
-        return Err(rejected("claimed-task-protected"));
-    }
-    let paths: Vec<String> = fset
-        .files
-        .iter()
-        .map(|p| normalize_task_file_path(&fset.save_path, &p.path, path_maps))
-        .collect();
-    if let Err(phase) = check_protection_eligible_with_hold(
-        tf,
-        &paths,
-        protections,
-        &HashSet::new(),
-        now,
-        false,
-        bypass_hold_active,
-    ) {
-        return Err(rejected(phase));
-    }
-    verify_live_downloader_ownership(client, tf, Some(&fset.tags))?;
-    let save_path = if fset.save_path.trim().is_empty() {
-        fset.save_path
-    } else {
-        downloader::apply_maps(std::path::Path::new(&fset.save_path), path_maps)
-            .to_string_lossy()
-            .into_owned()
-    };
-    Ok((save_path, paths))
-}
-
-fn persist_retained_task(
-    state: &ApiState,
-    tf: &BoostTaskFactRecord,
-    paths_json: &str,
-    clear_hold_protection: bool,
-    now: i64,
-) -> ExternalEffectStep {
-    let retained_bytes = tf.occupied_bytes.max(0);
-    match state.store.mark_boost_task_retained_with_options(
-        &tf.task_fact_id,
-        tf.revision,
-        retained_bytes,
-        Some(paths_json),
-        clear_hold_protection,
-        now,
-    ) {
-        Ok(updated) => ExternalEffectStep::Succeeded {
-            result: serde_json::to_vec(&json!({
-                "task_id": updated.task_fact_id,
-                "downloader_id": updated.downloader_id.to_string(),
-                "info_hash": updated.info_hash,
-                "retained_bytes": updated.retained_bytes,
-                "revision": updated.revision,
-            }))
-            .ok(),
-        },
-        Err(err) => failed(sanitize_phase("mark-retained-failed", err)),
-    }
+    Ok((tf, own, protections, dl_row))
 }
 
 pub(crate) fn execute_delete_task(
@@ -705,10 +603,11 @@ pub(crate) fn execute_delete_task_with_hold_policy(
     now: i64,
     bypass_hold_active: bool,
 ) -> ExternalEffectStep {
-    let (tf, protections, dl_row) = match load_delete_task_context(state, plugin_id, targets, raw) {
-        Ok(ctx) => ctx,
-        Err(step) => return step,
-    };
+    let (tf, own, protections, dl_row) =
+        match load_delete_task_context(state, plugin_id, targets, raw) {
+            Ok(ctx) => ctx,
+            Err(step) => return step,
+        };
     if let Err(phase) = check_protection_eligible_with_hold(
         &tf,
         &[],
@@ -727,42 +626,23 @@ pub(crate) fn execute_delete_task_with_hold_policy(
     ) else {
         return failed("downloader-unavailable");
     };
-    let path_maps = dl_row
-        .as_ref()
-        .map(|row| row.path_maps.as_slice())
-        .unwrap_or(&[]);
-    let (save_path, paths) = match resolve_and_verify_delete_task_files(
+    let path_maps = client
+        .path_maps()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            dl_row
+                .as_ref()
+                .map(|row| row.path_maps.clone())
+                .unwrap_or_default()
+        });
+    execute_staged_delete_task(
+        state,
         client.as_ref(),
         &tf,
+        &own,
         &protections,
-        path_maps,
+        &path_maps,
         now,
         bypass_hold_active,
-    ) {
-        Ok(v) => v,
-        Err(step) => return step,
-    };
-    let allowed_roots: Vec<String> = dl_row
-        .map(|row| {
-            row.path_maps
-                .into_iter()
-                .map(|m| m.to.to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Err(err) = client.delete_task(&tf.info_hash, false) {
-        return failed(sanitize_phase("downloader-delete-task-failed", err));
-    }
-    let paths_json = json!({
-        "save_path": save_path,
-        "allowed_roots": allowed_roots,
-        "paths": paths,
-    })
-    .to_string();
-    let can_bypass_hold = bypass_hold_active && tf.state == BoostTaskState::Downloading;
-    let clear_hold_protection = can_bypass_hold
-        && ((tf.protection_state == BoostProtectionState::Protected
-            && tf.protection_reason.as_deref() == Some("hold-active"))
-            || tf.hold_until.is_some_and(|u| u > now));
-    persist_retained_task(state, &tf, &paths_json, clear_hold_protection, now)
+    )
 }

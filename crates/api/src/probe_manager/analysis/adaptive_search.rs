@@ -113,7 +113,7 @@ pub(super) fn request_next(
         };
         let id = &participant.dispatch().ledger_id;
         let mut changed = false;
-        let mut terminal = false;
+        let mut plan_updated = false;
         for decision in decisions.iter_mut().filter(|d| {
             &d.ledger_id == id && !matches!(d.decision, FingerprintDecision::Verified(_))
         }) {
@@ -136,6 +136,7 @@ pub(super) fn request_next(
             else {
                 continue;
             };
+            let was_deferred = search.deferred_for_siblings;
             let next = match next_window(
                 manager,
                 claim,
@@ -146,10 +147,24 @@ pub(super) fn request_next(
                 policy,
                 stable_intro,
             ) {
-                NextCapture::Stop => continue,
+                NextCapture::Stop => {
+                    if was_deferred {
+                        search.deferred_for_siblings = false;
+                        plan_updated = true;
+                    }
+                    continue;
+                }
+                NextCapture::DeferredForSiblings => {
+                    if !was_deferred {
+                        search.deferred_for_siblings = true;
+                        plan_updated = true;
+                    }
+                    continue;
+                }
                 NextCapture::Window(window) => Some(window),
                 NextCapture::Exhausted => None,
             };
+            search.deferred_for_siblings = false;
             if let Some(window) = next {
                 search.pending = Some(window);
                 search.pending_phase = Some("fallback_full_window".into());
@@ -158,13 +173,13 @@ pub(super) fn request_next(
                 let reason = "sampling_limit: finite independent windows exhausted; seam context is not joined".to_string();
                 search.terminal_reason = Some(reason.clone());
                 decision.decision = FingerprintDecision::Uncertain(reason);
-                terminal = true;
+                plan_updated = true;
             }
         }
         if changed {
             request_participant_followup(manager, claim, participant, &plan, claim_unit_exempt)?;
             requested = true;
-        } else if terminal
+        } else if plan_updated
             && !manager.store.put_probe_sampling_plan(
                 &unit.job_id,
                 id,
@@ -255,6 +270,7 @@ fn load_plan(
 
 enum NextCapture {
     Stop,
+    DeferredForSiblings,
     Window(marker::SampleWindow),
     Exhausted,
 }
@@ -294,6 +310,7 @@ fn next_window(
             return NextCapture::Stop;
         }
         if !stable_intro
+            && !manager.fingerprint_dispatch_paused()
             && independent < policy.max_seed_count
             && let Some(first) = claim.participants.first()
             && manager
@@ -304,7 +321,7 @@ fn next_window(
                 )
                 .unwrap_or(false)
         {
-            return NextCapture::Stop;
+            return NextCapture::DeferredForSiblings;
         }
         search.next(evidence.duration_ms, policy.max_windows_per_kind)
     } else {

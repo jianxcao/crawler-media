@@ -296,6 +296,51 @@ impl ProbeManager {
         if persisted && status == "failed" {
             self.mark_failed(&ledger_id);
         }
+        if persisted {
+            self.maybe_wake_deferred_season_analysis(unit);
+        }
+    }
+
+    fn maybe_wake_deferred_season_analysis(&self, unit: &ProbeUnit) {
+        if unit.kind != domain::MediaKind::Tv || self.fingerprint_dispatch_paused() {
+            return;
+        }
+        let Ok((season, _)) = super::require_episode_coordinates(&unit.row) else {
+            return;
+        };
+        match self
+            .store
+            .requeue_deferred_season_analysis(unit.row.file.media_id, season)
+        {
+            Ok(requeued) if requeued > 0 => {
+                let dirty_at = self.clock.lock().now_ms();
+                if let Err(error) = super::analysis::observe_dirty(
+                    self,
+                    super::season_schedule::SeasonKey {
+                        media_id: unit.row.file.media_id,
+                        season,
+                    },
+                    dirty_at,
+                ) {
+                    tracing::warn!(
+                        %error,
+                        media_id = %unit.row.file.media_id,
+                        season,
+                        "唤醒已重排的延迟同季分析失败"
+                    );
+                }
+                self.wake.notify_waiters();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    media_id = %unit.row.file.media_id,
+                    season,
+                    "重排因同季采集延迟的分析单元失败"
+                );
+            }
+        }
     }
 
     pub(crate) fn cancel_unit(&self, unit: &ProbeUnit, reason: &str) {
@@ -338,6 +383,7 @@ impl ProbeManager {
                 }
                 tracing::info!(job_id, ledger_id, reason, status = %job.status,
                     elapsed_ms = job.elapsed_ms(now_ms()), "【媒体探测】任务已取消");
+                self.maybe_wake_deferred_season_analysis(unit);
             }
             Ok(None) => tracing::error!(job_id, ledger_id, "取消时探测任务不存在"),
             Err(error) => tracing::error!(%error, job_id, ledger_id, "持久化探测任务取消状态失败"),
