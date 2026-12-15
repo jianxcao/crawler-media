@@ -110,11 +110,16 @@ pub(super) fn execute_prepare_cleanup(
             };
         }
     };
+    let has_explicit_path_maps = dl_row.as_ref().is_some_and(|r| !r.path_maps.is_empty());
     let prior_deleted =
         parse_prior_deleted_paths(&existing_meta, tf.cleanup_progress_json.as_deref());
-    if let Err(phase) =
-        validate_prepare_identities(&tf, &existing_meta, &file_identities, &prior_deleted)
-    {
+    if let Err(phase) = validate_prepare_identities(
+        &tf,
+        &existing_meta,
+        &file_identities,
+        &prior_deleted,
+        has_explicit_path_maps,
+    ) {
         return ExternalEffectStep::Rejected {
             phase: phase.into(),
         };

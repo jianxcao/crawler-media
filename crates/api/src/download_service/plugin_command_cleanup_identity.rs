@@ -150,6 +150,7 @@ pub(super) fn validate_prepare_identities(
     existing_meta: &Value,
     captured: &[PlannedFileIdentity],
     prior_deleted: &HashSet<String>,
+    has_explicit_path_maps: bool,
 ) -> Result<(), &'static str> {
     if existing_meta.get("cleanup_blocked_reason").is_some() {
         return Err("manual-cleanup-required");
@@ -158,14 +159,19 @@ pub(super) fn validate_prepare_identities(
         if intent.delete_files {
             return Err("manual-cleanup-required");
         }
-        if let Some(ev) = intent
-            .host_evidence
-            .as_ref()
-            .filter(|e| e.has_verified_host_binding())
-        {
-            for id in captured {
-                if id.present && !identity_matches_observed(id, ev) {
-                    return Err("file-identity-mismatch");
+        if let Some(ev) = intent.host_evidence.as_ref() {
+            let unmapped_local_only = !has_explicit_path_maps
+                && ev.files.is_empty()
+                && !ev.unverifiable.is_empty()
+                && ev
+                    .unverifiable
+                    .iter()
+                    .all(|u| u.reason == "unmapped-container-path");
+            if !unmapped_local_only {
+                for id in captured {
+                    if id.present && !identity_matches_observed(id, ev) {
+                        return Err("file-identity-mismatch");
+                    }
                 }
             }
         }
@@ -186,16 +192,15 @@ pub(super) fn validate_prepare_identities(
                 }
                 continue;
             };
-            if id.present {
-                if !prev.present
+            if id.present
+                && (!prev.present
                     || id.kind != prev.kind
                     || id.size_bytes != prev.size_bytes
                     || id.device != prev.device
                     || id.inode != prev.inode
-                    || id.mtime_ns != prev.mtime_ns
-                {
-                    return Err("file-identity-mismatch");
-                }
+                    || id.mtime_ns != prev.mtime_ns)
+            {
+                return Err("file-identity-mismatch");
             }
         }
     }

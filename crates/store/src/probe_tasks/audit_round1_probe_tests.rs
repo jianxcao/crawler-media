@@ -542,3 +542,79 @@ fn round2_has_pending_initial_excludes_handoff_cancelled_and_same_job_captured_r
         "recapture job with existing sample from same job_id must not falsely defer siblings"
     );
 }
+
+#[test]
+fn round3_retired_deferred_unit_does_not_match_reader_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("data")).unwrap();
+    let (media, files) = seed_tv_season(dir.path(), &store);
+    let lib_id = store
+        .file_coverage_by_id(files[0].parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .file
+        .library_id;
+    store
+        .set_library_intro_settings(&lib_id.to_string(), true, true)
+        .unwrap();
+
+    assert!(
+        store
+            .create_probe_job(
+                "ep1-retired-def",
+                "fingerprint_probe",
+                &media.to_string(),
+                Some(1),
+                &format!("ledger:{}", files[0]),
+                &[fp_spec(&files[0], true)],
+            )
+            .unwrap()
+    );
+    let deferred_plan = serde_json::json!({
+        "sampling_mode": "adaptive",
+        "selected_samples": ["s1"],
+        "policy": marker::SamplingPolicy::default(),
+        "searches": [{
+            "kind": "intro",
+            "windows": [{"start_ms": 0, "end_ms": 180000}],
+            "pending": null,
+            "pending_phase": null,
+            "terminal_reason": null,
+            "deferred_for_siblings": true
+        }]
+    })
+    .to_string();
+    let outcome = serde_json::json!({ "status": "uncertain" }).to_string();
+    let retired_ctx =
+        serde_json::json!({ "context_key": "ctx-ret", "marker_target_retired": 1 }).to_string();
+    store
+        .with_library_write(|db| {
+            db.library.execute(
+                "UPDATE probe_job_units
+                 SET stage='analysis', status='succeeded',
+                     sampling_plan_json=?2, detection_outcome_json=?3, analysis_context_json=?4
+                 WHERE job_id='ep1-retired-def' AND file_id=?1",
+                rusqlite::params![&files[0], &deferred_plan, &outcome, &retired_ctx],
+            )?;
+            db.library.execute(
+                "UPDATE probe_jobs SET status='succeeded' WHERE id='ep1-retired-def'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Reader sweep must skip retired deferred unit cleanly and return empty.
+    assert!(
+        store
+            .requeue_all_ready_deferred_seasons()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .active_probe_unit_for_ledger(&files[0])
+            .unwrap()
+            .is_none()
+    );
+}

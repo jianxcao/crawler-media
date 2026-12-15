@@ -590,7 +590,18 @@ fn find_deferred_seasons_in_conn(
                )
                AND u.stage = 'analysis'
                AND u.status IN ('succeeded', 'partial')
-               AND u.sampling_plan_json LIKE '%deferred_for_siblings%'",
+               AND u.analysis_context_json IS NOT NULL
+               AND u.sampling_plan_json IS NOT NULL
+               AND json_extract(u.analysis_context_json, '$.marker_target_retired') IS NULL
+               AND CASE WHEN json_valid(u.detection_outcome_json) THEN
+                    json_extract(u.detection_outcome_json, '$.status') IN ('uncertain', 'partial')
+                   ELSE 0 END
+               AND CASE WHEN json_valid(u.sampling_plan_json) THEN
+                    EXISTS (
+                        SELECT 1 FROM json_each(u.sampling_plan_json, '$.searches') s
+                        WHERE json_extract(s.value, '$.deferred_for_siblings') = 1
+                    )
+                   ELSE 0 END",
         )?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
