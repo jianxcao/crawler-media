@@ -20,14 +20,18 @@ export function shouldPollFrameTask(task: FrameTask | null): boolean {
   return task?.state === "queued" || task?.state === "running";
 }
 
+export interface ChapterLoadOptions {
+  storedOnly?: boolean;
+}
+
 export interface ChapterFrameOperation {
   signal: AbortSignal;
   current(): boolean;
-  discover(): Promise<void>;
+  discover(loadOptions?: ChapterLoadOptions): Promise<void>;
 }
 interface SessionOptions<Chapter> {
   loadStatus(expected: FrameIdentity | undefined, signal: AbortSignal): Promise<FrameStatus>;
-  loadChapters(signal: AbortSignal): Promise<Chapter[]>;
+  loadChapters(signal: AbortSignal, loadOptions?: ChapterLoadOptions): Promise<Chapter[]>;
   onTask(task: FrameTask | null): void;
   onChapters(chapters: Chapter[]): void;
   onError(error: string | null): void;
@@ -42,19 +46,23 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
   let controller: AbortController | null = null;
   let stopPoll: (() => void) | undefined;
   let task: FrameTask | null = null;
+  let defaultStoredOnly = false;
   const invalidate = () => { epoch++; controller?.abort(); stopPoll?.(); stopPoll = undefined; };
-  const begin = () => {
+  const begin = (initialLoadOptions?: ChapterLoadOptions) => {
     invalidate();
     const token = epoch;
     controller = new AbortController();
     const signal = controller.signal;
     const current = () => !stopped && token === epoch && !signal.aborted;
     let reloadPending = false;
+    let activeLoadOptions = initialLoadOptions;
     const reload = async () => {
       if (!current()) return;
       reloadPending = true;
       try {
-        const chapters = await options.loadChapters(signal);
+        const storedOnly = activeLoadOptions?.storedOnly ?? defaultStoredOnly;
+        const effectiveOptions = storedOnly ? { storedOnly: true } : activeLoadOptions;
+        const chapters = await options.loadChapters(signal, effectiveOptions);
         if (!current()) return;
         options.onChapters(chapters);
         options.onError(null);
@@ -97,7 +105,8 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
         return shouldPollFrameTask(task) || reloadPending;
       }, 1000, options.clock);
     };
-    const discover = async () => {
+    const discover = async (loadOptions?: ChapterLoadOptions) => {
+      if (loadOptions !== undefined) activeLoadOptions = loadOptions;
       await reload();
       if (!current()) return;
       try {
@@ -124,9 +133,12 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
     };
     return { signal, current, discover, ...{ accept, follow } };
   };
-  const run = async (work: (operation: ChapterFrameOperation) => Promise<void>) => {
+  const run = async (
+    work: (operation: ChapterFrameOperation) => Promise<void>,
+    loadOptions?: ChapterLoadOptions,
+  ) => {
     if (stopped) return;
-    const operation = begin();
+    const operation = begin(loadOptions);
     options.onBusy(true);
     options.onError(null);
     try { await work(operation); }
@@ -140,7 +152,8 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
   };
   return {
     run,
-    discover: () => run((operation) => operation.discover()),
+    discover: (loadOptions?: ChapterLoadOptions) =>
+      run((operation) => operation.discover(loadOptions), loadOptions),
     generate: (load: (signal: AbortSignal) => Promise<FrameStatus>) => run(async (operation) => {
       const response = await load(operation.signal);
       if (!operation.current()) return;
@@ -150,6 +163,7 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
     }),
     version: () => epoch,
     active: (version: number) => !stopped && epoch === version,
+    setStoredOnly: (value: boolean) => { defaultStoredOnly = value; },
     stop: () => { stopped = true; invalidate(); },
   };
 }

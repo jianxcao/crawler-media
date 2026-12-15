@@ -49,6 +49,7 @@ export const MEDIA_TYPE_LABEL: Record<"movie" | "tv", string> = {
 /* —— 排序与视图状态 —— */
 
 export type SortKey =
+  | "policy"
   | "seeders"
   | "time"
   | "size"
@@ -58,6 +59,7 @@ export type SortKey =
   | "free";
 
 export const SORT_OPTIONS: { key: SortKey; label: string }[] = [
+  { key: "policy", label: "默认顺序" },
   { key: "seeders", label: "做种数" },
   { key: "time", label: "发布时间" },
   { key: "size", label: "体积" },
@@ -75,12 +77,13 @@ export interface SortState {
   dir: "desc" | "asc";
 }
 
-/** 从地址栏的 sort=key:dir 参数还原排序态，非法/缺失时回落到默认（做种数降序）。 */
+/** 从地址栏的 sort=key:dir 参数还原排序态，非法/缺失时回落到默认（保留服务端/插件顺序）。 */
 export function readSortFromUrl(search?: string): SortState {
-  const fallback: SortState = { key: "seeders", dir: "desc" };
+  const fallback: SortState = { key: "policy", dir: "desc" };
   const rawSearch = search ?? (typeof window !== "undefined" ? window.location.search : "");
   if (!rawSearch) return fallback;
   const [key, dir] = (new URLSearchParams(rawSearch).get("sort") ?? "").split(":");
+  if (key === "policy") return fallback;
   if (
     [...SORT_OPTIONS, ...SMART_SORT_OPTIONS].some((o) => o.key === key) &&
     (dir === "asc" || dir === "desc")
@@ -136,6 +139,8 @@ export function sortVector(hit: TorrentHit, key: SortKey): number[] {
   const r = hit.release;
   const seeders = hit.seeders ?? 0;
   switch (key) {
+    case "policy":
+      return [0];
     case "time":
       return [hit.upload_time ? Date.parse(hit.upload_time) : -Infinity];
     case "size":
@@ -157,8 +162,9 @@ export function sortVector(hit: TorrentHit, key: SortKey): number[] {
   }
 }
 
-/** 预计算排序向量后排序，避免比较器内重复分配数组。 */
+/** 预计算排序向量后排序，避免比较器内重复分配数组；默认顺序直接保留输入顺序。 */
 export function sortHits(items: TorrentHit[], sort: SortState): TorrentHit[] {
+  if (sort.key === "policy") return items.slice();
   const dir = sort.dir === "asc" ? 1 : -1;
   const decorated = items.map((hit) => ({ hit, vector: sortVector(hit, sort.key) }));
   decorated.sort((x, y) => {

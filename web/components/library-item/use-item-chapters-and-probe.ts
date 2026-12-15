@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 
 import {
   fetchChapterFrameStatus,
   fetchItemChapters,
   fetchItemProbeStatus,
+  fetchSeasonMarkers,
   generateItemChapters,
   probeItem,
   refreshItemChapters,
@@ -18,6 +19,8 @@ import { createChapterFrameSession, type FrameTask } from "@/lib/chapter-frame-t
 import { createLibraryItemProbe } from "@/lib/library-item-probe";
 import { startSingleFlightPoll } from "@/lib/single-flight-poll";
 
+import { createChapterMarkerDetection, type ReadFollowedMarkerDiagnostics } from "./chapter-marker-detection";
+import type { ChapterMarkerChange } from "./marker-control-helpers";
 import type { SelectedEpisodeContext } from "./season-episodes-section";
 
 export function useItemChaptersAndProbe({
@@ -49,12 +52,8 @@ export function useItemChaptersAndProbe({
   const [chapterPending, setChaptersBusy] = useState(false);
   const [knownChapterError, setChapterError] = useState<string | null>(null);
   const [knownFrameTask, setFrameTask] = useState<FrameTask | null>(null);
-  const chapterSession = useRef<ReturnType<typeof createChapterFrameSession<ItemChapter>> | null>(
-    null,
-  );
   const itemProbe = useRef<ReturnType<typeof createLibraryItemProbe> | null>(null);
   const [chapterDiscovery, setChapterDiscovery] = useState(0);
-  const [presentedChapterKey, setPresentedChapterKey] = useState("");
   const [probing, setProbing] = useState(false);
 
   const chapterFileId = selectedTrackFile?.file_id;
@@ -70,8 +69,56 @@ export function useItemChaptersAndProbe({
       ...(chapterIsTv ? { season: chapterSeason, episode: chapterEpisode } : {}),
     };
   }, [chapterFileId, chapterIsTv, chapterSeason, chapterEpisode]);
-  const chapterKey = JSON.stringify([libraryId, mediaItemId, chapterTarget]);
-  const currentChapterSelection = chapterKey === presentedChapterKey;
+  // Object identity distinguishes A → B → A from an unchanged selection of A.
+  const chapterScope = useMemo(
+    () => ({ libraryId, mediaItemId, pageKey, target: chapterTarget }),
+    [libraryId, mediaItemId, pageKey, chapterTarget],
+  );
+  const chapterSession = useRef<{
+    scope: typeof chapterScope;
+    session: ReturnType<typeof createChapterFrameSession<ItemChapter>>;
+    delegatedMarkerJobs: Set<string>;
+  } | null>(null);
+  const [presentedChapterScope, setPresentedChapterScope] = useState<typeof chapterScope | null>(null);
+  const committedChapterScope = useRef<typeof chapterScope | null>(null);
+  useLayoutEffect(() => {
+    // Reject late callbacks as soon as the selection changes, before passive session cleanup.
+    committedChapterScope.current = chapterScope;
+    return () => { committedChapterScope.current = null; };
+  }, [chapterScope]);
+
+  const markerScope = useMemo(
+    () => ({ chapterScope, canManageLibraries }),
+    [chapterScope, canManageLibraries],
+  );
+  const committedMarkerScope = useRef<typeof markerScope | null>(null);
+  const detection = useRef<ReturnType<typeof createChapterMarkerDetection> | null>(null);
+  useLayoutEffect(() => {
+    committedMarkerScope.current = markerScope;
+    return () => {
+      committedMarkerScope.current = null;
+      if (detection.current) {
+        detection.current.stop();
+        detection.current = null;
+        if (chapterSession.current?.scope === markerScope.chapterScope) {
+          chapterSession.current.delegatedMarkerJobs.clear();
+        }
+      }
+    };
+  }, [markerScope]);
+
+  const isCurrentMarkerScope = useCallback(() =>
+    committedMarkerScope.current === markerScope &&
+    markerScope.canManageLibraries &&
+    currentPageKey.current === markerScope.chapterScope.pageKey,
+  [currentPageKey, markerScope]);
+  const getFollowedMarkerDiagnostics = useCallback<ReadFollowedMarkerDiagnostics>((season) => {
+    const tracking = detection.current;
+    if (!isCurrentMarkerScope() || tracking?.season !== season) return;
+    return tracking;
+  }, [isCurrentMarkerScope]);
+
+  const currentChapterSelection = chapterScope === presentedChapterScope;
   const chapters = currentChapterSelection ? chapterRows : [];
   const frameTask = currentChapterSelection ? knownFrameTask : null;
   const chapterError = currentChapterSelection ? knownChapterError : null;
@@ -81,7 +128,7 @@ export function useItemChaptersAndProbe({
     const operation = createLibraryItemProbe({
       request: (signal) => probeItem(libraryId, mediaItemId, signal),
       reload: fetchDetail,
-      chapterSession: () => chapterSession.current,
+      chapterSession: () => chapterSession.current?.session ?? null,
       pageCurrent: () => currentPageKey.current === pageKey,
       onBusy: setProbing,
       onError,
@@ -108,34 +155,44 @@ export function useItemChaptersAndProbe({
   }, [probeQueued, fetchDetail]);
 
   useEffect(() => {
-    setPresentedChapterKey(chapterKey);
+    const { libraryId, mediaItemId, target } = chapterScope;
+    setPresentedChapterScope(chapterScope);
     setChapters([]);
     setFrameTask(null);
     setChapterError(null);
     setChaptersBusy(false);
-    if (!chapterTarget) return;
+    if (!target) return;
     const session = createChapterFrameSession<ItemChapter>({
-      loadChapters: (signal) => fetchItemChapters(libraryId, mediaItemId, chapterTarget, signal),
+      loadChapters: (signal, loadOptions) =>
+        fetchItemChapters(
+          libraryId,
+          mediaItemId,
+          target,
+          signal,
+          loadOptions?.storedOnly ?? false,
+        ),
       loadStatus: (expected, signal) =>
-        fetchChapterFrameStatus(libraryId, mediaItemId, chapterTarget, expected, signal),
+        fetchChapterFrameStatus(libraryId, mediaItemId, target, expected, signal),
       onChapters: setChapters,
       onTask: setFrameTask,
       onError: setChapterError,
       onBusy: setChaptersBusy,
     });
-    chapterSession.current = session;
+    chapterSession.current = { scope: chapterScope, session, delegatedMarkerJobs: new Set() };
     void session.discover();
     return () => {
       session.stop();
-      if (chapterSession.current === session) chapterSession.current = null;
+      if (chapterSession.current?.session === session) chapterSession.current = null;
     };
-  }, [libraryId, mediaItemId, chapterTarget, chapterKey]);
+  }, [chapterScope]);
 
   const probeSeasonsKey =
     detail?.kind === "tv" ? [...new Set(detail.seasons)].sort((a, b) => a - b).join(",") : "";
   useEffect(() => {
-    const session = chapterSession.current;
-    if (!canManageLibraries || !session || !chapterTarget || !probeSeasonsKey) return;
+    const chapter = chapterSession.current;
+    const { libraryId, mediaItemId, target } = chapterScope;
+    if (!canManageLibraries || !chapter || !target || !probeSeasonsKey) return;
+    const { session, delegatedMarkerJobs } = chapter;
     const controller = new AbortController();
     const observedActive = new Set<number>();
     const read = async () => {
@@ -155,7 +212,11 @@ export function useItemChaptersAndProbe({
             continue;
           }
           const wasActive = observedActive.delete(season);
-          if (chapterTarget.season === season && (wasActive || status.job)) await session.discover();
+          // A receipt can adopt a job that this legacy poll already saw.
+          const delegated = status.job != null && delegatedMarkerJobs.has(status.job.id);
+          if (target.season === season && !delegated && (wasActive || status.job)) {
+            await session.discover();
+          }
           if (controller.signal.aborted) return false;
         } catch {
           if (!controller.signal.aborted) active = true;
@@ -171,17 +232,17 @@ export function useItemChaptersAndProbe({
       controller.abort();
       stop?.();
     };
-  }, [canManageLibraries, libraryId, mediaItemId, probeSeasonsKey, chapterTarget, chapterDiscovery]);
+  }, [canManageLibraries, chapterScope, probeSeasonsKey, chapterDiscovery]);
 
   const wasProbeQueued = useRef(false);
   useEffect(() => {
-    if (wasProbeQueued.current && !probeQueued) void chapterSession.current?.discover();
+    if (wasProbeQueued.current && !probeQueued) void chapterSession.current?.session.discover();
     wasProbeQueued.current = probeQueued;
   }, [probeQueued]);
 
   const regenerateChapters = async () => {
     if (!chapterTarget || !detail) return;
-    await chapterSession.current?.generate((signal) =>
+    await chapterSession.current?.session.generate((signal) =>
       generateItemChapters(
         libraryId,
         detail.media_item_id,
@@ -194,7 +255,7 @@ export function useItemChaptersAndProbe({
 
   const forceRefreshChaptersAndMarkers = async (capturePolicy: "reuse_valid" | "recapture") => {
     if (!chapterTarget || !detail) return;
-    await chapterSession.current?.run(async (operation) => {
+    await chapterSession.current?.session.run(async (operation) => {
       const refreshed = await refreshItemChapters(
         libraryId,
         detail.media_item_id,
@@ -214,6 +275,57 @@ export function useItemChaptersAndProbe({
 
   const handleProbeMedia = () => itemProbe.current?.run();
 
+  const reloadChaptersAndFrames = useCallback(
+    (change?: ChapterMarkerChange) => {
+      const active = chapterSession.current;
+      if (
+        committedChapterScope.current !== chapterScope ||
+        active?.scope !== chapterScope ||
+        !isCurrentMarkerScope()
+      ) return;
+      if (change) {
+        const target = chapterScope.target;
+        if (!target) return;
+        const requested = "scope" in change ? change.scope : change.target;
+        const matches = "scope" in change
+          ? (requested.file_id === undefined || requested.file_id === target.file_id) &&
+            (requested.season === undefined || requested.season === target.season) &&
+            (requested.episode === undefined || requested.episode === target.episode)
+          : requested.file_id === target.file_id &&
+            requested.season === target.season &&
+            requested.episode === target.episode;
+        if (!matches) return;
+        if (change.kind === "detection-started") {
+          if (change.jobId) active.delegatedMarkerJobs.add(change.jobId);
+          if (detection.current) {
+            detection.current.acknowledge();
+            return;
+          }
+          const season = requested.season ?? target.season ?? null;
+          const tracking = createChapterMarkerDetection({
+            season,
+            load: (signal) => fetchSeasonMarkers(libraryId, mediaItemId, season, signal),
+            current: () => isCurrentMarkerScope() &&
+              chapterSession.current === active && detection.current === tracking,
+            settled: () => {
+              detection.current = null;
+              void active.session.discover({ storedOnly: true });
+            },
+          });
+          detection.current = tracking;
+          tracking.start();
+          return;
+        }
+        if (change.kind === "cleared") active.session.setStoredOnly(true);
+        void active.session.discover({ storedOnly: true });
+        return;
+      }
+      setChapterDiscovery((value) => value + 1);
+      void active.session.discover();
+    },
+    [chapterScope, isCurrentMarkerScope, libraryId, mediaItemId],
+  );
+
   return {
     chapterTarget,
     chapters,
@@ -223,6 +335,8 @@ export function useItemChaptersAndProbe({
     probing,
     regenerateChapters,
     forceRefreshChaptersAndMarkers,
+    reloadChaptersAndFrames,
+    getFollowedMarkerDiagnostics,
     handleProbeMedia,
   };
 }

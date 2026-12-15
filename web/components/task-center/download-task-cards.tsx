@@ -7,7 +7,7 @@ import { FilmIcon, TvIcon } from "@/components/icons";
 import { OverflowText } from "@/components/overflow-text";
 import type { DownloadTask } from "@/lib/api/downloaders";
 import type { JobView } from "@/lib/api/jobs";
-import { shouldOfferInlineReplacement } from "@/lib/download-task-actions";
+import { canActOnDownloadTask, shouldOfferInlineReplacement } from "@/lib/download-task-actions";
 import { formatBytes } from "@/lib/format";
 import {
   downloadTaskNeedsAttention,
@@ -170,7 +170,7 @@ function DownloadTaskFeedItem({
             </p>
           )}
         </div>
-        {(task.downloader_id != null) && (
+        {canActOnDownloadTask(task) && (
           <DownloadTaskActionsMenu
             task={task}
             deleting={deleting}
@@ -352,7 +352,7 @@ function DownloadTaskCard({
               <OverflowText>{title}</OverflowText>
             </h3>
           </div>
-          {(task.downloader_id != null) && (
+          {canActOnDownloadTask(task) && (
             <DownloadTaskActionsMenu
               task={task}
               deleting={deleting}
@@ -444,7 +444,7 @@ function DownloadTaskCard({
           因此不再给任何按钮 */}
       {downloadTaskNeedsAttention(task, ingestJob) && (
         <footer className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-white/[0.06] pt-3">
-          {task.state === "error" && task.downloader_id != null && (
+          {task.state === "error" && canActOnDownloadTask(task) && (
             <button
               type="button"
               onClick={() => onDelete(task)}

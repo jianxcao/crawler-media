@@ -86,7 +86,10 @@ export interface DownloadTaskSubscription {
 
 /** 下载器实时任务（见 self.md Task）。subscriptions 恒为数组（可为空）。 */
 export interface DownloadTask {
+  /** Opaque ID for the displayed delivery. Don't reconstruct it from other fields. */
   id: string;
+  /** This caller may act on the specific confirmed delivery shown in this row. */
+  actionable: boolean;
   info_hash: string | null;
   name: string | null;
   downloader_id: string | null;
@@ -176,10 +179,9 @@ export function listDownloadTasks(init?: RequestInit): Promise<DownloadTaskSnaps
 /**
  * 从下载器移除一个订阅投递任务。
  *
- * 用任务中心的 `task.id`（后端编码为 `{subscribe_id}:{enclosure}`）定位，而不是
- * info hash —— 订阅投递的任务在真正进入客户端前拿不到 hash，任务列表里
- * `info_hash` 恒为 null。默认保留数据文件；只有确认弹窗中显式选择后才传
- * `deleteFiles=true`，避免误删正在下载或做种的数据。
+ * 透传确认时列表提供的 `task.id`；不能从订阅、链接或 hash 重建。
+ * 若该投递已变化，服务端返回 `409 task.stale`，须刷新且重新确认。
+ * 默认保留数据文件；只有用户显式选择后才传 `deleteFiles=true`。
  */
 export function deleteDownloadTask(
   taskId: string,

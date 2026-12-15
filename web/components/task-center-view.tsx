@@ -12,6 +12,7 @@ import {
   type DownloadTask,
 } from "@/lib/api/downloaders";
 import { cancelJob, listJobs, runJob, type JobView } from "@/lib/api/jobs";
+import { canActOnDownloadTask, isStaleDownloadTaskError } from "@/lib/download-task-actions";
 import { useDownloadTasks } from "@/lib/download-tasks";
 import { markJobDismissed, markJobUndismissed } from "@/lib/job-attention";
 import { useJobs } from "@/lib/jobs";
@@ -78,8 +79,14 @@ export function TaskCenterView({
     return retainFastPolling?.();
   }, [retainFastPolling]);
 
+  function refreshAfterStaleTask(task: DownloadTask, cause: unknown) {
+    if (!isStaleDownloadTaskError(cause)) return;
+    setPendingDeleteTask((pending) => pending?.id === task.id ? null : pending);
+    refresh();
+  }
+
   async function removeDownloadTask(task: DownloadTask, deleteFiles: boolean) {
-    if (deletingTaskId != null) return;
+    if (deletingTaskId != null || !canActOnDownloadTask(task)) return;
     setDeletingTaskId(task.id);
     try {
       const result = await deleteDownloadTask(task.id, deleteFiles);
@@ -89,6 +96,7 @@ export function TaskCenterView({
       setPendingDeleteTask(null);
       refresh();
     } catch (caught) {
+      refreshAfterStaleTask(task, caught);
       toast.error((caught as Error).message || "删除种子任务失败");
     } finally {
       setDeletingTaskId(null);
@@ -96,13 +104,14 @@ export function TaskCenterView({
   }
 
   async function replaceStalledTask(task: DownloadTask) {
-    if (replacingTaskId != null) return;
+    if (replacingTaskId != null || !canActOnDownloadTask(task)) return;
     setReplacingTaskId(task.id);
     try {
       await replaceDownloadTask(task.id);
       toast.success("已开始寻找同品质替代源；旧任务会保留到新源产生真实进度");
       refresh();
     } catch (caught) {
+      refreshAfterStaleTask(task, caught);
       toast.error((caught as Error).message || "立即换种失败");
     } finally {
       setReplacingTaskId(null);

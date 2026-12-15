@@ -313,7 +313,19 @@ test("presentation helpers format labels, chips, spec summary, badges, and URL p
   );
 
   assert.deepEqual(readSortFromUrl("?sort=size:asc"), { key: "size", dir: "asc" });
-  assert.deepEqual(readSortFromUrl("?sort=invalid:asc"), { key: "seeders", dir: "desc" });
+  assert.deepEqual(readSortFromUrl("?sort=seeders:desc"), { key: "seeders", dir: "desc" });
+  assert.deepEqual(readSortFromUrl("?sort=policy:asc"), { key: "policy", dir: "desc" });
+  assert.deepEqual(readSortFromUrl("?sort=invalid:asc"), { key: "policy", dir: "desc" });
+  assert.deepEqual(readSortFromUrl(""), { key: "policy", dir: "desc" });
+  const pOrder = [makeHit({ id: "b", seeders: 1 }), makeHit({ id: "a", seeders: 99 })];
+  assert.deepEqual(
+    sortHits(pOrder, { key: "policy", dir: "desc" }).map((h) => h.id),
+    ["b", "a"],
+  );
+  assert.deepEqual(
+    sortHits(pOrder, { key: "policy", dir: "asc" }).map((h) => h.id),
+    ["b", "a"],
+  );
   assert.equal(initialView("?view=group"), "group");
   assert.equal(initialView("?poster=1"), "poster");
   assert.equal(initialView(""), "list");

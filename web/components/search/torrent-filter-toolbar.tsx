@@ -140,10 +140,16 @@ function SortDropdown({
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   useDismiss(rootRef, () => setOpen(false), open);
+  const isPolicy = sort.key === "policy";
   const arrow = sort.dir === "desc" ? "↓" : "↑";
   const label =
     [...SORT_OPTIONS, ...SMART_SORT_OPTIONS].find((o) => o.key === sort.key)?.label ?? sort.key;
   const pick = (key: SortKey) => {
+    if (key === "policy") {
+      onChange({ key: "policy", dir: "desc" });
+      setOpen(false);
+      return;
+    }
     onChange(
       key === sort.key
         ? { key, dir: sort.dir === "desc" ? "asc" : "desc" }
@@ -163,7 +169,7 @@ function SortDropdown({
       }`}
     >
       {o.label}
-      {o.key === sort.key && <span className="text-sub">{arrow}</span>}
+      {o.key === sort.key && o.key !== "policy" && <span className="text-sub">{arrow}</span>}
     </button>
   );
 
@@ -173,11 +179,11 @@ function SortDropdown({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-label={`排序：${label}${sort.dir === "desc" ? "降序" : "升序"}`}
+        aria-label={isPolicy ? `排序：${label}` : `排序：${label}${sort.dir === "desc" ? "降序" : "升序"}`}
         className={`flex h-7 items-center gap-1.5 rounded-full border px-3 text-caption transition-all ${CHIP_IDLE_CLS}`}
       >
         {label}
-        <span className="text-sub">{arrow}</span>
+        {!isPolicy && <span className="text-sub">{arrow}</span>}
         <span className={`text-micro opacity-70 transition-transform ${open ? "rotate-180" : ""}`}>
           ▾
         </span>

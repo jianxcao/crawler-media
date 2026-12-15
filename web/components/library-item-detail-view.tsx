@@ -264,7 +264,11 @@ export function LibraryItemDetailView({
 
       {detail.files.length > 0 && (
         <ItemChaptersSection
+          libraryId={libraryId}
+          mediaItemId={detail.media_item_id}
+          seasons={detail.seasons}
           isTv={detail.kind === "tv"}
+          supportsMarkers={detail.kind === "tv" || detail.kind === "movie"}
           canManageLibraries={c.canManageLibraries}
           chapterTarget={c.chapterTarget}
           chapters={c.chapters}
@@ -276,6 +280,8 @@ export function LibraryItemDetailView({
           onRefreshChapters={() => void c.forceRefreshChaptersAndMarkers("reuse_valid")}
           onRegenerateChapters={() => void c.regenerateChapters()}
           onProbeMedia={() => void c.handleProbeMedia()}
+          onMarkersChanged={c.reloadChaptersAndFrames}
+          getFollowedMarkerDiagnostics={c.getFollowedMarkerDiagnostics}
           onPlayChapter={(chapter) => {
             rememberPlayerReturnPath(window.location.pathname + window.location.search);
             c.navigate(

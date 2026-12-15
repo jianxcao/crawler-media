@@ -1,19 +1,19 @@
 import type { DownloadTask } from "@/lib/api/downloaders";
 
-/**
- * 只有已进入救援窗口且仍能定位到任务时，提示区才提供立即换种。
- *
- * stalled/error/missing 都算救援窗口：任务卡死（stalled）、报错（error），或
- * 客户端可达但种子已不在下载器里（missing，订阅仍想要这些集）——都应该能给
- * 用户一条「重新寻找其他源」的路。
- *
- * 定位方式是任务中心的 `task.id`（后端编码为 `{subscribe_id}:{enclosure}`），
- * 而不是 info hash：订阅投递的任务在真正进入下载器之前拿不到 hash，
- * `info_hash` 在任务列表里恒为 null。
- */
+export function canActOnDownloadTask(task: Pick<DownloadTask, "actionable" | "id">): boolean {
+  return task.actionable === true && typeof task.id === "string" && task.id.length > 0;
+}
+
+/** 只处理服务端已拒绝的旧投递；不把其它冲突或未知执行结果当成可重新确认。 */
+export function isStaleDownloadTaskError(cause: unknown): boolean {
+  if (!cause || typeof cause !== "object") return false;
+  const error = cause as { status?: unknown; details?: { error?: { code?: unknown } } };
+  return error.status === 409 && error.details?.error?.code === "task.stale";
+}
+
+/** 只有可操作的投递进入救援窗口后，才提供立即换种。 */
 export function shouldOfferInlineReplacement(task: DownloadTask): boolean {
   const stalledOrError =
     task.state === "stalled" || task.state === "error" || task.state === "missing";
-  const addressable = typeof task.id === "string" && task.id.length > 0;
-  return addressable && stalledOrError;
+  return canActOnDownloadTask(task) && stalledOrError;
 }

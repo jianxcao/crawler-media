@@ -404,7 +404,7 @@ export function CdpBrowserSection() {
             <div>
               <span className="text-[var(--text-faint)]">引擎版本: </span>
               <span className="font-medium text-white/90">
-                {obscuraStatus?.reported_version ?? obscuraStatus?.expected_version ?? "v0.2.3"}
+                {obscuraStatus?.reported_version ?? obscuraStatus?.expected_version ?? "v0.2.8"}
               </span>
             </div>
           </div>

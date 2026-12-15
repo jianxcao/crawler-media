@@ -2,6 +2,7 @@
 
 import { TaskActionsMenu } from "@/components/job-center";
 import { OverflowText } from "@/components/overflow-text";
+import { canActOnDownloadTask } from "@/lib/download-task-actions";
 import type { DownloadTask } from "@/lib/api/downloaders";
 import type { JobStatus, JobView } from "@/lib/api/jobs";
 import { formatBytes } from "@/lib/format";
@@ -267,22 +268,19 @@ export function DownloadTaskActionsMenu({
   replacing: boolean;
   onDelete: (task: DownloadTask) => void;
 }) {
+  if (!canActOnDownloadTask(task)) return null;
   return (
     <TaskActionsMenu
       ariaLabel={`${task.name || task.info_hash}的更多操作`}
       disabled={deleting || replacing}
       items={[
-        ...(task.downloader_id != null
-          ? [
-              {
-                id: "delete",
-                label: deleting ? "删除中…" : "删除任务",
-                onSelect: () => onDelete(task),
-                disabled: deleting,
-                tone: "danger" as const,
-              },
-            ]
-          : []),
+        {
+          id: "delete",
+          label: deleting ? "删除中…" : "删除任务",
+          onSelect: () => onDelete(task),
+          disabled: deleting,
+          tone: "danger",
+        },
       ]}
     />
   );

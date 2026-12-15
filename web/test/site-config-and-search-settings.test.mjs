@@ -492,12 +492,6 @@ test("SiteRow avoids duplicate 已停用 badge and surfaces toast + inline feedb
         MoreIcon: () => React.createElement("span", null, "..."),
       };
     }
-    if (spec === "@/components/settings/sites/boost-settings-modal") {
-      return {
-        BoostReadout: () => null,
-        BoostSettingsModal: () => null,
-      };
-    }
     if (spec === "@/components/settings/sites/site-form") {
       return {
         AUTH_TYPE_LABEL: { cookie: "Cookie", apikey: "API Key", credential: "账密", none: "无" },
@@ -510,7 +504,6 @@ test("SiteRow avoids duplicate 已停用 badge and surfaces toast + inline feedb
         deleteSite: async () => ({ site_id: "site-hda" }),
         reverifySite: async (id) => checkInImpl(id),
         setSiteEnabled: async (_id, enabled) => ({ ...(await checkInImpl(_id)), enabled }),
-        setSiteRatioBoost: async (id) => checkInImpl(id),
         updateSite: async (id) => checkInImpl(id),
       };
     }
@@ -597,6 +590,26 @@ test("SiteRow avoids duplicate 已停用 badge and surfaces toast + inline feedb
     });
     assert.equal(toasts.error.length, 1, "Failed checkInSite must trigger toast.error");
     assert.match(toasts.error[0], /Cookie 已失效/);
+
+    // 4. When supports_check_in is omitted, SiteRow defaults to false (never hardcodes profile_id !== "mteam")
+    await act(async () => {
+      renderer.update(
+        React.createElement(SiteRow, {
+          item: { profile_id: "hdarea", auth_types: ["cookie"] },
+          site: disabledSite,
+          expanded: false,
+          onToggle() {},
+          onOpen() {},
+          onChanged: (next) => changed.push(next),
+          onDeleted() {},
+          onError: (msg) => errors.push(msg),
+        }),
+      );
+    });
+    const hiddenCheckInBtn = renderer.root
+      .findAllByType("button")
+      .find((btn) => textOf(btn).trim() === "立即签到");
+    assert.equal(hiddenCheckInBtn, undefined, "SiteRow must hide 立即签到 when supports_check_in is omitted");
   } finally {
     await act(async () => renderer.unmount());
   }
@@ -611,7 +624,7 @@ test("CdpBrowserSection persists browser settings before syncCdp/startObscura, p
       downloading: false,
       port: 0,
       cdp_url: null,
-      expected_version: "v0.2.3",
+      expected_version: "v0.2.8",
       reported_version: null,
       binary_path: "/bin/obscura",
       install_policy: "preinstalled",

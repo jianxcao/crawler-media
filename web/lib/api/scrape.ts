@@ -30,7 +30,7 @@ export interface ScrapeSetting {
   fanart_language?: string[];
   /** 声纹识别单集采样时长（秒），空 = 跟随默认 180（3 分钟）。 */
   fingerprint_duration_secs?: number | null;
-  /** 声纹采样模式："full_window" | "adaptive"，空 = 跟随默认 "full_window"。 */
+  /** 声纹采样模式："full_window" | "adaptive"，空 = 跟随默认 "adaptive"。 */
   fingerprint_sampling_mode?: "full_window" | "adaptive" | "" | null;
 }
 
