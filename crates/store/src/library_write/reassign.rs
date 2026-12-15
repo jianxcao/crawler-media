@@ -192,7 +192,11 @@ fn terminate_bound_playback(
 
 /// Point the file row and its unit coverage at the new Media. `library_id` never changes,
 /// so the Library-level foreign keys stay satisfied.
-fn move_file_ownership(tx: &Connection, file_id: LedgerId, to: MediaId) -> Result<(), StoreError> {
+pub(crate) fn move_file_ownership(
+    tx: &Connection,
+    file_id: LedgerId,
+    to: MediaId,
+) -> Result<(), StoreError> {
     let id = file_id.to_string();
     let target = to.to_string();
     tx.execute(
@@ -203,7 +207,11 @@ fn move_file_ownership(tx: &Connection, file_id: LedgerId, to: MediaId) -> Resul
         "UPDATE library_file_units SET media_id = ?2 WHERE file_id = ?1",
         params![id, target],
     )?;
-    Ok(())
+    super::source::cancel_stale_probe_work(
+        tx,
+        &id,
+        crate::probe_tasks::ProbeFileChange::MediaChanged,
+    )
 }
 
 #[path = "reassign/connection.rs"]

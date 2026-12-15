@@ -82,6 +82,18 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.with_library_write(|db| db.insert_scanned_files_in_contexts(rows, contexts, now_ms))
     }
+
+    pub fn insert_scanned_files_in_contexts_with_outbox(
+        &self,
+        rows: &[ScannedLedger],
+        contexts: &[crate::ScanWriteContext],
+        now_ms: i64,
+        outbox: &[crate::plugin_events::EmitOutboxEventInput],
+    ) -> Result<(), StoreError> {
+        self.with_library_write(|db| {
+            db.insert_scanned_files_in_contexts_with_outbox(rows, contexts, now_ms, outbox)
+        })
+    }
 }
 
 impl Store {
@@ -216,3 +228,9 @@ fn scanned_file(scanned: &ScannedLedger, context: &crate::ScanWriteContext) -> d
 
 #[path = "scan_probe_obligations/connection.rs"]
 mod connection;
+#[path = "scan_probe_obligations/watch.rs"]
+mod watch;
+pub(crate) use watch::is_watch_intake_pending_version;
+pub use watch::{
+    WATCH_INTAKE_PUBLICATION_REVISION, WatchIntakeProof, WatchIntakeReservation, WatchIntakeSource,
+};

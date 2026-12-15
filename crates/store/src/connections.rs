@@ -36,6 +36,10 @@ impl Store {
     pub fn configure_reader_pool_size(&self, db: Db, size: NonZeroUsize) -> Result<(), StoreError> {
         self.reader_pool(db).set_capacity(size)
     }
+    #[doc(hidden)]
+    pub fn writer_waiters(&self, db: Db) -> usize {
+        self.writers.writer_waiters(db)
+    }
     pub fn with_writer<T>(
         &self,
         db: Db,

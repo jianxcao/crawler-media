@@ -288,7 +288,7 @@ pub(crate) fn insert_file_row(tx: &Connection, file: &LibraryFile) -> Result<(),
     Ok(())
 }
 
-pub(super) fn update_file_row(
+pub(crate) fn update_file_row(
     tx: &Connection,
     file: &LibraryFile,
     revision: i64,

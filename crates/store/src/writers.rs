@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -50,7 +50,23 @@ pub struct Writers {
     library: Mutex<Connection>,
     cache: Mutex<Connection>,
     app_seq: AtomicU64,
+    waiters: [AtomicUsize; 4],
     pub(crate) rename_publications: Mutex<std::collections::HashMap<String, usize>>,
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(slot: &'a AtomicUsize) -> Self {
+        slot.fetch_add(1, Ordering::SeqCst);
+        Self(slot)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct AppSeqGuard<'a>(&'a AtomicU64);
@@ -104,8 +120,23 @@ impl Writers {
             library: Mutex::new(library),
             cache: Mutex::new(cache),
             app_seq: AtomicU64::new(0),
+            waiters: [const { AtomicUsize::new(0) }; 4],
             rename_publications: Mutex::default(),
         }
+    }
+
+    fn waiter_slot(&self, db: Db) -> &AtomicUsize {
+        match db {
+            Db::App => &self.waiters[0],
+            Db::Subscribe => &self.waiters[1],
+            Db::Library => &self.waiters[2],
+            Db::Cache => &self.waiters[3],
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn writer_waiters(&self, db: Db) -> usize {
+        self.waiter_slot(db).load(Ordering::SeqCst)
     }
 
     pub(crate) fn app_seq(&self) -> u64 {
@@ -257,7 +288,11 @@ impl Writers {
             };
             // Declared before the guard so its timestamp follows the actual unlock.
             let _hold_end = measured.hold_end();
-            let Some(conn) = mutex.try_lock_for(wait) else {
+            let conn = {
+                let _waiting = WaiterGuard::enter(self.waiter_slot(db));
+                mutex.try_lock_for(wait)
+            };
+            let Some(conn) = conn else {
                 if let Some(budget) = &budget {
                     check_writer_budget(budget)?;
                 }
@@ -333,6 +368,13 @@ impl Writers {
 impl Store {
     pub fn writers(&self) -> Arc<Writers> {
         Arc::clone(&self.writers)
+    }
+
+    pub fn wait_for_app_write_idle(&self, timeout: Duration) -> Result<(), StoreError> {
+        let _ = self
+            .writers
+            .wait_for_even_app_seq(std::time::Instant::now() + timeout)?;
+        Ok(())
     }
 
     pub(crate) fn with_app<T>(

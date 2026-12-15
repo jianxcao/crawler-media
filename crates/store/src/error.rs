@@ -1,6 +1,8 @@
 //! Store operation and layout errors.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error(transparent)]
+    Plugin(#[from] crate::plugins::PluginError),
     #[error("writer lock order violation: held {held:?}, requested {requested:?}")]
     LockOrder {
         held: Vec<crate::WriterRank>,
@@ -48,6 +50,8 @@ pub enum StoreError {
     CredentialConflict(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("subscription download already claimed or blocked")]
+    PendingAlreadyClaimed,
     #[error("subscription coverage overlaps {subscribe_id}")]
     SubscribeOverlap { subscribe_id: domain::SubscribeId },
     #[error("password hashing error: {0}")]

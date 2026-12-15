@@ -29,6 +29,35 @@ impl crate::LibraryConnection<'_> {
         Ok(())
     }
 
+    pub fn delete_file_marker_checked(
+        &self,
+        expected_target: &domain::FileCoverage,
+        unit: domain::UnitKey,
+        members: &[SourceObservation],
+    ) -> Result<(), StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        for member in members {
+            source_guard::check_observed(&tx, &member.file_id.to_string(), members)?;
+        }
+        let current = self.ensure_expected_file_binding(expected_target, unit, members)?;
+        let id = current.file.file_id.to_string();
+        tx.execute(
+            "DELETE FROM file_markers
+             WHERE file_id = ?1 AND season = ?2 AND episode = ?3
+               AND file_revision = ?4 AND source_version = ?5",
+            params![
+                id,
+                unit.season,
+                unit.episode,
+                current.file.version.revision,
+                current.file.version.source_version,
+            ],
+        )?;
+        self.ensure_chapter_frames_for_updates(&[(id, Vec::new())])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn replace_marker_results(
         &self,
@@ -79,9 +108,6 @@ impl crate::LibraryConnection<'_> {
         if let Some(members) = observed {
             match completed_job_id {
                 Some(job_id) => {
-                    // A job-scoped refresh publishes exactly the members the job covered, so the
-                    // season-wide membership equality does not apply. Each published file must still
-                    // match its out-of-lock observation, and the published set must equal the job's members.
                     source_guard::validate_published_rows(&tx, replacements, members)?;
                     source_guard::validate_job_members(&tx, job_id, replacements, members)?;
                 }
@@ -185,16 +211,144 @@ impl crate::LibraryConnection<'_> {
         &self,
         marker: &StoredFileMarker,
         members: &[SourceObservation],
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let tx = crate::write_tx(self.library)?;
         for member in members {
             source_guard::check_observed(&tx, &member.file_id.to_string(), members)?;
         }
         self.validate_marker_identity(marker, Some(members))?;
-        upsert_marker_row(&tx, marker)?;
-        self.ensure_chapter_frames_for_updates(&[(marker.file_id.to_string(), Vec::new())])?;
+        let applied = upsert_marker_row(&tx, marker)?;
+        if applied {
+            self.ensure_chapter_frames_for_updates(&[(marker.file_id.to_string(), Vec::new())])?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(applied)
+    }
+
+    pub fn put_cloud_marker_checked(
+        &self,
+        marker: &StoredFileMarker,
+        guard: &DirectCloudMarkerGuard,
+        members: &[SourceObservation],
+    ) -> Result<bool, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        for member in members {
+            source_guard::check_observed(&tx, &member.file_id.to_string(), members)?;
+        }
+        let current =
+            self.ensure_expected_marker_binding(marker, &guard.expected_target, members)?;
+        let current_dur = self.known_file_duration_ms(&current)?;
+        if current_dur != guard.expected_duration_ms {
+            return Err(StoreError::Invalid(
+                "marker_source_changed: file duration changed".into(),
+            ));
+        }
+        let current_media = self.get_media(guard.expected_target.file.media_id)?;
+        if current_media
+            .is_none_or(|m| m.kind != guard.expected_kind || m.tmdb_id != guard.expected_tmdb_id)
+        {
+            return Err(StoreError::Invalid(
+                "marker_source_changed: media identity changed".into(),
+            ));
+        }
+        let current_marker = self.get_file_marker(marker.file_id, marker.unit)?;
+        if !same_marker_snapshot(current_marker.as_ref(), guard.expected_marker.as_ref())
+            || current_marker
+                .as_ref()
+                .is_some_and(|existing| !existing.allows_cloud_refresh())
+        {
+            return Ok(false);
+        }
+        let applied = upsert_marker_row(&tx, marker)?;
+        if applied {
+            self.ensure_chapter_frames_for_updates(&[(marker.file_id.to_string(), Vec::new())])?;
+        }
+        tx.commit()?;
+        Ok(applied)
+    }
+
+    pub fn put_manual_marker_checked(
+        &self,
+        marker: &StoredFileMarker,
+        expected_target: &domain::FileCoverage,
+        members: &[SourceObservation],
+    ) -> Result<StoredFileMarker, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        for member in members {
+            source_guard::check_observed(&tx, &member.file_id.to_string(), members)?;
+        }
+        let current = self.ensure_expected_marker_binding(marker, expected_target, members)?;
+        if let Some(cur_dur) = self.known_file_duration_ms(&current)?
+            && (marker.intro_end_ms.is_some_and(|end| end > cur_dur)
+                || marker.outro_end_ms.is_some_and(|end| end > cur_dur))
+        {
+            return Err(StoreError::Invalid("marker_duration_exceeded".into()));
+        }
+        let applied = upsert_marker_row(&tx, marker)?;
+        if !applied {
+            return Err(StoreError::Invalid("marker_source_changed".into()));
+        }
+        self.ensure_chapter_frames_for_updates(&[(marker.file_id.to_string(), Vec::new())])?;
+        let stored = self
+            .get_file_marker(marker.file_id, marker.unit)?
+            .ok_or_else(|| StoreError::Invalid("marker_source_changed".into()))?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    fn known_file_duration_ms(
+        &self,
+        row: &domain::FileCoverage,
+    ) -> Result<Option<i64>, StoreError> {
+        let fid_str = row.file.file_id.to_string();
+        let cached = self
+            .get_media_info_cache_version(&fid_str)?
+            .filter(|v| v.source_version == row.file.version.source_version)
+            .and_then(|v| v.format_duration_ms);
+        Ok(cached.or(row.file.duration_ms).filter(|&d| d > 0))
+    }
+
+    fn ensure_expected_file_binding(
+        &self,
+        expected: &domain::FileCoverage,
+        unit: domain::UnitKey,
+        members: &[SourceObservation],
+    ) -> Result<domain::FileCoverage, StoreError> {
+        if expected.units.len() != 1 {
+            return Err(StoreError::Invalid("unit_time_mapping_unsupported".into()));
+        }
+        if !expected.units.contains(&unit) {
+            return Err(StoreError::Invalid("marker_source_changed".into()));
+        }
+        let current = self
+            .file_coverage_by_id(expected.file.file_id)?
+            .ok_or_else(|| StoreError::Invalid("marker_source_changed".into()))?;
+        if current.units.len() != 1 {
+            return Err(StoreError::Invalid("unit_time_mapping_unsupported".into()));
+        }
+        if current.file.library_id != expected.file.library_id
+            || current.file.media_id != expected.file.media_id
+            || current.file.version != expected.file.version
+            || !current.units.contains(&unit)
+        {
+            return Err(StoreError::Invalid(
+                "marker_source_changed: file binding changed".into(),
+            ));
+        }
+        self.validate_marker_target(expected, Some(members))?;
+        Ok(current)
+    }
+
+    fn ensure_expected_marker_binding(
+        &self,
+        marker: &StoredFileMarker,
+        expected: &domain::FileCoverage,
+        members: &[SourceObservation],
+    ) -> Result<domain::FileCoverage, StoreError> {
+        if marker.file_id != expected.file.file_id || marker.version != expected.file.version {
+            return Err(StoreError::Invalid("marker_source_changed".into()));
+        }
+        self.ensure_expected_file_binding(expected, marker.unit, members)
     }
 
     /// Called inside the publication transaction; reads only registered facts.
@@ -210,5 +364,24 @@ impl crate::LibraryConnection<'_> {
             return Err(StoreError::Invalid("marker_source_changed".into()));
         }
         self.validate_marker_target(&row, members)
+    }
+}
+
+fn same_marker_snapshot(
+    current: Option<&StoredFileMarker>,
+    expected: Option<&StoredFileMarker>,
+) -> bool {
+    match (current, expected) {
+        (None, None) => true,
+        (Some(cur), Some(exp)) => {
+            cur.version == exp.version
+                && cur.source == exp.source
+                && cur.locked == exp.locked
+                && cur.intro_start_ms == exp.intro_start_ms
+                && cur.intro_end_ms == exp.intro_end_ms
+                && cur.outro_start_ms == exp.outro_start_ms
+                && cur.outro_end_ms == exp.outro_end_ms
+        }
+        _ => false,
     }
 }

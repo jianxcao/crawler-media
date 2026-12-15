@@ -53,6 +53,13 @@ impl crate::LibraryConnection<'_> {
         };
         let delta = if changed == 1 {
             if status == "cancelled" {
+                super::super::fingerprint_control::cancel_stage_state_for_unit(
+                    &tx,
+                    ledger_id,
+                    job_id,
+                    error.unwrap_or("cancelled"),
+                    now_ms(),
+                )?;
                 crate::probe_analysis::transfer_reconciliation(&tx, job_id, ledger_id)?;
             }
             ProbeCounts::for_status(status)

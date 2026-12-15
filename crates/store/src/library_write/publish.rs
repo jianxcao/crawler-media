@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use domain::{FileVersion, LedgerId, LibraryId, MediaId, MediaKind};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::probe_tasks::ProbeFileChange;
+
 use super::super::files::LibraryItemSummary;
 use super::super::{Store, StoreError};
 use super::publish_batch::{PendingChange, item_card_exists, reduce_publication_batch};
@@ -19,8 +21,8 @@ use super::{FilePublication, PublishReport, WriteScope};
 mod file_row;
 mod stats;
 
-use file_row::{RowPlan, plan_file_row, sorted_units, update_file_row};
-pub(crate) use file_row::{enqueue_probe, insert_file_row, sync_coverage};
+use file_row::{RowPlan, plan_file_row, sorted_units};
+pub(crate) use file_row::{enqueue_probe, insert_file_row, sync_coverage, update_file_row};
 pub(crate) use stats::PublicationCounters;
 #[cfg(feature = "test-support")]
 pub use stats::PublishStats;
@@ -288,6 +290,8 @@ struct BatchState {
     /// Media whose card row is missing, decided once per batch. An unchanged file still
     /// repairs a missing card: the card is derived, not a fact the caller published.
     card_present: HashMap<MediaId, bool>,
+    /// Media already checked writable in this `write_tx` batch.
+    writable_media: std::collections::HashSet<MediaId>,
 }
 
 impl BatchState {
@@ -309,7 +313,10 @@ impl BatchState {
         // A root-relative path is resolved once here; every key is absolute.
         let absolutized = super::root_ownership::ensure_root_owns_path(tx, file)?;
         let file = absolutized.as_ref().unwrap_or(file);
-        ensure_media_writable(tx, file.media_id)?;
+        if !self.writable_media.contains(&file.media_id) {
+            ensure_media_writable(tx, file.media_id)?;
+            self.writable_media.insert(file.media_id);
+        }
         let file_id = file.file_id.to_string();
         let before = read_file_summary_facts(tx, &file_id)?;
         let before_units = read_file_units(tx, &file_id)?;
@@ -386,6 +393,23 @@ impl BatchState {
         counters.file_changed();
         let after = read_file_summary_facts(tx, &file_id)?
             .ok_or_else(|| StoreError::Missing(format!("file {file_id}")))?;
+        // Only a source replacement advances the revision. A metadata-only
+        // rescan must not interrupt a capture already in progress.
+        if let Some(old) = &before {
+            if old.revision != after.revision {
+                super::source::cancel_stale_probe_work(
+                    tx,
+                    &file_id,
+                    ProbeFileChange::SourceReplaced,
+                )?;
+            } else if coverage_changed {
+                super::source::cancel_stale_probe_work(
+                    tx,
+                    &file_id,
+                    ProbeFileChange::CoverageChanged,
+                )?;
+            }
+        }
         self.affected
             .entry(file.media_id)
             .or_default()

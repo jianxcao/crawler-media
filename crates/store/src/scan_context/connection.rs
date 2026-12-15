@@ -25,6 +25,11 @@ impl crate::LibraryConnection<'_> {
         context: &ScanWriteContext,
         observations: Option<&[crate::metadata::NfoObservation]>,
     ) -> Result<bool, StoreError> {
+        if crate::scan_probe_obligations::is_watch_intake_pending_version(
+            &expected.version.source_version,
+        ) {
+            return Ok(false);
+        }
         let tx = crate::write_tx(self.library)?;
         if crate::library_write::rename_guard::has_active_file_rename(
             &tx,

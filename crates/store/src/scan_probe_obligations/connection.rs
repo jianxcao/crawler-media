@@ -30,6 +30,27 @@ impl crate::LibraryConnection<'_> {
         contexts: &[crate::ScanWriteContext],
         now_ms: i64,
     ) -> Result<(), StoreError> {
+        self.insert_scanned_files_in_contexts_with_outbox(rows, contexts, now_ms, &[])
+    }
+
+    pub fn insert_scanned_files_in_contexts_with_outbox(
+        &self,
+        rows: &[ScannedLedger],
+        contexts: &[crate::ScanWriteContext],
+        now_ms: i64,
+        outbox: &[crate::plugin_events::EmitOutboxEventInput],
+    ) -> Result<(), StoreError> {
+        self.record_scanned_files(rows, contexts, now_ms, outbox, None)
+    }
+
+    pub(super) fn record_scanned_files(
+        &self,
+        rows: &[ScannedLedger],
+        contexts: &[crate::ScanWriteContext],
+        now_ms: i64,
+        outbox: &[crate::plugin_events::EmitOutboxEventInput],
+        watch_proofs: Option<&[Option<WatchIntakeProof>]>,
+    ) -> Result<(), StoreError> {
         if rows.len() != contexts.len() {
             return Err(StoreError::Invalid(
                 "scan context count does not match files".into(),
@@ -45,7 +66,7 @@ impl crate::LibraryConnection<'_> {
         }
         let tx = crate::write_tx(self.library)?;
         let mut affected: HashMap<(String, MediaId), BatchChange> = HashMap::new();
-        for (scanned, context) in rows.iter().zip(contexts) {
+        for (i, (scanned, context)) in rows.iter().zip(contexts).enumerate() {
             let kind = media_kind(&tx, scanned.media_id)?;
             context.validate(&tx, Path::new(&scanned.path), kind)?;
             let path_key = crate::path_key::canonical_recorded_key(&tx, &scanned.path);
@@ -59,8 +80,12 @@ impl crate::LibraryConnection<'_> {
             }
             let library_id = context.library_id.to_string();
             ensure_media_writable(&tx, scanned.media_id)?;
-            let file = scanned_file(scanned, context);
-            insert_file_row(&tx, &file)?;
+            let mut file = scanned_file(scanned, context);
+            if let Some(proof) = watch_proofs.and_then(|proofs| proofs[i].as_ref()) {
+                super::watch::finalize_pending_watch(&tx, &mut file, proof)?;
+            } else {
+                insert_file_row(&tx, &file)?;
+            }
             let units = if kind == MediaKind::Video {
                 vec![UnitKey::WHOLE]
             } else {
@@ -112,6 +137,9 @@ impl crate::LibraryConnection<'_> {
             } else {
                 reduce_library_media(&tx, library_id, media_id)?;
             }
+        }
+        for ev in outbox {
+            crate::plugin_events::emit_outbox_event_in_tx(&tx, ev)?;
         }
         tx.commit()?;
         Ok(())
@@ -213,7 +241,9 @@ impl crate::LibraryConnection<'_> {
         obligation: &ScanProbeObligation,
         job_id: Option<&str>,
     ) -> Result<bool, StoreError> {
-        let changed = self.library.execute(
+        let tx = crate::write_tx(self.library)?;
+        let file_id = obligation.ledger_id.to_string();
+        let changed = tx.execute(
             "DELETE FROM file_probe_obligations
              WHERE file_id = ?1 AND created_at_ms = ?2 AND reason = ?3
                AND EXISTS (SELECT 1 FROM library_files f
@@ -228,13 +258,12 @@ impl crate::LibraryConnection<'_> {
                            AND j.status IN ('queued', 'running'))
                    )
                )",
-            params![
-                obligation.ledger_id.to_string(),
-                obligation.created_at_ms,
-                obligation.reason,
-                job_id
-            ],
+            params![file_id, obligation.created_at_ms, obligation.reason, job_id],
         )?;
+        if changed > 0 {
+            crate::probe_tasks::record_scan_metadata_ack(&tx, &file_id, job_id)?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 

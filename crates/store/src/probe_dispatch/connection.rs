@@ -284,12 +284,46 @@ impl crate::LibraryConnection<'_> {
         job_id: &str,
         ledger_id: &str,
     ) -> Result<bool, StoreError> {
-        let changed = self.library.execute(
+        let tx = crate::write_tx(self.library)?;
+        let unit_error: Option<Option<String>> = tx
+            .query_row(
+                "SELECT error FROM probe_job_units
+                 WHERE job_id = ?1 AND file_id = ?2
+                   AND status IN ('running', 'queued') AND stage = 'metadata'",
+                params![job_id, ledger_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(unit_error) = unit_error else {
+            return Ok(false);
+        };
+        if let Some(reason) = unit_error
+            .as_deref()
+            .and_then(|err| err.strip_prefix(crate::probe_tasks::FINGERPRINT_HANDOFF_CANCEL_PREFIX))
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_default();
+            tx.execute(
+                "UPDATE probe_job_units
+                 SET status = 'cancelled', error = ?3, analysis_claim_token = NULL
+                 WHERE job_id = ?1 AND file_id = ?2",
+                params![job_id, ledger_id, reason],
+            )?;
+            crate::probe_tasks::finalize_cancelled_metadata_handoff_in_tx(
+                &tx, job_id, ledger_id, reason, now,
+            )?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        let changed = tx.execute(
             "UPDATE probe_job_units SET status = 'queued', stage = 'fingerprint'
              WHERE job_id = ?1 AND file_id = ?2
                AND status IN ('running', 'queued') AND stage = 'metadata'",
             params![job_id, ledger_id],
         )?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 }

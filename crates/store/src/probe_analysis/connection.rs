@@ -39,6 +39,7 @@ impl crate::LibraryConnection<'_> {
             "UPDATE probe_job_units SET stage='analysis',status='queued',
             analysis_context_json=?3,analysis_claim_token=NULL,analysis_refresh_json=NULL
             WHERE job_id=?1 AND file_id=?2 AND stage='fingerprint' AND status='running'
+              AND json_extract(analysis_context_json,'$.marker_target_retired') IS NULL
               AND EXISTS(SELECT 1 FROM probe_jobs WHERE id=?1 AND status IN ('queued','running'))",
             params![
                 participant.dispatch.job_id,
@@ -175,6 +176,7 @@ impl crate::LibraryConnection<'_> {
         let sql=format!("SELECT u.job_id,u.file_id,u.analysis_context_json
             FROM probe_job_units u INDEXED BY probe_analysis_season WHERE u.stage='analysis' AND u.status='queued'
             AND json_extract(u.analysis_context_json,'$.media_id')=?1
+            AND json_extract(u.analysis_context_json,'$.marker_target_retired') IS NULL
             AND json_extract(u.analysis_context_json,'$.season')=?2 AND (u.job_id,u.file_id)>(?3,?4)
             AND EXISTS(SELECT 1 FROM probe_jobs j WHERE j.id=u.job_id AND j.status IN ('queued','running'))
             {} ORDER BY u.job_id,u.file_id LIMIT ?5",if job_filter.is_some(){"AND u.job_id=?6"}else{"AND ?6 IS NULL"});

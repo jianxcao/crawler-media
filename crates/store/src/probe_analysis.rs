@@ -1,6 +1,7 @@
 //! Durable capture-to-analysis ownership on existing probe units.
 mod connection;
 mod evidence;
+mod history;
 mod publication;
 mod read;
 mod reconcile;

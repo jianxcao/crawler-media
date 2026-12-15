@@ -156,6 +156,162 @@ fn admitted_capture_owns_receipt_without_relaxing_timed_retry_admission() {
 }
 
 #[test]
+fn superseding_recovered_capture_releases_its_stage() {
+    check_capture_retirement(|store, ledger| {
+        let retired = store
+            .library_write(|db| {
+                db.cancel_dormant_queued_units_for_ledgers_scoped(
+                    &[ledger.to_owned()],
+                    &Default::default(),
+                    false,
+                    "superseded",
+                )
+            })
+            .unwrap();
+        assert_eq!(retired, vec![("old".into(), ledger.to_owned())]);
+    });
+}
+
+#[test]
+fn bulk_cancel_releases_recovered_capture_stage() {
+    check_capture_retirement(|store, _| {
+        assert_eq!(
+            store
+                .cancel_queued_probe_work(None, "cancelled")
+                .unwrap()
+                .cancelled_units,
+            1
+        );
+    });
+}
+
+#[test]
+fn cancelling_unit_releases_recovered_capture_stage() {
+    check_capture_retirement(|store, ledger| {
+        store
+            .cancel_probe_unit("old", ledger, "file_missing")
+            .unwrap();
+    });
+}
+
+#[test]
+fn cancelling_job_releases_recovered_capture_stage() {
+    check_capture_retirement(|store, _| {
+        store.cancel_probe_job("old", "cancelled").unwrap();
+    });
+}
+
+#[test]
+fn missing_then_restored_source_releases_recovered_capture_stage() {
+    check_capture_retirement(|store, ledger| {
+        let id = ledger.parse().unwrap();
+        let observe = |presence, missing_at, now| {
+            let file = store.file_coverage_by_id(id).unwrap().unwrap();
+            store
+                .apply_ledger_presence(
+                    &[store::LedgerPresenceObservation {
+                        path_key: file.path_key.clone(),
+                        file,
+                        presence,
+                        missing_at,
+                        observed_source: None,
+                    }],
+                    store::LedgerPresenceMode::Verify,
+                    now,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            observe(domain::FilePresence::Missing, None, 1200).missing,
+            1
+        );
+        assert_eq!(
+            observe(domain::FilePresence::Present, Some(1200), 1300).restored,
+            1
+        );
+    });
+}
+
+#[test]
+fn disabling_optional_detection_releases_recovered_capture_stage() {
+    for settings in [(false, true), (true, false)] {
+        check_capture_retirement(|store, ledger| {
+            let file = store
+                .file_coverage_by_id(ledger.parse().unwrap())
+                .unwrap()
+                .unwrap();
+            let library = file.file.library_id.to_string();
+            store
+                .set_library_intro_settings(&library, settings.0, settings.1)
+                .unwrap();
+            store
+                .set_library_intro_settings(&library, true, true)
+                .unwrap();
+        });
+    }
+}
+
+fn check_capture_retirement(cancel: impl FnOnce(&Store, &str)) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (media, row) = create_test_media_and_ledger(&store, "restart.strm");
+    let ledger = row.file_id.unwrap().to_string();
+    let key = ProbeStageKey {
+        ledger_id: ledger.clone(),
+        context_key: "capture".into(),
+        stage: ProbeStage::Intro,
+    };
+    let start = |job: &str| {
+        assert!(
+            store
+                .create_probe_job(
+                    job,
+                    "fingerprint_probe",
+                    &media.id.to_string(),
+                    Some(1),
+                    "scope",
+                    &[ProbeJobUnitSpec {
+                        ledger_id: &ledger,
+                        kind: "tv",
+                        force_fingerprint: true,
+                        reuse_fingerprint_cache: true,
+                        overwrite_markers: false,
+                        reuse_media_info_cache: true,
+                    }],
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .start_probe_unit(job, &ledger, store::ProbeDispatchStage::Fingerprint)
+                .unwrap()
+        );
+        assert!(
+            store
+                .library_write(|db| db.claim_admitted_capture_stage(&key, job, 1000))
+                .unwrap()
+        );
+    };
+    start("old");
+    store.reset_running_probe_units().unwrap();
+    cancel(&store, &ledger);
+    let stage = store.get_probe_stage(&key).unwrap().unwrap();
+    assert_eq!(stage.status, ProbeStageStatus::Cancelled);
+    assert!(stage.active_job_id.is_none());
+    start("new");
+    assert!(
+        !store
+            .finish_probe_stage(&key, "old", &ProbeStageCompletion::Succeeded, 2000)
+            .unwrap()
+    );
+    assert!(
+        store
+            .finish_probe_stage(&key, "new", &ProbeStageCompletion::Succeeded, 2000)
+            .unwrap()
+    );
+}
+
+#[test]
 fn partial_job_is_terminal_after_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();

@@ -92,8 +92,8 @@ impl crate::Store {
     /// In Purge mode: Missing removes the row whether or not it was marked
     /// missing; Present clears `missing_at`.
     ///
-    /// A `pending` file observed as present is the crash-recovery case: its bytes
-    /// completed Transfer, so it becomes published content.
+    /// A pending Transfer observed as present can be recovered here. A Watch
+    /// reservation requires its own stronger placement proof before publication.
     pub fn apply_ledger_presence(
         &self,
         observations: &[LedgerPresenceObservation],
@@ -141,6 +141,16 @@ fn apply_observation(
         result.skipped += 1;
         return Ok(None);
     };
+    // Ordinary Transfer recovery only observes the destination. Watch must
+    // consume its own proof and publish the original receipt and outbox together.
+    if publication == "pending"
+        && crate::scan_probe_obligations::is_watch_intake_pending_version(
+            &file.version.source_version,
+        )
+    {
+        result.skipped += 1;
+        return Ok(None);
+    }
     if crate::library_write::rename_guard::has_active_file_rename(tx, &file_id)? {
         tracing::debug!(file_id, "跳过活动整理中的文件存在性变更");
         result.skipped += 1;

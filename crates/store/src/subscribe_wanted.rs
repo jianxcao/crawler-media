@@ -81,6 +81,27 @@ impl Store {
         })
     }
 
+    pub fn record_wanted_grab_for_operation(
+        &self,
+        subscribe_id: SubscribeId,
+        season: Option<u32>,
+        episode: Option<u32>,
+        title: &str,
+        now: i64,
+        operation_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.with_subscribe_write(|db| {
+            db.record_wanted_grab_for_operation(
+                subscribe_id,
+                season,
+                episode,
+                title,
+                now,
+                operation_id,
+            )
+        })
+    }
+
     /// 转移完成：该单元已入库。
     pub fn mark_wanted_imported(
         &self,

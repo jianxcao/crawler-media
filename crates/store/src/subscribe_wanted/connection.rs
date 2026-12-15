@@ -84,14 +84,54 @@ impl crate::SubscribeConnection<'_> {
         title: &str,
         now: i64,
     ) -> Result<(), StoreError> {
+        self.record_wanted_grab_for_operation(subscribe_id, season, episode, title, now, None)
+    }
+
+    pub fn record_wanted_grab_for_operation(
+        &self,
+        subscribe_id: SubscribeId,
+        season: Option<u32>,
+        episode: Option<u32>,
+        title: &str,
+        now: i64,
+        operation_id: Option<&str>,
+    ) -> Result<(), StoreError> {
         let (s, e) = wanted_key(season, episode);
         self.subscribe.execute(
-            "INSERT INTO subscribe_wanted (subscribe_id, season, episode, grab_title, grabbed_at, last_search_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+            "INSERT INTO subscribe_wanted
+                (subscribe_id, season, episode, grab_title, grabbed_at, last_search_at, grab_operation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
              ON CONFLICT(subscribe_id, season, episode) DO UPDATE SET
                grab_title = excluded.grab_title,
-               grabbed_at = COALESCE(grabbed_at, excluded.grabbed_at)",
-            params![subscribe_id.to_string(), s, e, title, now],
+               grabbed_at = COALESCE(grabbed_at, excluded.grabbed_at),
+               grab_operation_id = excluded.grab_operation_id",
+            params![subscribe_id.to_string(), s, e, title, now, operation_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn backfill_wanted_grab_if_empty_for_operation(
+        &self,
+        subscribe_id: SubscribeId,
+        season: Option<u32>,
+        episode: Option<u32>,
+        title: &str,
+        now: i64,
+        operation_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let (s, e) = wanted_key(season, episode);
+        self.subscribe.execute(
+            "INSERT INTO subscribe_wanted
+                (subscribe_id, season, episode, grab_title, grabbed_at, last_search_at, grab_operation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
+             ON CONFLICT(subscribe_id, season, episode) DO UPDATE SET
+               grab_title = excluded.grab_title,
+               grabbed_at = excluded.grabbed_at,
+               grab_operation_id = excluded.grab_operation_id
+             WHERE subscribe_wanted.grab_title IS NULL
+               AND subscribe_wanted.grabbed_at IS NULL
+               AND subscribe_wanted.grab_operation_id IS NULL",
+            params![subscribe_id.to_string(), s, e, title, now, operation_id],
         )?;
         Ok(())
     }

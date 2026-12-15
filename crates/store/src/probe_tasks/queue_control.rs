@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusqlite::{OptionalExtension, params};
 
+use super::fingerprint_control::cancel_stage_state_for_unit;
 use super::{Store, StoreError, counters, now_ms};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -101,6 +102,7 @@ impl crate::LibraryConnection<'_> {
     ) -> Result<ProbeCancelSummary, StoreError> {
         let tx = crate::write_tx(self.library)?;
         let targets = select_queued_units(&tx, library_id)?;
+        let now = now_ms();
         let mut cancelled_file_ids = Vec::with_capacity(targets.len());
         let mut cancelled_seen = BTreeSet::new();
         let mut affected_jobs = BTreeSet::new();
@@ -112,6 +114,7 @@ impl crate::LibraryConnection<'_> {
             )?;
             for (job_id, file_id, stage) in targets {
                 if update.execute(params![job_id, file_id, reason])? > 0 {
+                    cancel_stage_state_for_unit(&tx, &file_id, &job_id, reason, now)?;
                     if stage == "analysis" {
                         analysis_targets.push((job_id.clone(), file_id.clone()));
                     }
@@ -135,6 +138,7 @@ impl crate::LibraryConnection<'_> {
             )?;
             for (job_id, file_id, _) in residual {
                 if update.execute(params![job_id, file_id, reason])? > 0 {
+                    cancel_stage_state_for_unit(&tx, &file_id, &job_id, reason, now)?;
                     affected_jobs.insert(job_id);
                     if cancelled_seen.insert(file_id.clone()) {
                         cancelled_file_ids.push(file_id);
@@ -142,7 +146,6 @@ impl crate::LibraryConnection<'_> {
                 }
             }
         }
-        let now = now_ms();
         for job_id in affected_jobs {
             reconcile_cancelled_job(&tx, &job_id, reason, now)?;
         }
@@ -213,12 +216,35 @@ impl crate::LibraryConnection<'_> {
         exempt_job_ids: &HashSet<String>,
         reason: &str,
     ) -> Result<Vec<(String, String)>, StoreError> {
+        self.cancel_dormant_queued_units_for_ledgers_scoped(
+            ledger_ids,
+            exempt_job_ids,
+            true,
+            reason,
+        )
+    }
+
+    /// Like [`Self::cancel_dormant_queued_units_for_ledgers`], but when only the
+    /// standalone fingerprint queue is paused (`include_metadata == false`),
+    /// runnable `stage = 'metadata'` units are preserved rather than cancelled.
+    pub fn cancel_dormant_queued_units_for_ledgers_scoped(
+        &self,
+        ledger_ids: &[String],
+        exempt_job_ids: &HashSet<String>,
+        include_metadata: bool,
+        reason: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
         if ledger_ids.is_empty() {
             return Ok(Vec::new());
         }
         let tx = crate::write_tx(self.library)?;
         let ledger_json = serde_json::to_string(ledger_ids)?;
-        let targets = select_non_exempt_queued_for_ledgers(&tx, &ledger_json, exempt_job_ids)?;
+        let targets = select_non_exempt_queued_for_ledgers(
+            &tx,
+            &ledger_json,
+            exempt_job_ids,
+            include_metadata,
+        )?;
         if targets.is_empty() {
             tx.commit()?;
             return Ok(Vec::new());
@@ -239,7 +265,12 @@ impl crate::LibraryConnection<'_> {
         for (job_id, file_id) in analysis_targets {
             crate::probe_analysis::transfer_reconciliation(&tx, &job_id, &file_id)?;
         }
-        let residual = select_non_exempt_queued_for_ledgers(&tx, &ledger_json, exempt_job_ids)?;
+        let residual = select_non_exempt_queued_for_ledgers(
+            &tx,
+            &ledger_json,
+            exempt_job_ids,
+            include_metadata,
+        )?;
         if !residual.is_empty() {
             cancel_selected_targets(
                 &tx,
@@ -452,14 +483,16 @@ fn select_non_exempt_queued_for_ledgers(
     tx: &rusqlite::Connection,
     ledger_json: &str,
     exempt_job_ids: &HashSet<String>,
+    include_metadata: bool,
 ) -> Result<Vec<(String, String, String)>, StoreError> {
     let mut stmt = tx.prepare(
         "SELECT u.job_id, u.file_id, u.stage
          FROM probe_job_units u
          WHERE u.file_id IN (SELECT value FROM json_each(?1))
-           AND u.status = 'queued'",
+           AND u.status = 'queued'
+           AND (?2 != 0 OR u.stage IN ('fingerprint', 'analysis'))",
     )?;
-    let rows = stmt.query_map([ledger_json], |row| {
+    let rows = stmt.query_map(params![ledger_json, i64::from(include_metadata)], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -491,6 +524,7 @@ fn cancel_selected_targets(
     )?;
     for (job_id, file_id, stage) in targets {
         if update.execute(params![job_id, file_id, reason])? > 0 {
+            cancel_stage_state_for_unit(tx, &file_id, &job_id, reason, now_ms())?;
             if stage == "analysis"
                 && let Some(list) = analysis_targets.as_deref_mut()
             {

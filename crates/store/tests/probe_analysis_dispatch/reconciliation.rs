@@ -84,6 +84,152 @@ fn intro_only_observation_cannot_claim_a_later_complete_target_handoff() {
 #[allow(dead_code)]
 mod model_bundle;
 
+fn change_coverage_and_return(store: &Store, file: &domain::LibraryFile) {
+    // Change the target and change it back, retaining bytes and the sample.
+    let scope = store::library_write::WriteScope {
+        library_id: file.library_id,
+        config_revision: store
+            .library_config_revision(&file.library_id.to_string())
+            .unwrap(),
+    };
+    for episode in [3, 1] {
+        store
+            .publish_files(
+                &scope,
+                &[store::library_write::FilePublication {
+                    file,
+                    units: &[domain::UnitKey::new(1, episode)],
+                    expected_version: Some(&file.version),
+                    nfo_observation: None,
+                    probe_required: false,
+                }],
+                1000,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn round29_adaptive_followups_require_current_history_and_a_reusable_plan() {
+    for (retired, plan_mode) in [
+        (true, Some("adaptive")),
+        (false, None),
+        (false, Some("full_window")),
+        (false, Some("adaptive")),
+    ] {
+        let f = Fixture::new();
+        let mut request = f.captured(1);
+        request.sampling_mode = "adaptive".into();
+        let sample = model_bundle::capture(&f.store, &request.target.file, 1);
+        let selected = [sample.sample_id];
+        let prepare = |request: &ProbeAnalysisRequest| {
+            f.store
+                .prepare_probe_analysis(request)
+                .unwrap()
+                .select_samples(&selected)
+                .unwrap()
+        };
+        let previous = prepare(&request);
+        if let Some(plan_mode) = plan_mode {
+            let plan = serde_json::json!({
+                "sampling_mode": plan_mode,
+                "policy": marker::SamplingPolicy::default(),
+                "searches": [{
+                    "kind": "intro", "windows": [{"start_ms": 0, "end_ms": 180000}]
+                }],
+                "selected_samples": selected,
+            });
+            assert!(
+                f.store
+                    .put_probe_sampling_plan(
+                        &request.dispatch.job_id,
+                        &request.dispatch.ledger_id,
+                        &plan.to_string(),
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(f.store.advance_probe_unit_to_analysis(&previous).unwrap());
+        assert!(
+            f.store
+                .put_probe_detection_outcome(
+                    &request.dispatch.job_id,
+                    &request.dispatch.ledger_id,
+                    r#"{"status":"partial","available_reference_key":"old"}"#,
+                )
+                .unwrap()
+        );
+        f.store
+            .finish_probe_unit(
+                &request.dispatch.job_id,
+                &request.dispatch.ledger_id,
+                true,
+                None,
+            )
+            .unwrap();
+        f.store
+            .finish_probe_job(&request.dispatch.job_id, true, None)
+            .unwrap();
+        let file = &request.target.file;
+        if retired {
+            change_coverage_and_return(&f.store, file);
+        }
+        let current = ProbeAnalysisRequest {
+            target: f.store.file_coverage_by_id(file.file_id).unwrap().unwrap(),
+            // Off-writer season references observe samples, not a live stage.
+            capture_context_key: String::new(),
+            required_kinds: vec![],
+            ..request.clone()
+        };
+        let candidate = prepare(&current);
+        let mut trigger_request = f.captured(2);
+        trigger_request.sampling_mode = "adaptive".into();
+        let trigger_sample = model_bundle::capture(&f.store, &trigger_request.target.file, 2);
+        let trigger = f
+            .store
+            .prepare_probe_analysis(&trigger_request)
+            .unwrap()
+            .select_samples(&[trigger_sample.sample_id])
+            .unwrap();
+        assert!(f.store.advance_probe_unit_to_analysis(&trigger).unwrap());
+        assert!(
+            f.store
+                .refresh_probe_analysis_targets(&store::ProbeAnalysisReconcile {
+                    trigger,
+                    expected_cursor: None,
+                    reference_key: "new".into(),
+                    candidates: vec![candidate],
+                    next_cursor: None,
+                })
+                .unwrap()
+        );
+        let followup = f
+            .store
+            .active_probe_unit_for_ledger(&request.dispatch.ledger_id)
+            .unwrap();
+        // Also exercise the reader used by both background candidate pickers.
+        // After scheduling this refers to the new row; only the retired case
+        // still has the original unit as its newest history.
+        if retired {
+            assert!(followup.is_none(), "retired outcome scheduled {followup:?}");
+            assert!(
+                f.store
+                    .current_probe_analysis_outcome(&current.target.file)
+                    .unwrap()
+                    .is_none()
+            );
+        } else if plan_mode == Some("adaptive") {
+            let followup = followup.expect("the current plan is reusable");
+            assert_eq!(followup.stage, ProbeDispatchStage::Analysis);
+            assert!(followup.sampling_plan_json.is_some());
+        } else {
+            let followup = followup.expect("current result is still eligible for ordinary capture");
+            assert_eq!(followup.stage, ProbeDispatchStage::Fingerprint);
+            assert!(followup.sampling_plan_json.is_none());
+        }
+    }
+}
+
 #[test]
 fn selected_reference_identity_excludes_unused_alternate_samples() {
     let f = Fixture::new();

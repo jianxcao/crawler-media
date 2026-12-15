@@ -29,6 +29,9 @@ pub use writer_rank::{WriterRank, WriterRankGuard};
 pub use writers::{App, Db, Writers};
 mod pending_file_deletions;
 mod pending_progress;
+pub use pending_progress::{
+    DeferredFileSelection, PendingSelectionCheck, PendingSelectionEvidence,
+};
 mod protocol_index;
 mod query_projection;
 pub use chapter_frame_tasks::{
@@ -39,7 +42,10 @@ pub use chapter_frame_tasks::{
 mod collections;
 pub use collections::{CollectionItemFacts, CollectionItemPage, CollectionRead, UserCollection};
 mod data_retention;
+pub mod download_operations;
+pub use download_operations::*;
 mod downloaders;
+pub use downloaders::DeleteDownloaderStatus;
 mod episode_panorama;
 pub use episode_panorama::{
     EpisodeAvailability, EpisodeAvailabilityStatus, EpisodePanorama, OwnedEpisodeTarget,
@@ -134,10 +140,19 @@ mod scanned_ledger;
 pub mod schema;
 pub use scan_operations::{ScanOperation, ScanOperationStatus};
 pub use scan_probe_obligations::ScannedLedger;
-pub use scan_probe_obligations::{MAX_SCAN_BATCH, ScanProbeObligation};
+pub use scan_probe_obligations::{
+    MAX_SCAN_BATCH, ScanProbeObligation, WATCH_INTAKE_PUBLICATION_REVISION, WatchIntakeProof,
+    WatchIntakeReservation, WatchIntakeSource,
+};
 mod search_history;
 pub use search_history::{HistoryDeleteOutcome, HistoryDeletePlan};
+mod site_maintenance_receipts;
+pub use site_maintenance_receipts::*;
 mod sites;
+pub use sites::{CredentialEpoch, ManualCredentialWrite, SiteObservation};
+pub mod plugin_events;
+pub mod plugins;
+pub use plugin_events::*;
 mod subscribe_compensation;
 mod subscribe_detach;
 mod subscribe_job_sync;
@@ -180,8 +195,8 @@ pub use fingerprint_models::{
 pub use fingerprint_samples::{FingerprintSampleQuery, StoredFingerprintSample};
 pub use libraries::{Library, PreparedLibraryRoots};
 pub use library::{
-    MarkerAnalysisScope, MarkerResultReplacement, MissingFile, SourceObservation, SourceSnapshot,
-    StoredFileMarker, observe_sources, observe_sources_with,
+    DirectCloudMarkerGuard, MarkerAnalysisScope, MarkerResultReplacement, MissingFile,
+    SourceObservation, SourceSnapshot, StoredFileMarker, observe_sources, observe_sources_with,
 };
 pub use library_ownership::{LibraryOwnership, classify_new_file};
 pub use playback::{
@@ -195,13 +210,17 @@ pub use probe_state::{
     retry_delay_ms,
 };
 pub use probe_tasks::{
-    ProbeCancelSummary, ProbeJob, ProbeJobUnit, ProbeJobUnitSpec, ProbeLibraryQueueSummary,
-    ProbeQueueSummary,
+    BatchMarkerDiagnostics, DIAGNOSTICS_BATCH_CHUNK, FingerprintCancelScope,
+    FingerprintCancelSummary, FingerprintQueueCounts, MarkerDiagnosticTarget, ProbeCancelSummary,
+    ProbeJob, ProbeJobUnit, ProbeJobUnitSpec, ProbeLibraryQueueSummary, ProbeQueueSummary,
 };
 pub use read_freshness::{FileReadRevision, ReadFingerprint};
 pub use roots::LibraryRoot;
 pub use subscribe_wanted::WantedHistory;
-pub use subscribes::{PendingDownload, SubscribeViewInput};
+pub use subscribes::{
+    ObservedPending, PendingDownload, ReplayedPendingInput, ReplayedPendingOutcome,
+    SubscribeViewInput,
+};
 
 mod error;
 mod handle;
@@ -209,7 +228,7 @@ mod time;
 
 pub use error::StoreError;
 pub use handle::Store;
-pub use time::{now_rfc3339, rfc3339_from_secs, unix_now};
+pub use time::{now_rfc3339, rfc3339_from_secs, unix_now, unix_now_ms};
 
 mod metadata_language;
 pub use metadata_language::{MetadataLanguageOperation, MetadataLanguageState};

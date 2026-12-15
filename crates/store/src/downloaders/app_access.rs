@@ -1,4 +1,4 @@
-use crate::{DownloaderRow, Store, StoreError};
+use crate::{DeleteDownloaderStatus, DownloaderRow, Store, StoreError};
 use domain::DownloaderId;
 
 impl Store {
@@ -38,8 +38,22 @@ impl Store {
         self.with_app_read(|app| app.get_downloader(id))
     }
 
-    pub fn delete_downloader(&self, id: DownloaderId) -> Result<bool, StoreError> {
+    pub fn delete_downloader(
+        &self,
+        id: DownloaderId,
+    ) -> Result<DeleteDownloaderStatus, StoreError> {
         self.with_app(|app| app.delete_downloader(id))
+    }
+
+    pub fn list_pending_downloader_cleanups(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<DownloaderId>, StoreError> {
+        self.with_app_read(|app| app.list_pending_downloader_cleanups(limit))
+    }
+
+    pub fn complete_downloader_cleanup(&self, id: DownloaderId) -> Result<bool, StoreError> {
+        self.with_app(|app| app.complete_downloader_cleanup(id))
     }
 
     pub fn default_downloader(&self) -> Result<Option<DownloaderRow>, StoreError> {
