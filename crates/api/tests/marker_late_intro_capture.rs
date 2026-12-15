@@ -385,6 +385,106 @@ async fn early_outro_clipped_at_default_180s_tail_expands_to_300s_and_publishes(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_sibling_initial_captures_defer_premature_late_intro_expansion() {
+    use api::probe_manager::clock::ProbeClock;
+    let (s, engine) = scenario(4, -1, 0, None).await;
+    engine
+        .mixed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let ep4_path = s.ledgers[3].file.path.to_string_lossy().into_owned();
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate_hook = gate.clone();
+    let ep4_hook = ep4_path.clone();
+    *engine.on_capture.lock().unwrap() = Some(std::sync::Arc::new(move |req| {
+        if req.path.to_string_lossy() == ep4_hook {
+            while !gate_hook.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }));
+
+    for row in &s.ledgers {
+        let mut u = unit(row);
+        u.force_fingerprint = false;
+        assert!(s.manager.enqueue(u), "enqueue episode probe");
+    }
+
+    // Wait until E01..E03 finish their initial [0, 180_000] capture and run analysis
+    // while E04 is still blocked inside its initial capture.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let done_first_three = s.ledgers[..3].iter().all(|row| {
+                s.store
+                    .active_probe_unit_for_ledger(&row.file.file_id.to_string())
+                    .unwrap()
+                    .is_none()
+            });
+            if done_first_three {
+                break;
+            }
+            if !s
+                .store
+                .pending_probe_analysis_keys(None, 1)
+                .unwrap()
+                .is_empty()
+            {
+                s.clock.set(s.clock.now_ms() + 2_000);
+                s.manager.wake_dispatch();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Release E04 so the 3 matching episodes (E02, E03, E04) form the stable [30s, 110s] template.
+    gate.store(true, std::sync::atomic::Ordering::Release);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let active_jobs = s
+                .store
+                .has_pending_initial_season_captures(s.media_id, 1)
+                .unwrap();
+            let pending_analysis = !s
+                .store
+                .pending_probe_analysis_keys(None, 1)
+                .unwrap()
+                .is_empty();
+            let all_verified = s.ledgers[1..].iter().all(|row| {
+                s.store
+                    .get_file_marker(row.file.file_id, row.units[0])
+                    .unwrap()
+                    .and_then(|m| m.intro_start_ms)
+                    == Some(30_000)
+            });
+            if !active_jobs && !pending_analysis && all_verified {
+                break;
+            }
+            if pending_analysis {
+                s.clock.set(s.clock.now_ms() + 2_000);
+                s.manager.wake_dispatch();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    s.manager.shutdown_workers().await.unwrap();
+
+    let requests = engine.requests.lock().unwrap();
+    for row in &s.ledgers[1..] {
+        let p = row.file.path.to_string_lossy();
+        let expanded = requests
+            .iter()
+            .any(|(path, w)| path == p.as_ref() && w.start_ms == 120_000 && w.end_ms == 420_000);
+        assert!(
+            !expanded,
+            "matching episode {p} must not trigger premature [120s, 420s] expansion while sibling initial captures are pending"
+        );
+    }
+}
+
 #[path = "marker_late_intro_capture/mixed_reuse.rs"]
 mod mixed_reuse;
 #[path = "marker_late_intro_capture/review_conflict.rs"]

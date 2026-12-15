@@ -67,6 +67,51 @@ fn head_exception_requires_every_current_source_and_clock_fact() {
 }
 
 #[test]
+fn sub_tick_negative_head_origin_within_one_tick_covers_physical_zero_while_deeper_shift_is_rejected()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let payloads = container::payloads_seconds(dir.path(), 32);
+    let path = dir.path().join("head_subtick.mka");
+    container::write(&path, &payloads, false, 0, |_| 0);
+    let captured = capture(&path, 0, 30_000);
+
+    // Real-world Matroska 1ms quantization on 44.1kHz AAC can place the proven
+    // origin interval slightly below 0 within a single source tick (e.g. -497..-124us).
+    let mut sub_tick = captured.clone();
+    let p = sub_tick.metrics.quantized_mapping.as_mut().unwrap();
+    p.origin_min_us = -497;
+    p.origin_max_us = -124;
+    assert!(
+        marker::boundary::evidence::complete_pcm(&sub_tick),
+        "sub-tick negative head origin covers t=0 with zero leading gap"
+    );
+    assert!(
+        marker::boundary::evidence::capture_origin_covers_request_start(&sub_tick),
+        "sub-tick negative head origin covers requested start_ms=0"
+    );
+    assert!(
+        marker::boundary::evidence::complete_guards(
+            &sub_tick,
+            marker::boundary::Interval {
+                start_ms: 0,
+                end_ms: 20_000,
+            },
+            marker::SegmentKind::Intro,
+            Some(32_000),
+            &marker::boundary::BoundaryPolicy::default(),
+        ),
+        "physical head intro must pass guards under sub-tick negative origin"
+    );
+
+    // A deeper shift reaching -source_tick_us (-1000us) or beyond must remain rejected.
+    let mut at_tick = captured.clone();
+    let p = at_tick.metrics.quantized_mapping.as_mut().unwrap();
+    p.origin_min_us = -1500;
+    p.origin_max_us = -1000;
+    assert_rejected(&at_tick, 0., "origin at or below -source_tick_us");
+}
+
+#[test]
 fn real_leading_loss_interior_and_tail_guards_are_never_borrowed() {
     let dir = tempfile::tempdir().unwrap();
     let payloads = container::payloads_seconds(dir.path(), 32);

@@ -40,7 +40,7 @@ full_window 与 adaptive 共用质量和边界政策。指纹候选需要有效�
 
 AAC-LC、44100/48000Hz、双声道、1024 native samples/frame、已验证 ASC 和 Matroska 1ms 时钟的受支持子集使用量化时钟证明。其他受支持的细时钟路径保留各自证明规则，不把不支持的格式猜成已验证格式。
 
-量化采集从同次 FFprobe 的包位置、frame 对应关系、native sample count、skip/discard 和 encoded bytes 取得源证据，只对已拥有的字节做本地解码。独立 block/lace 首锚约束同一 phase 交集，原始 tick 描述时钟精度，不能当作逐帧随意容差。证据最多 32MiB/16384 packets；超界、缺失、歧义或损坏明确拒绝，不增加第二次源读取来掩盖失败。
+量化采集从同次 FFprobe 的包位置、frame 对应关系、native sample count、skip/discard 和 encoded bytes 取得源证据，只对已拥有的字节做本地解码。独立 block/lace 首锚约束同一 phase 交集，原始 tick 描述时钟精度，不能当作逐帧随意容差。证据最多 64MiB/16384 packets；超界、缺失、歧义或损坏明确拒绝，不增加第二次源读取来掩盖失败。
 
 量化证明保留 origin 的上下界、native rate、source tick、包/block 数、实际样本数、payload 摘要和证明类型。候选、模型、参考和 guard 都取合法映射的保守交集并向内取整，不能强制归零或加固定秒偏移。
 

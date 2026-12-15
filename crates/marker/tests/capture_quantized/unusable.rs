@@ -38,7 +38,7 @@ fn untrusted_probe_output_is_bounded_and_never_promoted_to_pcm_evidence() {
     let missing = dir.path().join("missing.json");
     std::fs::write(&missing, serde_json::to_vec(&proof).unwrap()).unwrap();
     let fake = dir.path().join("ffprobe");
-    std::fs::write(&fake, "#!/usr/bin/env python3\nimport os,sys\ncase=os.environ['CM_PROOF_CASE']\nif case=='capacity':sys.stdout.buffer.write(b' '*(32*1024*1024+1))\nelif case=='malformed':sys.stdout.write('{broken')\nelse:sys.stdout.buffer.write(open(os.environ['CM_PROOF_FILE'],'rb').read())\n").unwrap();
+    std::fs::write(&fake, "#!/usr/bin/env python3\nimport os,sys\ncase=os.environ['CM_PROOF_CASE']\nif case=='capacity':sys.stdout.buffer.write(b' '*(64*1024*1024+1))\nelif case=='malformed':sys.stdout.write('{broken')\nelse:sys.stdout.buffer.write(open(os.environ['CM_PROOF_FILE'],'rb').read())\n").unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!(
         "{}:{}",

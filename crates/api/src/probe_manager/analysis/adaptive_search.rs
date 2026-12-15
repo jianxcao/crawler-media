@@ -293,6 +293,19 @@ fn next_window(
         if independent < policy.seed_count && !stable_intro {
             return NextCapture::Stop;
         }
+        if !stable_intro
+            && independent < policy.max_seed_count
+            && let Some(first) = claim.participants.first()
+            && manager
+                .store
+                .has_pending_initial_season_captures(
+                    first.context().media_id,
+                    first.context().season,
+                )
+                .unwrap_or(false)
+        {
+            return NextCapture::Stop;
+        }
         search.next(evidence.duration_ms, policy.max_windows_per_kind)
     } else {
         outro_fallback(manager, claim, search, evidence, inputs, policy)

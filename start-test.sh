@@ -409,7 +409,7 @@ start_backend() {
   printf '\n=== [START BACKEND %s] ===\n' "$(date)" >>"$BACKEND_LOG"
   launch backend env \
     RUST_LOG="${RUST_LOG:-info,api=debug,crawler_media=debug,domain=debug,indexer=debug,media=debug,downloader=debug,library=debug,subscribe=debug,filter=debug,release=debug,hooks=debug,jobs=debug,playback=debug,marker=debug,html5ever=off,selectors=warn}" \
-    CRAWLER_MEDIA_FFMPEG_LOG_LEVEL="${CRAWLER_MEDIA_FFMPEG_LOG_LEVEL:-verbose}" \
+    CRAWLER_MEDIA_FFMPEG_LOG_LEVEL="${CRAWLER_MEDIA_FFMPEG_LOG_LEVEL:-info}" \
     CRAWLER_MEDIA_DATA="$DATA_DIR" \
     CRAWLER_MEDIA_TOKEN="$TOKEN" \
     CRAWLER_MEDIA_ADMIN_PASSWORD="${ADMIN_PASSWORD:-test-admin-secret-password}" \

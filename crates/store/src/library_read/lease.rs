@@ -146,7 +146,11 @@ impl ReaderLease {
             };
             effective.check()?;
             return result.map_err(|error| {
-                tracing::error!(database = self.pool.database, %error, "reader SQL failed");
+                if matches!(error, StoreError::Missing(_)) {
+                    tracing::debug!(database = self.pool.database, %error, "reader query returned missing");
+                } else {
+                    tracing::error!(database = self.pool.database, %error, "reader SQL failed");
+                }
                 error.into()
             });
         }
@@ -298,7 +302,11 @@ impl ReaderLease {
                     return Err(LibraryReadError::Closed);
                 }
                 result.map_err(|error| {
-                    tracing::error!(database = pool.database, error = %error, "reader SQL failed");
+                    if matches!(error, StoreError::Missing(_)) {
+                        tracing::debug!(database = pool.database, error = %error, "reader query returned missing");
+                    } else {
+                        tracing::error!(database = pool.database, error = %error, "reader SQL failed");
+                    }
                     error.into()
                 })
             }

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PROOF_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PROOF_BYTES: usize = 64 * 1024 * 1024;
 const PROOF_ENTRIES: &str = "packet=stream_index,pts,pos,size,data:packet_side_data=side_data_type,skip_samples,discard_padding:frame=stream_index,pts,pkt_pos,pkt_size,nb_samples:stream=index,codec_name,profile,sample_rate,channels,time_base,extradata,initial_padding:format=format_name,start_time";
 
 fn preroll_ms(rate: u32) -> i64 {
@@ -257,4 +257,16 @@ pub(super) fn capture(
         "【声纹】同次包证据与本地 AAC 解码完成"
     );
     Ok(captured)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_PROOF_BYTES;
+
+    #[test]
+    fn proof_output_cap_covers_full_300s_bounded_packet_budget() {
+        const {
+            assert!(MAX_PROOF_BYTES >= 64 * 1024 * 1024);
+        }
+    }
 }

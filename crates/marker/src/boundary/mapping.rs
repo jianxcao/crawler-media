@@ -38,11 +38,12 @@ pub(super) fn quantized_origin(capture: &CapturedFingerprint) -> Option<(i128, i
 pub(super) fn quantized_head_start(capture: &CapturedFingerprint) -> Option<i64> {
     let (min, max) = quantized_origin(capture)?;
     let source = capture.metrics.source_facts.as_ref()?;
+    let tick = i128::from(capture.metrics.quantized_mapping.as_ref()?.source_tick_us);
     if capture.window.start_ms != 0
         || source.format_start_time_us != Some(0)
         || source.stream_start_pts != Some(0)
         || min > 0
-        || max < 0
+        || max <= -tick
     {
         return None;
     }
@@ -89,8 +90,13 @@ pub(super) fn quantized_covers_window(capture: &CapturedFingerprint) -> bool {
     else {
         return false;
     };
+    let effective_end_origin_us = if capture.window.start_ms == 0 {
+        max_us.max(0)
+    } else {
+        max_us
+    };
     sample_count >= requested_samples
-        && max_us * 16 + i128::from(sample_count) * 1000
+        && effective_end_origin_us * 16 + i128::from(sample_count) * 1000
             >= i128::from(capture.window.end_ms) * 16_000
 }
 
