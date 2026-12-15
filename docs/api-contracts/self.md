@@ -34,9 +34,9 @@
 
 ### Site
 
-`{id, name, url, profile_id, cookie: null, api_key: null, rss_url?, proxy?, rate_limit_per_minute?, cdp_url?, downloader_id?, enabled, maintenance_via: "http"|"browser", auth_type: "apikey"|"cookie"|"none"}`
+`{id, name, url, profile_id, cookie: null, api_key: null, rss_url?, proxy?, rate_limit_per_minute?, cdp_url?, downloader_id?, enabled, maintenance_via: "http"|"browser", browser_search, timezone?, auth_type: "apikey"|"cookie"|"none"}`
 
-`cookie` 与 `api_key` 在列表、详情及新建/更新回显中始终为 `null`（从不明文回显）；非管理员读取时 `url` 置空串、`rss_url`/`proxy`/`cdp_url` 置 `null`（`rate_limit_per_minute` 与 `downloader_id` 保留原值）。站点上传激励状态由 `/sites/boost-stats` 与 `PATCH /sites/{id}/boost` 独立暴露。
+`cookie` 与 `api_key` 在列表、详情及新建/更新回显中始终为 `null`（从不明文回显）；非管理员读取时 `url` 置空串、`rss_url`/`proxy`/`cdp_url` 置 `null`（`rate_limit_per_minute` 与 `downloader_id` 保留原值）。站点上传激励与做种刷流状态由第一方 `cm.boost` 插件端点独立暴露（见 `docs/plugins/`）。
 
 ### MediaView
 
@@ -46,9 +46,33 @@ Media 的权威身份与别名位于 `library.db.media` / `media_aliases`；别�
 
 章节与片头片尾的正式范围属于选中的 `(file_id, FileVersion, UnitKey)`。自有章节、播放会话及 Jellyfin 展示只读取当前登记版本匹配的范围；同 Media 同集的另一文件、Whole 与 E01、旧源版本的人工锁均不能共享。启用 TheIntroDB 后，云端结果可作为明确的 `theintrodb` 来源写入当前文件标记并用于播放 overlay；它不表示本文件声纹 `verified`，也不触发声纹或其他音频读取。仅对单文件单集且已知正整数当前文件时长的条目发起 `/v4/media` 请求（`duration_ms`、`details=true`、`merge_unknown=false`；未知时长直接跳过网络请求并保持已缓存章节免写锁只读）；云端未匹配时会回退热门 release，客户端必须检查 `group_duration_ms`，仅在响应坐标一致、已知 release 群组时长与文件时长差不超过 300,000ms 且范围合法位于文件时长内时采纳，未通过校验的结果直接丢弃并记入短期负缓存。已有正式标记（含人工锁和更高可信来源）优先，发布仍复查当前文件版本、时长和覆盖。`no_submissions`、空单段范围、未采纳结果与 `episode_not_found` / `media_not_found` 记入负缓存；429 区分配额耗尽、单条目限制与突发限流，全局冷却按 `(base_url, api_key)` 隔离且不受无关刮削设置保存影响，401/403、5xx 与传输失败进入对应上游冷却，未识别的其他 4xx/旧路由 404 及 JSON 解析错误既不写负缓存也不进全局冷却，均不能记录为已确认没有标记。章节列表的 `image_url` 是 opaque URL：公开 `GET /chapters/{file_id}/{canonical_target_index}` 必须携带 `generation`、`artifact` query，只返回当前登记源及当前目标对应的 DB published 不可变 JPEG；旧身份查询返回 404，缺失 query 拒绝。规范化目标序号不等于显示数组下标；客户端直接使用服务器 URL。缺失/损坏文件不返回图片 URL，显式生成仅修复缺失目标。公开本地侧车图片（`/posters/{ledger_id}`、`/fanart/{ledger_id}`、`/stills/{ledger_id}`）严格限制在所属 Library `root_paths` 内并拒绝符号链接，缺失返回 404 `poster.missing`，权限或 IO 错误返回 500 `poster.permission_denied` / `poster.io_error`（`Cache-Control: no-store`）。
 
-章节详情接口必须指定有效可播的 `file_id`；TV 还须提供完整 `season`/`episode`，电影省略季集。`GET /libraries/{id}/items/{item_id}/chapters` 保持数组响应；`POST .../chapters/refresh` 返回选中文件的章节，指纹任务仍覆盖整季；条目 `/probe` 仍覆盖全部文件。服务端先验证 Library 可见性、Media、file/Unit 和登记版本，拒绝错误组合，不接受路径或自动改选其他版本。
+章节详情接口必须指定有效可播的 `file_id`；TV 还须提供完整 `season`/`episode`，电影省略季集。`GET /libraries/{id}/items/{item_id}/chapters` 保持数组响应，支持可选查询参数 `stored_only=true`（仅对该 GET 生效）：`stored_only=true` 复用同样的可见性、版本和选集校验，仅从已缓存实体章节与当前版本正式标记合成展示结果与有效 `image_url`（无缓存时返回空数组），不执行本地/远程探测、不查询 TheIntroDB、不发布或清空任何缓存；`POST .../chapters/refresh` 返回选中文件的章节，指纹任务仍覆盖整季；条目 `/probe` 仍覆盖全部文件。服务端先验证 Library 可见性、Media、file/Unit 和登记版本，拒绝错误组合，不接受路径或自动改选其他版本。
 
 `POST .../chapters/refresh` 必须提供 JSON `{capture_policy:"reuse_valid"|"recapture"}`；缺失、未知值或额外字段返回 422。`reuse_valid` 按当前源版本、明确音轨、PCM 格式、实际采样窗口和时间映射版本复用有效音频；阈值变化只重新分析。`recapture` 在新任务中重新读取音频，同一 durable job 恢复时只补缺失窗口。Intro/Outro 分别发布已验证结果；未解决 kind 保留同一当前源版本已有值，只有满足 absence coverage 的 NoMatch 才能清除该 kind，不能借用另一来源结果。前端“刷新片头片尾”使用 `reuse_valid`，“重新读取音频”使用 `recapture`。
+
+成员认证的 `GET /libraries/{id}/items/{item_id}/markers?season=N`（电影省略 `season`，映射 `UnitKey::WHOLE`；TV 缺省 `season=1`）返回整季或整片检测进度（优先展示当前 Library 内仍处于 `queued`/`running` 的活动任务，无活动任务时再回退到最新终态任务；`MarkerJobSummary` 含 `id, kind, season, status: "queued"|"running"|"succeeded"|"partial"|"failed"|"cancelled", total, completed, succeeded, partial, failed, error, elapsed_ms, phase, sampling_mode, queue_wait_ms, priority_wait_ms, metrics`）、声纹派发暂停状态及诊断列表 `{media_id, season: number|null, active, paused, job: MarkerJobSummary|null, episodes: [{file_id, file_version: string, file_name: string|null, season: number|null, episode: number|null, duration_ms: number|null, multi_unit, marker: {intro_start_ms, intro_end_ms, outro_start_ms, outro_end_ms, source, locked, updated_at}|null, detection: {job_id, stage, status, error, intro: {status, decision, reason, reason_label}|null, outro: {status, decision, reason, reason_label}|null}|null}]}`，所有 `reason_label` 为中文可读诊断。每行的 `file_version` 是绑定当前 `FileVersion` 的不透明令牌，客户端应原样保存并回传，无需解析。管理员 `POST .../markers/detect` 接受严格 JSON `{season?: number, episode?: number, file_id?: string, mode: "reuse_valid"|"recapture"|"theintrodb_only"}`：TV 支持整季或单集三种模式（按 `(library_id, media_id, season)` 独立作用域入队与去重，即使后台声纹队列处于暂停状态也允许显式执行；同作用域已有活动任务时返回 `queued: false, already_running: true, job: <该活动任务>`；存在非同作用域冲突任务时返回 `409 markers.conflict`；未传 `file_id` 且同集存在多版本文件时按 `file_id` 升序稳定处理，回执 `job` 优先取首个新入队任务，否则取首个复用的活动任务），电影仅支持 `theintrodb_only`（传 `reuse_valid`/`recapture` 返回 `400 markers.unsupported_kind`，未启用 TheIntroDB 返回 `400 markers.theintrodb_disabled`），`theintrodb_only` 仅同步云端 TheIntroDB 时间戳而不读取本地/远程音频（仅在当前无正式标记或已有未锁定 `theintrodb` 标记时写入/刷新；跳过已 `locked` 标记、已有本地正式标记（如 `fingerprint`/`chapter`/`manual`）、查询期间出现并发发布的新标记导致快照变化或云端确无匹配时返回 `200` 及 `updated_episodes: 0`；上游认证失败返回 `502 markers.theintrodb_auth_failed`，限流返回 `429 markers.theintrodb_rate_limited`，上游不可用或冷却期返回 `503 markers.theintrodb_unavailable` 并附 `Retry-After`；本地发布遇到写忙、存储故障或源变化时返回对应 `503`/`500`/`409` 错误而不伪装成功），返回 `{queued, already_running, skipped_multi_unit, updated_episodes?, job: MarkerJobSummary|null}`。管理员 `PUT .../markers`（严格 JSON `{file_id, file_version, season?: number|null, episode?: number|null, intro_start_ms?: number|null, intro_end_ms?: number|null, outro_start_ms?: number|null, outro_end_ms?: number|null, locked: boolean}`，其中 `file_version` 必填，电影省略 `season`/`episode` 映射 `UnitKey::WHOLE`，校验非负递增、已知正时长时不越界 `duration_ms` 且片头片尾不重叠，传 `locked: false` 可解锁已有标记；返回 `{intro_start_ms, intro_end_ms, outro_start_ms, outro_end_ms, source, locked, updated_at}`）与 `DELETE .../markers?file_id=...&file_version=...`（`file_version` 必填，TV 追加 `&season=...&episode=...`，电影省略季集，使用 `URLSearchParams` 编码查询参数；返回 `{deleted: true}`）按当前 `FileVersion` 原子写入或清除人工片头片尾标记并同步更新合成章节与截图任务：缺少或空白 `file_version` 返回 `400`，令牌与当前登记版本不一致或源文件已替换返回 `409 chapters.source_changed`。
+
+TV 单集人工标记往返示例（`row` 取自 `GET .../markers?season=N` 返回的 `episodes` 元素，`markersPath` 为同一作品的 `/api/v1/libraries/{id}/items/{item_id}/markers`；电影改用不带 `season` 的 GET 行中的 `file_id` 与 `file_version`，并在 PUT body 和 DELETE query 中省略 `season` 与 `episode`）：
+
+```js
+const { file_id, file_version, season, episode } = row;
+const putBody = {
+  file_id,
+  file_version,
+  season,
+  episode,
+  intro_start_ms: 1000,
+  intro_end_ms: 5000,
+  locked: true,
+};
+const deleteParams = new URLSearchParams({
+  file_id,
+  file_version,
+  season: String(season),
+  episode: String(episode),
+});
+const deleteUrl = `${markersPath}?${deleteParams}`;
+```
 
 `POST .../chapters/generate` 保留 admin 权限，JSON body 为 `{retry_failed:boolean}`，返回 `{task:ChapterFrameTaskStatus|null,empty:boolean}`。重复提交复用当前任务；只有显式 `retry_failed:true` 才重试 partial/failed，已完成但缺失的输出可由显式生成受控修复。库关闭截图时返回 409；多单元文件无时间映射时返回 422。`empty:true` 仅代表当前没有有效目标；非空目标没有任务是 idle，不能解释为 completed。
 
@@ -81,7 +105,7 @@ HTTP 路径是 `/rule-sets`；表名仍是 `filters`。这是有意的 API 别�
 
 响应 DTO：`{id, name, kind: "qbittorrent"|"transmission", url, username?, auth_type: "password"|"apikey", has_api_key, has_password, category?, path_maps: [{from, to}], is_default, enabled, status: "disabled"|"active"|"failed"|"pending", last_error?}`。
 
-`password` 与 `api_key` 仅为 `POST /downloaders`（成功返回 201）与 `PATCH /downloaders/{id}` 的只写输入字段，响应 JSON 永不输出这两个键；响应中的 `auth_type` 由服务端根据 qBittorrent 实例当前是否存有非空 `api_key` 派生。`transmission` 仅支持 `auth_type: "password"`（传 `apikey` 返回 400 `downloader.invalid`，切换为非 qBittorrent 时清除已存 `api_key`）。`POST` 选择 `auth_type: "apikey"` 时忽略 `username` 与 `password`；`PATCH` 在单个 `app.db` `IMMEDIATE` 事务（`Store::mutate_downloader`）中原子执行读改写：省略凭据保留原值，传空串清空对应凭据，切为 `auth_type: "password"` 时同步清除 `api_key`，切为 `"apikey"` 时清除 `password`（及未显式传入的 `username`），连接、鉴权、分类或路径映射变化时同事务重置验证状态与 `last_error`。
+`password` 与 `api_key` 仅为 `POST /downloaders`（成功返回 201）与 `PATCH /downloaders/{id}` 的只写输入字段，响应 JSON 永不输出这两个键；非管理员读取 `GET /downloaders` 与 `GET /downloaders/{id}` 时，`url` 置空串，`username` 与 `last_error` 置 `null`，`has_api_key` 与 `has_password` 置 `false`。响应中的 `auth_type` 由服务端根据 qBittorrent 实例当前是否存有非空 `api_key` 派生。`transmission` 仅支持 `auth_type: "password"`（传 `apikey` 返回 400 `downloader.invalid`，切换为非 qBittorrent 时清除已存 `api_key`）。`POST` 选择 `auth_type: "apikey"` 时忽略 `username` 与 `password`；`PATCH` 在单个 `app.db` `IMMEDIATE` 事务（`Store::mutate_downloader`）中原子执行读改写：省略凭据保留原值，传空串清空对应凭据，切为 `auth_type: "password"` 时同步清除 `api_key`，切为 `"apikey"` 时清除 `password`（及未显式传入的 `username`），连接、鉴权、分类或路径映射变化时同事务重置验证状态与 `last_error`。
 
 ### Library
 
@@ -331,6 +355,8 @@ Library roots 由 Library 配置管理。Playback 的诊断表面以实际 sessi
 
 ### Downloader task snapshots
 
-`GET /api/v1/downloaders/tasks` returns `{items}`. Each task contains `id`, `info_hash`, `name`, `downloader_id`, `downloader_name`, `progress`, `size_bytes`, `dlspeed_bytes`, `upspeed_bytes`, `uploaded_bytes`, `completed_bytes`, `state`, `site_id`, `media_item_id`, `media_title`, `media_kind`, `score`, and `subscriptions`. A subscription reference contains only `id`, `media_item_id`, `media_title`, and `media_kind`. No placeholder error, Site name, resolution, source-health list, episode progress or wash-cut purpose is returned. The Web uses actual task state and a readable generic error explanation.
+`GET /api/v1/downloaders/tasks` returns `{items}`. Each task contains `id`, `actionable`, `info_hash`, `name`, `downloader_id`, `downloader_name`, `progress`, `size_bytes`, `dlspeed_bytes`, `upspeed_bytes`, `uploaded_bytes`, `completed_bytes`, `state`, `site_id`, `media_item_id`, `media_title`, `media_kind`, `score`, and `subscriptions`. A subscription reference contains only `id`, `media_item_id`, `media_title`, and `media_kind`. No placeholder error, Site name, resolution, source-health list, episode progress or wash-cut purpose is returned. The Web uses actual task state and a readable generic error explanation.
+
+Treat `id` as opaque. Only admin rows with `actionable: true` represent a confirmed active Subscribe delivery that accepts `POST /api/v1/downloaders/tasks/remove` or `POST /api/v1/downloaders/tasks/replace`. Pass the exact listed `id` as `task_id`. If that delivery has changed, the server returns `409 task.stale`; reload the list and ask for a new confirmation. Never reuse an old confirmation for a new delivery.
 
 `GET/PUT /api/v1/downloaders/limits` supports `download_limit_bytes` and `upload_limit_bytes` only; responses add `status` and `error`. No queue or alternate-speed settings are exposed.

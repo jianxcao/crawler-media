@@ -28,7 +28,18 @@
 
 启动时加载持久化配置。保存成功后无需重启：后续媒体信息任务和远程读取按新设置准入；更改读取间隔也会让正在排队的读取重新计算等待时间。
 
-活动读取不会被中断。降低并发时，必须等现有活动数降到新上限以下才进入后续任务；不会在已有两个任务运行时因其中一个结束就违反新上限 1。同优先级媒体信息文件按派发顺序等待准入，后加入的文件不能越过队首等待文件。声纹仍使用独立的单 worker 队列，`metadata_workers` 不改变它。
+活动读取不会被中断。降低并发时，必须等现有活动数降到新上限以下才进入后续任务；不会在已有两个任务运行时因其中一个结束就违反新上限 1。同优先级媒体信息文件按派发顺序等待准入，后加入的文件不能越过队首等待文件。声纹检测使用独立的并发准入与暂停状态（见下节），`metadata_workers` 不改变声纹并发。
+
+## 声纹片头片尾独立控制
+
+管理员可在同一刮削设置页或作品详情页独立配置和控制声纹片头片尾检测，与 `ffprobe` 媒体流信息探测完全解耦：
+
+- `GET /api/v1/settings/probe/fingerprint` / `PUT /api/v1/settings/probe/fingerprint` / `PATCH /api/v1/settings/probe/fingerprint`：持久化于 `app.db` `settings` 表（键为 `probe.fingerprint`），完整形状为 `{ "workers": 1..=8, "paused": boolean }`（默认 `workers: 1, paused: false`）。`PUT` 显式替换两个字段；`PATCH` 仅接受严格的 `{ "workers": 1..=8 }`，在 `app.db` 写事务内保留当前 `paused` 状态并合并并发数。未知字段、越界或类型错误返回 `400 probe.invalid`。修改 `workers` 立即更新声纹信号量准入，降低并发不打断已运行子进程，后续任务等活动数低于新上限后再进入。
+- `GET /api/v1/probe/fingerprint/status`：返回 `{ paused, background_paused, remote_reads_paused, workers, active_workers, queued_fingerprint, running_fingerprint, queued_analysis, running_analysis }`。其中 `queued_fingerprint` 与 `running_fingerprint` 仅统计 `stage='fingerprint'` 的单元数，`queued_analysis` 与 `running_analysis` 仅统计 `stage='analysis'` 的单元数（按同一 Library 快照聚合，仅计入有效 `ready` 库中的活动任务）。
+- `POST /api/v1/probe/fingerprint/pause` / `POST /api/v1/probe/fingerprint/resume`：仅暂停或恢复声纹采集与分析派发（同步持久化 `paused`），返回与 `/probe/fingerprint/status` 相同的完整状态对象，不影响媒体信息 `ffprobe` 队列。
+- `POST /api/v1/probe/fingerprint/cancel`：接受空请求体或严格 JSON `{"library_id"?: string, "media_id"?: string, "season"?: number, "file_id"?: string, "include_running"?: boolean}`，立即取消匹配范围内的排队/分析声纹单元并清理关联 `probe_stage_state`（当 `include_running: true` 时同步对活动中的声纹 `ffmpeg` 子进程触发单元级取消令牌终止，绝不取消运行中的 `metadata` `ffprobe` 单元），返回 `{"cancelled_units": number, "aborted_running": number}`。
+- `GET /api/v1/libraries/{id}/items/{item_id}/markers`：返回当前季或电影下最近任务摘要 `job`（`status` 支持 `queued|running|succeeded|partial|failed|cancelled`，并包含 `total`、`completed`、`succeeded`、`partial`、`failed` 计数）以及各文件行的标记与声纹诊断，每行携带绑定当前 `FileVersion`（`revision` 与 `source_version`）的不透明字符串 `file_version`；行的 `detection` 取自当前文件最近一次相关检测尝试，并仅在声纹结论的 `source_revision` 与 `source_version` 同时匹配当前行版本时输出 Intro/Outro 决策。
+- `PUT /api/v1/libraries/{id}/items/{item_id}/markers` / `DELETE /api/v1/libraries/{id}/items/{item_id}/markers`：人工编辑（JSON 请求体）与清除（`URLSearchParams` 查询参数）均必须原样携带从 GET 行读到的 `file_version`（缺失或空白返回 `400`）。后端在物理文件观测与 SQLite 写事务中复查该预期版本，版本不匹配或源文件已替换时返回 `409 chapters.source_changed`，前端仅对该业务码提示重新核对新版本剪辑，其他 409（如只读实例 `instance.read_only` 或 `library.protected`）原样展示服务端原因并保留编辑草稿。
 
 ## STRM 后台读取暂停
 
@@ -48,5 +59,6 @@
 
 - `crates/api/tests/probe_settings_runtime.rs`：默认读取行为、HTTP 保存/读回/参数错误/权限、重建实例后持久化、媒体信息并发热升降、后加入文件不越过旧等待文件、共享远程并发热修改及启动读取间隔。
 - `crates/api/tests/probe_queue_control_and_restart_pause.rs`、`crates/api/tests/probe_paused_manual_and_cancel.rs`：生产启动默认暂停、`/probe/{status,pause,resume,cancel}` 权限与队列统计、单条目探测豁免及仅取消排队项语义。
+- `crates/api/tests/marker_standalone_control.rs`、`web/test/marker-standalone-control.test.mjs`：声纹独立并发/暂停/取消（含按 `file_id` 取消、运行中子进程中断且不影响 `ffprobe`）、按季/单集与电影 `UnitKey::WHOLE` 的模式检测、逐单元诊断状态及人工标记编辑/解锁/锁定/清除。
 - `crates/marker/tests/media_read.rs`：共享准入、读取间隔、取消、本地读取不被远程阻塞、运行时缩短间隔。
 - `web/test/probe-settings.test.mjs`：真实组件加载、范围校验、保存和失败后重试。
