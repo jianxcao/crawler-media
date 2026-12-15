@@ -1,9 +1,8 @@
-use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::IndexerError;
+use crate::RegistryError;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -69,7 +68,7 @@ impl CategoryMapping {
     pub(crate) fn ids(&self, requested: &[String]) -> Vec<serde_json::Value> {
         let mut ids = Vec::new();
         for name in requested {
-            let values = match name.as_str() {
+            let values = match name.trim().to_ascii_lowercase().as_str() {
                 "movie" => &self.movie,
                 "tv" => &self.tv,
                 "anime" => &self.anime,
@@ -88,6 +87,81 @@ impl CategoryMapping {
         }
         ids
     }
+
+    pub fn canonical_for_value(&self, raw: &str) -> Option<&'static str> {
+        let cat_id = extract_category_id(raw)?;
+        let lists: [(&'static str, &[serde_json::Value]); 8] = [
+            ("movie", &self.movie),
+            ("tv", &self.tv),
+            ("documentary", &self.documentary),
+            ("anime", &self.anime),
+            ("music", &self.music),
+            ("game", &self.game),
+            ("av", &self.av),
+            ("other", &self.other),
+        ];
+        for (canonical, values) in lists {
+            if values.iter().any(|v| match v {
+                serde_json::Value::String(s) => s.trim() == cat_id,
+                serde_json::Value::Number(n) => n.to_string() == cat_id,
+                _ => false,
+            }) {
+                return Some(canonical);
+            }
+        }
+        None
+    }
+}
+
+fn extract_category_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(trimmed);
+    }
+    if let Some((_, tail)) = trimmed.split_once("cat=") {
+        let id = tail.split(['&', '#', '=']).next()?.trim();
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+    if let Some(tail) = trimmed.strip_prefix("cat")
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(tail);
+    }
+    None
+}
+
+/// Normalize a site-specific category value (`?cat=402`, `"402"`, `"剧集"`, `"TV Shows"`) into
+/// the canonical category vocabulary when recognized, otherwise preserve the trimmed string.
+pub fn normalize_category(raw: &str, mapping: Option<&CategoryMapping>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(m) = mapping
+        && let Some(canonical) = m.canonical_for_value(trimmed)
+    {
+        return Some(canonical.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "movie" | "movies" | "film" | "films" | "电影" | "影片" => Some("movie"),
+        "tv" | "tv series" | "tv show" | "tv shows" | "series" | "剧集" | "电视剧" | "连续剧"
+        | "美剧" | "日剧" | "韩剧" | "剧" | "综艺" => Some("tv"),
+        "documentary" | "documentaries" | "doc" | "纪录" | "纪录片" => Some("documentary"),
+        "anime" | "animation" | "cartoon" | "动漫" | "动画" => Some("anime"),
+        "music" | "audio" | "lossless" | "音乐" | "无损音乐" | "演唱会" => Some("music"),
+        "game" | "games" | "游戏" => Some("game"),
+        "av" | "adult" | "xxx" | "成人" => Some("av"),
+        "other" | "misc" | "其他" | "其它" => Some("other"),
+        _ => None,
+    };
+    Some(canonical.unwrap_or(trimmed).to_string())
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -145,6 +219,10 @@ pub struct Profile {
     #[serde(default)]
     pub api_check_in_path: Option<String>,
     #[serde(default)]
+    pub supports_check_in: Option<bool>,
+    #[serde(default)]
+    pub check_in_path: Option<String>,
+    #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
     pub web_base_url: Option<String>,
@@ -176,7 +254,19 @@ impl Profile {
     }
 
     pub fn supports_check_in(&self) -> bool {
-        self.framework == Framework::Nexusphp || self.api_check_in_path.is_some()
+        self.supports_check_in.unwrap_or_else(|| {
+            self.framework == Framework::Nexusphp
+                || self.api_check_in_path.is_some()
+                || self.check_in_path.is_some()
+        })
+    }
+
+    pub fn effective_check_in_path(&self) -> &str {
+        self.check_in_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("/attendance.php")
     }
 
     /// Resolve the base URL for HTTP requests against a configured `Site`.
@@ -217,12 +307,6 @@ fn is_loopback_url(url: &str) -> bool {
     }
     false
 }
-
-#[derive(Clone, Default)]
-pub struct ProfileSet {
-    profiles: HashMap<String, Profile>,
-}
-
 const BUILTIN: &[(&str, &str)] = &[
     ("demo", include_str!("profiles/demo.yaml")),
     ("mteam", include_str!("profiles/mteam.yaml")),
@@ -236,6 +320,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("keepfrds", include_str!("profiles/keepfrds.yaml")),
     ("agsvpt", include_str!("profiles/agsvpt.yaml")),
     ("audiences", include_str!("profiles/audiences.yaml")),
+    ("btschool", include_str!("profiles/btschool.yaml")),
     ("hdarea", include_str!("profiles/hdarea.yaml")),
     ("hdhome", include_str!("profiles/hdhome.yaml")),
     ("hdtime", include_str!("profiles/hdtime.yaml")),
@@ -251,44 +336,43 @@ const BUILTIN: &[(&str, &str)] = &[
     ("ttg", include_str!("profiles/ttg.yaml")),
 ];
 
-impl ProfileSet {
-    /// 全部 profile id（含 overlay，排序稳定）。
-    pub fn ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.profiles.keys().cloned().collect();
-        ids.sort();
-        ids
+pub(crate) fn parse_yaml_profile(yaml: &str) -> Result<Profile, RegistryError> {
+    let profile: Profile = serde_yaml::from_str(yaml)?;
+    if profile.render {
+        tracing::warn!(
+            profile = %profile.id,
+            "render is ignored: search never uses the Browser"
+        );
     }
+    Ok(profile)
+}
 
-    pub fn load(overlay: Option<&Path>) -> Result<Self, IndexerError> {
-        let mut profiles = HashMap::new();
-        for (_, yaml) in BUILTIN {
-            let profile: Profile = serde_yaml::from_str(yaml)?;
-            if profile.render {
-                tracing::warn!(profile = %profile.id, "render is ignored: search never uses the Browser");
-            }
-            profiles.insert(profile.id.clone(), profile);
-        }
-        if let Some(dir) = overlay {
-            for entry in std::fs::read_dir(dir)? {
-                let path = entry?.path();
-                let is_yaml = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext == "yaml" || ext == "yml");
-                if !is_yaml {
-                    continue;
-                }
-                let profile: Profile = serde_yaml::from_str(&std::fs::read_to_string(path)?)?;
-                if profile.render {
-                    tracing::warn!(profile = %profile.id, "render is ignored: search never uses the Browser");
-                }
-                profiles.insert(profile.id.clone(), profile);
-            }
-        }
-        Ok(Self { profiles })
+pub(crate) fn load_builtin_profiles() -> Result<Vec<Profile>, RegistryError> {
+    let mut profiles = Vec::with_capacity(BUILTIN.len());
+    for (_, yaml) in BUILTIN {
+        profiles.push(parse_yaml_profile(yaml)?);
     }
+    Ok(profiles)
+}
 
-    pub fn get(&self, id: &str) -> Option<&Profile> {
-        self.profiles.get(id)
+pub(crate) fn load_overlay_profiles(dir: &Path) -> Result<Vec<(String, Profile)>, RegistryError> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let is_yaml = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext == "yaml" || ext == "yml");
+        if is_yaml {
+            paths.push(path);
+        }
     }
+    paths.sort();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let yaml = std::fs::read_to_string(&path)?;
+        let profile = parse_yaml_profile(&yaml)?;
+        out.push((path.display().to_string(), profile));
+    }
+    Ok(out)
 }

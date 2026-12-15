@@ -63,7 +63,8 @@ fn collect_scored_torrent_inner<D: Downloader + ?Sized>(
     };
     let mut torrent_destinations = Vec::new();
     for src in torrent_files.videos {
-        if control.is_cancelled() {
+        if control.is_cancelled() || recorder.is_some_and(|r| !r.source_is_current(&scored.torrent))
+        {
             return;
         }
         let source_path = src.display().to_string();
@@ -111,6 +112,9 @@ fn collect_scored_torrent_inner<D: Downloader + ?Sized>(
                 ));
             }
         }
+    }
+    if recorder.is_some_and(|r| !r.source_is_current(&scored.torrent)) {
+        return;
     }
     // Place the sidecar subtitles beside what this torrent just produced.
     let Some(subs_count) = place_sidecar_subtitles(
@@ -578,7 +582,7 @@ fn reserve_destination<D: Downloader + ?Sized>(
     let (dest, candidate) = match pending {
         Some(mapping) => {
             let dest = mapping.destination_path.clone();
-            let candidate = reserve_and_publish(
+            let Some(candidate) = reserve_and_publish(
                 added,
                 scored,
                 release,
@@ -587,19 +591,29 @@ fn reserve_destination<D: Downloader + ?Sized>(
                 &dest,
                 true,
                 TransferControl { control, recorder },
-            )?;
+            )?
+            else {
+                return Ok(None);
+            };
             (dest, candidate)
         }
         None => {
             let mut attempts = 0;
             loop {
-                let dest = dest_path(
-                    added.input.library_root,
-                    added.input.media,
-                    release,
-                    src,
-                    added.input.naming,
-                )?;
+                let dest = if let Some(pre) =
+                    added.input.renamed_destinations.get(src).filter(|d| {
+                        super::transfer::valid_transfer_destination(d, added.input.library_root)
+                    }) {
+                    super::transfer::free_renamed_dest(pre, src)?
+                } else {
+                    dest_path(
+                        added.input.library_root,
+                        added.input.media,
+                        release,
+                        src,
+                        added.input.naming,
+                    )?
+                };
                 if added.input.facts.entries().any(|(_, f)| {
                     f.path
                         .as_deref()
@@ -623,7 +637,9 @@ fn reserve_destination<D: Downloader + ?Sized>(
                         attempts += 1;
                         tracing::warn!(dest = %dest.display(), "目标文件在发布前出现，改用下一个可用文件名");
                     }
-                    result => break (dest, result?),
+                    Ok(Some(found)) => break (dest, found),
+                    Ok(None) => return Ok(None),
+                    Err(error) => return Err(error),
                 }
             }
         }

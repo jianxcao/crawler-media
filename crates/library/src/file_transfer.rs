@@ -28,6 +28,17 @@ pub fn transfer_file_controlled(
     mode: TransferMode,
     control: &crate::WorkControl,
 ) -> Result<(), LibraryError> {
+    transfer_with_staged_proof(src, dest, mode, control, |_| Ok(()))
+}
+
+/// Capture the actual staged file generation before the no-clobber publish.
+pub(crate) fn transfer_with_staged_proof<T>(
+    src: &Path,
+    dest: &Path,
+    mode: TransferMode,
+    control: &crate::WorkControl,
+    observe: impl FnOnce(&Path) -> Result<T, LibraryError>,
+) -> Result<T, LibraryError> {
     control.check()?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -43,16 +54,16 @@ pub fn transfer_file_controlled(
     }
     // 源文件与目标文件若是同一个规范化路径（或指向同一硬链接/符号链接实体），直接作为 no-op 成功返回
     if src == dest {
-        return Ok(());
+        return observe(dest);
     }
     if let (Ok(src_canon), Ok(dest_canon)) = (src.canonicalize(), dest.canonicalize())
         && src_canon == dest_canon
     {
-        return Ok(());
+        return observe(dest);
     }
     if same_inode(src, dest) {
         // `dest` already is this very file (e.g. a hardlink from a previous run).
-        return Ok(());
+        return observe(dest);
     }
     let temp = temporary_path(dest);
     if temp.exists() {
@@ -101,6 +112,13 @@ pub fn transfer_file_controlled(
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
+    let proof = match observe(&temp) {
+        Ok(proof) => proof,
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+    };
     // The shared publication gate linearizes final rename/source removal with cancellation.
     // Publication never overwrites an existing destination (D-H3): a file that
     // appeared at `dest` after the caller's existence check is left untouched
@@ -130,7 +148,7 @@ pub fn transfer_file_controlled(
         }
         return Err(LibraryError::Io(std::io::Error::other(error)));
     }
-    Ok(())
+    Ok(proof)
 }
 
 /// Move the fully staged `temp` to `dest` without ever replacing `dest`.
