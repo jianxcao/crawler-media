@@ -298,12 +298,19 @@ fn chapter_frame_worker_does_not_park_the_executor() {
     });
     let file_id = {
         let guard = store.as_ref();
-        let root = guard
+        let movie_lib = guard
             .list_libraries()
             .unwrap()
             .into_iter()
             .find(|library| library.kind == MediaKind::Movie)
-            .and_then(|library| library.root_paths.first().cloned())
+            .expect("seeded movie Library");
+        guard
+            .set_library_switch_settings(&movie_lib.id, None, None, Some(true), None, None)
+            .unwrap();
+        let root = movie_lib
+            .root_paths
+            .first()
+            .cloned()
             .expect("seeded movie Library root");
         std::fs::create_dir_all(&root).unwrap();
         let media = Media {

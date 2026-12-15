@@ -16,7 +16,7 @@ fn seed_cut(
     start: i64,
 ) -> domain::LibraryFile {
     std::fs::create_dir_all(root).unwrap();
-    store
+    let library = store
         .create_library(
             MediaKind::Tv,
             &format!("Cut {start}"),
@@ -25,6 +25,9 @@ fn seed_cut(
             true,
             &[],
         )
+        .unwrap();
+    store
+        .set_library_switch_settings(&library.id, None, None, Some(true), None, None)
         .unwrap();
     let path = root.join("S01E01.mkv");
     std::fs::write(&path, format!("cut {start}")).unwrap();
@@ -199,7 +202,7 @@ async fn theintrodb_candidate_without_known_file_duration_is_not_published_or_ov
         .unwrap();
     let root = tmp.path().join("strm");
     std::fs::create_dir_all(&root).unwrap();
-    store
+    let library = store
         .create_library(
             MediaKind::Tv,
             "Candidate",
@@ -208,6 +211,9 @@ async fn theintrodb_candidate_without_known_file_duration_is_not_published_or_ov
             true,
             &[],
         )
+        .unwrap();
+    store
+        .set_library_switch_settings(&library.id, None, None, Some(true), None, None)
         .unwrap();
     let path = root.join("S01E01.strm");
     std::fs::write(&path, "https://fixture.invalid/video.mkv").unwrap();

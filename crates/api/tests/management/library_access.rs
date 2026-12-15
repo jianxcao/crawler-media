@@ -72,10 +72,11 @@ async fn member_only_sees_visible_libraries() {
         .await
         .unwrap();
     assert_eq!(lib.status(), StatusCode::OK);
-    let library_id = json_body(lib).await["data"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let created_lib = json_body(lib).await;
+    assert_eq!(created_lib["data"]["extract_chapter_images"], false);
+    assert_eq!(created_lib["data"]["detect_intros"], false);
+    assert_eq!(created_lib["data"]["enable_fingerprint"], false);
+    let library_id = created_lib["data"]["id"].as_str().unwrap().to_string();
 
     assert_library_patch_preserves_visibility(&app, &library_id, &member_id).await;
 
@@ -162,7 +163,7 @@ async fn assert_library_patch_preserves_visibility(
                 "realtime_watch": false,
                 "exclude_from_home": true,
                 "generate_thumbnails": false,
-                "extract_chapter_images": false,
+                "extract_chapter_images": true,
                 "auto_series_collections": false,
             }),
         ))
@@ -176,7 +177,7 @@ async fn assert_library_patch_preserves_visibility(
     assert_eq!(patched["data"]["realtime_watch"], false);
     assert_eq!(patched["data"]["exclude_from_home"], true);
     assert_eq!(patched["data"]["generate_thumbnails"], false);
-    assert_eq!(patched["data"]["extract_chapter_images"], false);
+    assert_eq!(patched["data"]["extract_chapter_images"], true);
     assert_eq!(patched["data"]["auto_series_collections"], false);
 }
 

@@ -17,6 +17,10 @@ fn shared_library(fixture: &Fixture) -> domain::LibraryId {
             &[],
         )
         .unwrap();
+    fixture
+        .store
+        .set_library_switch_settings(&library.id, None, None, Some(true), None, None)
+        .unwrap();
     let path = root.join("shared.mkv");
     std::fs::write(&path, b"shared source").unwrap();
     publish_fixture_file(

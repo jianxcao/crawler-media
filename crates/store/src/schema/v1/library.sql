@@ -75,7 +75,7 @@ CREATE TABLE libraries (
  detect_intros INTEGER NOT NULL DEFAULT 0, enable_fingerprint INTEGER NOT NULL DEFAULT 0,
  cover_path TEXT, cover_revision INTEGER NOT NULL DEFAULT 0, match_rules_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(match_rules_json)),
  default_filter_id TEXT, realtime_watch INTEGER NOT NULL DEFAULT 1, generate_thumbnails INTEGER NOT NULL DEFAULT 1,
- extract_chapter_images INTEGER NOT NULL DEFAULT 1, exclude_from_home INTEGER NOT NULL DEFAULT 0, auto_series_collections INTEGER NOT NULL DEFAULT 1,
+ extract_chapter_images INTEGER NOT NULL DEFAULT 0, exclude_from_home INTEGER NOT NULL DEFAULT 0, auto_series_collections INTEGER NOT NULL DEFAULT 1,
  UNIQUE(library_id,kind)
 );
 CREATE UNIQUE INDEX library_default ON libraries(kind) WHERE is_default=1;

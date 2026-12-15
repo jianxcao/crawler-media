@@ -47,6 +47,17 @@ async fn seed(tmp: &tempfile::TempDir, app: &axum::Router) -> (String, String, S
         .as_str()
         .unwrap()
         .to_string();
+    let patch_chapters = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/api/v1/libraries/{movie_id}"),
+            Some("management-secret"),
+            json!({ "extract_chapter_images": true }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(patch_chapters.status(), StatusCode::OK);
     scan_and_wait(app, &movie_id).await;
     let ledger = json_body(
         app.clone()

@@ -99,7 +99,7 @@ export function EditLibraryDialog({
   const [pickerTarget, setPickerTarget] = useState<"add" | number | null>(null);
   const [realtimeWatch, setRealtimeWatch] = useState(library.realtime_watch ?? true);
   const [generateThumbnails, setGenerateThumbnails] = useState(library.generate_thumbnails ?? true);
-  const [extractChapterImages, setExtractChapterImages] = useState(library.extract_chapter_images ?? true);
+  const [extractChapterImages, setExtractChapterImages] = useState(library.extract_chapter_images ?? false);
   const [excludeFromHome, setExcludeFromHome] = useState(
     library.exclude_from_home ?? kindExcludedFromHome(),
   );

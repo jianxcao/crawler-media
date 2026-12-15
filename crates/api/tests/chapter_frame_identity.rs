@@ -39,7 +39,7 @@ impl Fixture {
         let store = api::Store::open(temp.path().join("data")).unwrap();
         let root = temp.path().join("episodes");
         std::fs::create_dir(&root).unwrap();
-        store
+        let library = store
             .create_library(
                 MediaKind::Tv,
                 "Episodes",
@@ -48,6 +48,9 @@ impl Fixture {
                 true,
                 &[],
             )
+            .unwrap();
+        store
+            .set_library_switch_settings(&library.id, None, None, Some(true), None, None)
             .unwrap();
         let media = Media {
             id: MediaId::new(),

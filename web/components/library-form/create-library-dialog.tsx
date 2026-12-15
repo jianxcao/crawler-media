@@ -85,10 +85,10 @@ export function CreateLibraryDialog({
       root_paths: roots,
       match_rules: hasScope ? buildMatchRules(validGenres(kind, genres, routingOptions), regions) : [],
       default_filter_id: defaultFilterId ? defaultFilterId : null,
-      // 开关全按推荐值：监控开、自动清理关、封面开、场景图开、首页展示；建好后在编辑里调
+      // 开关全按推荐值：监控开、自动清理关、封面开、章节默认关（与声纹一致）、首页展示；建好后在编辑里调
       realtime_watch: true,
       generate_thumbnails: true,
-      extract_chapter_images: true,
+      extract_chapter_images: false,
       exclude_from_home: kindExcludedFromHome(),
       detect_intros: false,
       enable_fingerprint: false,

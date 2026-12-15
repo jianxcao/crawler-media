@@ -82,7 +82,7 @@ impl Fixture {
         let store = Arc::new(Store::open(temp.path().join("data")).unwrap());
         let root = temp.path().join("videos");
         std::fs::create_dir_all(&root).unwrap();
-        store
+        let library = store
             .create_library(
                 MediaKind::Tv,
                 "Frames",
@@ -91,6 +91,9 @@ impl Fixture {
                 true,
                 &[],
             )
+            .unwrap();
+        store
+            .set_library_switch_settings(&library.id, None, None, Some(true), None, None)
             .unwrap();
         let media_id = MediaId::new();
         store

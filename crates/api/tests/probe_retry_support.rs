@@ -285,6 +285,10 @@ impl ProbeScenario {
             .as_ref()
             .set_library_intro_settings(&library.id, true, true)
             .unwrap();
+        store
+            .as_ref()
+            .set_library_switch_settings(&library.id, None, None, Some(true), None, None)
+            .unwrap();
 
         let media = Media {
             id: media_id,

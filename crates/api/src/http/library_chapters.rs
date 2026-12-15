@@ -94,10 +94,9 @@ pub(crate) fn auto_generate_chapters(state: &ApiState, path: &std::path::Path) {
     }
 }
 
-/// 文件持久化归属库（`library_id`）的「生成章节」开关。未入账文件默认开启，
-/// 与入库自动抓帧的历史行为一致。
+/// 文件持久化归属库（`library_id`）的「生成章节」开关，默认关闭。
 pub(crate) fn chapter_images_enabled(store: &crate::Store, path: &std::path::Path) -> bool {
-    owning_library(store, path).is_none_or(|lib| lib.extract_chapter_images)
+    owning_library(store, path).is_some_and(|lib| lib.extract_chapter_images)
 }
 
 /// The library persisted as owning the file at `path` (its row's `library_id`).
