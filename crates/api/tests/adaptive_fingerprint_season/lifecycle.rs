@@ -414,6 +414,16 @@ async fn unresolved_second_season_preserves_itself_while_first_season_publishes(
                 .unwrap(),
         );
     }
+    store
+        .set_library_switch_settings(
+            &rows[0].file.library_id.to_string(),
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+        )
+        .unwrap();
     let files = rows
         .iter()
         .map(|row| row.file.file_id.to_string())

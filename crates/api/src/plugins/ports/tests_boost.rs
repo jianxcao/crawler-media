@@ -266,10 +266,35 @@ fn seed_cleanup_planned_task(
             now_utc: now,
         })
         .unwrap();
+    let canon_victim = std::fs::canonicalize(victim).unwrap();
+    let meta = std::fs::symlink_metadata(&canon_victim).unwrap();
+    #[cfg(unix)]
+    let (dev, ino, mtime_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            Some(meta.dev()),
+            Some(meta.ino()),
+            meta.mtime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(meta.mtime_nsec()),
+        )
+    };
+    #[cfg(not(unix))]
+    let (dev, ino, mtime_ns): (Option<u64>, Option<u64>, i64) = (None, None, 0);
     let plan_json = serde_json::json!({
         "save_path": stage.to_string_lossy(),
         "allowed_roots": [stage.to_string_lossy()],
         "paths": [victim.to_string_lossy()],
+        "file_identities": [{
+            "path": victim.to_string_lossy(),
+            "canonical_path": canon_victim.to_string_lossy(),
+            "present": true,
+            "kind": "regular_file",
+            "size_bytes": meta.len(),
+            "device": dev,
+            "inode": ino,
+            "mtime_ns": mtime_ns,
+        }],
     })
     .to_string();
     let ret = store

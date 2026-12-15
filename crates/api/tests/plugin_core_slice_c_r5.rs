@@ -403,6 +403,19 @@ async fn delete_task_tombstones_piggybacked_idem_keys_and_cleans_boost_facts() {
     let site1 = seed_site(&env, "PiggySite1", &srv1.url(""), "demo");
     let svc = ApiDownloadService::new(env.state.clone());
 
+    let (b_plan, b_ctx) = build_plan_and_ctx(
+        (site1, &enc1, "Piggy.Show.S01E01.1080p.WEB-DL"),
+        SubmissionPurpose::Boost,
+        Some("builtin.boost"),
+        "pig-boost-1",
+    );
+    assert!(matches!(
+        svc.submit_sync(b_plan, b_ctx).unwrap(),
+        DownloadOutcome::Submitted {
+            already_owned: false,
+            ..
+        }
+    ));
     let sub_b1 = json!({
         "download_url": enc1,
         "title": "Piggy.Show.S01E01.1080p.WEB-DL",
@@ -424,19 +437,6 @@ async fn delete_task_tombstones_piggybacked_idem_keys_and_cleans_boost_facts() {
     )
     .await;
     assert_ok(s2, &b2, StatusCode::OK);
-    let (b_plan, b_ctx) = build_plan_and_ctx(
-        (site1, &enc1, "Piggy.Show.S01E01.1080p.WEB-DL"),
-        SubmissionPurpose::Boost,
-        Some("builtin.boost"),
-        "pig-boost-1",
-    );
-    assert!(matches!(
-        svc.submit_sync(b_plan, b_ctx).unwrap(),
-        DownloadOutcome::Submitted {
-            already_owned: true,
-            ..
-        }
-    ));
     assert_eq!(
         env.state
             .store()
@@ -520,14 +520,17 @@ async fn delete_subscription_tombstones_piggybacked_idem_keys_and_cleans_boost_f
         Some("builtin.boost"),
         "pig-boost-2",
     );
-    svc.submit_sync(bp2, bc2).unwrap();
-    assert_eq!(
+    // Boost must NOT adopt a Subscribe-owned torrent (cross-owner isolation).
+    assert!(matches!(
+        svc.submit_sync(bp2, bc2).unwrap(),
+        DownloadOutcome::Rejected { .. }
+    ));
+    assert!(
         env.state
             .store()
             .list_active_boost_task_facts()
             .unwrap()
-            .len(),
-        1
+            .is_empty()
     );
 
     let (s_del_sub, b_del_sub) = req_authed(
@@ -537,11 +540,13 @@ async fn delete_subscription_tombstones_piggybacked_idem_keys_and_cleans_boost_f
     )
     .await;
     assert_ok(s_del_sub, &b_del_sub, StatusCode::OK);
-    let facts = env.state.store().list_active_boost_task_facts().unwrap();
-    assert_eq!(facts.len(), 1);
-    assert_eq!(facts[0].state, store::BoostTaskState::RetainedOnly);
-    assert_eq!(facts[0].occupied_bytes, 0);
-    assert_eq!(facts[0].retained_bytes, 4096);
+    assert!(
+        env.state
+            .store()
+            .list_active_boost_task_facts()
+            .unwrap()
+            .is_empty()
+    );
     let nil_dl = DownloaderId::from_uuid(Uuid::nil());
     assert!(
         env.state
@@ -549,7 +554,7 @@ async fn delete_subscription_tombstones_piggybacked_idem_keys_and_cleans_boost_f
             .find_download_ownership_by_hash(nil_dl, &h2)
             .unwrap()
             .iter()
-            .all(|o| o.ownership_state == DownloadOwnershipState::Deleted)
+            .all(|o| o.ownership_state != DownloadOwnershipState::Owned)
     );
     let (ss2_re, bs2_re) = post_json(
         &env,
@@ -565,6 +570,25 @@ async fn delete_subscription_tombstones_piggybacked_idem_keys_and_cleans_boost_f
 struct BlindIdentityDownloader(MemoryDownloader);
 
 impl Downloader for BlindIdentityDownloader {
+    fn endpoint(&self) -> Option<String> {
+        self.0.endpoint()
+    }
+    fn query_task_status(
+        &self,
+        info_hash: &str,
+        ownership_tag: &str,
+    ) -> Result<downloader::ClientTaskQuery, DownloaderError> {
+        self.0.query_task_status(info_hash, ownership_tag)
+    }
+    fn task_files_by_hash(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<downloader::TaskFileSet>, DownloaderError> {
+        self.0.task_files_by_hash(info_hash)
+    }
+    fn delete_task(&self, info_hash: &str, delete_files: bool) -> Result<(), DownloaderError> {
+        self.0.delete_task(info_hash, delete_files)
+    }
     fn disk_free_space_for_submit(
         &self,
         save_path: Option<&str>,
@@ -614,7 +638,8 @@ async fn remove_task_falls_back_to_stored_pending_hash_when_client_identity_is_n
     let site_id = seed_site(&env, "StoredHashSite", &srv.url(""), "demo");
     let sub_id = create_tv_sub(&env, "StoredHash").await;
 
-    // Admit first (records pending + pending_info_hash), then piggyback manual submit + Boost fact!
+    // Admit first (records pending + pending_info_hash), then piggyback manual submit;
+    // Boost must NOT adopt Subscribe's ownership row (cross-owner isolation).
     let admit_body = json!({ "subscribe_id": sub_id.to_string(), "enclosure": enc });
     let (sa1, ba1) = post_json(
         &env,
@@ -643,9 +668,12 @@ async fn remove_task_falls_back_to_stored_pending_hash_when_client_identity_is_n
         Some("builtin.boost"),
         "sh-boost-1",
     );
-    ApiDownloadService::new(env.state.clone())
-        .submit_sync(b_plan, b_ctx)
-        .unwrap();
+    assert!(matches!(
+        ApiDownloadService::new(env.state.clone())
+            .submit_sync(b_plan, b_ctx)
+            .unwrap(),
+        DownloadOutcome::Rejected { .. }
+    ));
     assert_eq!(
         env.state
             .store()
@@ -655,13 +683,12 @@ async fn remove_task_falls_back_to_stored_pending_hash_when_client_identity_is_n
             .map(String::as_str),
         Some(expected_hash.as_str())
     );
-    assert_eq!(
+    assert!(
         env.state
             .store()
             .list_active_boost_task_facts()
             .unwrap()
-            .len(),
-        1
+            .is_empty()
     );
 
     let owners = env
@@ -674,15 +701,13 @@ async fn remove_task_falls_back_to_stored_pending_hash_when_client_identity_is_n
     let (sr, br) = post_json(&env, "/api/v1/downloaders/tasks/remove", &[], rm_body).await;
     assert_ok(sr, &br, StatusCode::OK);
 
-    let facts = env.state.store().list_active_boost_task_facts().unwrap();
-    assert_eq!(
-        facts.len(),
-        1,
-        "remove_task stored_hash fallback (delete_files=false) must retain boost_task_facts even when owned_identity is None"
+    assert!(
+        env.state
+            .store()
+            .list_active_boost_task_facts()
+            .unwrap()
+            .is_empty()
     );
-    assert_eq!(facts[0].state, store::BoostTaskState::RetainedOnly);
-    assert_eq!(facts[0].occupied_bytes, 0);
-    assert_eq!(facts[0].retained_bytes, 4096);
     let (sm2, bm2) = post_json(
         &env,
         "/api/v1/downloaders/submit",

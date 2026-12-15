@@ -30,6 +30,16 @@ fn artwork(f: &Fixture) -> Vec<String> {
 
 fn chapter_image(f: &Fixture, store: &Store) -> String {
     store
+        .set_library_switch_settings(
+            &f.file.library_id.to_string(),
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+        )
+        .unwrap();
+    store
         .put_cached_chapters(
             &f.file.file_id.to_string(),
             &[library::ChapterMarker {

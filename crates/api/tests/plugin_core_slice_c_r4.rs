@@ -312,9 +312,9 @@ async fn reconciling_unknown_op_reusing_existing_owned_tag_submits_without_forei
 
     let (m_plan, m_ctx) = build_plan_and_ctx(
         (site_id, &url, "Boost.Reconcile.1999.1080p"),
-        SubmissionPurpose::Manual,
-        None,
-        "idem-r4-manual-1",
+        SubmissionPurpose::Plugin,
+        Some("builtin.boost"),
+        "idem-r4-plugin-1",
     );
     let first_tag = format!("cm-op:{}", m_ctx.operation_id);
     let svc = ApiDownloadService::new(env.state.clone());

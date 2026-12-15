@@ -311,10 +311,10 @@ async fn boost_submission_deduping_existing_owned_tag_succeeds_without_fk_error(
 
     let (m_plan, m_ctx) = build_plan_and_ctx(
         (site_id, &url, "Boost.Dedup.1999.1080p"),
-        SubmissionPurpose::Manual,
+        SubmissionPurpose::Plugin,
         None,
-        None,
-        "idem-first-manual",
+        Some("builtin.boost"),
+        "idem-first-plugin",
     );
     let first_tag = format!("cm-op:{}", m_ctx.operation_id);
     let svc = ApiDownloadService::new(env.state.clone());
