@@ -305,7 +305,11 @@ async fn admin_delete_files_rejects_from_plugin_and_binds_and_consumes_token() {
         None,
     );
     let plan_json =
-        json!({ "save_path": stage, "allowed_roots": [stage], "paths": [victim] }).to_string();
+        support::plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities(
+            &stage,
+            &[&stage],
+            &[&victim],
+        );
     let ret = env
         .state
         .store()

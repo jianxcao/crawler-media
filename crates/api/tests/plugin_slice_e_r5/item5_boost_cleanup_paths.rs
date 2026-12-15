@@ -383,12 +383,12 @@ async fn assert_pruned_parent_retry_succeeds() {
         Some(false),
         None,
     );
-    let plan_json = json!({
-        "save_path": sym_mount,
-        "allowed_roots": [real_root],
-        "paths": [sym_target],
-    })
-    .to_string();
+    let plan_json =
+        crate::support::plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities(
+            &sym_mount,
+            &[&real_root],
+            &[&sym_target],
+        );
     let ret = env
         .state
         .store()

@@ -87,6 +87,7 @@ impl ProbeManager {
             if !self.fingerprint_is_paused() {
                 if !self.background_is_paused() {
                     self.fill_fingerprint_window_now();
+                    self.wake_ready_deferred_seasons();
                 }
                 self.wake.notify_waiters();
             } else if self.has_paused_exempt_work() {
@@ -95,6 +96,7 @@ impl ProbeManager {
         } else {
             if !self.background_is_paused() {
                 self.fill_fingerprint_window_now();
+                self.wake_ready_deferred_seasons();
             }
             self.wake.notify_waiters();
             if self.settings_revision.load(Ordering::Acquire) != rev && self.fingerprint_is_paused()
@@ -200,6 +202,7 @@ impl ProbeManager {
                 }
             }
         }
+        self.wake_ready_deferred_seasons();
     }
 
     /// Queue an explicit pause-exempt marker detection batch for one or more

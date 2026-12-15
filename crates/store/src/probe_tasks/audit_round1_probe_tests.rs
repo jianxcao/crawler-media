@@ -341,3 +341,204 @@ fn round1_audit_requeue_deferred_season_analysis_unblocks_after_sibling_failure(
     );
     assert_eq!(store.requeue_deferred_season_analysis(media, 1).unwrap(), 0);
 }
+
+#[test]
+fn round2_deferred_requeue_preserves_explicit_overwrite_in_auto_off_library_and_sweeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("data")).unwrap();
+    let (media, files) = seed_tv_season(dir.path(), &store);
+    let lib_id = store
+        .file_coverage_by_id(files[0].parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .file
+        .library_id;
+    // Library auto-detection is OFF!
+    store
+        .set_library_intro_settings(&lib_id.to_string(), false, false)
+        .unwrap();
+
+    // Ep1 is an explicit detection (overwrite_markers = true) deferred for Ep2.
+    assert!(
+        store
+            .create_probe_job(
+                "ep1-explicit-def",
+                "fingerprint_probe",
+                &media.to_string(),
+                Some(1),
+                &format!("ledger:{}", files[0]),
+                &[fp_spec(&files[0], false)],
+            )
+            .unwrap()
+    );
+    let deferred_plan = serde_json::json!({
+        "sampling_mode": "adaptive",
+        "selected_samples": ["s1"],
+        "policy": marker::SamplingPolicy::default(),
+        "searches": [{
+            "kind": "intro",
+            "windows": [{"start_ms": 0, "end_ms": 180000}],
+            "pending": null,
+            "pending_phase": null,
+            "terminal_reason": null,
+            "deferred_for_siblings": true
+        }]
+    })
+    .to_string();
+    let outcome = serde_json::json!({ "status": "uncertain" }).to_string();
+    let ctx = serde_json::json!({ "context_key": "ctx-exp" }).to_string();
+    store
+        .with_library_write(|db| {
+            db.library.execute(
+                "UPDATE probe_job_units
+                 SET stage='analysis', status='succeeded',
+                     sampling_plan_json=?2, detection_outcome_json=?3, analysis_context_json=?4
+                 WHERE job_id='ep1-explicit-def' AND file_id=?1",
+                rusqlite::params![&files[0], &deferred_plan, &outcome, &ctx],
+            )?;
+            db.library.execute(
+                "UPDATE probe_jobs SET status='succeeded' WHERE id='ep1-explicit-def'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Ep2 is an active explicit recapture job -> blocks sweep initially.
+    assert!(
+        store
+            .create_probe_job(
+                "ep2-explicit-sib",
+                "fingerprint_probe",
+                &media.to_string(),
+                Some(1),
+                &format!("ledger:{}", files[1]),
+                &[fp_spec(&files[1], false)],
+            )
+            .unwrap()
+    );
+    assert!(
+        store
+            .requeue_all_ready_deferred_seasons()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Admin cancels Ep2 via cancel_fingerprint_probe_work -> sweep MUST requeue Ep1 even in auto-off lib!
+    store
+        .cancel_fingerprint_probe_work(
+            &FingerprintCancelScope {
+                file_id: Some(files[1].clone()),
+                ..Default::default()
+            },
+            "manual_cancel",
+        )
+        .unwrap();
+    let woken = store.requeue_all_ready_deferred_seasons().unwrap();
+    assert_eq!(woken, vec![(media, 1)]);
+    let active = store
+        .active_probe_unit_for_ledger(&files[0])
+        .unwrap()
+        .expect("explicit deferred unit must requeue in auto-off library");
+    assert_eq!(active.stage, ProbeDispatchStage::Analysis);
+    assert!(
+        active.is_explicit_marker_detection(),
+        "requeued unit must preserve overwrite_markers=true"
+    );
+    // Subsequent sweep must be empty (no spurious requeue or infinite loop).
+    assert!(
+        store
+            .requeue_all_ready_deferred_seasons()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn round2_has_pending_initial_excludes_handoff_cancelled_and_same_job_captured_recapture() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("data")).unwrap();
+    let (media, files) = seed_tv_season(dir.path(), &store);
+    let lib_id = store
+        .file_coverage_by_id(files[0].parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .file
+        .library_id;
+    store
+        .set_library_intro_settings(&lib_id.to_string(), true, true)
+        .unwrap();
+
+    // 1. Metadata-only unit with fingerprint_handoff_cancelled must NOT count as pending initial capture.
+    assert!(
+        store
+            .create_probe_job(
+                "meta-only-handoff",
+                "media_probe",
+                &media.to_string(),
+                Some(1),
+                &format!("ledger:{}", files[0]),
+                &[ProbeJobUnitSpec {
+                    ledger_id: &files[0],
+                    kind: "tv",
+                    force_fingerprint: false,
+                    reuse_fingerprint_cache: true,
+                    overwrite_markers: false,
+                    reuse_media_info_cache: true,
+                }],
+            )
+            .unwrap()
+    );
+    store
+        .with_library_write(|db| {
+            db.library.execute(
+                "UPDATE probe_job_units SET error='fingerprint_handoff_cancelled:manual_cancel'
+                 WHERE job_id='meta-only-handoff'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !store.has_pending_initial_season_captures(media, 1).unwrap(),
+        "fingerprint_handoff_cancelled metadata-only unit must not block season analysis"
+    );
+
+    // 2. Recapture job (reuse_fingerprint_cache=0) that ALREADY captured its initial intro sample
+    //    for THIS job_id (e.g., now capturing fallback window 2) must NOT count as pending initial capture.
+    let f1 = store
+        .file_coverage_by_id(files[1].parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .file;
+    assert!(
+        store
+            .create_probe_job(
+                "recap-win2",
+                "fingerprint_probe",
+                &media.to_string(),
+                Some(1),
+                &format!("ledger:{}", files[1]),
+                &[fp_spec(&files[1], false)],
+            )
+            .unwrap()
+    );
+    // Before this job has captured an intro sample, it DOES count as pending initial capture.
+    assert!(store.has_pending_initial_season_captures(media, 1).unwrap());
+    // Once this job records its initial intro sample (captured_job_id = 'recap-win2'),
+    // fallback window 2 capture must NOT falsely trigger deferral!
+    store
+        .with_library_write(|db| {
+            db.library.execute(
+                "INSERT INTO fingerprint_samples (sample_id, file_id, source_version, capture_profile_key, kind, window_start_ms, window_end_ms, pcm_duration_ms, fingerprint_json, captured_job_id, captured_at_ms, metrics_json)
+                 VALUES ('samp-recap', ?1, ?2, 'k', 'intro', 0, 180000, 180000, '{}', 'recap-win2', 100, '{}')",
+                rusqlite::params![&files[1], &f1.version.source_version],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !store.has_pending_initial_season_captures(media, 1).unwrap(),
+        "recapture job with existing sample from same job_id must not falsely defer siblings"
+    );
+}

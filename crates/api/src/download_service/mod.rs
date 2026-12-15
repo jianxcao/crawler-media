@@ -2,7 +2,7 @@ mod boost;
 mod delete_manifest;
 pub mod fetcher;
 mod gate;
-mod helpers;
+pub(crate) mod helpers;
 mod library_cancel;
 mod outcome;
 pub(crate) mod plugin_command;

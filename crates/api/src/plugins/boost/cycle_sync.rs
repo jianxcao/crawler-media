@@ -7,6 +7,7 @@ use store::{
 
 use crate::delivery;
 use crate::download_service::client_matches_expected_endpoint;
+use crate::download_service::helpers::{LabellessEvidenceMatch, compare_receipt_against_live};
 use crate::download_service::task_delete_boost::{
     parse_delete_intent, settle_deleted_boost_fact_from_intent,
 };
@@ -35,10 +36,30 @@ fn live_snapshot_matches_ownership(
     client: &dyn downloader::Downloader,
     supports_labels: bool,
     tf: &BoostTaskFactRecord,
+    own: Option<&store::DownloadOwnershipRecord>,
     live: &downloader::TaskSnapshot,
 ) -> bool {
     if !supports_labels {
-        return true;
+        let Some(own) = own else {
+            return false;
+        };
+        let Ok(query) = client.query_task_status(&tf.info_hash, &tf.ownership_tag) else {
+            return false;
+        };
+        if !query.exists {
+            return false;
+        }
+        return matches!(
+            compare_receipt_against_live(
+                own.endpoint_fingerprint.as_deref(),
+                own.session_id.as_deref(),
+                own.task_instance_id.as_deref(),
+                client.endpoint().as_deref(),
+                query.session_id.as_deref(),
+                query.task_instance_id.as_deref(),
+            ),
+            LabellessEvidenceMatch::Matched(_)
+        );
     }
     let expected = tf.ownership_tag.trim();
     if expected.is_empty() {
@@ -61,16 +82,24 @@ fn next_live_state(
     client: Option<&dyn downloader::Downloader>,
     supports_labels: bool,
     tf: &BoostTaskFactRecord,
+    own: Option<&store::DownloadOwnershipRecord>,
     snaps: Option<&[downloader::TaskSnapshot]>,
 ) -> Option<(BoostTaskState, i64, i64)> {
     match tf.state {
         BoostTaskState::Downloading | BoostTaskState::Seeding | BoostTaskState::Paused => {
             let (client, snaps) = (client?, snaps?);
+            if !client_matches_expected_endpoint(
+                client,
+                own.and_then(|o| o.endpoint_fingerprint.as_deref()),
+            ) {
+                return None;
+            }
             if let Some(live) = snaps
                 .iter()
                 .find(|s| s.info_hash.eq_ignore_ascii_case(&tf.info_hash))
             {
-                let st = if live_snapshot_matches_ownership(client, supports_labels, tf, live) {
+                let st = if live_snapshot_matches_ownership(client, supports_labels, tf, own, live)
+                {
                     if live.state.starts_with("paused") || live.state.starts_with("stopped") {
                         BoostTaskState::Paused
                     } else if live.progress >= 1.0 {
@@ -160,7 +189,8 @@ pub(crate) fn sync_live_task_facts(
     tasks: &[BoostTaskFactRecord],
     now: i64,
 ) -> usize {
-    let client = delivery::client_for_store_id(&state.store, &state.downloader, Some(dl_id)).ok();
+    let client =
+        delivery::frozen_client_for_store_id(&state.store, &state.downloader, Some(dl_id)).ok();
     let supports_labels = client.as_ref().is_some_and(|c| c.supports_labels());
     let snaps = client.as_ref().and_then(|c| c.task_snapshots().ok());
     let mut updated = 0usize;
@@ -176,7 +206,6 @@ pub(crate) fn sync_live_task_facts(
                         mark_externally_deleted_ownership(state, tf, now);
                     }
                     updated += 1;
-                    continue;
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -188,10 +217,20 @@ pub(crate) fn sync_live_task_facts(
                     );
                 }
             }
+            continue;
         }
-        let Some((next_state, next_occupied, next_retained)) =
-            next_live_state(client.as_deref(), supports_labels, tf, snaps.as_deref())
-        else {
+        let own = state
+            .store
+            .get_download_ownership(tf.downloader_id, &tf.ownership_tag)
+            .ok()
+            .flatten();
+        let Some((next_state, next_occupied, next_retained)) = next_live_state(
+            client.as_deref(),
+            supports_labels,
+            tf,
+            own.as_ref(),
+            snaps.as_deref(),
+        ) else {
             continue;
         };
         if next_state == BoostTaskState::Cleaned

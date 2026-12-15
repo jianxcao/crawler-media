@@ -311,12 +311,23 @@ pub(crate) fn settle_deleted_boost_fact_from_intent(
             )
         }
         HostAbsenceProof::UnverifiableOrReplaced => {
-            let finalized_json = build_intent_json_with_status(meta, intent, "completed");
+            let mut blocked_intent = intent;
+            blocked_intent.status = "completed".into();
+            blocked_intent.delete_files = false;
+            blocked_intent.host_evidence = None;
+            let blocked_json = json!({
+                "save_path": "",
+                "allowed_roots": [],
+                "paths": [],
+                "cleanup_blocked_reason": "unverifiable-or-replaced",
+                "delete_intent": blocked_intent,
+            })
+            .to_string();
             store.finalize_boost_task_retained_from_intent(
                 &tf.task_fact_id,
                 Some(tf.revision),
                 retained_bytes,
-                &finalized_json,
+                &blocked_json,
                 now_utc,
             )
         }

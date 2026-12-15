@@ -327,7 +327,11 @@ async fn assert_cleanup_token_consumed_wal_replay(
         None,
     );
     let plan_json =
-        json!({ "save_path": stage, "allowed_roots": [stage], "paths": [victim] }).to_string();
+        crate::support::plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities(
+            &stage,
+            &[&stage],
+            &[&victim],
+        );
     let ret = store
         .mark_boost_task_retained_with_paths(&tf_id, 1, 7, Some(&plan_json), 1_700_000_010)
         .unwrap();

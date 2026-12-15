@@ -404,12 +404,11 @@ fn seed_retained_cleanup_plan(
         Some(false),
         None,
     );
-    let pjson = json!({
-        "save_path": stage,
-        "allowed_roots": [stage],
-        "paths": [target_file],
-    })
-    .to_string();
+    let pjson = support::plugin_http_support::plugins_fixture::cleanup_plan_json_with_identities(
+        stage,
+        &[stage],
+        &[target_file],
+    );
     let ret = store
         .mark_boost_task_retained_with_paths(&tf, 1, size_bytes, Some(&pjson), 1_700_000_050)
         .unwrap();

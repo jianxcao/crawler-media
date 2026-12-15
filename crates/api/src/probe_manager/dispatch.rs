@@ -286,6 +286,7 @@ impl ProbeManager {
                 {
                     self.unmark_job_paused_exempt(current_job_id);
                 }
+                self.wake_ready_deferred_seasons();
                 return false;
             }
             self.inherit_metadata_pause_hints(

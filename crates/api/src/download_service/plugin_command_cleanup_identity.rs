@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use store::download_operations::BoostTaskFactRecord;
 
 use super::plugin_command_cleanup::validate_path_inside_roots;
+use super::task_delete_boost::{HostFileEvidence, parse_delete_intent};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct PlannedFileIdentity {
@@ -100,20 +102,110 @@ pub(super) fn parse_planned_file_identities(meta: &Value) -> Option<Vec<PlannedF
     serde_json::from_value(arr.clone()).ok()
 }
 
-pub(super) fn parse_prior_deleted_paths(progress_json: Option<&str>) -> HashSet<String> {
-    progress_json
+pub(super) fn parse_prior_deleted_paths(
+    meta: &Value,
+    progress_json: Option<&str>,
+) -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Some(arr) = meta.get("prior_deleted_paths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                set.insert(s.to_string());
+            }
+        }
+    }
+    if let Some(arr) = progress_json
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.get("deleted_paths")?.as_array().cloned())
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.as_str().map(str::to_string))
-        .collect()
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                set.insert(s.to_string());
+            }
+        }
+    }
+    set
+}
+
+fn identity_matches_observed(id: &PlannedFileIdentity, ev: &HostFileEvidence) -> bool {
+    let Some(obs) = ev
+        .files
+        .iter()
+        .find(|f| f.canonical_path == id.canonical_path)
+    else {
+        return false;
+    };
+    id.kind.as_deref() == Some(obs.kind.as_str())
+        && id.size_bytes == obs.size_bytes
+        && id.device == obs.device
+        && id.inode == obs.inode
+        && id.mtime_ns == obs.mtime_ns
+}
+
+/// Validate freshly captured prepare-time identities against any previously recorded
+/// deletion progress, prior plan identities (expired `CleanupPlanned` re-prepare),
+/// and original `delete_intent.host_evidence` from torrent removal.
+pub(super) fn validate_prepare_identities(
+    tf: &BoostTaskFactRecord,
+    existing_meta: &Value,
+    captured: &[PlannedFileIdentity],
+    prior_deleted: &HashSet<String>,
+) -> Result<(), &'static str> {
+    if existing_meta.get("cleanup_blocked_reason").is_some() {
+        return Err("manual-cleanup-required");
+    }
+    if let Some((_, intent)) = parse_delete_intent(tf) {
+        if intent.delete_files {
+            return Err("manual-cleanup-required");
+        }
+        if let Some(ev) = intent
+            .host_evidence
+            .as_ref()
+            .filter(|e| e.has_verified_host_binding())
+        {
+            for id in captured {
+                if id.present && !identity_matches_observed(id, ev) {
+                    return Err("file-identity-mismatch");
+                }
+            }
+        }
+    }
+    for id in captured {
+        if prior_deleted.contains(&id.canonical_path) && id.present {
+            return Err("file-identity-mismatch");
+        }
+    }
+    if let Some(prior_ids) = parse_planned_file_identities(existing_meta) {
+        for id in captured {
+            let Some(prev) = prior_ids
+                .iter()
+                .find(|p| p.canonical_path == id.canonical_path)
+            else {
+                if id.present {
+                    return Err("file-identity-mismatch");
+                }
+                continue;
+            };
+            if id.present {
+                if !prev.present
+                    || id.kind != prev.kind
+                    || id.size_bytes != prev.size_bytes
+                    || id.device != prev.device
+                    || id.inode != prev.inode
+                    || id.mtime_ns != prev.mtime_ns
+                {
+                    return Err("file-identity-mismatch");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn verify_file_identity_before_delete(
     safe_target: &Path,
     meta: &std::fs::Metadata,
-    expected: Option<&PlannedFileIdentity>,
+    expected: &PlannedFileIdentity,
     prior_deleted: &HashSet<String>,
 ) -> Result<(), &'static str> {
     let kind = classify_file_kind(meta)?;
@@ -121,9 +213,6 @@ pub(super) fn verify_file_identity_before_delete(
     if prior_deleted.contains(canon.as_ref()) {
         return Err("file-identity-mismatch");
     }
-    let Some(expected) = expected else {
-        return Ok(());
-    };
     if !expected.present || expected.canonical_path != canon.as_ref() {
         return Err("file-identity-mismatch");
     }
@@ -151,4 +240,61 @@ pub(super) fn build_cleanup_progress_json(
         "total_targets": total_targets,
     })
     .to_string()
+}
+
+pub(super) fn build_cleanup_plan_json(
+    tf: &BoostTaskFactRecord,
+    existing_meta: &Value,
+    dl_row: Option<store::DownloaderRow>,
+    paths: &[String],
+    file_identities: &[PlannedFileIdentity],
+    prior_deleted: &HashSet<String>,
+    reason: String,
+) -> String {
+    let save_path = existing_meta
+        .get("save_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let allowed_roots: Vec<String> = existing_meta
+        .get("allowed_roots")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| {
+            dl_row
+                .map(|row| {
+                    row.path_maps
+                        .into_iter()
+                        .map(|m| m.to.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+    let mut plan = json!({
+        "task_fact_id": tf.task_fact_id,
+        "downloader_id": tf.downloader_id.to_string(),
+        "info_hash": tf.info_hash,
+        "save_path": save_path,
+        "allowed_roots": allowed_roots,
+        "paths": paths,
+        "file_identities": file_identities,
+        "retained_bytes": tf.retained_bytes,
+        "reason": reason,
+    });
+    if let Some(obj) = plan.as_object_mut() {
+        if let Some(intent) = existing_meta.get("delete_intent") {
+            obj.insert("delete_intent".into(), intent.clone());
+        }
+        if !prior_deleted.is_empty() {
+            let mut sorted: Vec<&String> = prior_deleted.iter().collect();
+            sorted.sort();
+            obj.insert("prior_deleted_paths".into(), json!(sorted));
+        }
+    }
+    plan.to_string()
 }

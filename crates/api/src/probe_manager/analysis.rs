@@ -253,6 +253,9 @@ fn scan_analysis_keys(
     if paused && !manager.has_paused_exempt_analysis_work() {
         return Ok((None, Vec::new()));
     }
+    if after.is_none() && !paused {
+        manager.wake_ready_deferred_seasons();
+    }
     let keys = manager.store.pending_probe_analysis_keys(after, 16)?;
     let mut result = Vec::new();
     for (media, season) in &keys {

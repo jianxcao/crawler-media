@@ -344,7 +344,7 @@ fn validate_plugin_relative_dir(raw: &str) -> Result<(), DownloadSubmitError> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum LabellessEvidenceMatch<'a, T> {
+pub(crate) enum LabellessEvidenceMatch<'a, T> {
     Matched(&'a T),
     ExplicitMismatch,
     MissingOrUnverifiable,
@@ -354,7 +354,7 @@ fn norm_opt(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|v| !v.is_empty())
 }
 
-pub(super) fn compare_receipt_against_live(
+pub(crate) fn compare_receipt_against_live(
     cand_endpoint: Option<&str>,
     cand_session: Option<&str>,
     cand_instance: Option<&str>,

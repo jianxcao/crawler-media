@@ -253,6 +253,29 @@ impl Store {
     ) -> Result<usize, StoreError> {
         self.with_library_write(|db| db.requeue_deferred_season_analysis(media_id, season))
     }
+
+    /// Sweep all seasons that have episodes deferred waiting for sibling captures and
+    /// requeue any whose pending sibling captures have since cleared.
+    pub fn requeue_all_ready_deferred_seasons(
+        &self,
+    ) -> Result<Vec<(domain::MediaId, u32)>, StoreError> {
+        let ready_seasons = self.with_library_read(|db| {
+            let seasons = find_deferred_seasons_in_conn(db.library)?;
+            let mut ready = Vec::new();
+            for (media_id, season) in seasons {
+                if !super::read::has_pending_initial_season_captures_in_conn(
+                    db.library, media_id, season,
+                )? {
+                    ready.push((media_id, season));
+                }
+            }
+            Ok(ready)
+        })?;
+        if ready_seasons.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_library_write(|db| db.requeue_ready_deferred_seasons(&ready_seasons))
+    }
 }
 
 impl crate::LibraryConnection<'_> {
@@ -390,13 +413,39 @@ impl crate::LibraryConnection<'_> {
         season: u32,
     ) -> Result<usize, StoreError> {
         let tx = crate::write_tx(self.library)?;
-        if super::read::has_pending_initial_season_captures_in_conn(&tx, media_id, season)? {
+        let requeued = self.requeue_deferred_season_analysis_in_tx(&tx, media_id, season)?;
+        tx.commit()?;
+        Ok(requeued)
+    }
+
+    fn requeue_ready_deferred_seasons(
+        &self,
+        seasons: &[(domain::MediaId, u32)],
+    ) -> Result<Vec<(domain::MediaId, u32)>, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        let mut woken = Vec::new();
+        for &(media_id, season) in seasons {
+            if self.requeue_deferred_season_analysis_in_tx(&tx, media_id, season)? > 0 {
+                woken.push((media_id, season));
+            }
+        }
+        tx.commit()?;
+        Ok(woken)
+    }
+
+    fn requeue_deferred_season_analysis_in_tx(
+        &self,
+        tx: &rusqlite::Connection,
+        media_id: domain::MediaId,
+        season: u32,
+    ) -> Result<usize, StoreError> {
+        if super::read::has_pending_initial_season_captures_in_conn(tx, media_id, season)? {
             return Ok(0);
         }
-        let rows: Vec<(String, i64, String, String, String)> = tx
+        let rows: Vec<(String, i64, String, String, String, i64)> = tx
             .prepare(
                 "SELECT f.file_id, f.file_revision, f.source_version,
-                        u.analysis_context_json, u.sampling_plan_json
+                        u.analysis_context_json, u.sampling_plan_json, u.overwrite_markers
                  FROM library_files f
                  JOIN library_file_units lfu ON lfu.file_id = f.file_id
                  JOIN libraries l ON l.library_id = f.library_id
@@ -415,6 +464,7 @@ impl crate::LibraryConnection<'_> {
                    AND f.presence_state = 'present'
                    AND f.publication_state = 'published'
                    AND l.lifecycle_state = 'ready'
+                   AND (u.overwrite_markers != 0 OR (l.detect_intros = 1 AND l.enable_fingerprint = 1))
                    AND NOT EXISTS (
                        SELECT 1 FROM library_removals lr WHERE lr.library_id = f.library_id
                    )
@@ -438,12 +488,15 @@ impl crate::LibraryConnection<'_> {
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut requeued = 0usize;
-        for (file_id, file_revision, source_version, context_json, plan_json) in rows {
+        for (file_id, file_revision, source_version, context_json, plan_json, overwrite_markers) in
+            rows
+        {
             let Ok(mut plan_val) = serde_json::from_str::<serde_json::Value>(&plan_json) else {
                 continue;
             };
@@ -469,7 +522,7 @@ impl crate::LibraryConnection<'_> {
                 kind: "tv",
                 force_fingerprint: true,
                 reuse_fingerprint_cache: true,
-                overwrite_markers: false,
+                overwrite_markers: overwrite_markers != 0,
                 reuse_media_info_cache: true,
             };
             if !self.create_probe_job(
@@ -501,7 +554,54 @@ impl crate::LibraryConnection<'_> {
             )?;
             requeued += 1;
         }
-        tx.commit()?;
         Ok(requeued)
     }
+}
+
+fn find_deferred_seasons_in_conn(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<(domain::MediaId, u32)>, StoreError> {
+    let rows: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT DISTINCT lfu.media_id, lfu.season
+             FROM library_files f
+             JOIN library_file_units lfu ON lfu.file_id = f.file_id
+             JOIN libraries l ON l.library_id = f.library_id
+             JOIN library_roots r ON r.root_id = f.root_id AND r.enabled = 1
+             JOIN probe_job_units u ON u.rowid = (
+                 SELECT rowid FROM probe_job_units
+                 WHERE file_id = f.file_id
+                   AND file_revision = f.file_revision
+                   AND source_version = f.source_version
+                 ORDER BY rowid DESC LIMIT 1
+             )
+             WHERE lfu.episode > 0
+               AND (SELECT COUNT(*) FROM library_file_units c WHERE c.file_id = f.file_id) = 1
+               AND f.presence_state = 'present'
+               AND f.publication_state = 'published'
+               AND l.lifecycle_state = 'ready'
+               AND (u.overwrite_markers != 0 OR (l.detect_intros = 1 AND l.enable_fingerprint = 1))
+               AND NOT EXISTS (
+                   SELECT 1 FROM library_removals lr WHERE lr.library_id = f.library_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM probe_job_units act
+                   WHERE act.file_id = f.file_id AND act.status IN ('queued', 'running')
+               )
+               AND u.stage = 'analysis'
+               AND u.status IN ('succeeded', 'partial')
+               AND u.sampling_plan_json LIKE '%deferred_for_siblings%'",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seasons = Vec::new();
+    for (media_raw, season_raw) in rows {
+        if let (Ok(media_id), Ok(season)) = (
+            media_raw.parse::<domain::MediaId>(),
+            u32::try_from(season_raw),
+        ) {
+            seasons.push((media_id, season));
+        }
+    }
+    Ok(seasons)
 }

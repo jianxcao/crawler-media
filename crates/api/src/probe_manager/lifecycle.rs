@@ -177,6 +177,7 @@ impl ProbeManager {
         for job_id in affected_refresh_jobs {
             self.reconcile_marker_refresh_after_retirement(&job_id)?;
         }
+        self.wake_ready_deferred_seasons();
         Ok(())
     }
 
@@ -301,7 +302,32 @@ impl ProbeManager {
         }
     }
 
-    fn maybe_wake_deferred_season_analysis(&self, unit: &ProbeUnit) {
+    pub(super) fn wake_ready_deferred_seasons(&self) {
+        if self.fingerprint_dispatch_paused() {
+            return;
+        }
+        match self.store.requeue_all_ready_deferred_seasons() {
+            Ok(woken) if !woken.is_empty() => {
+                let dirty_at = self.clock.lock().now_ms();
+                for (media_id, season) in woken {
+                    if let Err(error) = super::analysis::observe_dirty(
+                        self,
+                        super::season_schedule::SeasonKey { media_id, season },
+                        dirty_at,
+                    ) {
+                        tracing::warn!(%error, %media_id, season, "唤醒延迟同季分析失败");
+                    }
+                }
+                self.wake.notify_waiters();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "扫描延迟同季分析单元失败");
+            }
+        }
+    }
+
+    pub(super) fn maybe_wake_deferred_season_analysis(&self, unit: &ProbeUnit) {
         if unit.kind != domain::MediaKind::Tv || self.fingerprint_dispatch_paused() {
             return;
         }

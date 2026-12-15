@@ -190,6 +190,7 @@ pub(super) fn has_pending_initial_season_captures_in_conn(
                AND lfu.episode > 0
                AND (SELECT COUNT(*) FROM library_file_units c WHERE c.file_id = f.file_id) = 1
                AND u.stage IN ('metadata', 'fingerprint')
+               AND NOT (u.stage = 'metadata' AND COALESCE(u.error, '') LIKE 'fingerprint_handoff_cancelled:%')
                AND u.status IN ('queued', 'running')
                AND j.status IN ('queued', 'running')
                AND f.presence_state = 'present'
@@ -199,12 +200,13 @@ pub(super) fn has_pending_initial_season_captures_in_conn(
                AND NOT EXISTS (
                    SELECT 1 FROM library_removals lr WHERE lr.library_id = f.library_id
                )
-               AND (u.reuse_fingerprint_cache = 0 OR NOT EXISTS (
+               AND NOT EXISTS (
                    SELECT 1 FROM fingerprint_samples fs
                    WHERE fs.file_id = f.file_id
                      AND fs.source_version = f.source_version
                      AND fs.kind = 'intro'
-               ))
+                     AND (u.reuse_fingerprint_cache != 0 OR fs.captured_job_id = u.job_id)
+               )
              LIMIT 1",
             rusqlite::params![media_id.to_string(), i64::from(season)],
             |row| row.get(0),

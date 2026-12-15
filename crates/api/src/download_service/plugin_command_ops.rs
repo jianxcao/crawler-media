@@ -467,20 +467,44 @@ fn execute_control(
     ) else {
         return failed("downloader-unavailable");
     };
-    if let Err(step) = verify_remote_boost_target(client.as_ref(), &tf, &own) {
-        return step;
-    }
+    let verified = match verify_remote_boost_target(client.as_ref(), &tf, &own) {
+        Ok(verified) => verified,
+        Err(step) => return step,
+    };
+    let pinned = verified
+        .task_instance_id()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let session = verified.session_id();
     let res = match action.as_str() {
-        "pause" => client.pause_task(&tf.info_hash),
-        "resume" => client.resume_task(&tf.info_hash),
-        "tags" => client.set_task_tags(&tf.info_hash, &req.tags),
+        "pause" => match pinned {
+            Some(id) => client.pause_task_instance(&tf.info_hash, id, session),
+            None => client.pause_task(&tf.info_hash),
+        },
+        "resume" => match pinned {
+            Some(id) => client.resume_task_instance(&tf.info_hash, id, session),
+            None => client.resume_task(&tf.info_hash),
+        },
+        "tags" => match pinned {
+            Some(id) => client.set_task_tags_instance(&tf.info_hash, id, session, &req.tags),
+            None => client.set_task_tags(&tf.info_hash, &req.tags),
+        },
         "category" => {
             let Some(cat) = req.category.as_deref() else {
                 return rejected("missing-category");
             };
             client.set_task_category(&tf.info_hash, cat)
         }
-        "limits" => client.set_task_limits(&tf.info_hash, req.upload_limit, req.download_limit),
+        "limits" => match pinned {
+            Some(id) => client.set_task_limits_instance(
+                &tf.info_hash,
+                id,
+                session,
+                req.upload_limit,
+                req.download_limit,
+            ),
+            None => client.set_task_limits(&tf.info_hash, req.upload_limit, req.download_limit),
+        },
         _ => return rejected("invalid-control-action"),
     };
     if let Err(err) = res {

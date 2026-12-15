@@ -627,3 +627,69 @@ pub fn seed_cm_boost_task(
 pub fn boost_scope_site(site_id: SiteId) -> PluginGrantScope {
     PluginGrantScope::Site(site_id)
 }
+
+pub fn cleanup_plan_json_with_identities(
+    save_path: &std::path::Path,
+    roots: &[&std::path::Path],
+    paths: &[&std::path::Path],
+) -> String {
+    let identities: Vec<Value> = paths
+        .iter()
+        .map(|p| {
+            let canon = p
+                .parent()
+                .and_then(|par| std::fs::canonicalize(par).ok())
+                .and_then(|cp| p.file_name().map(|n| cp.join(n)))
+                .unwrap_or_else(|| p.to_path_buf());
+            match std::fs::symlink_metadata(&canon) {
+                Ok(meta) => {
+                    let kind = if meta.file_type().is_symlink() {
+                        "symlink"
+                    } else {
+                        "regular_file"
+                    };
+                    #[cfg(unix)]
+                    let (dev, ino, mtime_ns) = {
+                        use std::os::unix::fs::MetadataExt;
+                        (
+                            Some(meta.dev()),
+                            Some(meta.ino()),
+                            meta.mtime()
+                                .saturating_mul(1_000_000_000)
+                                .saturating_add(meta.mtime_nsec()),
+                        )
+                    };
+                    #[cfg(not(unix))]
+                    let (dev, ino, mtime_ns): (Option<u64>, Option<u64>, i64) = (None, None, 0);
+                    json!({
+                        "path": p,
+                        "canonical_path": canon,
+                        "present": true,
+                        "kind": kind,
+                        "size_bytes": meta.len(),
+                        "device": dev,
+                        "inode": ino,
+                        "mtime_ns": mtime_ns,
+                    })
+                }
+                Err(_) => json!({
+                    "path": p,
+                    "canonical_path": canon,
+                    "present": false,
+                    "kind": null,
+                    "size_bytes": 0,
+                    "device": null,
+                    "inode": null,
+                    "mtime_ns": 0,
+                }),
+            }
+        })
+        .collect();
+    json!({
+        "save_path": save_path,
+        "allowed_roots": roots,
+        "paths": paths,
+        "file_identities": identities,
+    })
+    .to_string()
+}

@@ -544,6 +544,7 @@ pub(super) fn cancel_deleted_dispatch(manager: &ProbeManager, id: &store::ProbeD
             } else if job.kind == "marker_refresh" {
                 let _ = manager.reconcile_marker_refresh_after_retirement(&id.job_id);
             }
+            manager.wake_ready_deferred_seasons();
         }
         Ok(DeletedDispatchOutcome::JobGone) => {
             manager.unmark_unit_paused_exempt(&id.job_id, &id.ledger_id);
@@ -551,6 +552,7 @@ pub(super) fn cancel_deleted_dispatch(manager: &ProbeManager, id: &store::ProbeD
             manager.unmark_job_paused_exempt(&id.job_id);
             manager.timings.drop_missing_job(&id.job_id);
             manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
+            manager.wake_ready_deferred_seasons();
         }
         Ok(DeletedDispatchOutcome::StillPresent) => {}
         Err(error) => {

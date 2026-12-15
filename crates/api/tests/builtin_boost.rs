@@ -395,21 +395,16 @@ fn seed_expired_plan_task(
     );
     let stale_file = stage.join("StaleCleanup.mkv");
     std::fs::write(&stale_file, b"gone").unwrap();
+    let exp_json = json!({ "save_path": stage, "allowed_roots": [stage], "paths": [stale_file.to_string_lossy()] }).to_string();
     let ret = store
-        .mark_boost_task_retained_with_paths(
-            &exp_tf,
-            1,
-            2048,
-            Some(&json!({ "paths": [stale_file.to_string_lossy()] }).to_string()),
-            1_700_000_020,
-        )
+        .mark_boost_task_retained_with_paths(&exp_tf, 1, 2048, Some(&exp_json), 1_700_000_020)
         .unwrap();
     store
         .prepare_boost_cleanup_plan(&PrepareBoostCleanupPlanInput {
             task_fact_id: exp_tf.clone(),
             expected_revision: ret.revision,
             cleanup_plan_handle: "expired-handle-1".into(),
-            cleanup_plan_json: json!({ "paths": [stale_file.to_string_lossy()] }).to_string(),
+            cleanup_plan_json: exp_json,
             ttl_secs: 1,
             now_utc: 100,
         })

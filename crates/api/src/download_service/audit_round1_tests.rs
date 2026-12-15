@@ -50,7 +50,7 @@ pub(super) fn make_state(dl: Arc<dyn Downloader>) -> (tempfile::TempDir, ApiStat
     (dir, state)
 }
 
-fn seed_plugin(store: &Store, plugin_id: &str) -> i64 {
+pub(super) fn seed_plugin(store: &Store, plugin_id: &str) -> i64 {
     let rec = store
         .register_plugin_version(
             &PluginVersionMetadata {
