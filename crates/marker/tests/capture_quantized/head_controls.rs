@@ -74,7 +74,11 @@ fn real_leading_loss_interior_and_tail_guards_are_never_borrowed() {
     container::write(&path, &payloads, false, 0, |_| 0);
     let captured = capture(&path, 0, 30_000);
     assert_rejected(&capture(&path, 1_013, 30_000), 0., "interior source window");
-    assert_rejected(&captured, 10., "tail precision cannot borrow EOF");
+    assert_rejected(
+        &capture(&path, 0, 29_000),
+        9.,
+        "interior right edge cannot borrow EOF",
+    );
     let mut missing_interior = captured.clone();
     missing_interior.window.start_ms = 1;
     assert_rejected(&missing_interior, 0., "shifted requested window");
@@ -163,4 +167,265 @@ fn head_precision_never_expands_a_candidate_or_overrides_conflicting_chapters() 
         outcome,
         VerificationOutcome::NeedsFullWindow { .. }
     ));
+}
+
+#[test]
+fn head_window_remote_redirect_honors_capture_deadline_cancel_and_slot_release() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mkv = dir.path().join("head-redirect.mkv");
+    ff(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=10",
+            "-ac",
+            "2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ],
+        &mkv,
+    );
+    let local = capture(&mkv, 0, 4_000);
+    let source = local.metrics.source_facts.as_ref().unwrap().clone();
+    let file_size = std::fs::metadata(&mkv).unwrap().len();
+
+    // Target file server serving normal Range requests.
+    let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    target_listener.set_nonblocking(true).unwrap();
+    let stop_target = Arc::new(AtomicBool::new(false));
+    let stop_t = stop_target.clone();
+    let mkv_t = mkv.clone();
+    let target_srv = std::thread::spawn(move || {
+        while !stop_t.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = target_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let mkv_c = mkv_t.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_nonblocking(false);
+                let mut req = [0u8; 4096];
+                let Ok(n) = stream.read(&mut req) else { return };
+                let header = String::from_utf8_lossy(&req[..n]);
+                let (mut start, mut end, mut is_range) = (0u64, file_size - 1, false);
+                for line in header.lines() {
+                    if let Some(val) = line
+                        .strip_prefix("Range: bytes=")
+                        .or_else(|| line.strip_prefix("range: bytes="))
+                    {
+                        let parts: Vec<&str> = val.trim().split('-').collect();
+                        start = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+                        if let Some(e) = parts.get(1).and_then(|s| s.parse::<u64>().ok()) {
+                            end = e.min(file_size - 1);
+                        }
+                        is_range = true;
+                    }
+                }
+                let len = end.saturating_sub(start) + 1;
+                let resp = if is_range {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{file_size}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                if stream.write_all(resp.as_bytes()).is_err() {
+                    return;
+                }
+                let Ok(mut f) = std::fs::File::open(&mkv_c) else {
+                    return;
+                };
+                if f.seek(SeekFrom::Start(start)).is_err() {
+                    return;
+                }
+                let (mut rem, mut buf) = (len, [0u8; 16_384]);
+                while rem > 0 {
+                    let want = (rem as usize).min(buf.len());
+                    let Ok(r) = f.read(&mut buf[..want]) else {
+                        break;
+                    };
+                    if r == 0 || stream.write_all(&buf[..r]).is_err() {
+                        break;
+                    }
+                    rem -= r as u64;
+                }
+            });
+        }
+    });
+
+    // Redirector server that pauses on `/slow-*` for 1.25s and immediately 302s `/fast`.
+    let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redir_port = redir_listener.local_addr().unwrap().port();
+    redir_listener.set_nonblocking(true).unwrap();
+    let stop_redir = Arc::new(AtomicBool::new(false));
+    let stop_r = stop_redir.clone();
+    let fast_hits = Arc::new(AtomicUsize::new(0));
+    let fast_hits_r = fast_hits.clone();
+    let (arrived_tx, arrived_rx) = mpsc::channel::<String>();
+    let release_slow = Arc::new(AtomicBool::new(false));
+    let release_r = release_slow.clone();
+    let redir_srv = std::thread::spawn(move || {
+        while !stop_r.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = redir_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let tx = arrived_tx.clone();
+            let rel = release_r.clone();
+            let stop_c = stop_r.clone();
+            let hits = fast_hits_r.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_nonblocking(false);
+                let mut req = [0u8; 2048];
+                let Ok(n) = stream.read(&mut req) else { return };
+                let first_line = String::from_utf8_lossy(&req[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                if path.starts_with("/slow-") {
+                    let _ = tx.send(path.to_string());
+                    let started = Instant::now();
+                    while started.elapsed() < Duration::from_millis(1_250)
+                        && !stop_c.load(Ordering::Acquire)
+                        && !rel.load(Ordering::Acquire)
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                } else {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                }
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/media.mkv\r\nCache-Control: max-age=60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    // 1) Deadline 150 ms during cold-cache bytes=0-0 redirect must return Timeout before 1.25s.
+    let timeout_strm = dir.path().join("slow-timeout.strm");
+    std::fs::write(
+        &timeout_strm,
+        format!("http://127.0.0.1:{redir_port}/slow-timeout\n"),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let timeout_err = marker::fingerprint::capture::capture_from_source(
+        &CaptureRequest {
+            path: timeout_strm,
+            window: SampleWindow::new(0, 4_000),
+            audio_stream_index: Some(0),
+            process_deadline_ms: 150,
+        },
+        &source,
+        &marker::WorkControl::default(),
+        std::ffi::OsStr::new("ffmpeg"),
+    )
+    .unwrap_err();
+    let timeout_elapsed = started.elapsed();
+    let seen = arrived_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("redirect request must have arrived");
+    assert_eq!(seen, "/slow-timeout");
+    assert_eq!(timeout_err.kind, marker::CaptureFailureKind::Timeout);
+    assert!(
+        timeout_elapsed < Duration::from_millis(900),
+        "head redirect timeout waited for server instead of deadline: {timeout_elapsed:?}"
+    );
+
+    // 2) Cancel 100 ms after request arrives must return Cancelled before 1.25s.
+    let cancel_strm = dir.path().join("slow-cancel.strm");
+    std::fs::write(
+        &cancel_strm,
+        format!("http://127.0.0.1:{redir_port}/slow-cancel\n"),
+    )
+    .unwrap();
+    let control = marker::WorkControl::default();
+    let cancel_ctl = control.clone();
+    let cancel_driver = std::thread::spawn(move || {
+        let seen = arrived_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancel redirect request must arrive");
+        assert_eq!(seen, "/slow-cancel");
+        std::thread::sleep(Duration::from_millis(100));
+        cancel_ctl.cancel();
+    });
+    let started = Instant::now();
+    let cancel_err = marker::fingerprint::capture::capture_from_source(
+        &CaptureRequest {
+            path: cancel_strm,
+            window: SampleWindow::new(0, 4_000),
+            audio_stream_index: Some(0),
+            process_deadline_ms: 10_000,
+        },
+        &source,
+        &control,
+        std::ffi::OsStr::new("ffmpeg"),
+    )
+    .unwrap_err();
+    let cancel_elapsed = started.elapsed();
+    cancel_driver.join().unwrap();
+    assert_eq!(cancel_err.kind, marker::CaptureFailureKind::Cancelled);
+    assert!(
+        cancel_elapsed < Duration::from_millis(900),
+        "head redirect cancel waited for server instead of WorkControl: {cancel_elapsed:?}"
+    );
+
+    // 3) Remote read slot is released and cold-cache success + warm cache hit both work.
+    let fast_strm = dir.path().join("fast.strm");
+    std::fs::write(&fast_strm, format!("http://127.0.0.1:{redir_port}/fast\n")).unwrap();
+    let cold_ok = marker::fingerprint::capture::capture_from_source(
+        &CaptureRequest {
+            path: fast_strm.clone(),
+            window: SampleWindow::new(0, 4_000),
+            audio_stream_index: Some(0),
+            process_deadline_ms: 15_000,
+        },
+        &source,
+        &marker::WorkControl::default(),
+        std::ffi::OsStr::new("ffmpeg"),
+    )
+    .unwrap();
+    assert_eq!(cold_ok.metrics.sample_count, local.metrics.sample_count);
+    assert_eq!(cold_ok.metrics.pcm_sha256, local.metrics.pcm_sha256);
+    assert_eq!(fast_hits.load(Ordering::Acquire), 1);
+
+    let warm_ok = marker::fingerprint::capture::capture_from_source(
+        &CaptureRequest {
+            path: fast_strm,
+            window: SampleWindow::new(0, 4_000),
+            audio_stream_index: Some(0),
+            process_deadline_ms: 15_000,
+        },
+        &source,
+        &marker::WorkControl::default(),
+        std::ffi::OsStr::new("ffmpeg"),
+    )
+    .unwrap();
+    assert_eq!(warm_ok.metrics.pcm_sha256, local.metrics.pcm_sha256);
+    assert_eq!(
+        fast_hits.load(Ordering::Acquire),
+        1,
+        "warm redirect cache must avoid hitting redirector again"
+    );
+
+    release_slow.store(true, Ordering::Release);
+    stop_redir.store(true, Ordering::Release);
+    stop_target.store(true, Ordering::Release);
+    let _ = redir_srv.join();
+    let _ = target_srv.join();
 }

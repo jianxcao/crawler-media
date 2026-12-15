@@ -12,6 +12,7 @@ use super::chromaprint::{
     CapturedStderr, ExtractionTimings, ffmpeg_exit_error, ffmpeg_log_level, log_extraction_timings,
     start_fingerprinter,
 };
+use crate::redirect::ResolveError;
 use crate::target::ProbeTarget;
 
 pub fn capture_window_chromaprint(
@@ -99,6 +100,13 @@ pub(super) fn capture_from_source_with(
         return super::quantized::capture(request, source, control, started);
     }
 
+    // Admission time is accounted separately. Redirect resolution, spawn and
+    // the child through exit share a single budget once the read is admitted.
+    let process_started = Instant::now();
+    let deadline_at = match request.process_deadline_ms {
+        0 => None,
+        ms => process_started.checked_add(Duration::from_millis(ms)),
+    };
     let mut timings = ExtractionTimings {
         ffmpeg_log_level: ffmpeg_log_level().to_string(),
         remote_gate_wait_ms: started.elapsed().as_millis() as u64,
@@ -118,8 +126,21 @@ pub(super) fn capture_from_source_with(
     };
 
     let setup_started = Instant::now();
-    let command = build_capture_ffmpeg_command(request, source, program, &timings.ffmpeg_log_level);
+    let command = build_capture_ffmpeg_command(
+        request,
+        source,
+        program,
+        &timings.ffmpeg_log_level,
+        deadline_at.unwrap_or_else(|| process_started + Duration::from_secs(120)),
+        control,
+    );
     timings.command_setup_ms = setup_started.elapsed().as_millis();
+    let command = command
+        .and_then(|cmd| remaining(deadline_at, control).map(|_| cmd))
+        .map_err(|reason| {
+            timings.process_elapsed_ms = Some(process_started.elapsed().as_millis() as u64);
+            interrupted(reason, &timings, started)
+        })?;
 
     let mut child = match spawn_ffmpeg(command, &mut timings) {
         Ok(c) => c,
@@ -136,7 +157,8 @@ pub(super) fn capture_from_source_with(
         &mut child,
         &mut fingerprinter,
         &mut timings,
-        request.process_deadline_ms,
+        process_started,
+        deadline_at,
         control,
     );
 
@@ -236,7 +258,9 @@ fn build_capture_ffmpeg_command(
     source: &super::CaptureSourceFacts,
     program: &std::ffi::OsStr,
     log_level: &str,
-) -> Command {
+    deadline_at: Instant,
+    control: &crate::WorkControl,
+) -> Result<Command, ResolveError> {
     let target = ProbeTarget::from_path(&request.path);
     let mut command = Command::new(program);
     command.args([
@@ -254,7 +278,12 @@ fn build_capture_ffmpeg_command(
         "-accurate_seek",
     ]);
 
-    target.apply_ffmpeg_input_with_seek_ms(&mut command, request.window.start_ms);
+    target.apply_ffmpeg_input_known_stream_seek_ms_controlled(
+        &mut command,
+        request.window.start_ms,
+        deadline_at,
+        control,
+    )?;
 
     command.args(["-map", &format!("0:{}", source.audio_stream_index)]);
     let trim = match source.format_start_time_us {
@@ -288,7 +317,42 @@ fn build_capture_ffmpeg_command(
     ]);
 
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    command
+    Ok(command)
+}
+
+fn remaining(
+    deadline_at: Option<Instant>,
+    control: &crate::WorkControl,
+) -> Result<Duration, ResolveError> {
+    if control.is_cancelled() {
+        return Err(ResolveError::Cancelled);
+    }
+    let remaining = deadline_at.map_or(Duration::MAX, |at| {
+        at.saturating_duration_since(Instant::now())
+    });
+    if remaining.is_zero() {
+        return Err(ResolveError::Timeout);
+    }
+    Ok(remaining)
+}
+
+fn interrupted(
+    reason: ResolveError,
+    timings: &ExtractionTimings,
+    started: Instant,
+) -> CaptureFailure {
+    let (kind, message) = match reason {
+        ResolveError::Cancelled => (CaptureFailureKind::Cancelled, "Library work cancelled"),
+        ResolveError::Timeout => (
+            CaptureFailureKind::Timeout,
+            "FFmpeg capture deadline exceeded",
+        ),
+    };
+    CaptureFailure {
+        kind,
+        message: message.into(),
+        metrics: build_metrics(timings, started, None),
+    }
 }
 
 fn spawn_ffmpeg(mut command: Command, timings: &mut ExtractionTimings) -> Result<Child, String> {
@@ -329,16 +393,12 @@ fn spawn_stdout_reader(
 }
 
 fn finalize_ffmpeg_exit(
-    child: &mut Child,
+    status_res: std::io::Result<std::process::ExitStatus>,
     stderr_reader: std::thread::JoinHandle<Result<CapturedStderr, String>>,
     timings: &mut ExtractionTimings,
     pending_low_byte: Option<u8>,
     process_started: Instant,
 ) -> Result<(), CaptureFailure> {
-    let wait_started = Instant::now();
-    let status_res = child.wait();
-    timings.ffmpeg_wait_ms = wait_started.elapsed().as_millis();
-
     let stderr = collect_stderr_to_timings(stderr_reader, timings)?;
 
     let status = match status_res {
@@ -377,10 +437,11 @@ fn run_ffmpeg_with_deadline(
     child: &mut Child,
     fingerprinter: &mut Fingerprinter,
     timings: &mut ExtractionTimings,
-    deadline_ms: u64,
+    process_started: Instant,
+    deadline_at: Option<Instant>,
     control: &crate::WorkControl,
 ) -> Result<(), CaptureFailure> {
-    let process_started = Instant::now();
+    let stream_started = Instant::now();
     let stdout = child.stdout.take().ok_or_else(|| CaptureFailure {
         kind: CaptureFailureKind::Io,
         message: "Failed to capture ffmpeg stdout".into(),
@@ -397,27 +458,10 @@ fn run_ffmpeg_with_deadline(
 
     let (rx, stdout_join) = spawn_stdout_reader(stdout);
 
-    let deadline = Duration::from_millis(deadline_ms);
     let mut pending_low_byte = None;
     let mut samples = Vec::new();
-    let mut timed_out = false;
 
-    loop {
-        if control.is_cancelled() {
-            break;
-        }
-        let elapsed = process_started.elapsed();
-        if deadline_ms > 0 && elapsed >= deadline {
-            timed_out = true;
-            break;
-        }
-
-        let timeout_remaining = if deadline_ms > 0 {
-            deadline.saturating_sub(elapsed)
-        } else {
-            Duration::from_secs(3600)
-        };
-
+    while let Ok(timeout_remaining) = remaining(deadline_at, control) {
         let wait_start = Instant::now();
         match rx.recv_timeout(timeout_remaining.min(Duration::from_millis(100))) {
             Ok(bytes) => {
@@ -438,47 +482,47 @@ fn run_ffmpeg_with_deadline(
                 timings.chromaprint_consume += consume_started.elapsed();
                 timings.sample_count += samples.len() as u64;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if deadline_ms > 0 && process_started.elapsed() >= deadline {
-                    timed_out = true;
-                    break;
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 break;
             }
         }
     }
 
-    timings.pcm_stream_elapsed_ms = process_started.elapsed().as_millis();
+    timings.pcm_stream_elapsed_ms = stream_started.elapsed().as_millis();
+    // EOF does not imply exit: ffmpeg can still be blocked after closing stdout.
+    let wait_started = Instant::now();
+    let mut interruption = None;
+    let status = loop {
+        let left = match remaining(deadline_at, control) {
+            Ok(left) => left,
+            Err(reason) => {
+                interruption = Some(reason);
+                let _ = child.kill();
+                break child.wait();
+            }
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(left.min(Duration::from_millis(10))),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(error);
+            }
+        }
+    };
+    timings.ffmpeg_wait_ms = wait_started.elapsed().as_millis();
     timings.process_elapsed_ms = Some(process_started.elapsed().as_millis() as u64);
-
-    if timed_out || control.is_cancelled() {
-        let cancelled = control.is_cancelled();
-        let _ = child.kill();
-        let _ = child.wait();
-        drop(rx);
-        let _ = stdout_join.join();
+    drop(rx);
+    let _ = stdout_join.join();
+    if let Some(reason) = interruption {
         let _ = collect_stderr_to_timings(stderr_reader, timings);
-        return Err(CaptureFailure {
-            kind: if cancelled {
-                CaptureFailureKind::Cancelled
-            } else {
-                CaptureFailureKind::Timeout
-            },
-            message: if cancelled {
-                "Library work cancelled".into()
-            } else {
-                format!("FFmpeg process exceeded deadline of {deadline_ms}ms")
-            },
-            metrics: build_metrics(timings, process_started, None),
-        });
+        return Err(interrupted(reason, timings, process_started));
     }
 
-    let _ = stdout_join.join();
-
     finalize_ffmpeg_exit(
-        child,
+        status,
         stderr_reader,
         timings,
         pending_low_byte,
@@ -599,13 +643,18 @@ fn normalized_origin(timings: &ExtractionTimings) -> Option<i64> {
         return None;
     }
     let origin_us = timings.source_facts.as_ref()?.format_start_time_us?;
-    // Exact sample clock and exact microsecond header clock: do not round sub-ms alignment.
+    // 16kHz PCM sample clock vs microsecond container start_time: exact ms origin
+    // requires exact sample alignment; sub-ms origin permits at most 1 sample (62.5us).
     let normalized = i128::from(timings.timeline.first_pts?)
         .checked_mul(1_000_000)?
         .checked_sub(i128::from(origin_us).checked_mul(16_000)?)?;
-    (normalized % 16_000_000 == 0)
-        .then(|| i64::try_from(normalized / 16_000_000).ok())
-        .flatten()
+    let rounded_ms = (normalized + 8_000_000).div_euclid(16_000_000);
+    let aligned = if origin_us % 1_000 == 0 {
+        normalized % 16_000_000 == 0
+    } else {
+        (normalized - rounded_ms * 16_000_000).abs() <= 1_000_000
+    };
+    aligned.then(|| i64::try_from(rounded_ms).ok()).flatten()
 }
 
 /// Streaming 20ms mono RMS frames; incomplete trailing frames are not evidence.

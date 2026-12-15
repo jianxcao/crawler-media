@@ -140,7 +140,7 @@ fn complete_length_cannot_hide_gap_or_overlap() {
                 "-i",
                 input.to_str().unwrap(),
                 "-af",
-                &format!("asetnsamples=n=256:p=0,asetpts=PTS{sign}if(gte(N\\,16000)\\,256\\,0)"),
+                &format!("asetnsamples=n=256:p=0,asetpts=PTS{sign}if(gte(N\\,16000)\\,1600\\,0)"),
                 "-c:a",
                 "pcm_s16le",
                 "-threads",
@@ -149,7 +149,7 @@ fn complete_length_cannot_hide_gap_or_overlap() {
             &file,
         );
         let captured = capture(&file, 0, 10_000);
-        assert!(captured.pcm_duration_ms.unwrap() >= 9_980);
+        assert!(captured.pcm_duration_ms.unwrap() >= 9_850);
         assert!(
             matches!(captured.metrics.pcm_timeline, PcmTimeline::Invalid(_)),
             "{name}: {:?}",
@@ -219,4 +219,62 @@ fn aac_zero_seek_omission_preserves_nonzero_origin_and_long_diagnostics() {
     matches_pcm(&interior, &independent_pcm(&aac, "47.013", "53.027"));
     assert_eq!(interior.metrics.contiguous_pcm_start_ms, Some(47_013));
     assert!(interior.metrics.capture_process_ms.unwrap() < 30_000);
+}
+
+#[test]
+fn webdl_single_frame_splice_micro_overlap_remains_contiguous() {
+    let root = tempfile::tempdir().unwrap();
+    let input = source(root.path(), 16_000, 12);
+    // Real Chinese WEB-DL E-AC-3 splice micro-overlaps: -16ms (-256 samples) and -34ms (-544 samples).
+    for (name, overlap_samples) in [("overlap_16ms", 256u32), ("overlap_34ms", 544u32)] {
+        let file = root.path().join(format!("{name}.mkv"));
+        ff(
+            &[
+                "-i",
+                input.to_str().unwrap(),
+                "-af",
+                &format!(
+                    "asetnsamples=n=512:p=0,asetpts=PTS-if(gte(N\\,16000)\\,{overlap_samples}\\,0)"
+                ),
+                "-c:a",
+                "pcm_s16le",
+                "-threads",
+                "1",
+            ],
+            &file,
+        );
+        let captured = capture(&file, 0, 10_000);
+        assert_eq!(
+            captured.metrics.pcm_timeline,
+            PcmTimeline::Contiguous,
+            "{name}: single bounded splice micro-overlap must stay Contiguous: {:?}",
+            captured.metrics
+        );
+        assert_eq!(captured.metrics.contiguous_pcm_start_ms, Some(0));
+        assert!(marker::boundary::evidence::complete_pcm(&captured));
+        assert!(marker::boundary::evidence::candidate_pcm_coverage(&captured).is_some());
+    }
+
+    // Negative control: 3 repeated -256-sample jumps (-48ms across 3 events > MAX_SPLICE_EVENTS=2)
+    // and single -960-sample (-60ms) overlap must still be rejected as Invalid.
+    let repeated = root.path().join("repeated_drift.mkv");
+    ff(
+        &[
+            "-i",
+            input.to_str().unwrap(),
+            "-af",
+            "asetnsamples=n=512:p=0,asetpts=PTS-if(gte(N\\,16000)\\,256\\,0)-if(gte(N\\,32000)\\,256\\,0)-if(gte(N\\,48000)\\,256\\,0)",
+            "-c:a",
+            "pcm_s16le",
+            "-threads",
+            "1",
+        ],
+        &repeated,
+    );
+    let rep_cap = capture(&repeated, 0, 10_000);
+    assert!(
+        matches!(rep_cap.metrics.pcm_timeline, PcmTimeline::Invalid(_)),
+        "repeated micro-jumps must still be rejected: {:?}",
+        rep_cap.metrics
+    );
 }

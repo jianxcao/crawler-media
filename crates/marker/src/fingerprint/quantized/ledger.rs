@@ -20,14 +20,65 @@ impl Proof {
     }
 }
 
-pub(super) fn prepare(bytes: &[u8], source: &CaptureSourceFacts) -> Result<Proof, String> {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BlockPosSpan {
+    pub local_start: i64,
+    pub local_end: i64,
+    pub orig_pos: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BlockPosMap {
+    spans: Vec<BlockPosSpan>,
+}
+
+impl BlockPosMap {
+    pub(super) fn new(spans: Vec<BlockPosSpan>) -> Result<Self, String> {
+        let mut prev_end = -1i64;
+        let mut prev_orig = -1i64;
+        for span in &spans {
+            if span.local_start < prev_end
+                || span.local_end <= span.local_start
+                || span.orig_pos <= prev_orig
+            {
+                return Err("unproven original block position map".into());
+            }
+            prev_end = span.local_end;
+            prev_orig = span.orig_pos;
+        }
+        Ok(Self { spans })
+    }
+
+    pub(super) fn resolve(&self, local_pos: i64) -> Result<i64, String> {
+        let idx = self
+            .spans
+            .partition_point(|span| span.local_end <= local_pos);
+        self.spans
+            .get(idx)
+            .filter(|span| local_pos >= span.local_start && local_pos < span.local_end)
+            .map(|span| span.orig_pos)
+            .ok_or_else(|| "unproven original block position".into())
+    }
+}
+
+pub(super) struct PrepareOptions {
+    pub expected_stream_index: u32,
+    pub check_format_start_time: bool,
+    pub pos_map: Option<BlockPosMap>,
+}
+
+pub(super) fn prepare(
+    bytes: &[u8],
+    source: &CaptureSourceFacts,
+    options: PrepareOptions,
+) -> Result<Proof, String> {
     let json: Value = serde_json::from_slice(bytes).map_err(|_| "incomplete packet JSON")?;
     let stream = json["streams"]
         .as_array()
         .filter(|s| s.len() == 1)
         .and_then(|s| s.first())
         .ok_or("audio inventory changed")?;
-    let rate = validate_stream(&json, stream, source)?;
+    let rate = validate_stream(&json, stream, source, &options)?;
     let rate_scale = i128::from(rate);
     let sequence = json["packets_and_frames"]
         .as_array()
@@ -44,14 +95,21 @@ pub(super) fn prepare(bytes: &[u8], source: &CaptureSourceFacts) -> Result<Proof
     if !(3..=16_384).contains(&packets.len()) {
         return Err("packet proof outside bounded capacity".into());
     }
-    validate_frames(&packets, &frames, source, stream)?;
+    let (resolved_skip, resolved_discard) = resolve_padding(&packets, &frames, stream)?;
+    validate_frames(
+        &packets,
+        &frames,
+        options.expected_stream_index,
+        rate,
+        resolved_skip,
+    )?;
     let mut proof = Proof {
         rate,
         adts: Vec::new(),
         packets: packets.len() as u64,
         anchors: 0,
-        skip: 0,
-        discard: 0,
+        skip: resolved_skip,
+        discard: resolved_discard,
         phase_min: i128::MIN,
         phase_max: i128::MAX,
         payload_sha256: String::new(),
@@ -59,11 +117,16 @@ pub(super) fn prepare(bytes: &[u8], source: &CaptureSourceFacts) -> Result<Proof
     let mut last_pos = None;
     let mut hash = Sha256::new();
     for (index, packet) in packets.iter().enumerate() {
-        let pos = number(packet, "pos")?;
-        if pos < 0 || packet["stream_index"].as_u64() != Some(u64::from(source.audio_stream_index))
+        let local_pos = number(packet, "pos")?;
+        if local_pos < 0
+            || packet["stream_index"].as_u64() != Some(u64::from(options.expected_stream_index))
         {
             return Err("missing original packet position or changed audio selection".into());
         }
+        let pos = match options.pos_map.as_ref() {
+            Some(map) => map.resolve(local_pos)?,
+            None => local_pos,
+        };
         if last_pos != Some(pos) {
             if last_pos.is_some_and(|last| pos <= last) {
                 return Err("block positions not ordered".into());
@@ -77,16 +140,6 @@ pub(super) fn prepare(bytes: &[u8], source: &CaptureSourceFacts) -> Result<Proof
             proof.anchors += 1;
             last_pos = Some(pos);
         }
-        let (skip, discard) = padding(packet)?;
-        if (skip > 0 && index != 0)
-            || (discard > 0 && index + 1 != packets.len())
-            || skip > 1024
-            || discard >= 1024
-        {
-            return Err("unsupported interior padding".into());
-        }
-        proof.skip += skip;
-        proof.discard += discard;
         let payload = hex(packet["data"].as_str().ok_or("missing encoded payload")?)?;
         if payload.len() != number(packet, "size")? as usize
             || payload.is_empty()
@@ -119,13 +172,14 @@ fn validate_stream(
     json: &Value,
     stream: &Value,
     source: &CaptureSourceFacts,
+    options: &PrepareOptions,
 ) -> Result<u32, String> {
     let rate = source
         .native_sample_rate
         .filter(|rate| matches!(rate, 44_100 | 48_000))
         .ok_or("unsupported native sample rate")?;
     if !crate::capture_profile::quantized_aac(source)
-        || stream["index"].as_u64() != Some(u64::from(source.audio_stream_index))
+        || stream["index"].as_u64() != Some(u64::from(options.expected_stream_index))
         || stream["codec_name"] != "aac"
         || stream["profile"] != "LC"
         || stream["sample_rate"]
@@ -137,10 +191,11 @@ fn validate_stream(
         || !json["format"]["format_name"]
             .as_str()
             .is_some_and(|name| name.split(',').any(|name| name == "matroska"))
-        || json["format"]["start_time"]
-            .as_str()
-            .and_then(super::super::source_facts::decimal_seconds_us)
-            != source.format_start_time_us
+        || (options.check_format_start_time
+            && json["format"]["start_time"]
+                .as_str()
+                .and_then(super::super::source_facts::decimal_seconds_us)
+                != source.format_start_time_us)
     {
         return Err("unsupported AAC/Matroska clock or changed source facts".into());
     }
@@ -154,21 +209,83 @@ fn validate_stream(
     } else {
         [0x12, 0x10]
     };
-    if asc != config && asc != [config[0], config[1], 0x56, 0xe5, 0x00] {
+    let valid_asc = asc == config
+        || (asc.len() >= 5
+            && asc.starts_with(&config)
+            && asc[2] == 0x56
+            && asc[3] == 0xe5
+            && asc[4] == 0
+            && asc[5..].iter().all(|&b| b == 0));
+    if !valid_asc {
         return Err("unsupported AudioSpecificConfig".into());
     }
     Ok(rate)
 }
 
+fn resolve_padding(
+    packets: &[&Value],
+    frames: &[(&Value, usize)],
+    stream: &Value,
+) -> Result<(u64, u64), String> {
+    let mut skip_total = 0u64;
+    let mut discard_total = 0u64;
+    let mut leading_priming = true;
+    for (index, packet) in packets.iter().enumerate() {
+        let (skip, discard) = padding(packet)?;
+        let valid_skip = if skip == 0 {
+            leading_priming = false;
+            true
+        } else if index == 0 && skip <= 4096 {
+            if skip != 1024 {
+                leading_priming = false;
+            }
+            true
+        } else if leading_priming && index < 4 && skip <= 1024 && skip_total + skip <= 4096 {
+            if skip < 1024 {
+                leading_priming = false;
+            }
+            true
+        } else {
+            false
+        };
+        if !valid_skip || (discard > 0 && index + 1 != packets.len()) || discard >= 1024 {
+            return Err("unsupported interior padding".into());
+        }
+        skip_total += skip;
+        discard_total += discard;
+    }
+    let init_pad = stream["initial_padding"].as_u64().unwrap_or(0);
+    if skip_total == 0 && init_pad > 0 && init_pad <= 4096 {
+        // Container CodecDelay (initial_padding) only trims packets when FFmpeg starts decoding
+        // from stream start; on interior seeks, packet 0 decodes its full 1024 samples directly.
+        let packet0_decoded_full =
+            packets
+                .first()
+                .zip(frames.first())
+                .is_some_and(|(p0, (f0, _))| {
+                    number(p0, "pos").ok() == number(f0, "pkt_pos").ok()
+                        && number(p0, "size").ok() == number(f0, "pkt_size").ok()
+                        && f0["nb_samples"].as_u64() == Some(1024)
+                });
+        if !packet0_decoded_full {
+            skip_total = init_pad;
+        }
+    }
+    Ok((skip_total, discard_total))
+}
+
 fn validate_frames(
     packets: &[&Value],
     frames: &[(&Value, usize)],
-    source: &CaptureSourceFacts,
-    stream: &Value,
+    expected_stream_index: u32,
+    rate: u32,
+    total_skip: u64,
 ) -> Result<(), String> {
+    let primed_packets = (total_skip / 1024) as usize;
+    let first_frame_trim = total_skip % 1024;
     let mut next = 0;
     for (frame, seen) in frames {
-        if frame["stream_index"].as_u64() != Some(u64::from(source.audio_stream_index)) {
+        if frame["stream_index"].as_u64() != Some(u64::from(expected_stream_index)) {
             return Err("decoded audio selection changed".into());
         }
         let matches = (next..*seen)
@@ -181,19 +298,26 @@ fn validate_frames(
             return Err("ambiguous packet/frame association".into());
         }
         let index = matches[0];
-        if index != next {
-            let (skip, _) = padding(packets[0])?;
-            if next != 0
-                || index != 1
-                || (skip != 1024 && stream["initial_padding"].as_u64() != Some(1024))
-            {
-                return Err("unobserved decoded access unit".into());
-            }
+        let expected_index = if next == 0 { primed_packets } else { next };
+        if index != expected_index {
+            return Err("unobserved decoded access unit".into());
         }
-        let (skip, discard) = padding(packets[index])?;
-        if frame["nb_samples"].as_u64() != 1024u64.checked_sub(skip + discard)
-            || number(frame, "pts")? != number(packets[index], "pts")?
-        {
+        let (_, discard) = padding(packets[index])?;
+        let trim = if index == primed_packets {
+            first_frame_trim
+        } else {
+            0
+        };
+        let pkt_pts = number(packets[index], "pts")?;
+        let frame_pts = number(frame, "pts")?;
+        let min_adv = ((trim * 1000) / u64::from(rate)) as i64;
+        let max_adv = ((trim * 1000 + u64::from(rate) - 1) / u64::from(rate)) as i64;
+        let valid_pts = frame_pts == pkt_pts
+            || (trim > 0
+                && frame_pts
+                    .checked_sub(pkt_pts)
+                    .is_some_and(|adv| adv >= min_adv && adv <= max_adv));
+        if frame["nb_samples"].as_u64() != 1024u64.checked_sub(trim + discard) || !valid_pts {
             return Err("AAC native sample observation mismatch".into());
         }
         next = index + 1;
@@ -249,4 +373,52 @@ fn hex(raw: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BlockPosMap, BlockPosSpan};
+
+    #[test]
+    fn block_pos_map_resolves_mapped_spans_and_rejects_unmapped_or_unordered_spans() {
+        let map = BlockPosMap::new(vec![
+            BlockPosSpan {
+                local_start: 100,
+                local_end: 150,
+                orig_pos: 5_000,
+            },
+            BlockPosSpan {
+                local_start: 150,
+                local_end: 210,
+                orig_pos: 9_000,
+            },
+        ])
+        .unwrap();
+        assert_eq!(map.resolve(100).unwrap(), 5_000);
+        assert_eq!(map.resolve(149).unwrap(), 5_000);
+        assert_eq!(map.resolve(150).unwrap(), 9_000);
+        assert_eq!(
+            map.resolve(99).unwrap_err(),
+            "unproven original block position"
+        );
+        assert_eq!(
+            map.resolve(210).unwrap_err(),
+            "unproven original block position"
+        );
+        assert!(
+            BlockPosMap::new(vec![
+                BlockPosSpan {
+                    local_start: 100,
+                    local_end: 210,
+                    orig_pos: 5_000,
+                },
+                BlockPosSpan {
+                    local_start: 205,
+                    local_end: 240,
+                    orig_pos: 9_500,
+                },
+            ])
+            .is_err()
+        );
+    }
 }

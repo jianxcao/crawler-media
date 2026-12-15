@@ -147,7 +147,7 @@ fn build_models_for_kind(
     let mut template_models = Vec::new();
     for (idx, cluster) in clusters.into_iter().enumerate() {
         // Collect references for this cluster
-        let mut ep_refs: HashMap<String, TemplateReference> = HashMap::new();
+        let mut ep_intervals = HashMap::new();
         let mut durations = Vec::new();
 
         for m_idx in &cluster {
@@ -160,46 +160,26 @@ fn build_models_for_kind(
 
             durations.push((m.segment.duration_sec * 1000.0) as i64);
 
-            let from_end1 = if kind == SegmentKind::Outro {
-                ev1.duration_ms.map(|d| (d - end1_ms, d - start1_ms))
-            } else {
-                None
-            };
-            let from_end2 = if kind == SegmentKind::Outro {
-                ev2.duration_ms.map(|d| (d - end2_ms, d - start2_ms))
-            } else {
-                None
-            };
-
-            ep_refs
+            ep_intervals
                 .entry(ev1.sample_id.clone())
-                .or_insert_with(|| TemplateReference {
-                    sample_id: ev1.sample_id.clone(),
-                    ledger_id: ev1.ledger_id.clone(),
-                    episode: ev1.episode,
-                    source_version: ev1.source_version.clone(),
-                    match_interval_ms: (start1_ms, end1_ms),
-                    match_from_end_ms: from_end1,
-                });
-
-            ep_refs
+                .or_insert_with(|| SampleBounds {
+                    evidence: ev1,
+                    bounds: Vec::new(),
+                })
+                .bounds
+                .push((start1_ms, end1_ms));
+            ep_intervals
                 .entry(ev2.sample_id.clone())
-                .or_insert_with(|| TemplateReference {
-                    sample_id: ev2.sample_id.clone(),
-                    ledger_id: ev2.ledger_id.clone(),
-                    episode: ev2.episode,
-                    source_version: ev2.source_version.clone(),
-                    match_interval_ms: (start2_ms, end2_ms),
-                    match_from_end_ms: from_end2,
-                });
+                .or_insert_with(|| SampleBounds {
+                    evidence: ev2,
+                    bounds: Vec::new(),
+                })
+                .bounds
+                .push((start2_ms, end2_ms));
         }
 
-        let references: Vec<TemplateReference> = ep_refs.into_values().collect();
-        let unique_episodes = references
-            .iter()
-            .map(|r| r.episode)
-            .collect::<std::collections::HashSet<_>>()
-            .len();
+        let references = deduplicate_cluster_references(ep_intervals, kind);
+        let unique_episodes = references.len();
         if unique_episodes < 2 {
             continue;
         }
@@ -231,6 +211,55 @@ fn build_models_for_kind(
     }
 
     template_models
+}
+
+struct SampleBounds<'a> {
+    evidence: &'a EpisodeEvidence,
+    bounds: Vec<(i64, i64)>,
+}
+
+fn deduplicate_cluster_references(
+    ep_intervals: HashMap<String, SampleBounds<'_>>,
+    kind: SegmentKind,
+) -> Vec<TemplateReference> {
+    let mut scored: Vec<(i64, TemplateReference)> = ep_intervals
+        .into_iter()
+        .map(|(sample_id, mut entry)| {
+            let ev = entry.evidence;
+            let mut starts: Vec<i64> = entry.bounds.iter().map(|b| b.0).collect();
+            let mut ends: Vec<i64> = entry.bounds.drain(..).map(|b| b.1).collect();
+            starts.sort_unstable();
+            ends.sort_unstable();
+            let start_ms = starts[starts.len() / 2];
+            let end_ms = ends[ends.len() / 2];
+            let guard_margin =
+                (start_ms - ev.capture.window.start_ms).min(ev.capture.window.end_ms - end_ms);
+            let from_end = if kind == SegmentKind::Outro {
+                ev.duration_ms.map(|d| (d - end_ms, d - start_ms))
+            } else {
+                None
+            };
+            (
+                guard_margin,
+                TemplateReference {
+                    sample_id,
+                    ledger_id: ev.ledger_id.clone(),
+                    episode: ev.episode,
+                    source_version: ev.source_version.clone(),
+                    match_interval_ms: (start_ms, end_ms),
+                    match_from_end_ms: from_end,
+                },
+            )
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        a.1.episode
+            .cmp(&b.1.episode)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| a.1.sample_id.cmp(&b.1.sample_id))
+    });
+    scored.dedup_by_key(|item| item.1.episode);
+    scored.into_iter().map(|(_, reference)| reference).collect()
 }
 
 fn collect_pair_candidates(
@@ -333,21 +362,23 @@ fn are_candidates_consistent(
     b: &PairCandidate,
     evidence: &[&EpisodeEvidence],
 ) -> bool {
-    // Check if they share the exact same evidence (ledger/sample) and have overlapping matching intervals
-    for &(ep_a_idx, start_a, end_a) in &[
-        (a.first_idx, a.segment.start1_sec, a.segment.end1_sec),
-        (a.second_idx, a.segment.start2_sec, a.segment.end2_sec),
+    // Compare normalized absolute media intervals so different windows on the same
+    // episode ledger (e.g. [0..180s] vs [120..420s]) cluster together accurately.
+    for &(ep_a_idx, int_a) in &[
+        (a.first_idx, a.first_interval),
+        (a.second_idx, a.second_interval),
     ] {
-        for &(ep_b_idx, start_b, end_b) in &[
-            (b.first_idx, b.segment.start1_sec, b.segment.end1_sec),
-            (b.second_idx, b.segment.start2_sec, b.segment.end2_sec),
+        for &(ep_b_idx, int_b) in &[
+            (b.first_idx, b.first_interval),
+            (b.second_idx, b.second_interval),
         ] {
             if evidence[ep_a_idx].sample_id == evidence[ep_b_idx].sample_id
                 || evidence[ep_a_idx].ledger_id == evidence[ep_b_idx].ledger_id
             {
-                let overlap = (end_a.min(end_b) - start_a.max(start_b)).max(0.0);
-                let shorter = (end_a - start_a).min(end_b - start_b);
-                if shorter > 0.0 && overlap / shorter >= 0.8 {
+                let overlap =
+                    (int_a.end_ms.min(int_b.end_ms) - int_a.start_ms.max(int_b.start_ms)).max(0);
+                let shorter = (int_a.end_ms - int_a.start_ms).min(int_b.end_ms - int_b.start_ms);
+                if shorter > 0 && overlap * 5 >= shorter * 4 {
                     return true;
                 }
             }

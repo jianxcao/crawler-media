@@ -107,7 +107,7 @@ fn physical_head_precision_verifies_full_and_adaptive_without_fabricating_zero()
         let source = episode.capture.metrics.source_facts.as_ref().unwrap();
         assert_eq!(source.format_start_time_us, Some(0));
         assert_eq!(source.stream_start_pts, Some(0));
-        assert!(!marker::boundary::evidence::complete_pcm(&episode.capture));
+        assert!(marker::boundary::evidence::complete_pcm(&episode.capture));
         assert_eq!(
             marker::boundary::normalize_capture_interval(
                 &episode.capture,
@@ -157,10 +157,11 @@ fn physical_head_precision_verifies_full_and_adaptive_without_fabricating_zero()
     assert!(
         absent
             .iter()
-            .all(|outcome| matches!(outcome.decision, FingerprintDecision::Uncertain(_)))
+            .all(|outcome| matches!(outcome.decision, FingerprintDecision::NoMatch)),
+        "complete v=4 head captures authorize NoMatch: {absent:?}"
     );
     assert!(matches!(
         marker::verify_template_window(&Candidate(false, 0.), &evidence[2], &context, &policy,),
-        VerificationOutcome::NeedsFullWindow { .. }
+        VerificationOutcome::NoMatch { .. }
     ));
 }

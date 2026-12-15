@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 httpdate.workspace = true
+libc.workspace = true
 rusty-chromaprint = "0.3"
 thiserror.workspace = true
 serde.workspace = true

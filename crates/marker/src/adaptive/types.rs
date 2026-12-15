@@ -148,11 +148,132 @@ pub enum VerificationOutcome {
     SamplingLimit { reason: String },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptCostObservation {
+    pub phase: String,
+    pub succeeded: bool,
+    pub window_duration_ms: i64,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub capture_process_ms: Option<u64>,
+    pub time_to_first_pcm_ms: Option<u64>,
+    #[serde(default)]
+    pub group_key: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SourceCostSummary {
     pub median_first_pcm_ms: Option<u64>,
+    #[serde(default)]
+    pub median_fixed_overhead_ms: Option<u64>,
     pub sample_ms_per_wall_ms: Option<f64>,
     pub measured_samples: u32,
     pub recent_fast_attempts: u8,
     pub recent_fallbacks: u8,
+}
+
+impl SourceCostSummary {
+    pub fn from_observations(observations: &[AttemptCostObservation]) -> Self {
+        let mut first_pcms = Vec::new();
+        let mut fixed_overheads = Vec::new();
+        let mut rates = Vec::new();
+        let mut measured_samples = 0u32;
+
+        for obs in observations {
+            if obs.succeeded
+                && obs.window_duration_ms > 0
+                && let Some(process_ms) = obs.capture_process_ms
+                && let Some(first_pcm) = obs.time_to_first_pcm_ms
+                && process_ms > first_pcm
+            {
+                let decode_ms = process_ms - first_pcm;
+                let fixed_overhead = if obs.elapsed_ms >= decode_ms {
+                    obs.elapsed_ms - decode_ms
+                } else if obs.elapsed_ms == 0 {
+                    first_pcm
+                } else {
+                    continue;
+                };
+                let rate = (obs.window_duration_ms as f64 / decode_ms as f64).max(0.01);
+                if rate.is_finite() {
+                    measured_samples = measured_samples.saturating_add(1);
+                    first_pcms.push(first_pcm);
+                    fixed_overheads.push(fixed_overhead);
+                    rates.push(rate);
+                }
+            }
+        }
+
+        first_pcms.sort_unstable();
+        fixed_overheads.sort_unstable();
+        rates.sort_by(|a, b| a.total_cmp(b));
+
+        let median_first_pcm_ms = if first_pcms.is_empty() {
+            None
+        } else {
+            Some(first_pcms[first_pcms.len() / 2])
+        };
+        let median_fixed_overhead_ms = if fixed_overheads.is_empty() {
+            None
+        } else {
+            Some(fixed_overheads[fixed_overheads.len() / 2])
+        };
+        let sample_ms_per_wall_ms = if rates.is_empty() {
+            None
+        } else {
+            Some(rates[rates.len() / 2])
+        };
+
+        let mut fast_outcomes = Vec::new();
+        for (idx, obs) in observations.iter().enumerate() {
+            if obs.phase != "fast_verify" {
+                continue;
+            }
+            let fell_back = !obs.succeeded || has_paired_fallback(observations, idx, obs);
+            fast_outcomes.push(fell_back);
+        }
+
+        let recent_slice = if fast_outcomes.len() > 5 {
+            &fast_outcomes[fast_outcomes.len() - 5..]
+        } else {
+            &fast_outcomes[..]
+        };
+        let recent_fast_attempts = recent_slice.len() as u8;
+        let recent_fallbacks = recent_slice.iter().filter(|&&fb| fb).count() as u8;
+
+        Self {
+            median_first_pcm_ms,
+            median_fixed_overhead_ms,
+            sample_ms_per_wall_ms,
+            measured_samples,
+            recent_fast_attempts,
+            recent_fallbacks,
+        }
+    }
+}
+
+fn has_paired_fallback(
+    observations: &[AttemptCostObservation],
+    idx: usize,
+    obs: &AttemptCostObservation,
+) -> bool {
+    match obs.group_key.as_deref() {
+        Some(key) => {
+            for next in &observations[idx + 1..] {
+                if next.group_key.as_deref() != Some(key) {
+                    continue;
+                }
+                if next.phase == "fallback_full_window" {
+                    return true;
+                }
+                if next.phase == "fast_verify" {
+                    return false;
+                }
+            }
+            false
+        }
+        None => observations
+            .get(idx + 1)
+            .is_some_and(|next| next.group_key.is_none() && next.phase == "fallback_full_window"),
+    }
 }

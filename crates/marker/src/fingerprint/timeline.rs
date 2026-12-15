@@ -2,6 +2,13 @@ use super::capture_types::PcmTimeline;
 
 const PREFIX: &str = "[ashowinfo@cm_timeline @ ";
 const MAX_LINE: usize = 4096;
+/// Maximum single-frame HLS/DASH splice PTS jump admitted at 16kHz PCM (40ms, covering one
+/// 32ms E-AC-3 or 21.3ms AAC frame plus container tick rounding).
+const MAX_SPLICE_STEP_SAMPLES: u64 = 640;
+/// Maximum total absolute PTS discontinuity admitted across a capture window (50ms).
+const MAX_SPLICE_TOTAL_SAMPLES: u64 = 800;
+/// Maximum number of bounded splice discontinuities admitted in one capture window.
+const MAX_SPLICE_EVENTS: u32 = 2;
 
 /// O(1) streaming observation of the exact final mono/s16/16000 PCM filter.
 #[derive(Clone, Debug, Default)]
@@ -14,6 +21,8 @@ pub(crate) struct TimelineObserver {
     next_pts: Option<i64>,
     frames: u64,
     samples: u64,
+    splice_events: u32,
+    splice_abs_samples: u64,
 }
 
 impl TimelineObserver {
@@ -88,14 +97,36 @@ impl TimelineObserver {
             self.incomplete = true;
             return;
         }
-        // The final resampler's time base is exactly 1/16000. No millisecond tolerance.
-        if self.next_pts.is_some_and(|expected| expected != pts) {
-            self.invalid.get_or_insert_with(|| {
-                format!(
-                    "decoded_pts_discontinuity: expected {:?}, observed {pts}",
-                    self.next_pts
-                )
-            });
+        // The final resampler's time base is 1/16000. Allow at most 2 bounded single-frame
+        // HLS/DASH splice micro-jumps (<=40ms each, <=50ms total); reject larger or repeated drift.
+        if let Some(expected) = self.next_pts
+            && expected != pts
+        {
+            let delta_abs = pts.abs_diff(expected);
+            let next_events = self.splice_events.saturating_add(1);
+            let next_total = self.splice_abs_samples.saturating_add(delta_abs);
+            if delta_abs <= MAX_SPLICE_STEP_SAMPLES
+                && next_total <= MAX_SPLICE_TOTAL_SAMPLES
+                && next_events <= MAX_SPLICE_EVENTS
+            {
+                self.splice_events = next_events;
+                self.splice_abs_samples = next_total;
+                tracing::debug!(
+                    expected,
+                    observed = pts,
+                    delta_samples = pts.saturating_sub(expected),
+                    splice_events = next_events,
+                    splice_abs_samples = next_total,
+                    "【声纹】容忍有界切片拼接微跳变"
+                );
+            } else {
+                self.invalid.get_or_insert_with(|| {
+                    format!(
+                        "decoded_pts_discontinuity: expected {:?}, observed {pts}",
+                        self.next_pts
+                    )
+                });
+            }
         }
         self.first_pts.get_or_insert(pts);
         self.next_pts = i64::try_from(count)

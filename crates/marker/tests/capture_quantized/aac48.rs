@@ -61,7 +61,7 @@ fn variable_laced_aac48_floor_and_nearest_preserve_payload_pcm_and_bounds() {
         assert!(proof.decoded_native_samples <= proof.codec_native_samples);
         assert_eq!(captured.metrics.time_mapping_version, 4);
         assert!(captured.metrics.contiguous_pcm_start_ms.is_none());
-        assert!(!marker::boundary::evidence::complete_pcm(&captured));
+        assert!(marker::boundary::evidence::complete_pcm(&captured));
         let candidate = marker::boundary::normalize_capture_interval(
             &captured,
             marker::boundary::Interval {
@@ -90,6 +90,25 @@ fn variable_laced_aac48_floor_and_nearest_preserve_payload_pcm_and_bounds() {
         assert!(proof.origin_max_us - proof.origin_min_us <= 2001);
         assert_eq!(interior.metrics.sample_count, Some(144_224));
     }
+}
+
+#[test]
+fn aac48_window_reaching_true_eof_reports_only_available_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let payloads = container::payloads_at_rate(dir.path(), 6, 48_000);
+    let file = dir.path().join("aac48-short-eof.mka");
+    container::write_at_rate(&file, &payloads, true, 0, |_| 0, 48_000);
+
+    let captured = capture(&file, 1_013, 10_027);
+    let count = captured.metrics.sample_count.expect("sample_count");
+    assert!(
+        count > 75_000 && count < 85_000,
+        "6s clip from 1.013s must report only ~5s of actual samples, got {count}"
+    );
+    assert!(
+        !marker::boundary::evidence::complete_pcm(&captured),
+        "window truncated by true EOF must not be marked complete_pcm"
+    );
 }
 
 #[test]

@@ -62,16 +62,72 @@ pub(super) fn quantized_coverage(capture: &CapturedFingerprint) -> Option<Interv
     })
 }
 
+/// Whether a quantized capture covers its entire requested window within the
+/// container's proven tick uncertainty (no leading loss and no premature truncation).
+pub(super) fn quantized_covers_window(capture: &CapturedFingerprint) -> bool {
+    if capture.window.validate().is_err() {
+        return false;
+    }
+    let Some((min_us, max_us)) = quantized_origin(capture) else {
+        return false;
+    };
+    let Some(sample_count) = capture.metrics.sample_count else {
+        return false;
+    };
+    let start_covered = if capture.window.start_ms == 0 {
+        quantized_head_start(capture).is_some()
+    } else {
+        let requested = i128::from(capture.window.start_ms) * 1000;
+        min_us <= requested && requested <= max_us
+    };
+    if !start_covered {
+        return false;
+    }
+    let Some(requested_samples) = u64::try_from(capture.window.duration_ms())
+        .ok()
+        .and_then(|ms| ms.checked_mul(16))
+    else {
+        return false;
+    };
+    sample_count >= requested_samples
+        && max_us * 16 + i128::from(sample_count) * 1000
+            >= i128::from(capture.window.end_ms) * 16_000
+}
+
 /// Conservative intersection of every coordinate admitted by the measured
 /// origin interval. Fine-clock producers retain their existing exact mapping.
 pub fn normalize_capture_interval(
     capture: &CapturedFingerprint,
     relative: Interval,
 ) -> Result<Interval, String> {
-    let exact = super::normalize_interval(&capture.window, relative)?;
     if capture.metrics.time_mapping_version != 4 {
-        return Ok(exact);
+        capture
+            .window
+            .validate()
+            .map_err(|error| error.to_string())?;
+        if relative.start_ms < 0 || relative.end_ms <= relative.start_ms {
+            return Err("relative interval is outside the actual capture window".into());
+        }
+        let origin =
+            super::evidence::valid_v3_origin(capture).ok_or("unproven or skewed capture origin")?;
+        let skew = origin - capture.window.start_ms;
+        let shifted = if skew > 0 {
+            Interval {
+                start_ms: relative
+                    .start_ms
+                    .checked_add(skew)
+                    .ok_or("mapped start overflow")?,
+                end_ms: relative
+                    .end_ms
+                    .checked_add(skew)
+                    .ok_or("mapped end overflow")?,
+            }
+        } else {
+            relative
+        };
+        return super::normalize_interval(&capture.window, shifted);
     }
+    let _exact = super::normalize_interval(&capture.window, relative)?;
     let (min, max) = quantized_origin(capture).ok_or("missing quantized origin proof")?;
     let start = (max + i128::from(relative.start_ms) * 1000 + 999).div_euclid(1000);
     let end = (min + i128::from(relative.end_ms) * 1000).div_euclid(1000);

@@ -86,8 +86,27 @@ fn ranged_capture_verification_narrows_candidates_and_cannot_claim_complete_abse
     assert!(
         absent.iter().all(|outcome| matches!(
             outcome.decision,
+            marker::matcher::FingerprintDecision::NoMatch
+        )),
+        "complete v=4 full-window captures within 1ms container tick authorize NoMatch: {absent:?}"
+    );
+    let mut truncated = evidence.clone();
+    for ep in &mut truncated {
+        ep.capture.metrics.sample_count = Some(200_000);
+        ep.capture.metrics.pcm_bytes = 400_000;
+        ep.capture.pcm_duration_ms = Some(12_500);
+    }
+    let truncated_absent = marker::matcher::verify_season_fingerprints_with(
+        &Candidate(false, 5.),
+        &truncated,
+        &Default::default(),
+        &policy,
+    );
+    assert!(
+        truncated_absent.iter().all(|outcome| matches!(
+            outcome.decision,
             marker::matcher::FingerprintDecision::Uncertain(_)
         )),
-        "unknown edge fractions cannot authorize full absence"
+        "truncated v=4 captures cannot authorize full absence"
     );
 }

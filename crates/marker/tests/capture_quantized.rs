@@ -8,6 +8,8 @@ mod container;
 mod decisions;
 #[path = "capture_quantized/head.rs"]
 mod head;
+#[path = "capture_quantized/remote_laced.rs"]
+mod remote_laced;
 #[path = "capture_quantized/unusable.rs"]
 mod unusable;
 
@@ -102,8 +104,8 @@ fn same_payload_phase(rate: u32) {
     assert_eq!(quantized.metrics.pcm_sha256, reference.metrics.pcm_sha256);
     assert_eq!(quantized.metrics.time_mapping_version, 4);
     assert!(
-        !marker::boundary::evidence::complete_pcm(&quantized),
-        "finite source precision cannot prove an exact capture edge"
+        marker::boundary::evidence::complete_pcm(&quantized),
+        "full-duration v=4 capture within container tick precision must satisfy complete_pcm"
     );
     if rate == 48_000 {
         assert!(
@@ -183,7 +185,7 @@ fn measured_variable_laces_accept_floor_and_nearest_without_guessing_groups() {
             "{proof:?}"
         );
         assert!(captured.metrics.contiguous_pcm_start_ms.is_none());
-        assert!(!marker::boundary::evidence::complete_pcm(&captured));
+        assert!(marker::boundary::evidence::complete_pcm(&captured));
         if let Some(hash) = previous {
             assert_eq!(captured.metrics.pcm_sha256, hash);
         }

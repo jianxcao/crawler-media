@@ -5,12 +5,13 @@ use super::super::{
 use super::ledger::Proof;
 use sha2::{Digest, Sha256};
 use std::process::Command;
+use std::time::Instant;
 
 pub(super) fn decode(
     request: &CaptureRequest,
     source: &CaptureSourceFacts,
     proof: Proof,
-    deadline: u64,
+    deadline_at: Instant,
     control: &crate::WorkControl,
 ) -> Result<CapturedFingerprint, String> {
     let rate = i128::from(proof.rate);
@@ -78,9 +79,9 @@ pub(super) fn decode(
         "s16le",
         "pipe:1",
     ]);
-    let output = super::super::bounded_output::output_with_limits(
+    let output = super::super::bounded_output::output_with_limits_until(
         &mut resampler,
-        deadline,
+        deadline_at,
         control,
         Some(proof.adts),
         16 * 1024 * 1024,

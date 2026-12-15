@@ -128,10 +128,12 @@ fn test_probe_target_ffmpeg_command_args() {
         input_idx
     );
     for (option, value) in [
+        ("-reconnect", "1"),
+        ("-reconnect_streamed", "1"),
+        ("-reconnect_on_network_error", "1"),
         ("-reconnect_at_eof", "1"),
         ("-reconnect_on_http_error", "403,429,5xx"),
-        ("-reconnect_max_retries", "3"),
-        ("-reconnect_delay_total_max", "15"),
+        ("-reconnect_delay_max", "5"),
     ] {
         let option_idx = args.iter().position(|arg| arg == option);
         assert!(
@@ -141,6 +143,12 @@ fn test_probe_target_ffmpeg_command_args() {
         let option_idx = option_idx.unwrap();
         assert_eq!(args.get(option_idx + 1).map(String::as_str), Some(value));
         assert!(option_idx < input_idx.unwrap(), "{option} must precede -i");
+    }
+    for unsupported in ["-reconnect_max_retries", "-reconnect_delay_total_max"] {
+        assert!(
+            !args.iter().any(|arg| arg == unsupported),
+            "{unsupported} is unsupported on Bookworm FFmpeg 5.1.9"
+        );
     }
 }
 
