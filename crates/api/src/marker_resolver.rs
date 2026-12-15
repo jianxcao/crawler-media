@@ -34,7 +34,7 @@ struct ResolveSnapshot {
     theintrodb: Option<TheIntroDbClient>,
     probe: std::sync::Arc<dyn ChapterProbe>,
     negative: std::sync::Arc<crate::theintrodb_lookup::NegativeCache>,
-    now_ms: i64,
+    clock: std::sync::Arc<dyn crate::playback_events::PlaybackClock>,
     force_refresh: bool,
 }
 
@@ -92,6 +92,28 @@ pub enum ChapterRefreshError {
     SourceChanged(String),
     #[error("chapter storage failed: {0}")]
     Storage(String),
+}
+
+/// Read-only chapter projection from cached physical chapters and the current
+/// version-matched formal marker. Never probes files, queries TheIntroDB, or
+/// publishes/clears caches.
+pub fn stored_item_chapters(
+    store: &store::LibraryConnection<'_>,
+    row: &FileCoverage,
+    unit: UnitKey,
+) -> Result<Vec<ChapterMarker>, store::StoreError> {
+    if !row.units.contains(&unit) {
+        return Ok(Vec::new());
+    }
+    let mut chapters = store
+        .get_cached_chapters(&row.file.file_id.to_string())?
+        .unwrap_or_default();
+    let marker = store
+        .get_file_marker(row.file.file_id, unit)?
+        .filter(|marker| marker.version == row.file.version);
+    append_marker_chapters(&mut chapters, marker.as_ref(), row.file.duration_ms);
+    chapters.sort_by_key(|chapter| chapter.start_ms);
+    Ok(chapters)
 }
 
 /// Clear persisted results for one mapped unit, then resolve it again.
@@ -443,7 +465,7 @@ fn snapshot(
         theintrodb,
         probe: state.chapter_probe.clone(),
         negative: state.theintrodb_negative.clone(),
-        now_ms: crate::playback_events::PlaybackClock::now_ms(state.playback_clock.as_ref()),
+        clock: state.playback_clock.clone(),
         force_refresh,
     })
 }
@@ -472,7 +494,7 @@ fn cloud_lookup_needed(snapshot: &ResolveSnapshot) -> bool {
             tmdb_id: snapshot.media.tmdb_id.as_deref(),
             detect_intros: snapshot.detect_intros,
             has_marker: snapshot.existing_marker.is_some(),
-            now_ms: snapshot.now_ms,
+            now_ms: snapshot.clock.now_ms(),
             force_refresh: snapshot.force_refresh,
         },
     )
@@ -550,7 +572,7 @@ fn lookup_theintrodb_marker(snapshot: &ResolveSnapshot) -> Option<StoredFileMark
         duration_ms: snapshot.duration_ms,
         media_title: &snapshot.media.title,
         tmdb_id,
-        now_ms: snapshot.now_ms,
+        clock: snapshot.clock.as_ref(),
         force_refresh: snapshot.force_refresh,
     })
 }

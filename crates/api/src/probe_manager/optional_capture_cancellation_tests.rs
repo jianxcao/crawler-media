@@ -113,7 +113,7 @@ fn optional_capture_state(
     let mut state = crate::ApiState::new_arc(
         harness.store.clone(),
         "management-secret".into(),
-        indexer::ProfileSet::load(None).unwrap(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
         Arc::new(OfflineOptionalFetcher),
         Arc::new(downloader::MemoryDownloader::new(
             harness._tmp.path().join("stage"),
@@ -228,6 +228,132 @@ fn optional_switch_stops_running_capture(field: &str, sampling_mode: &str) {
         );
         assert!(state.acquire_library_work(&harness.library_id).is_ok());
     });
+}
+
+#[test]
+fn paused_fingerprint_recovers_the_same_explicit_episode_job_without_releasing_background_work_on_explicit_retry()
+ {
+    renew_paused_episode_after_reopen(false);
+}
+
+#[test]
+fn pausing_again_revokes_a_renewed_explicit_episode() {
+    renew_paused_episode_after_reopen(true);
+}
+
+fn renew_paused_episode_after_reopen(pause_again: bool) {
+    let harness = RefreshHarness::new();
+    let store = harness.store.as_ref();
+    store
+        .put_setting(
+            crate::settings_keys::PROBE_FINGERPRINT,
+            r#"{"workers":1,"paused":true}"#,
+        )
+        .unwrap();
+    let manual = &harness.rows[0].file;
+    let auto = harness.rows[1].file.file_id.to_string();
+    assert!(
+        store
+            .create_probe_job(
+                "automatic-after-restart",
+                "fingerprint_probe",
+                &harness.media_id.to_string(),
+                Some(1),
+                &format!("ledger:{auto}"),
+                &[store::ProbeJobUnitSpec {
+                    ledger_id: &auto,
+                    kind: "tv",
+                    force_fingerprint: true,
+                    reuse_fingerprint_cache: true,
+                    overwrite_markers: false,
+                    reuse_media_info_cache: true,
+                }],
+            )
+            .unwrap()
+    );
+    let job_id = {
+        let first = ProbeManager::new(harness.store.clone()).unwrap();
+        let result =
+            first.enqueue_episode_marker_batch(vec![harness.make_units().remove(0)], false);
+        let MarkerDetectEnqueue::Queued { job_id, .. } = result else {
+            panic!("the explicit episode should queue before restart");
+        };
+        let job = store.get_probe_job(&job_id).unwrap().unwrap();
+        assert_eq!(job.kind, "media_probe");
+        assert_eq!(job.status, "queued");
+        job_id
+    };
+
+    let reopened = Arc::new(Store::open(harness._tmp.path()).unwrap());
+    reopened
+        .put_file_meta_versioned(
+            &manual.file_id.to_string(),
+            &library::Tracks {
+                video: Some(Default::default()),
+                ..Default::default()
+            },
+            Some(&manual.version.source_version),
+            Some(1_200_000),
+        )
+        .unwrap();
+    let (entered, captured) = tokio::sync::oneshot::channel();
+    let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let capture = Arc::new(OptionalCapture {
+        entered: Mutex::new(Some(entered)),
+        released: released.clone(),
+        stopped: Mutex::new(None),
+    });
+    let restart = Arc::new(
+        ProbeManager::with_engines_paused(reopened.clone(), capture.clone(), capture, true)
+            .unwrap()
+            .with_tracks_probe(Arc::new(PresenceRaceTracks)),
+    );
+    restart.set_library_registry(Arc::new(
+        crate::library_lifecycle::LibraryWorkRegistry::default(),
+    ));
+    assert!(restart.background_is_paused());
+    // Resume unrelated metadata, then explicitly request this episode again.
+    restart.resume_background();
+    assert!(restart.fingerprint_is_paused());
+    assert!(!restart.has_paused_exempt_work());
+    let retry = restart.enqueue_episode_marker_batch(vec![harness.make_units().remove(0)], false);
+    let MarkerDetectEnqueue::AlreadyRunning { job_id: reused } = retry else {
+        panic!("retry should reuse the same queued metadata step");
+    };
+    assert_eq!(reused, job_id);
+    if pause_again {
+        restart.pause_background();
+        // Resume metadata only after explicitly clearing every previous exemption.
+        restart.resume_background();
+        assert!(!restart.has_paused_exempt_work());
+    }
+
+    let release = ReleaseOptionalCapture(released);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            assert!(restart.try_start_workers());
+            let metadata = wait_for_terminal(&reopened, &job_id).await;
+            let captured = tokio::time::timeout(std::time::Duration::from_secs(2), captured).await;
+            drop(release);
+            restart.shutdown_workers().await.unwrap();
+            assert_eq!(metadata.status, "succeeded");
+            assert_eq!(
+                reopened.get_probe_job("automatic-after-restart").unwrap().unwrap().status, "queued",
+                "the renewed explicit intent must not resume automatic fingerprint work"
+            );
+            if pause_again {
+                assert!(captured.is_err(), "a later pause must revoke the renewed request");
+            } else {
+                assert!(
+                    matches!(captured, Ok(Ok(_))),
+                    "the renewed explicit episode still stalled after its metadata-to-fingerprint handoff"
+                );
+            }
+        });
 }
 
 #[test]

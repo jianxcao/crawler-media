@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::http::subscriptions::deletion::{
-    coverage_owned_by_subscribe_matching, other_media_subscribes, persisted_pending,
+    TorrentRemovalTarget, capture_removal_targets, coverage_owned_by_subscribe_matching,
+    other_media_subscribes,
 };
 use crate::http::subscriptions::{ensure_subscribe_owner, resolve_subscribe_on};
 
@@ -59,7 +60,7 @@ pub(crate) async fn season_cleanup(
         0
     };
     let (removed_len, pending_cleared) = if body.delete_torrents {
-        match cleanup_torrents(&state, sid, snapshot.pending, &body.seasons).await {
+        match cleanup_torrents(&state, snapshot.pending, &body.seasons).await {
             Ok(result) => result,
             Err(response) => return response,
         }
@@ -81,7 +82,7 @@ struct CleanupSnapshot {
     media: domain::Media,
     others: Vec<Subscribe>,
     coverages: Vec<domain::FileCoverage>,
-    pending: Vec<(i32, crate::store::PendingDownload)>,
+    pending: Vec<TorrentRemovalTarget>,
 }
 
 async fn precheck_cleanup(
@@ -222,7 +223,7 @@ async fn capture_cleanup_snapshot(
                 Vec::new()
             };
             let pending = if delete_torrents {
-                persisted_pending(store, subscribe.id).map_err(store_error)?
+                capture_removal_targets(store, subscribe.id).map_err(store_error)?
             } else {
                 Vec::new()
             };
@@ -338,37 +339,33 @@ async fn cleanup_library_files(
 
 async fn cleanup_torrents(
     state: &ApiState,
-    subscribe_id: domain::SubscribeId,
-    pending: Vec<(i32, crate::store::PendingDownload)>,
+    pending: Vec<TorrentRemovalTarget>,
     seasons: &[u32],
 ) -> Result<(usize, usize), Response> {
     let selected: Vec<_> = pending
         .into_iter()
-        .filter_map(|(_, pending)| {
+        .filter(|target| {
+            let pending = &target.row.pending;
             let season = pending
                 .release_override
                 .as_ref()
                 .and_then(|release| release.season)
                 .or_else(|| release::parse(&pending.torrent.title).season);
-            season
-                .is_some_and(|season| seasons.contains(&season))
-                .then_some(crate::http::subscriptions::TorrentRemovalTarget {
-                    subscribe_id,
-                    torrent: pending.torrent,
-                    downloader_id: pending.downloader_id,
-                })
+            season.is_some_and(|season| seasons.contains(&season))
         })
         .collect();
-    let (removed, pending_cleared, torrent_errors) =
-        remove_torrents_from_client(state, selected).await;
-    if !torrent_errors.is_empty() {
+    let report = remove_torrents_from_client(state, selected).await;
+    if let Some(response) = report.admission_rejected {
+        return Err(response);
+    }
+    if !report.errors.is_empty() {
         return Err(err(
             StatusCode::BAD_GATEWAY,
             "subscription.downloader_cleanup_failed",
-            &torrent_errors.join("；"),
+            &report.errors.join("；"),
         ));
     }
-    Ok((removed.len(), pending_cleared))
+    Ok((report.removed.len(), report.pending_cleared))
 }
 
 fn store_error(error: crate::store::StoreError) -> Response {

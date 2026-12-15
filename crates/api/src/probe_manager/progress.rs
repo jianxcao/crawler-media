@@ -12,10 +12,12 @@ pub struct MetadataPriorityGate {
     metadata_pending: Arc<AtomicUsize>,
     metadata_idle: Arc<Notify>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    remote_reads_wait_stopped: Arc<std::sync::atomic::AtomicBool>,
     store: Arc<crate::Store>,
     registry: Option<Arc<crate::library_lifecycle::LibraryWorkRegistry>>,
     kind: crate::library_lifecycle::LibraryWorkKind,
     owners: Option<Arc<std::collections::HashMap<String, (String, marker::WorkControl)>>>,
+    unit_abort: Option<(String, marker::WorkControl)>,
 }
 
 impl MetadataPriorityGate {
@@ -24,10 +26,12 @@ impl MetadataPriorityGate {
             metadata_pending: manager.metadata_pending.clone(),
             metadata_idle: manager.metadata_idle.clone(),
             shutting_down: manager.shutting_down.clone(),
+            remote_reads_wait_stopped: manager.remote_reads_wait_stopped.clone(),
             store: manager.store.clone(),
             registry: manager.library_work.lock().clone(),
             kind: crate::library_lifecycle::LibraryWorkKind::AutomaticDetection,
             owners: None,
+            unit_abort: None,
         }
     }
 
@@ -36,11 +40,22 @@ impl MetadataPriorityGate {
             metadata_pending: manager.metadata_pending.clone(),
             metadata_idle: manager.metadata_idle.clone(),
             shutting_down: manager.shutting_down.clone(),
+            remote_reads_wait_stopped: manager.remote_reads_wait_stopped.clone(),
             store: manager.store.clone(),
             registry: manager.library_work.lock().clone(),
             kind: crate::library_lifecycle::LibraryWorkKind::AutomaticDetection,
             owners: None,
+            unit_abort: None,
         }
+    }
+
+    pub(super) fn with_unit_control(
+        mut self,
+        file_id: String,
+        control: marker::WorkControl,
+    ) -> Self {
+        self.unit_abort = Some((file_id, control));
+        self
     }
 
     /// Retain one lease per original strict owner for the entire expanded pipeline.
@@ -194,8 +209,21 @@ mod tests {
 
 impl CaptureGate for MetadataPriorityGate {
     fn work_control(&self, row: &domain::FileCoverage) -> marker::WorkControl {
+        let attach_abort = |base: marker::WorkControl| {
+            if let Some((target_id, abort)) = &self.unit_abort
+                && row.file.file_id.to_string() == *target_id
+            {
+                base.with_linked_abort(abort)
+            } else {
+                base
+            }
+        };
         if self.registry.is_none() {
-            return marker::WorkControl::default().with_read_stop(self.shutting_down.clone());
+            return attach_abort(
+                marker::WorkControl::default()
+                    .with_read_stop(self.shutting_down.clone())
+                    .with_read_stop(self.remote_reads_wait_stopped.clone()),
+            );
         }
         let owner = crate::fingerprint_job::source::ensure_source_recorded(&self.store, row)
             .ok()
@@ -206,13 +234,21 @@ impl CaptureGate for MetadataPriorityGate {
             && let Some((original, control)) = owners.get(&row.file.file_id.to_string())
             && owner.as_ref().is_some_and(|owner| owner == original)
         {
-            return control.clone().with_read_stop(self.shutting_down.clone());
+            return attach_abort(
+                control
+                    .clone()
+                    .with_read_stop(self.shutting_down.clone())
+                    .with_read_stop(self.remote_reads_wait_stopped.clone()),
+            );
         }
         let cancelled = marker::WorkControl::default();
         cancelled.cancel();
         cancelled
     }
     fn wait_before_capture(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        if self.kind == crate::library_lifecycle::LibraryWorkKind::ExplicitDetection {
+            return Box::pin(async {});
+        }
         Box::pin(async move {
             loop {
                 let notified = self.metadata_idle.notified();
@@ -220,10 +256,21 @@ impl CaptureGate for MetadataPriorityGate {
                 notified.as_mut().enable();
                 if self.metadata_pending.load(Ordering::Acquire) == 0
                     || self.shutting_down.load(Ordering::Acquire)
+                    || self
+                        .unit_abort
+                        .as_ref()
+                        .is_some_and(|(_, control)| control.is_cancelled())
                 {
                     return;
                 }
-                notified.await;
+                if self.unit_abort.is_some() {
+                    // Linked WorkControl cancellations (including a Library lease)
+                    // need not produce a metadata_idle notification.
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_millis(25), notified).await;
+                } else {
+                    notified.await;
+                }
             }
         })
     }

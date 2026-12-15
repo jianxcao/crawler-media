@@ -106,6 +106,10 @@ impl marker::FingerprintEngine for ContendedPublication {
 #[tokio::test(flavor = "current_thread")]
 async fn fingerprint_publication_contention_does_not_park_the_executor() {
     let (_directory, store, unit) = fixture();
+    store
+        .as_ref()
+        .save_raw_scrape_settings(r#"{"fingerprint_sampling_mode":"full_window"}"#)
+        .unwrap();
     let (entered, capture) = tokio::sync::oneshot::channel();
     let engine = Arc::new(ContendedPublication {
         store: store.clone(),
@@ -232,6 +236,10 @@ impl marker::FingerprintCaptureEngine for HandoffMismatchCapture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analysis_handoff_permanent_mismatch_terminates_unit_without_requeue() {
     let (directory, store, unit) = fixture();
+    store
+        .as_ref()
+        .save_raw_scrape_settings(r#"{"fingerprint_sampling_mode":"full_window"}"#)
+        .unwrap();
     store
         .as_ref()
         .put_file_meta_versioned(

@@ -25,11 +25,19 @@ struct ManualDownloader {
     block_add: bool,
 }
 impl Downloader for ManualDownloader {
-    fn add(&self, _: &domain::Torrent) -> Result<(), DownloaderError> {
+    fn submit_verified(
+        &self,
+        payload: &downloader::SubmitPayload,
+        _options: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, DownloaderError> {
         if self.block_add {
             self.gate.block();
         }
-        Ok(())
+        Ok(downloader::ClientSubmitResult::Added {
+            already_owned: false,
+            info_hash: payload.info_hash().to_string(),
+            receipt: None,
+        })
     }
     fn completed_files(&self, _: &domain::Torrent) -> Result<Vec<PathBuf>, DownloaderError> {
         if !self.block_add {
@@ -71,6 +79,8 @@ fn with_site(fixture: Fixture) -> Fixture {
             downloader_id: None,
             enabled: true,
             maintenance_via: domain::MaintenanceVia::Http,
+            browser_search: false,
+            timezone: "UTC".into(),
         })
         .unwrap();
     fixture
@@ -184,8 +194,12 @@ fn manual_run_records_successful_add_after_pause_without_publishing_stale_files(
                 .unwrap()
         });
         gate.entered().await;
-        // An unconfirmed remote call must not appear as an accepted submission.
-        let intent = fixture.state.store().load_pending(id).unwrap();
+        // The sending operation reserves a durable slot without presenting
+        // it as an accepted submission or exposing its provisional hash.
+        let store = fixture.state.store();
+        let intent = store.load_pending(id).unwrap();
+        let hashes = store.load_pending_info_hashes(id).unwrap();
+        let wanted = store.load_wanted_history(id).unwrap();
         let mutation = tokio::time::timeout(
             POSITIVE_SLO,
             fixture.request(
@@ -197,14 +211,15 @@ fn manual_run_records_successful_add_after_pause_without_publishing_stale_files(
         .await;
         gate.release();
         let response = manual.await.unwrap();
+        assert_eq!(intent.len(), 1);
         assert!(
-            intent.is_empty(),
-            "unfinished add is not a confirmed submission"
+            intent[0].1.submitted_at.is_none(),
+            "slot is not yet confirmed"
         );
+        assert!(hashes.is_empty() && wanted.is_empty());
         let (status, body) = mutation.expect("pause must finish while remote add is blocked");
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(!response.status().is_success());
-        let store = fixture.state.store();
         let pending = store.load_pending(id).unwrap();
         assert_eq!(
             pending.len(),
@@ -322,11 +337,47 @@ struct GatedTaskList {
     tasks: Arc<parking_lot::Mutex<Vec<domain::Torrent>>>,
 }
 impl Downloader for GatedTaskList {
-    fn add(&self, torrent: &domain::Torrent) -> Result<(), DownloaderError> {
+    fn submit_verified(
+        &self,
+        payload: &downloader::SubmitPayload,
+        options: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, DownloaderError> {
         if self.tasks.lock().is_empty() {
             self.gate.block();
         }
-        self.tasks.lock().push(torrent.clone());
+        self.tasks.lock().push(domain::Torrent {
+            site_id: domain::SiteId::new(),
+            title: options.ownership_tag.clone(),
+            enclosure: payload.info_hash().to_string(),
+            size_bytes: None,
+            seeders: None,
+            free: false,
+            free_2x: false,
+            free_until: None,
+            hr: None,
+            imdb_id: None,
+            id: None,
+            leechers: None,
+            snatched: None,
+            upload_time: None,
+            detail_url: None,
+            category: None,
+            poster_url: None,
+        });
+        Ok(downloader::ClientSubmitResult::Added {
+            already_owned: false,
+            info_hash: payload.info_hash().to_string(),
+            receipt: None,
+        })
+    }
+    fn remember_identity(
+        &self,
+        torrent: &domain::Torrent,
+        _hash: &str,
+    ) -> Result<(), DownloaderError> {
+        if let Some(last) = self.tasks.lock().last_mut() {
+            last.enclosure = torrent.enclosure.clone();
+        }
         Ok(())
     }
     fn completed_files(&self, _: &domain::Torrent) -> Result<Vec<PathBuf>, DownloaderError> {
@@ -554,9 +605,17 @@ struct RollbackCheckDownloader {
     subscribe: Arc<parking_lot::Mutex<domain::SubscribeId>>,
 }
 impl Downloader for RollbackCheckDownloader {
-    fn add(&self, _: &domain::Torrent) -> Result<(), DownloaderError> {
+    fn submit_verified(
+        &self,
+        payload: &downloader::SubmitPayload,
+        _options: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, DownloaderError> {
         self.add_gate.block();
-        Ok(())
+        Ok(downloader::ClientSubmitResult::Added {
+            already_owned: false,
+            info_hash: payload.info_hash().to_string(),
+            receipt: None,
+        })
     }
     fn completed_files(&self, _: &domain::Torrent) -> Result<Vec<PathBuf>, DownloaderError> {
         Ok(vec![])
@@ -582,7 +641,7 @@ fn seed_tv_submit_fixture(
     let state = api::ApiState::new(
         api::Store::open(tmp.join("data2")).unwrap(),
         TOKEN.into(),
-        indexer::ProfileSet::load(None).unwrap(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
         Arc::new(SearchPage),
         dl,
     )

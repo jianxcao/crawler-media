@@ -8,12 +8,30 @@ use std::time::Instant;
 
 use domain::MediaKind;
 
-use super::{ProbeEnqueueError, ProbeManager, ProbeUnit, marker_refresh_scope, single_season_opt};
+use super::{
+    ProbeEnqueueError, ProbeManager, ProbeUnit, marker_refresh_scope,
+    marker_refresh_scope_for_library, single_season_opt,
+};
+
+pub(crate) enum MarkerDetectEnqueue {
+    Queued { job_id: String, dispatched: usize },
+    AlreadyRunning { job_id: String },
+    Conflict,
+    Failed(crate::store::StoreError),
+}
+
+enum RefreshPersistResult {
+    Created(Vec<(String, String)>),
+    AlreadyRunning(String),
+    Conflict,
+    Store(crate::store::StoreError),
+}
 
 impl ProbeManager {
     /// Force a complete season refresh while leaving its current markers and
     /// chapter caches visible. Results replace the old markers only after all
-    /// episodes finish successfully.
+    /// episodes finish successfully. Returns the number of durably admitted units;
+    /// the dispatcher may deliver them later or may have already delivered them.
     pub fn enqueue_marker_refresh(&self, units: Vec<ProbeUnit>) -> usize {
         self.enqueue_marker_refresh_with_policy(
             units,
@@ -26,58 +44,82 @@ impl ProbeManager {
         units: Vec<ProbeUnit>,
         capture_policy: crate::fingerprint_job::CapturePolicy,
     ) -> usize {
-        self.enqueue_marker_refresh_job_with_policy(units, capture_policy)
-            .1
+        let admitted = units.len();
+        match self.enqueue_marker_refresh_scoped(None, units, capture_policy) {
+            MarkerDetectEnqueue::Queued { .. } => admitted,
+            _ => 0,
+        }
     }
 
-    pub(crate) fn enqueue_marker_refresh_job_with_policy(
+    pub(crate) fn enqueue_library_marker_refresh(
         &self,
+        library_id: domain::LibraryId,
+        units: Vec<ProbeUnit>,
+        capture_policy: crate::fingerprint_job::CapturePolicy,
+    ) -> MarkerDetectEnqueue {
+        self.enqueue_marker_refresh_scoped(Some(library_id), units, capture_policy)
+    }
+
+    fn enqueue_marker_refresh_scoped(
+        &self,
+        library_id: Option<domain::LibraryId>,
         mut units: Vec<ProbeUnit>,
         capture_policy: crate::fingerprint_job::CapturePolicy,
-    ) -> (bool, usize) {
+    ) -> MarkerDetectEnqueue {
+        let pause_epoch = self.pause_epoch();
         let reuse = capture_policy == crate::fingerprint_job::CapturePolicy::ReuseValid;
         let Some(first) = units.first() else {
-            return (false, 0);
+            return MarkerDetectEnqueue::Conflict;
         };
         let media_id = first.row.file.media_id;
         let Ok((season, _)) = super::require_episode_coordinates(&first.row) else {
-            return (false, 0);
+            return MarkerDetectEnqueue::Conflict;
         };
         if units.iter().any(|unit| {
             unit.row.file.media_id != media_id
+                || library_id.is_some_and(|lib| unit.row.file.library_id != lib)
                 || super::require_single_unit(&unit.row).is_err()
                 || single_season_opt(&unit.row) != Some(season)
         }) {
-            tracing::error!(%media_id, season, "拒绝创建跨媒体或跨季的片头片尾刷新批次");
-            return (false, 0);
+            tracing::error!(%media_id, season, "拒绝创建跨媒体、跨库或跨季的片头片尾刷新批次");
+            return MarkerDetectEnqueue::Conflict;
         }
 
         let id = self.next_marker_refresh_id.fetch_add(1, Ordering::Relaxed);
         let episode_count = units.len();
         let started_at = Instant::now();
         let job_id = uuid::Uuid::new_v4().to_string();
-        let scope = marker_refresh_scope(media_id, season);
-        let ledger_ids = units
-            .iter()
-            .map(|unit| unit.row.file.file_id.to_string())
-            .collect::<Vec<_>>();
-        let specs = units
-            .iter()
-            .zip(&ledger_ids)
-            .map(|(unit, ledger_id)| crate::store::ProbeJobUnitSpec {
-                ledger_id,
-                kind: unit.kind.as_str(),
-                force_fingerprint: true,
-                reuse_fingerprint_cache: reuse,
-                overwrite_markers: true,
-                reuse_media_info_cache: true,
-            })
-            .collect::<Vec<_>>();
-        if !self.persist_marker_refresh_job(&job_id, media_id, season, &scope, &ledger_ids, &specs)
-        {
-            return (false, 0);
+        let scope = match library_id {
+            Some(lib_id) => marker_refresh_scope_for_library(lib_id, media_id, season),
+            None => marker_refresh_scope(media_id, season),
+        };
+        match self.persist_marker_refresh_job(&job_id, media_id, season, &scope, &units, reuse) {
+            RefreshPersistResult::Created(cancelled) => {
+                self.finish_superseding_cancelled_units(&cancelled);
+            }
+            RefreshPersistResult::AlreadyRunning(existing_id) => {
+                self.mark_explicit_if_current(&existing_id, pause_epoch);
+                self.wake.notify_waiters();
+                tracing::info!(%media_id, season, existing_job_id = %existing_id, "该季已有同作用域片头片尾刷新任务，复用活动任务");
+                return MarkerDetectEnqueue::AlreadyRunning {
+                    job_id: existing_id,
+                };
+            }
+            RefreshPersistResult::Conflict => {
+                tracing::info!(%media_id, season, "该季存在冲突的探测任务，拒绝重复入队");
+                return MarkerDetectEnqueue::Conflict;
+            }
+            RefreshPersistResult::Store(error) => {
+                tracing::error!(%error, %media_id, season, "创建持久化片头片尾刷新任务失败");
+                return MarkerDetectEnqueue::Failed(error);
+            }
         }
-        self.mark_job_paused_exempt(job_id.clone());
+        if !self.mark_explicit_if_current(&job_id, pause_epoch) && self.background_is_paused() {
+            return MarkerDetectEnqueue::Queued {
+                job_id,
+                dispatched: 0,
+            };
+        }
 
         let mut queued = 0;
         let mut overflowed = false;
@@ -109,7 +151,10 @@ impl ProbeManager {
         tracing::info!(%media_id, season, refresh_id = id, job_id, episodes = episode_count, queued,
             elapsed_ms = started_at.elapsed().as_millis() as u64,
             "【片头片尾】已启动强制刷新，旧标记保持可见直到整季探测完成");
-        (true, queued)
+        MarkerDetectEnqueue::Queued {
+            job_id,
+            dispatched: queued,
+        }
     }
 
     fn persist_marker_refresh_job(
@@ -118,16 +163,34 @@ impl ProbeManager {
         media_id: domain::MediaId,
         season: u32,
         scope: &str,
-        ledger_ids: &[String],
-        specs: &[crate::store::ProbeJobUnitSpec<'_>],
-    ) -> bool {
+        units: &[ProbeUnit],
+        reuse: bool,
+    ) -> RefreshPersistResult {
         enum RefreshPersistErr {
+            AlreadyRunning(String),
             Conflict,
             Store(crate::store::StoreError),
         }
-        let paused = self.background_is_paused();
+        let ledger_ids = units
+            .iter()
+            .map(|unit| unit.row.file.file_id.to_string())
+            .collect::<Vec<_>>();
+        let specs = units
+            .iter()
+            .zip(&ledger_ids)
+            .map(|(unit, ledger_id)| crate::store::ProbeJobUnitSpec {
+                ledger_id,
+                kind: unit.kind.as_str(),
+                force_fingerprint: true,
+                reuse_fingerprint_cache: reuse,
+                overwrite_markers: true,
+                reuse_media_info_cache: true,
+            })
+            .collect::<Vec<_>>();
+        let paused = self.fingerprint_dispatch_paused();
+        let include_metadata = self.background_is_paused();
         let exempt_jobs = if paused {
-            self.paused_exempt_jobs_for_ledgers(ledger_ids)
+            self.paused_exempt_jobs_for_ledgers(&ledger_ids)
         } else {
             HashSet::new()
         };
@@ -135,11 +198,26 @@ impl ProbeManager {
             .store
             .library_write_with_error(RefreshPersistErr::Store, |store| {
                 store.with_write_tx(RefreshPersistErr::Store, |store| {
+                    for unit in units {
+                        if !super::fingerprint_control::marker_target_is_current(store, unit)
+                            .map_err(RefreshPersistErr::Store)?
+                        {
+                            return Err(RefreshPersistErr::Conflict);
+                        }
+                    }
+                    // A still-valid existing batch is not dormant ordinary work.
+                    // Look for it before paused supersession can replace its ID.
+                    if let Some(existing) = reusable_season_refresh_job(store, scope, &ledger_ids)
+                        .map_err(RefreshPersistErr::Store)?
+                    {
+                        return Err(RefreshPersistErr::AlreadyRunning(existing));
+                    }
                     let cancelled = if paused {
                         store
-                            .cancel_dormant_queued_units_for_ledgers(
-                                ledger_ids,
+                            .cancel_dormant_queued_units_for_ledgers_scoped(
+                                &ledger_ids,
                                 &exempt_jobs,
+                                include_metadata,
                                 "superseded_by_manual_probe",
                             )
                             .map_err(RefreshPersistErr::Store)?
@@ -153,28 +231,25 @@ impl ProbeManager {
                             &media_id.to_string(),
                             Some(season),
                             scope,
-                            specs,
+                            &specs,
                         )
                         .map_err(RefreshPersistErr::Store)?;
                     if !created {
                         return Err(RefreshPersistErr::Conflict);
                     }
+                    for (old, ledger) in &cancelled {
+                        store
+                            .transfer_scan_metadata_ack(old, job_id, ledger)
+                            .map_err(RefreshPersistErr::Store)?;
+                    }
                     Ok(cancelled)
                 })
             });
         match outcome {
-            Ok(cancelled) => {
-                self.finish_superseding_cancelled_units(&cancelled);
-                true
-            }
-            Err(RefreshPersistErr::Conflict) => {
-                tracing::info!(%media_id, season, "该剧该季已有片头片尾刷新任务，拒绝重复入队");
-                false
-            }
-            Err(RefreshPersistErr::Store(error)) => {
-                tracing::error!(%error, %media_id, season, "创建持久化片头片尾刷新任务失败");
-                false
-            }
+            Ok(cancelled) => RefreshPersistResult::Created(cancelled),
+            Err(RefreshPersistErr::AlreadyRunning(id)) => RefreshPersistResult::AlreadyRunning(id),
+            Err(RefreshPersistErr::Conflict) => RefreshPersistResult::Conflict,
+            Err(RefreshPersistErr::Store(error)) => RefreshPersistResult::Store(error),
         }
     }
 
@@ -279,7 +354,8 @@ impl ProbeManager {
         batches: &[ItemRefreshBatch],
         admitted: impl FnOnce() -> Result<(), ProbeEnqueueError>,
     ) -> Result<(), ProbeEnqueueError> {
-        let paused = self.background_is_paused();
+        let paused = self.fingerprint_dispatch_paused();
+        let include_metadata = self.background_is_paused();
         let target_ids: Vec<String> = batches
             .iter()
             .flat_map(|batch| {
@@ -309,9 +385,10 @@ impl ProbeManager {
                 store.with_write_tx(map_store_err, |store| {
                     let cancelled = if paused {
                         store
-                            .cancel_dormant_queued_units_for_ledgers(
+                            .cancel_dormant_queued_units_for_ledgers_scoped(
                                 &target_ids,
                                 &exempt_jobs,
+                                include_metadata,
                                 "superseded_by_manual_probe",
                             )
                             .map_err(map_store_err)?
@@ -372,6 +449,28 @@ impl ProbeManager {
         self.finish_superseding_cancelled_units(&cancelled);
         Ok(())
     }
+}
+
+fn reusable_season_refresh_job(
+    store: &store::LibraryConnection<'_>,
+    scope: &str,
+    requested_ledgers: &[String],
+) -> Result<Option<String>, store::StoreError> {
+    let Some(job) = store
+        .active_probe_job_for_scope(scope)?
+        .filter(|job| job.kind == "marker_refresh" && job.total == requested_ledgers.len())
+    else {
+        return Ok(None);
+    };
+    let current_units = store.current_marker_refresh_units(&job.id)?;
+    let requested: HashSet<_> = requested_ledgers.iter().map(String::as_str).collect();
+    let matches = current_units.len() == requested_ledgers.len()
+        && current_units.iter().all(|unit| {
+            requested.contains(unit.ledger_id.as_str())
+                && (unit.can_satisfy_explicit_marker_request()
+                    || (unit.is_explicit_marker_detection() && unit.status == "succeeded"))
+        });
+    Ok(matches.then_some(job.id))
 }
 
 struct ItemRefreshBatch {

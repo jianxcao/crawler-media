@@ -6,14 +6,21 @@ fn direct_media_poster_get_obeys_the_same_unique_admission_window() {
     let fixture = Fixture::new(source.clone(), Duration::from_millis(500), 34);
     runtime().block_on(async {
         let _release = source.release_on_drop();
-        let leaders: Vec<_> = fixture.ids[..32]
-            .iter()
-            .map(|id| {
-                let service = fixture.service.clone();
-                let id = *id;
-                tokio::spawn(async move { service.get(id).await })
-            })
-            .collect();
+        let shared_id = fixture.ids[0];
+        let service = fixture.service.clone();
+        let shared_leader = tokio::spawn(async move { service.get(shared_id).await });
+        // Make the shared flight a real, gated worker, not an arbitrary
+        // request that might be queued behind the other unique keys.
+        until("the shared key has entered the upstream worker", || {
+            source.active.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let mut leaders = vec![shared_leader];
+        leaders.extend(fixture.ids[1..32].iter().map(|id| {
+            let service = fixture.service.clone();
+            let id = *id;
+            tokio::spawn(async move { service.get(id).await })
+        }));
         until("the shared unique admission window is full", || {
             fixture.service.resource_counts().registry_entries == 32
         })
@@ -23,10 +30,13 @@ fn direct_media_poster_get_obeys_the_same_unique_admission_window() {
         })
         .await;
         let service = fixture.service.clone();
-        let shared_id = fixture.ids[0];
         let follower = tokio::spawn(async move { service.get(shared_id).await });
         until("an existing key can still join at capacity", || {
-            fixture.service.inflight_waiters(shared_id) >= 2 || follower.is_finished()
+            assert!(
+                !follower.is_finished(),
+                "the follower completed before it joined the gated shared flight"
+            );
+            fixture.service.inflight_waiters(shared_id) == 2
         })
         .await;
         let rejected = tokio::time::timeout(

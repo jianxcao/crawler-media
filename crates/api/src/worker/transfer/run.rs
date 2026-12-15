@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+
 use domain::SubscribeFacts;
 use domain::{FileCoverage, LedgerId, Media, Subscribe, SubscribeId};
 use filter::ScoredTorrent;
+use store::ObservedPending;
 use subscribe::{Added, RunInput, RunOutcome, collect_completed_recorded};
 
 use crate::management::ApiState;
@@ -49,11 +52,13 @@ pub(crate) fn wanted_slots(units: &[domain::UnitKey]) -> Vec<(Option<u32>, Optio
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_transfer_outcome(
     state: &ApiState,
     subscribe: &Subscribe,
     baseline_facts: &SubscribeFacts,
     outcome: &RunOutcome,
+    observed: &HashMap<String, ObservedPending>,
     lease: &crate::library_lifecycle::LibraryWorkLease,
     plan: &TransferPlan,
 ) -> Result<Vec<domain::LibraryFile>, String> {
@@ -135,31 +140,26 @@ fn commit_transfer_outcome(
                     .map_err(|e| e.to_string())?;
             }
         }
-        store
-            .mark_pending_imported(subscribe.id, &outcome.transferred_enclosures)
-            .map_err(|e| e.to_string())?;
+        for (enclosures, rejected) in [
+            (&outcome.transferred_enclosures, false),
+            (&outcome.rejected_enclosures, true),
+        ] {
+            for enc in enclosures {
+                if let Some(row) = observed.get(enc) {
+                    store
+                        .settle_observed_collection(subscribe.id, row, rejected)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
     }
 
-    // M6: queue replaced files instead of deleting inline; a failed delete
-    // must not abort the commit and is retried later (outside the Store lock).
-    let exhausted = {
-        let guard = state.subscribe_guard(subscribe.id);
-        let _guard = guard.lock();
-        let store = state.store.as_ref();
-        ensure_current(state, store, subscribe)?;
-        let exhausted = crate::probe_wait::exhausted_probe_waits(
-            state,
-            subscribe.id,
-            &outcome.awaiting_probe_enclosures,
-        );
-        store
-            .mark_pending_rejected(subscribe.id, &outcome.rejected_enclosures)
-            .map_err(|e| e.to_string())?;
-        store
-            .mark_pending_rejected(subscribe.id, &exhausted)
-            .map_err(|e| e.to_string())?;
-        exhausted
-    };
+    // A capped wait updates only the operation whose source was probed.
+    let awaiting = outcome.awaiting_probe_enclosures.iter().filter_map(|enc| {
+        let owner = observed.get(enc)?.operation_id.as_deref()?;
+        Some((enc.as_str(), owner))
+    });
+    let exhausted = crate::probe_wait::exhausted_probe_waits(state, subscribe.id, awaiting);
     crate::probe_wait::notify_exhausted_probe_waits(state, &exhausted);
     crate::http::file_delete::retry_queued_deletions(&state.store).map_err(|e| e.to_string())?;
     Ok(published)
@@ -214,20 +214,12 @@ fn load_transfer_context(
 /// D-M3: hand persisted info hashes back to the (possibly fresh) clients so
 /// label-less Transmission tasks stay collectable across restarts.
 fn restore_identities(
-    state: &ApiState,
-    subscribe: &Subscribe,
     routed: &crate::delivery::RoutedDownloader<'_>,
-    pending: &[(i32, crate::store::PendingDownload)],
+    pending: &HashMap<String, ObservedPending>,
 ) {
-    let hashes = match state.store.load_pending_info_hashes(subscribe.id) {
-        Ok(hashes) => hashes,
-        Err(error) => {
-            tracing::warn!(subscribe_id = %subscribe.id, %error, "读取 pending info hash 失败");
-            return;
-        }
-    };
-    for (_, item) in pending {
-        if let Some(hash) = hashes.get(&item.torrent.enclosure) {
+    for row in pending.values() {
+        let item = &row.pending;
+        if let Some(hash) = row.info_hash.as_deref() {
             use downloader::Downloader as _;
             if let Err(error) = routed.remember_identity(&item.torrent, hash) {
                 tracing::warn!(torrent = %item.torrent.title, %error, "恢复下载器任务身份失败");
@@ -239,14 +231,16 @@ fn restore_identities(
 fn filter_matched_pending(
     subscribe: &Subscribe,
     media: &Media,
-    pending: Vec<(i32, crate::store::PendingDownload)>,
+    pending: &[ObservedPending],
     absolute: Option<&subscribe::AbsoluteEpisodes>,
 ) -> Vec<ScoredTorrent> {
     pending
-        .into_iter()
-        .filter_map(|(score, pending)| {
+        .iter()
+        .filter_map(|row| {
+            let pending = &row.pending;
             let release = pending
                 .release_override
+                .clone()
                 .unwrap_or_else(|| release::parse(&pending.torrent.title));
             // G-H2b: absolute episode numbers → catalog season + episode.
             let release = absolute.map_or_else(|| release.clone(), |map| map.apply(&release));
@@ -257,8 +251,8 @@ fn filter_matched_pending(
             }
             Some(ScoredTorrent {
                 release,
-                torrent: pending.torrent,
-                score,
+                torrent: pending.torrent.clone(),
+                score: row.score,
             })
         })
         .collect()
@@ -285,8 +279,15 @@ fn build_added_input<'a>(
             collection_errors: Vec::new(),
             submission_errors: Vec::new(),
             torrents_added: Vec::new(),
+            deferred_enclosures: Vec::new(),
+            unknown_enclosures: Vec::new(),
+            submitted_meta: Default::default(),
         },
         broken: Vec::new(),
+        deferred: Vec::new(),
+        select_deferred: Vec::new(),
+        unknown: Vec::new(),
+        submitted_meta: Default::default(),
     }
 }
 
@@ -320,7 +321,7 @@ fn wait_for_transfer_library(state: &ApiState, library_id: &str) -> Result<bool,
 fn load_pending_transfer(
     state: &ApiState,
     subscribe_id: SubscribeId,
-) -> Result<Option<(Subscribe, Vec<(i32, crate::store::PendingDownload)>)>, String> {
+) -> Result<Option<(Subscribe, Vec<ObservedPending>)>, String> {
     let (subscribe, pending) = {
         let guard = state.subscribe_guard(subscribe_id);
         let _guard = guard.lock();
@@ -335,10 +336,15 @@ fn load_pending_transfer(
             tracing::info!(%subscribe_id, "订阅已不存在，跳过 Transfer");
             return Ok(None);
         };
+        // In-flight/Unknown rows occupy the slot but cannot supply files.
         let pending = state
             .store
-            .load_pending(subscribe_id)
-            .map_err(|error| error.to_string())?;
+            .observe_pending(Some(subscribe_id))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(_, row)| row)
+            .filter(|row| row.pending.submitted_at.is_some())
+            .collect();
         (subscribe, pending)
     };
     // H3: release rows whose task provably vanished from the client, so a
@@ -404,6 +410,58 @@ fn prepare_transfer_target(
     ))
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn acquire_transfer_lease_and_destinations(
+    state: &ApiState,
+    subscribe: &Subscribe,
+    media: &Media,
+    plan: &TransferPlan,
+    destination_library: domain::LibraryId,
+    absolute: Option<&subscribe::AbsoluteEpisodes>,
+    routed: &crate::delivery::RoutedDownloader<'_>,
+    chosen: &[ScoredTorrent],
+) -> Result<
+    Option<(
+        crate::library_lifecycle::LibraryWorkLease,
+        Vec<subscribe::collection_destinations::DestinationMapping>,
+        std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
+    )>,
+    String,
+> {
+    if !crate::plugins::transfer_rename::has_transfer_rename_subscribers(state) {
+        let Ok(library_lease) = state.acquire_library_work(&plan.library_id) else {
+            return Ok(None);
+        };
+        library_lease.control().check().map_err(|e| e.to_string())?;
+        let destinations = routed.imported_destinations().map_err(|e| e.to_string())?;
+        return Ok(Some((
+            library_lease,
+            destinations,
+            std::collections::HashMap::new(),
+        )));
+    }
+
+    let destinations = routed.imported_destinations().map_err(|e| e.to_string())?;
+    let renamed_destinations = crate::plugins::transfer_rename::plan_subscribe_renamed_destinations(
+        state,
+        subscribe,
+        media,
+        destination_library,
+        &plan.root,
+        Some(&plan.naming),
+        plan.mode,
+        absolute,
+        routed,
+        chosen,
+        &destinations,
+    );
+    let Ok(library_lease) = state.acquire_library_work(&plan.library_id) else {
+        return Ok(None);
+    };
+    library_lease.control().check().map_err(|e| e.to_string())?;
+    Ok(Some((library_lease, destinations, renamed_destinations)))
+}
+
 fn transfer_after_idle(
     state: &ApiState,
     subscribe_id: SubscribeId,
@@ -430,24 +488,38 @@ fn transfer_after_idle(
     }
     let (media, filter, facts, wash_filter, observation_fingerprint, snapshot) =
         load_transfer_context(state, &subscribe)?;
-    let routed = crate::delivery::RoutedDownloader::with_pending(state, &subscribe, &pending);
-    restore_identities(state, &subscribe, &routed, &pending);
     let absolute = crate::season_check::absolute_map(
         state,
         &media,
-        pending.iter().map(|(_, p)| p.torrent.title.as_str()),
+        pending.iter().map(|p| p.pending.torrent.title.as_str()),
     );
-    let chosen = filter_matched_pending(&subscribe, &media, pending, absolute.as_ref());
-
-    let Ok(library_lease) = state.acquire_library_work(&plan.library_id) else {
-        return Ok(Attempt::Retarget);
-    };
-    library_lease.control().check().map_err(|e| e.to_string())?;
-    tracing::info!(%subscribe_id, pending_count = chosen.len(), "Transfer 开始");
+    let chosen = filter_matched_pending(&subscribe, &media, &pending, absolute.as_ref());
+    let pending: HashMap<_, _> = pending
+        .into_iter()
+        .map(|row| (row.pending.torrent.enclosure.clone(), row))
+        .collect();
+    let routed =
+        crate::delivery::RoutedDownloader::with_observed_pending(state, &subscribe, &pending);
+    restore_identities(&routed, &pending);
     let destination_library: domain::LibraryId = plan
         .library_id
         .parse()
         .map_err(|error| format!("Library id {} 无法作为目标身份: {error}", plan.library_id))?;
+    let Some((library_lease, destinations, renamed_destinations)) =
+        acquire_transfer_lease_and_destinations(
+            state,
+            &subscribe,
+            &media,
+            &plan,
+            destination_library,
+            absolute.as_ref(),
+            &routed,
+            &chosen,
+        )?
+    else {
+        return Ok(Attempt::Retarget);
+    };
+    tracing::info!(%subscribe_id, pending_count = chosen.len(), "Transfer 开始");
 
     let baseline_facts = facts.clone();
     let added = build_added_input(
@@ -467,20 +539,54 @@ fn transfer_after_idle(
             transfer_mode: plan.mode,
             scrape: plan.nfo,
             hooks: None,
+            policy_hooks: None,
+            submitter: None,
             naming: Some(&plan.naming),
             preserve_removed: true,
             overlap: Default::default(),
             absolute: absolute.as_ref(),
+            renamed_destinations,
         },
         chosen,
     );
 
-    let destinations = routed.imported_destinations().map_err(|e| e.to_string())?;
     // M7: do not start writing library files for a subscription being deleted.
     if state.subscribe_is_deleting(subscribe_id) {
         tracing::warn!(subscribe_id = %subscribe_id, "订阅已被预留删除，跳过 Transfer");
         return Ok(Attempt::Done);
     }
+    publish_and_commit_transfer(
+        state,
+        subscribe_id,
+        &subscribe,
+        &media,
+        &baseline_facts,
+        added,
+        &pending,
+        &destinations,
+        &library_lease,
+        &plan,
+        observation_fingerprint,
+        snapshot,
+    )
+    .map(|()| Attempt::Done)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_and_commit_transfer<'a>(
+    state: &ApiState,
+    subscribe_id: SubscribeId,
+    subscribe: &Subscribe,
+    media: &Media,
+    baseline_facts: &SubscribeFacts,
+    added: Added<'a, crate::delivery::RoutedDownloader<'a>>,
+    observed: &HashMap<String, ObservedPending>,
+    destinations: &[subscribe::collection_destinations::DestinationMapping],
+    library_lease: &crate::library_lifecycle::LibraryWorkLease,
+    plan: &TransferPlan,
+    observation_fingerprint: store::ReadFingerprint,
+    snapshot: store::SubscribeLibrarySnapshot,
+) -> Result<(), String> {
     let known: std::collections::HashSet<std::path::PathBuf> = destinations
         .iter()
         .map(|m| m.destination_path.clone())
@@ -490,17 +596,18 @@ fn transfer_after_idle(
     let recorder = PlannedPublicationRecorder::new(
         PublicationRecorder {
             state,
-            subscribe: &subscribe,
-            lease: &library_lease,
-            fingerprint: observation_fingerprint.clone(),
+            subscribe,
+            lease: library_lease,
+            fingerprint: observation_fingerprint,
             snapshot,
         },
-        &plan,
-    );
+        plan,
+    )
+    .with_pending_observations(observed);
     let outcome = collect_completed_recorded(
         added,
         &library::Ffprobe::default(),
-        &destinations,
+        destinations,
         library_lease.control(),
         Some(&recorder),
     )
@@ -508,16 +615,16 @@ fn transfer_after_idle(
     commit_transfer_round(
         state,
         subscribe_id,
-        &subscribe,
-        &media,
-        &baseline_facts,
+        subscribe,
+        media,
+        baseline_facts,
         &outcome,
-        &library_lease,
-        &plan,
+        observed,
+        library_lease,
+        plan,
         &known,
         fallbacks_before,
     )
-    .map(|()| Attempt::Done)
 }
 
 /// D-M2: apply this round's hardlink fallback policy; returns the counter baseline.
@@ -542,6 +649,7 @@ fn commit_transfer_round(
     media: &Media,
     baseline_facts: &SubscribeFacts,
     outcome: &RunOutcome,
+    observed: &HashMap<String, ObservedPending>,
     lease: &crate::library_lifecycle::LibraryWorkLease,
     plan: &TransferPlan,
     known: &std::collections::HashSet<std::path::PathBuf>,
@@ -563,8 +671,15 @@ fn commit_transfer_round(
 
     lease.control().check().map_err(|e| e.to_string())?;
     let ledger_count = outcome.files.len();
-    let published =
-        commit_transfer_outcome(state, subscribe, baseline_facts, outcome, lease, plan)?;
+    let published = commit_transfer_outcome(
+        state,
+        subscribe,
+        baseline_facts,
+        outcome,
+        observed,
+        lease,
+        plan,
+    )?;
 
     crate::http::library::enqueue_probes_for_files(state, &published);
     let fallbacks = library::hardlink_fallback_count().saturating_sub(fallbacks_before);

@@ -1,0 +1,377 @@
+use domain::DownloaderId;
+use downloader::{DownloadOpContext, DownloadOutcome, DownloadSubmitError, FrozenDownloadPlan};
+use store::{
+    CommitBoostFinalInput, DownloadOperationRecord, DownloadOperationState,
+    ReserveBoostProvisionalInput, TransitionDownloadOperationInput,
+};
+
+use super::helpers::{self, map_store_error};
+use super::source::PreparedSubmissionPayload;
+use crate::management::ApiState;
+use crate::plugins::boost::config::BoostConfig;
+use crate::plugins::boost::cycle_submit::check_boost_payload_guards;
+
+#[allow(clippy::too_many_arguments)]
+fn reject_boost_reservation_op(
+    state: &ApiState,
+    op: &DownloadOpContext,
+    current_op: &DownloadOperationRecord,
+    prepared: &PreparedSubmissionPayload,
+    frozen_dl_id: DownloaderId,
+    outcome_code: &str,
+    reason: &str,
+    now: i64,
+) -> DownloadOutcome {
+    if let Err(err) = state
+        .store
+        .transition_download_operation(&TransitionDownloadOperationInput {
+            operation_id: current_op.operation_id.clone(),
+            expected_revision: current_op.revision,
+            next_state: DownloadOperationState::Rejected,
+            downloader_id: Some(frozen_dl_id),
+            endpoint_fingerprint: current_op.endpoint_fingerprint.clone(),
+            session_id: None,
+            task_instance_id: None,
+            submit_tags: None,
+            requested_paused: None,
+            info_hash: Some(prepared.info_hash.clone()),
+            bytes_digest: prepared.bytes_digest.clone(),
+            verified_bytes: prepared.verified_bytes,
+            outcome_code: Some(outcome_code.to_string()),
+            error_message: Some(reason.to_string()),
+            submitted_at: None,
+            now_utc: now,
+        })
+    {
+        tracing::warn!(
+            operation_id = %current_op.operation_id,
+            error = %err,
+            "failed to transition rejected boost download operation"
+        );
+    }
+    DownloadOutcome::Rejected {
+        operation_id: op.operation_id,
+        reason: reason.to_string(),
+        broken_task_hash: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_provisional_or_reject(
+    state: &ApiState,
+    plan: &FrozenDownloadPlan,
+    op: &DownloadOpContext,
+    current_op: &DownloadOperationRecord,
+    prepared: &PreparedSubmissionPayload,
+    frozen_dl_id: DownloaderId,
+    quota_key: String,
+    plugin_id: String,
+    verified_bytes: i64,
+    now: i64,
+) -> Result<Result<(store::BoostReservationRecord, bool), DownloadOutcome>, DownloadSubmitError> {
+    if let Some(existing) = state
+        .store
+        .get_boost_reservation_by_operation(&current_op.operation_id)
+        .map_err(map_store_error)?
+    {
+        return Ok(Ok((existing, false)));
+    }
+    match state
+        .store
+        .reserve_boost_provisional(&ReserveBoostProvisionalInput {
+            reservation_id: format!("res-{}", current_op.operation_id),
+            operation_id: current_op.operation_id.clone(),
+            quota_key,
+            plugin_id,
+            site_id: (!plan.torrent.site_id.as_uuid().is_nil()).then_some(plan.torrent.site_id),
+            downloader_id: frozen_dl_id,
+            info_hash: Some(prepared.info_hash.clone()),
+            estimated_bytes: verified_bytes,
+            expires_at: Some(now + 3600),
+            now_utc: now,
+        }) {
+        Ok(r) => Ok(Ok((r, true))),
+        Err(store::StoreError::Plugin(store::plugins::PluginError::Conflict)) => {
+            Ok(Err(reject_boost_reservation_op(
+                state,
+                op,
+                current_op,
+                prepared,
+                frozen_dl_id,
+                "duplicate_active_reservation",
+                "active boost reservation already exists for info_hash",
+                now,
+            )))
+        }
+        Err(err) => Err(map_store_error(err)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_boost_payload_guards(
+    state: &ApiState,
+    client: &dyn downloader::Downloader,
+    plan: &FrozenDownloadPlan,
+    current_op: &DownloadOperationRecord,
+    plugin_id: &str,
+    frozen_dl_id: DownloaderId,
+    verified_bytes: i64,
+    cfg: &BoostConfig,
+    limits: &super::BoostLimits,
+) -> Result<(), (&'static str, &'static str)> {
+    let min_free = cfg.min_free_disk_bytes.max(limits.min_free_disk_bytes);
+    if let Some(rejection) = check_boost_payload_guards(
+        state,
+        client,
+        plan.torrent.size_bytes,
+        plugin_id,
+        frozen_dl_id,
+        &current_op.operation_id,
+        verified_bytes,
+        min_free,
+        limits.extra_reserved_bytes,
+    ) {
+        return Err(rejection);
+    }
+    Ok(())
+}
+
+fn load_boost_config(
+    state: &ApiState,
+    plugin_id: &str,
+) -> Result<BoostConfig, DownloadSubmitError> {
+    let Some(config) = state
+        .store
+        .get_plugin_config(plugin_id)
+        .map_err(map_store_error)?
+    else {
+        return Ok(BoostConfig::default());
+    };
+    let mut values = config.values;
+    if let Some(obj) = values.as_object_mut() {
+        obj.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "budget_bytes" | "max_adds_per_hour" | "min_free_disk_bytes" | "max_active"
+            )
+        });
+    }
+    BoostConfig::from_layers(&[&values]).map_err(DownloadSubmitError::InvalidPlan)
+}
+
+fn effective_boost_quota(cfg: &BoostConfig, limits: &super::BoostLimits) -> (i64, Option<i64>) {
+    let budget_bytes = match (cfg.budget_bytes, limits.budget_bytes) {
+        (Some(cfg_b), Some(cap_b)) => cfg_b.min(cap_b.max(0)),
+        (Some(cfg_b), None) => cfg_b,
+        (None, Some(cap_b)) => cap_b.max(0),
+        (None, None) => i64::MAX / 2,
+    };
+    let max_active = limits.max_active.map(|cap| {
+        let cfg_max_active = i64::try_from(cfg.max_active).unwrap_or(i64::MAX);
+        cfg_max_active.min(cap.max(0))
+    });
+    (budget_bytes, max_active)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_boost_reservation(
+    state: &ApiState,
+    client: &dyn downloader::Downloader,
+    plan: &FrozenDownloadPlan,
+    op: &DownloadOpContext,
+    current_op: &DownloadOperationRecord,
+    prepared: &PreparedSubmissionPayload,
+    frozen_dl_id: DownloaderId,
+    resolved_endpoint: Option<String>,
+    submit_tags: Vec<String>,
+    final_view: &plugin_api::DownloadPlanView,
+    limits: super::BoostLimits,
+    now: i64,
+) -> Result<Result<DownloadOperationRecord, DownloadOutcome>, DownloadSubmitError> {
+    let reject = |code, reason| {
+        reject_boost_reservation_op(
+            state,
+            op,
+            current_op,
+            prepared,
+            frozen_dl_id,
+            code,
+            reason,
+            now,
+        )
+    };
+    let Some(plugin_id) = op.plugin_id.clone().or_else(|| {
+        plan.budget_key
+            .as_deref()
+            .and_then(|k| k.rsplit_once(':').map(|(p, _)| p.to_string()))
+            .filter(|p| !p.trim().is_empty())
+    }) else {
+        return Ok(Err(reject(
+            "missing_boost_plugin",
+            "boost submission requires plugin_id",
+        )));
+    };
+    let quota_key = plan
+        .budget_key
+        .clone()
+        .unwrap_or_else(|| crate::plugins::boost::config::quota_key(&plugin_id, frozen_dl_id));
+    let cfg = load_boost_config(state, &plugin_id).inspect_err(|err| {
+        super::source::fail_intent_operation(
+            state,
+            current_op,
+            frozen_dl_id,
+            resolved_endpoint.clone(),
+            "boost_config_error",
+            err.to_string(),
+            now,
+        );
+    })?;
+    let verified_bytes = prepared.verified_bytes.unwrap_or(0);
+    if let Err((code, reason)) = validate_boost_payload_guards(
+        state,
+        client,
+        plan,
+        current_op,
+        &plugin_id,
+        frozen_dl_id,
+        verified_bytes,
+        &cfg,
+        &limits,
+    ) {
+        return Ok(Err(reject(code, reason)));
+    }
+    let (budget_bytes, max_active) = effective_boost_quota(&cfg, &limits);
+    if budget_bytes <= 0 {
+        return Ok(Err(reject("quota_exceeded", "boost quota exceeded")));
+    }
+    let bytes_digest = prepared
+        .bytes_digest
+        .clone()
+        .unwrap_or_else(|| helpers::sha256_hex(prepared.info_hash.as_bytes()));
+
+    let (res, newly_reserved) = match reserve_provisional_or_reject(
+        state,
+        plan,
+        op,
+        current_op,
+        prepared,
+        frozen_dl_id,
+        quota_key,
+        plugin_id,
+        verified_bytes,
+        now,
+    )? {
+        Ok(pair) => pair,
+        Err(rejected) => return Ok(Err(rejected)),
+    };
+
+    // Another add can consume an hourly slot after the cycle's snapshot.
+    // Recheck the command's tighter ceiling in the atomic final reservation.
+    let max_add_per_hour = limits
+        .max_adds_per_hour
+        .map_or(cfg.max_adds_per_hour, |cap| {
+            cfg.max_adds_per_hour.min(cap.max(0))
+        });
+    match state
+        .store
+        .commit_boost_final_reservation(&CommitBoostFinalInput {
+            operation_id: current_op.operation_id.clone(),
+            expected_reservation_revision: res.revision,
+            info_hash: prepared.info_hash.clone(),
+            bytes_digest,
+            verified_bytes,
+            budget_bytes,
+            max_add_per_hour: Some(max_add_per_hour),
+            max_active,
+            endpoint_fingerprint: resolved_endpoint,
+            submit_tags: Some(submit_tags),
+            requested_paused: Some(final_view.paused),
+            mark_operation_submitting: true,
+            now_utc: now,
+        }) {
+        Ok(_) => {
+            let refreshed = state
+                .store
+                .get_download_operation(&current_op.operation_id)
+                .map_err(map_store_error)?
+                .ok_or_else(|| {
+                    DownloadSubmitError::Storage("download operation missing after commit".into())
+                })?;
+            Ok(Ok(refreshed))
+        }
+        Err(err) => handle_commit_boost_error(
+            state,
+            op,
+            current_op,
+            prepared,
+            frozen_dl_id,
+            res.revision,
+            newly_reserved,
+            now,
+            err,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_commit_boost_error(
+    state: &ApiState,
+    op: &DownloadOpContext,
+    current_op: &DownloadOperationRecord,
+    prepared: &PreparedSubmissionPayload,
+    frozen_dl_id: DownloaderId,
+    res_revision: i64,
+    newly_reserved: bool,
+    now: i64,
+    err: store::StoreError,
+) -> Result<Result<DownloadOperationRecord, DownloadOutcome>, DownloadSubmitError> {
+    let release = || {
+        if let Err(err) =
+            state
+                .store
+                .release_boost_reservation(&current_op.operation_id, res_revision, now)
+        {
+            tracing::warn!(
+                operation_id = %current_op.operation_id,
+                error = %err,
+                "failed to release provisional boost reservation"
+            );
+        }
+    };
+    match err {
+        store::StoreError::Plugin(store::plugins::PluginError::QuotaExceeded) => {
+            release();
+            Ok(Err(reject_boost_reservation_op(
+                state,
+                op,
+                current_op,
+                prepared,
+                frozen_dl_id,
+                "quota_exceeded",
+                "boost quota exceeded",
+                now,
+            )))
+        }
+        store::StoreError::Plugin(store::plugins::PluginError::Conflict)
+            if newly_reserved && current_op.downloader_id.is_none_or(|d| d == frozen_dl_id) =>
+        {
+            release();
+            Ok(Err(reject_boost_reservation_op(
+                state,
+                op,
+                current_op,
+                prepared,
+                frozen_dl_id,
+                "duplicate_active_reservation",
+                "active boost reservation already exists for info_hash",
+                now,
+            )))
+        }
+        other => {
+            if newly_reserved {
+                release();
+            }
+            Err(map_store_error(other))
+        }
+    }
+}

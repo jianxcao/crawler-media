@@ -6,7 +6,8 @@
 
 use std::collections::BTreeSet;
 
-use downloader::Downloader;
+use downloader::{Downloader, SelectionTarget};
+use store::{DeferredFileSelection, PendingSelectionCheck, PendingSelectionEvidence};
 
 use crate::ApiState;
 
@@ -110,26 +111,66 @@ fn decode(raw: &str) -> BTreeSet<(u32, u32)> {
         .collect()
 }
 
-/// Apply selection right after submit. Returns `(enclosure, encoded missing)`
-/// for tasks whose file list was not known yet, to be retried by reconcile.
+pub(crate) struct UnreadySelection {
+    pub(crate) enclosure: String,
+    pub(crate) operation_id: String,
+    pub(crate) missing: String,
+}
+
+/// Apply selection to the exact confirmed delivery, not the enclosure's
+/// current meaning in the Downloader. Preserve the owner of a deferred plan.
 pub(crate) fn apply<D: Downloader + ?Sized>(
-    client: &D,
+    state: &ApiState,
     subscribe: &domain::Subscribe,
-    chosen: &[filter::ScoredTorrent],
+    added: &subscribe::Added<'_, D>,
     facts: &domain::SubscribeFacts,
     absolute: Option<&subscribe::AbsoluteEpisodes>,
-) -> Vec<(String, String)> {
+) -> Vec<UnreadySelection> {
     let mut deferred = Vec::new();
-    for scored in chosen {
-        let Some(missing) = missing_episodes(subscribe, &scored.release, facts) else {
+    for scored in &added.chosen {
+        let enc = &scored.torrent.enclosure;
+        let Some(meta) = added.submitted_meta.get(enc) else {
             continue;
+        };
+        let (Some(operation_id), Some(info_hash), Some(downloader_id), Some(missing)) = (
+            meta.operation_id.as_deref(),
+            meta.info_hash.as_deref(),
+            meta.downloader_id,
+            missing_episodes(subscribe, &scored.release, facts),
+        ) else {
+            continue;
+        };
+        let Ok(client) = crate::delivery::frozen_client_for_id(state, Some(downloader_id)) else {
+            continue;
+        };
+        let check = PendingSelectionCheck {
+            enclosure: enc,
+            operation_id,
+            info_hash,
+            downloader_id,
+            missing: None,
+        };
+        let Some(evidence) = selection_evidence(state, subscribe, client.as_ref(), &check) else {
+            continue;
+        };
+        let still_current = || {
+            selection_evidence(state, subscribe, client.as_ref(), &check).as_ref()
+                == Some(&evidence)
         };
         // M-6: same rule as collect: only titles without a season marker.
         let absolute = absolute.filter(|_| !release::has_explicit_season(&scored.torrent.title));
-        match client.select_files(&scored.torrent, &|name| keep_file(name, &missing, absolute)) {
+        match client.select_files(
+            &selection_target(info_hash, &evidence),
+            &|name| keep_file(name, &missing, absolute),
+            &still_current,
+        ) {
             Ok(None) => {
                 tracing::info!(torrent = %scored.torrent.title, "选择性下载：文件列表未就绪，待对账时重试");
-                deferred.push((scored.torrent.enclosure.clone(), encode(&missing)));
+                deferred.push(UnreadySelection {
+                    enclosure: enc.clone(),
+                    operation_id: operation_id.into(),
+                    missing: encode(&missing),
+                });
             }
             Ok(Some(skipped)) => {
                 tracing::info!(torrent = %scored.torrent.title, skipped, "选择性下载：已跳过已有集的文件")
@@ -143,11 +184,10 @@ pub(crate) fn apply<D: Downloader + ?Sized>(
 }
 
 /// Reconcile-time retry for deferred selections (metadata arrived later).
-/// A row is cleared once the client reports its file list.
 pub(crate) fn retry_deferred(
     state: &ApiState,
     expected: &domain::Subscribe,
-    pending: &[(i32, crate::store::PendingDownload)],
+    pending: &[store::ObservedPending],
 ) {
     let subscribe_id = expected.id;
     let deferred = match state.store.load_pending_selective(subscribe_id) {
@@ -157,99 +197,127 @@ pub(crate) fn retry_deferred(
     if !enabled(state) {
         return;
     }
-    let hashes = state
-        .store
-        .load_pending_info_hashes(subscribe_id)
-        .unwrap_or_default();
-    let media = {
-        let store = state.store.as_ref();
-        store
-            .get_subscribe(subscribe_id)
-            .ok()
-            .flatten()
-            .and_then(|sub| store.get_media(sub.media_id).ok().flatten())
-    };
-    for (_, item) in pending {
-        if !selection_is_current(state, expected, item) {
-            return;
-        }
-        let Some(raw) = deferred.get(&item.torrent.enclosure) else {
+    let media = state.store.get_media(expected.media_id).ok().flatten();
+    for observed in pending {
+        let enc = &observed.pending.torrent.enclosure;
+        let Some(plan) = deferred
+            .get(enc)
+            .filter(|plan| observed.operation_id.as_deref() == Some(&plan.operation_id))
+        else {
             continue;
         };
-        let missing = decode(raw);
-        let Ok(client) = crate::delivery::client_for_id(state, item.downloader_id) else {
+        let missing = decode(&plan.missing);
+        let Ok(client) = crate::delivery::frozen_client_for_id(state, Some(plan.downloader_id))
+        else {
             continue;
         };
-        if let Some(hash) = hashes.get(&item.torrent.enclosure) {
-            let _ = client.remember_identity(&item.torrent, hash);
-        }
         let absolute = media
             .as_ref()
-            .filter(|_| !release::has_explicit_season(&item.torrent.title))
+            .filter(|_| !release::has_explicit_season(&plan.torrent_title))
             .and_then(|media| {
-                crate::season_check::absolute_map(state, media, [item.torrent.title.as_str()])
+                crate::season_check::absolute_map(state, media, [plan.torrent_title.as_str()])
             });
-        match client.select_files(&item.torrent, &|name| {
-            keep_file(name, &missing, absolute.as_ref())
-        }) {
+        let check = PendingSelectionCheck {
+            enclosure: enc,
+            operation_id: &plan.operation_id,
+            info_hash: &plan.info_hash,
+            downloader_id: plan.downloader_id,
+            missing: Some(&plan.missing),
+        };
+        let Some(evidence) = selection_evidence(state, expected, client.as_ref(), &check) else {
+            continue;
+        };
+        let still_current = || {
+            selection_evidence(state, expected, client.as_ref(), &check).as_ref() == Some(&evidence)
+        };
+        match client.select_files(
+            &selection_target(&plan.info_hash, &evidence),
+            &|name| keep_file(name, &missing, absolute.as_ref()),
+            &still_current,
+        ) {
             Ok(None) => {}
             Ok(Some(skipped)) => {
-                tracing::info!(torrent = %item.torrent.title, skipped, "选择性下载：元数据到达后已跳过已有集的文件");
-                let guard = state.subscribe_guard(subscribe_id);
-                let _guard = guard.lock();
-                if !selection_is_current_on(state, expected, item) {
-                    return;
-                }
-                if let Err(error) =
-                    state
-                        .store
-                        .set_pending_selective(subscribe_id, &item.torrent.enclosure, None)
-                {
-                    tracing::warn!(%error, "清除待选择文件标记失败");
-                }
+                tracing::info!(torrent = %plan.torrent_title, skipped, "选择性下载：元数据到达后已跳过已有集的文件");
+                clear_if_current(state, expected, enc, plan);
             }
             Err(error) => {
-                tracing::warn!(torrent = %item.torrent.title, %error, "选择性下载重试失败")
+                tracing::warn!(torrent = %plan.torrent_title, %error, "选择性下载重试失败")
             }
         }
     }
 }
 
-fn selection_is_current(
+fn clear_if_current(
     state: &ApiState,
     expected: &domain::Subscribe,
-    item: &store::PendingDownload,
-) -> bool {
+    enclosure: &str,
+    plan: &DeferredFileSelection,
+) {
     let guard = state.subscribe_guard(expected.id);
     let _guard = guard.lock();
-    selection_is_current_on(state, expected, item)
+    let clear = || -> Result<(), store::StoreError> {
+        if subscribe_is_current(state, expected)? {
+            state.store.set_pending_selective_for_operation(
+                expected.id,
+                enclosure,
+                &plan.operation_id,
+                None,
+            )?;
+        }
+        Ok(())
+    };
+    if let Err(error) = clear() {
+        tracing::warn!(%error, subscribe_id = %expected.id, "清除待选择文件标记失败");
+    }
 }
 
-fn selection_is_current_on(
+fn selection_target<'a>(
+    hash: &'a str,
+    evidence: &'a PendingSelectionEvidence,
+) -> SelectionTarget<'a> {
+    SelectionTarget {
+        hash,
+        session_id: evidence.session_id.as_deref(),
+        task_instance_id: evidence.task_instance_id.as_deref(),
+        ownership_tag: Some(&evidence.ownership_tag),
+    }
+}
+
+fn selection_evidence(
     state: &ApiState,
     expected: &domain::Subscribe,
-    item: &store::PendingDownload,
-) -> bool {
-    if state.subscribe_is_deleting(expected.id) {
-        return false;
-    }
-    let store = state.store.as_ref();
-    let current = store.get_subscribe(expected.id).and_then(|current| {
-        if current.as_ref() != Some(expected) {
-            return Ok(false);
+    client: &dyn Downloader,
+    check: &PendingSelectionCheck<'_>,
+) -> Option<PendingSelectionEvidence> {
+    let evidence = || {
+        let guard = state.subscribe_guard(expected.id);
+        let _guard = guard.lock();
+        if !subscribe_is_current(state, expected)? {
+            return Ok(None);
         }
-        store.load_pending(expected.id).map(|rows| {
-            rows.iter()
-                .any(|(_, row)| crate::pending_reconcile::same_pending(row, item))
-        })
-    });
-    match current {
-        Ok(current) => current,
+        state.store.pending_selection_evidence(expected.id, check)
+    };
+    match evidence() {
+        // No Subscribe or Store guard is held while asking the frozen client.
+        Ok(recorded) => recorded.filter(|seen| {
+            crate::download_service::client_matches_expected_endpoint(
+                client,
+                seen.endpoint.as_deref(),
+            )
+        }),
         Err(error) => {
             tracing::error!(subscribe_id=%expected.id, %error, "重新验证待选择文件任务失败");
-            false
+            None
         }
     }
+}
+
+fn subscribe_is_current(
+    state: &ApiState,
+    expected: &domain::Subscribe,
+) -> Result<bool, store::StoreError> {
+    Ok(!state.subscribe_is_deleting(expected.id)
+        && state.store.get_subscribe(expected.id)?.as_ref() == Some(expected))
 }
 
 #[cfg(test)]

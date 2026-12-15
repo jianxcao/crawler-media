@@ -5,14 +5,17 @@ pub(in crate::probe_manager) struct KindSearch {
     pub kind: SegmentKind,
     pub windows: Vec<SampleWindow>,
     pub pending: Option<SampleWindow>,
+    #[serde(default)]
+    pub pending_phase: Option<String>,
     pub terminal_reason: Option<String>,
 }
 impl KindSearch {
-    pub fn new(kind: SegmentKind, window: SampleWindow) -> Self {
+    pub fn new(kind: SegmentKind, window: SampleWindow, phase: &str) -> Self {
         Self {
             kind,
             windows: vec![],
             pending: Some(window),
+            pending_phase: Some(phase.to_string()),
             terminal_reason: None,
         }
     }
@@ -44,6 +47,12 @@ pub(super) fn name(kind: SegmentKind) -> &'static str {
         SegmentKind::Outro => "outro",
     }
 }
+pub(in crate::probe_manager) fn complete_or_clean_eof_pcm(
+    capture: &marker::CapturedFingerprint,
+    duration_ms: Option<i64>,
+) -> bool {
+    marker::boundary::evidence::complete_eof_pcm(capture, duration_ms)
+}
 pub(super) fn eligible(evidence: &marker::EpisodeEvidence) -> bool {
     let capture = &evidence.capture;
     matches!(capture.metrics.time_mapping_version, 3 | 4)
@@ -51,12 +60,17 @@ pub(super) fn eligible(evidence: &marker::EpisodeEvidence) -> bool {
         && capture.metrics.source_facts.is_some()
         && marker::boundary::evidence::candidate_pcm_coverage(capture).is_some()
         && if capture.metrics.time_mapping_version == 3 {
-            capture.metrics.contiguous_pcm_start_ms == Some(capture.window.start_ms)
-                && marker::boundary::evidence::complete_pcm(capture)
+            capture
+                .metrics
+                .contiguous_pcm_start_ms
+                .is_some_and(|start| {
+                    start >= capture.window.start_ms
+                        && start - capture.window.start_ms
+                            <= marker::boundary::evidence::MAX_START_PACKET_SKEW_MS
+                })
+                && complete_or_clean_eof_pcm(capture, evidence.duration_ms)
         } else {
             marker::boundary::evidence::capture_origin_covers_request_start(capture)
-                && capture
-                    .pcm_duration_ms
-                    .is_some_and(|duration| duration >= capture.window.duration_ms())
+                && complete_or_clean_eof_pcm(capture, evidence.duration_ms)
         }
 }

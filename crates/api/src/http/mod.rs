@@ -15,6 +15,7 @@ pub(crate) mod collections;
 pub(crate) mod discover;
 pub(crate) mod downloaders;
 pub(crate) mod file_delete;
+pub(crate) mod fingerprint_settings;
 pub(crate) mod fs;
 pub(crate) mod image_proxy;
 pub(crate) mod job_maintenance;
@@ -35,6 +36,7 @@ pub(crate) mod library_organize;
 pub(crate) mod library_organize_apply;
 pub(crate) mod library_presence;
 pub(crate) mod library_scan;
+pub(crate) mod marker_control;
 pub(crate) mod media;
 pub(crate) mod media_operations;
 pub(crate) mod media_posters;
@@ -46,6 +48,7 @@ pub(crate) mod playback_device_target;
 pub(crate) mod playback_logs;
 pub(crate) mod playback_stats;
 pub(crate) mod playback_views;
+pub(crate) mod plugins;
 pub(crate) mod probe_settings;
 pub(crate) mod proxy_settings;
 pub(crate) mod reidentify;
@@ -134,9 +137,11 @@ pub fn router_with_slow_after(state: ApiState, slow_after: std::time::Duration) 
     let public = public_routes();
     let member = routes::member_routes(&state);
     let admin = routes::admin_routes(&state);
+    let plugin_assets = routes::plugin_asset_routes(&state);
 
     let protected = member
         .merge(admin)
+        .merge(plugin_assets)
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::authenticate,

@@ -253,6 +253,10 @@ impl ProbeScenario {
     pub fn cached_season() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(tmp.path()).unwrap());
+        store
+            .as_ref()
+            .save_raw_scrape_settings(r#"{"fingerprint_sampling_mode":"full_window"}"#)
+            .unwrap();
         let engine = Arc::new(FakeFingerprintEngine::new());
         let clock = Arc::new(api::probe_manager::clock::FakeClock::new(1_000_000));
         let manager = Arc::new(

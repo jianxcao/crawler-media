@@ -540,5 +540,7 @@ impl marker::FingerprintEngine for SharedMatchEngine {
     }
 }
 
+#[path = "adaptive_fingerprint_season/cost_history.rs"]
+mod cost_history;
 #[path = "adaptive_fingerprint_season/lock.rs"]
 mod lock;

@@ -111,6 +111,10 @@ impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(temp.path()).unwrap());
+        store
+            .as_ref()
+            .save_raw_scrape_settings(r#"{"fingerprint_sampling_mode":"full_window"}"#)
+            .unwrap();
         let media_id = MediaId::new();
         let media = Media {
             id: media_id,

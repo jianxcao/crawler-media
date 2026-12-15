@@ -91,6 +91,8 @@ async fn disabling_nfo_mirroring_does_not_disable_transfer_artwork() {
         size_bytes: None,
         seeders: None,
         free: false,
+        free_2x: false,
+        free_until: None,
         hr: Some(false),
         imdb_id: None,
         leechers: None,
@@ -133,8 +135,16 @@ struct SubtitleRetryDownloader {
 }
 
 impl Downloader for SubtitleRetryDownloader {
-    fn add(&self, _torrent: &Torrent) -> Result<(), DownloaderError> {
-        Ok(())
+    fn submit_verified(
+        &self,
+        payload: &downloader::SubmitPayload,
+        _options: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, DownloaderError> {
+        Ok(downloader::ClientSubmitResult::Added {
+            already_owned: false,
+            info_hash: payload.info_hash().to_string(),
+            receipt: None,
+        })
     }
 
     fn remove(&self, _torrent: &Torrent, _delete_files: bool) -> Result<(), DownloaderError> {

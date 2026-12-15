@@ -59,6 +59,13 @@ pub(super) enum DownloaderWorkError {
     Finalize(String),
     /// Admission changed while the blocking worker was waiting for Store/client setup.
     Admission(Response),
+    StaleTask,
+}
+
+impl From<downloader::DownloaderError> for DownloaderWorkError {
+    fn from(error: downloader::DownloaderError) -> Self {
+        Self::Operation(error.to_string())
+    }
 }
 
 impl DownloaderWorkError {
@@ -67,6 +74,7 @@ impl DownloaderWorkError {
     pub(super) fn response(self) -> Response {
         match self {
             Self::Admission(response) => response,
+            Self::StaleTask => stale_task_response(),
             Self::Resolve(message) => err(StatusCode::BAD_GATEWAY, "downloader.error", &message),
             Self::Operation(message) | Self::Worker(message) => err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -171,22 +179,47 @@ pub(super) async fn run_downloader_action_then<T, F, G>(
 ) -> Result<T, DownloaderWorkError>
 where
     T: Send + 'static,
-    F: FnOnce(&dyn downloader::Downloader) -> Result<T, downloader::DownloaderError>
+    F: FnOnce(domain::DownloaderId, &dyn downloader::Downloader) -> Result<T, DownloaderWorkError>
         + Send
         + 'static,
-    G: FnOnce() -> Result<(), String> + Send + 'static,
+    G: FnOnce(domain::DownloaderId, &T) -> Result<(), String> + Send + 'static,
 {
     let state_for_work = state.clone();
     let job = move || -> Result<T, DownloaderWorkError> {
-        let client = crate::delivery::client_for_id(&state_for_work, downloader_id)
-            .map_err(|error| DownloaderWorkError::Resolve(error.to_string()))?;
+        let (resolved_dl_id, client, _dl_guard) = {
+            let mut attempts = 0u8;
+            loop {
+                let candidate_id =
+                    crate::delivery::resolve_frozen_action_id(&state_for_work, downloader_id)
+                        .map_err(|error| DownloaderWorkError::Resolve(error.to_string()))?;
+                let guard = if candidate_id.as_uuid().is_nil() {
+                    None
+                } else {
+                    Some(
+                        state_for_work
+                            .try_enter_downloader_delivery(candidate_id)
+                            .ok_or(DownloaderWorkError::Busy)?,
+                    )
+                };
+                let (resolved_id, client) =
+                    crate::delivery::resolve_frozen_action_target(&state_for_work, downloader_id)
+                        .map_err(|error| DownloaderWorkError::Resolve(error.to_string()))?;
+                if resolved_id == candidate_id {
+                    break (resolved_id, client, guard);
+                }
+                drop(guard);
+                attempts += 1;
+                if attempts >= 2 {
+                    return Err(DownloaderWorkError::Busy);
+                }
+            }
+        };
         state_for_work
             .require_writable()
             .and_then(|_| state_for_work.require_write_admitted())
             .map_err(DownloaderWorkError::Admission)?;
-        let value = work(client.as_ref())
-            .map_err(|error| DownloaderWorkError::Operation(error.to_string()))?;
-        finalize().map_err(DownloaderWorkError::Finalize)?;
+        let value = work(resolved_dl_id, client.as_ref())?;
+        finalize(resolved_dl_id, &value).map_err(DownloaderWorkError::Finalize)?;
         Ok(value)
     };
     match state.http_work.run_to_completion(job).await {
@@ -240,14 +273,134 @@ pub(crate) async fn delete_task(
         Ok(id) => id,
         Err(response) => return response,
     };
-    match run_downloader_action(&state, downloader_id, move |client| {
-        client.delete_task(&hash, delete_files)
-    })
+    let state_for_stage = state.clone();
+    let state_for_finalize = state.clone();
+    match run_downloader_action_then(
+        &state,
+        downloader_id,
+        move |dl_id, client| {
+            delete_frozen_task(&state_for_stage, dl_id, client, &hash, delete_files)
+                .map_err(Into::into)
+        },
+        move |_dl_id, snapshot| {
+            crate::http::store_wait::with_foreground_store(&state_for_finalize, |store| {
+                state_for_finalize
+                    .require_writable()
+                    .and_then(|_| state_for_finalize.require_write_admitted())
+                    .map_err(|response| {
+                        format!(
+                            "task delete finalization admission changed: {}",
+                            response.status()
+                        )
+                    })?;
+                crate::http::subscriptions::finalize_deleted_task_from_snapshot(
+                    store,
+                    snapshot,
+                    delete_files,
+                    crate::job_loop::unix_now(),
+                )
+            })
+            .map_err(|response| {
+                format!("task delete finalization rejected ({})", response.status())
+            })?
+        },
+    )
     .await
     {
-        Ok(()) => ok(json!({"ok": true})).into_response(),
+        Ok(_) => ok(json!({"ok": true})).into_response(),
         Err(error) => error.response(),
     }
+}
+
+/// A task-center deletion explicitly targets the live task on this frozen
+/// connection. Never acknowledge a different endpoint's ownership records,
+/// even if declared under the same configured DownloaderId and content hash.
+fn delete_frozen_task(
+    state: &ApiState,
+    downloader_id: domain::DownloaderId,
+    client: &dyn downloader::Downloader,
+    hash: &str,
+    delete_files: bool,
+) -> Result<crate::http::subscriptions::TaskDeletionSnapshot, downloader::DownloaderError> {
+    let endpoint = client.endpoint();
+    let mut snapshot = crate::http::subscriptions::capture_task_deletion_snapshot(
+        &state.store,
+        downloader_id,
+        Some(hash),
+        endpoint.as_deref(),
+        &[],
+    )
+    .map_err(downloader::DownloaderError::Message)?;
+    // Bound recovery evidence must be captured before observing absence.
+    let absent_boost_facts = crate::http::subscriptions::capture_absent_boost_intents(
+        &state.store,
+        downloader_id,
+        hash,
+        endpoint.as_deref(),
+        None,
+    )
+    .map_err(downloader::DownloaderError::Message)?;
+    let live = endpoint
+        .as_ref()
+        .map(|_| client.query_task_status(hash, ""))
+        .transpose()?;
+    if live.as_ref().is_some_and(|query| !query.exists) {
+        snapshot.retain_operations(|_, _, _| false);
+        // The original RPC may have completed before its response was saved.
+        // Settle only an existing intent bound to this endpoint; no retry RPC.
+        snapshot.boost_facts = absent_boost_facts;
+        return Ok(snapshot);
+    }
+    let instance = live.as_ref().and_then(|query| {
+        query
+            .task_instance_id
+            .as_deref()
+            .zip(query.session_id.as_deref())
+    });
+    if let Some(query) = live.as_ref()
+        && !query
+            .info_hash
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(hash))
+    {
+        return Err(downloader::unproven(
+            "remote task hash changed before removal",
+        ));
+    }
+    // Transmission can pin deletion to an exact daemon task, unlike a
+    // hash-only adapter. Incomplete identity must never downgrade that proof.
+    if endpoint
+        .as_deref()
+        .is_some_and(|endpoint| endpoint.starts_with("transmission|"))
+        && !instance.is_some_and(|(id, session)| {
+            id.parse::<i64>().is_ok_and(|id| id > 0) && !session.trim().is_empty()
+        })
+    {
+        return Err(downloader::unproven(
+            "Transmission task removal requires a live instance ID and session",
+        ));
+    }
+    if let Some((instance, session)) = instance {
+        snapshot.retain_operations(|_, saved_session, saved_instance| {
+            saved_session == Some(session) && saved_instance == Some(instance)
+        });
+    }
+    snapshot.boost_facts =
+        crate::download_service::task_delete_boost::stage_boost_tasks_before_delete(
+            state,
+            client,
+            downloader_id,
+            hash,
+            delete_files,
+            crate::job_loop::unix_now(),
+            Some(&snapshot.ownership_tags()),
+        )?;
+    if let Some((id, session)) = instance {
+        client.delete_task_instance(hash, id, Some(session), delete_files)?;
+    } else {
+        client.delete_task(hash, delete_files)?;
+    }
+    Ok(snapshot)
 }
 
 /// POST /downloaders/tasks/{hash}/pause
@@ -294,21 +447,22 @@ pub(crate) async fn resume_task(
 // Subscription-delivered tasks, addressed by the task-center `id`
 // ---------------------------------------------------------------------------
 //
-// `list_tasks` builds each item's `id` as `{subscribe_id}:{enclosure}`. That is
-// the only stable handle the task center has: qBittorrent info hashes are not
-// known until the torrent is actually in the client, so `info_hash` is null for
-// subscribe deliveries. These two endpoints therefore take the task id.
-
-/// Split a task-center id into `(subscribe_id, enclosure)`.
-///
-/// Enclosures are URLs and therefore contain `:` — always split on the first
-/// one so the enclosure survives intact.
-fn parse_task_id(raw: &str) -> Option<(&str, &str)> {
-    let (subscribe_id, enclosure) = raw.split_once(':')?;
-    if subscribe_id.is_empty() || enclosure.is_empty() {
+/// Task actions address a listed delivery, not a reusable subscription slot.
+fn parse_task_id(raw: &str) -> Option<(domain::SubscribeId, &str)> {
+    let raw = raw.strip_prefix("pending:")?;
+    let (subscribe, operation) = raw.split_once(':')?;
+    if operation.is_empty() {
         return None;
     }
-    Some((subscribe_id, enclosure))
+    Some((domain::SubscribeId::from_str(subscribe).ok()?, operation))
+}
+
+fn stale_task_response() -> Response {
+    err(
+        StatusCode::CONFLICT,
+        "task.stale",
+        "任务已变化，请刷新后重新确认",
+    )
 }
 
 #[derive(Deserialize)]
@@ -318,78 +472,88 @@ pub(crate) struct TaskInput {
     delete_files: bool,
 }
 
-/// Resolve a task id to its stored Torrent, or explain why it cannot be found.
-fn resolve_task(
-    store: &crate::Store,
-    task_id: &str,
-) -> Result<(domain::SubscribeId, crate::store::PendingDownload), String> {
-    let (subscribe_id, enclosure) =
-        parse_task_id(task_id).ok_or_else(|| "任务 id 无效".to_string())?;
-    let subscribe_id =
-        domain::SubscribeId::from_str(subscribe_id).map_err(|_| "任务 id 无效".to_string())?;
-    let torrent = store
-        .load_pending(subscribe_id)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|(_, pending)| pending.torrent.enclosure == enclosure)
-        .map(|(_, pending)| pending)
-        .ok_or_else(|| "任务不存在或已入库".to_string())?;
-    Ok((subscribe_id, torrent))
+#[path = "tasks/pending_removal.rs"]
+mod pending_removal;
+
+async fn capture_task(
+    state: &ApiState,
+    task_id: String,
+) -> Result<pending_removal::RemovalTarget, Response> {
+    let target =
+        crate::http::store_wait::store_read(state, &[store::Db::Subscribe], move |store| {
+            pending_removal::RemovalTarget::capture(store, &task_id)
+        })
+        .await
+        .map_err(|error| error.response())?;
+    match target {
+        Ok(target) => Ok(target),
+        Err(pending_removal::CaptureError::InvalidId) => Err(err(
+            StatusCode::NOT_FOUND,
+            "task.missing",
+            "任务未确认或不存在",
+        )),
+        Err(pending_removal::CaptureError::Stale) => Err(stale_task_response()),
+        Err(pending_removal::CaptureError::Store(error)) => {
+            tracing::error!(%error, "读取任务归属失败");
+            Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store.error",
+                "读取任务归属失败",
+            ))
+        }
+    }
 }
 
-/// POST /downloaders/tasks/remove — remove a subscription-delivered task.
-///
-/// Unlike `DELETE /downloaders/tasks/{hash}`, this works for tasks whose info
-/// hash is unknown: the stored Torrent is matched inside the downloader by tag
-/// or name, then the pending row is dropped.
+/// POST /downloaders/tasks/remove — remove the exact confirmed delivery
+/// observed for a subscription task, not a later task for the same enclosure.
 pub(crate) async fn remove_task(
     State(state): State<ApiState>,
     Json(body): Json<TaskInput>,
 ) -> Response {
-    let task_id = body.task_id.clone();
-    let (subscribe_id, pending) =
-        match crate::http::store_wait::store_read(&state, &[store::Db::Subscribe], move |store| {
-            resolve_task(store, &task_id)
-        })
-        .await
-        {
-            Ok(Ok(found)) => found,
-            Ok(Err(message)) => return err(StatusCode::NOT_FOUND, "task.missing", &message),
-            Err(error) => return error.response(),
-        };
+    let target = match capture_task(&state, body.task_id).await {
+        Ok(found) => std::sync::Arc::new(found),
+        Err(response) => return response,
+    };
+    let subscribe_id = target.subscribe_id;
+    let pending_dl_id = target.row.pending.downloader_id;
     let delete_files = body.delete_files;
-    let torrent_for_remove = pending.torrent.clone();
-    let enclosure = pending.torrent.enclosure.clone();
-    let state_for_finalize = state.clone();
-    // RPC 与本地 pending finalization 同属一个 owned 作业：请求 future 被 drop
-    // 时 blocking 闭包仍会跑完 remove_owned 并删除这条 pending（身份=subscribe+enclosure）。
+    let target_for_rpc = target.clone();
+    let worker = state.clone();
+    let finalizer = state.clone();
+    // The owned blocking job finishes both sides even if the request is dropped.
     match run_downloader_action_then(
         &state,
-        pending.downloader_id,
-        move |client| client.remove_owned(&torrent_for_remove, delete_files),
-        move || {
-            crate::http::store_wait::with_foreground_store(&state_for_finalize, |store| {
-                state_for_finalize
+        pending_dl_id,
+        move |dl_id, client| target_for_rpc.remove(&worker, dl_id, client, delete_files),
+        move |_dl_id, snapshot| {
+            crate::http::store_wait::with_foreground_store(&finalizer, |store| {
+                finalizer
                     .require_writable()
-                    .and_then(|_| state_for_finalize.require_write_admitted())
+                    .and_then(|_| finalizer.require_write_admitted())
                     .map_err(|response| {
                         format!(
                             "pending finalization admission changed: {}",
                             response.status()
                         )
                     })?;
+                crate::http::subscriptions::finalize_deleted_task_from_snapshot(
+                    store,
+                    snapshot,
+                    delete_files,
+                    crate::job_loop::unix_now(),
+                )?;
                 store
-                    .delete_pending(subscribe_id, &enclosure)
-                    .map_err(|error| error.to_string())
+                    .delete_observed_pending(subscribe_id, &target.row)
+                    .map_err(|error| error.to_string())?;
+                Ok(())
             })
             .map_err(|response| format!("pending finalization rejected ({})", response.status()))?
         },
     )
     .await
     {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(DownloaderWorkError::Resolve(message)) => {
-            // 保留既有 remove_task 的解析失败状态码（500，而非 routed 路径的 502）。
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "downloader.error",
@@ -416,26 +580,28 @@ pub(crate) async fn replace_task(
     State(state): State<ApiState>,
     Json(body): Json<TaskInput>,
 ) -> Response {
-    let task_id = body.task_id.clone();
-    let (subscribe_id, pending) =
-        match crate::http::store_wait::store_read(&state, &[store::Db::Subscribe], move |store| {
-            resolve_task(store, &task_id)
-        })
-        .await
-        {
-            Ok(Ok(found)) => found,
-            Ok(Err(message)) => return err(StatusCode::NOT_FOUND, "task.missing", &message),
-            Err(error) => return error.response(),
-        };
+    let target = match capture_task(&state, body.task_id).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let subscribe_id = target.subscribe_id;
+    let enclosure = &target.row.pending.torrent.enclosure;
     let payload = json!({
         "subscribe_id": subscribe_id.to_string(),
-        "exclude_enclosure": pending.torrent.enclosure,
+        "exclude_enclosure": enclosure,
     })
     .to_string();
     let worker = state.clone();
     match state
         .http_work
         .run_to_completion(move || {
+            // Same lock order as other Subscribe decisions; the guarded phase
+            // only reads SQLite and enqueues. No downloader or Site I/O here.
+            let guard = worker.subscribe_guard(subscribe_id);
+            let _guard = guard.lock();
+            if let Err(error) = target.ensure_current(&worker) {
+                return error.response();
+            }
             let queue = match worker.jobs.acquire() {
                 Ok(queue) => queue,
                 Err(error) => return crate::http::jobs::jobs_acquire_response(error),
@@ -463,7 +629,7 @@ pub(crate) async fn replace_task(
             };
             tracing::info!(
                 subscribe_id = %subscribe_id,
-                excluded = %pending.torrent.enclosure,
+                excluded = %target.row.pending.torrent.enclosure,
                 job_id = %job.id,
                 "已为卡住的任务排队换源搜索"
             );
@@ -489,19 +655,19 @@ mod tests {
     use super::{parse_task_id, task_state};
 
     #[test]
-    fn task_id_splits_on_the_first_colon_so_urls_survive() {
-        let (subscribe, enclosure) =
-            parse_task_id("11111111-1111-1111-1111-111111111111:https://pt.example/dl?id=1")
+    fn task_id_addresses_an_operation_not_a_slot() {
+        let (subscribe, operation) =
+            parse_task_id("pending:11111111-1111-1111-1111-111111111111:fixture-operation")
                 .expect("valid task id");
-        assert_eq!(subscribe, "11111111-1111-1111-1111-111111111111");
-        assert_eq!(enclosure, "https://pt.example/dl?id=1");
-    }
-
-    #[test]
-    fn task_id_rejects_missing_halves() {
-        assert!(parse_task_id("no-colon").is_none());
-        assert!(parse_task_id(":https://pt.example/dl").is_none());
-        assert!(parse_task_id("sub-1:").is_none());
+        assert_eq!(
+            subscribe.to_string(),
+            "11111111-1111-1111-1111-111111111111"
+        );
+        assert_eq!(operation, "fixture-operation");
+        assert!(
+            parse_task_id("11111111-1111-1111-1111-111111111111:https://pt.example/dl").is_none()
+        );
+        assert!(parse_task_id("pending:11111111-1111-1111-1111-111111111111:").is_none());
     }
 
     #[test]

@@ -200,6 +200,21 @@ impl ProbeTimingLedger {
 }
 
 impl ProbeTimingSummary {
+    pub(crate) fn recorded_fingerprint_reads(&self) -> u64 {
+        self.intro_reads.saturating_add(self.outro_reads)
+    }
+
+    /// True only when persisted attempt accounting succeeded, zero physical fingerprint
+    /// or metadata reads occurred, and cache hits positively account for the job's work.
+    pub(crate) fn confirmed_zero_input_reads(&self) -> bool {
+        self.persisted_attempts_complete
+            && self.capture_attempts.is_empty()
+            && self.intro_reads == 0
+            && self.outro_reads == 0
+            && self.media_info_probes == 0
+            && (self.intro_cache_hits > 0 || self.outro_cache_hits > 0)
+    }
+
     fn record_cached_capture(&mut self) {
         if !self.capture_unknown {
             self.stage_totals.capture.get_or_insert(0);

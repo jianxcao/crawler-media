@@ -19,25 +19,37 @@ fn max_attempts(state: &ApiState) -> i64 {
 }
 
 /// Record one more waiting round for each awaiting enclosure and return the
-/// ones whose wait is exhausted (to be marked rejected). Contains only DB work;
+/// ones actually rejected after exhausting their wait. Contains only DB work;
 /// the caller may hold its Subscribe decision guard.
-pub(crate) fn exhausted_probe_waits(
+pub(crate) fn exhausted_probe_waits<'a>(
     state: &ApiState,
     subscribe_id: domain::SubscribeId,
-    awaiting: &[String],
+    awaiting: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<String> {
-    if awaiting.is_empty() {
+    let mut awaiting = awaiting.into_iter().peekable();
+    if awaiting.peek().is_none() {
         return Vec::new();
     }
     let limit = max_attempts(state);
     let now = crate::job_loop::unix_now();
     let mut exhausted = Vec::new();
-    for enclosure in awaiting {
-        let noted = state.store.note_probe_wait(subscribe_id, enclosure, now);
+    for (enclosure, owner) in awaiting {
+        let noted = state
+            .store
+            .note_probe_wait(subscribe_id, enclosure, owner, now);
         match noted {
             Ok(Some((attempts, since))) if attempts >= limit || now - since >= MAX_WAIT_SECS => {
-                tracing::warn!(%subscribe_id, %enclosure, attempts, "源文件多次 probe 失败，放弃替换并标记为 rejected");
-                exhausted.push(enclosure.clone());
+                match state
+                    .store
+                    .settle_pending_collection(subscribe_id, enclosure, owner, true)
+                {
+                    Ok(true) => {
+                        tracing::warn!(%subscribe_id, %enclosure, attempts, "源文件多次 probe 失败，放弃替换并标记为 rejected");
+                        exhausted.push(enclosure.to_owned());
+                    }
+                    Ok(false) => {}
+                    Err(error) => tracing::error!(%subscribe_id, %error, "结束 probe 等待失败"),
+                }
             }
             Ok(_) => {}
             Err(error) => tracing::error!(%subscribe_id, %error, "记录 probe 等待次数失败"),

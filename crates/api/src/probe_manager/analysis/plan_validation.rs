@@ -146,6 +146,15 @@ fn validate_search(
             return Err(invalid("pending window exceeds budget"));
         }
     }
+    if let Some(phase) = search.pending_phase.as_deref()
+        && (search.pending.is_none()
+            || !matches!(
+                phase,
+                "fast_verify" | "full_window" | "fallback_full_window"
+            ))
+    {
+        return Err(invalid("invalid pending capture phase"));
+    }
     Ok(())
 }
 fn validate_window(

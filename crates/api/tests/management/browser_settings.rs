@@ -230,7 +230,7 @@ async fn obscura_status_and_admin_start_stop() {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = crate::common::json_body(resp).await;
-    assert_eq!(body["data"]["expected_version"], "v0.2.3");
+    assert_eq!(body["data"]["expected_version"], "v0.2.8");
 
     // POST stop
     let req = Request::builder()

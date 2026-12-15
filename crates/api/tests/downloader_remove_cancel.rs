@@ -17,9 +17,12 @@ use domain::{
     SubscribeId, Torrent, UserId,
 };
 use downloader::{Downloader, DownloaderError};
-use indexer::{FetchRequest, Fetcher, IndexerError, ProfileSet};
+use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
 use serde_json::json;
 use tower::ServiceExt;
+
+#[path = "support/task_handles.rs"]
+mod task_handles;
 
 struct NoFetch;
 impl Fetcher for NoFetch {
@@ -85,8 +88,16 @@ struct GatedRemover {
 }
 
 impl Downloader for GatedRemover {
-    fn add(&self, _torrent: &Torrent) -> Result<(), DownloaderError> {
-        Ok(())
+    fn submit_verified(
+        &self,
+        payload: &downloader::SubmitPayload,
+        _options: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, DownloaderError> {
+        Ok(downloader::ClientSubmitResult::Added {
+            already_owned: false,
+            info_hash: payload.info_hash().to_string(),
+            receipt: None,
+        })
     }
 
     fn completed_files(
@@ -159,6 +170,8 @@ fn seed_pending(root: &Path, enclosure: &str) -> String {
         size_bytes: Some(100),
         seeders: Some(1),
         free: false,
+        free_2x: false,
+        free_until: None,
         hr: Some(false),
         imdb_id: None,
         leechers: None,
@@ -168,28 +181,24 @@ fn seed_pending(root: &Path, enclosure: &str) -> String {
         category: None,
         poster_url: None,
     };
-    store
-        .merge_pending(
-            subscribe.id,
-            &[(
-                80,
-                api::store::PendingDownload {
-                    submitted_at: Some(1),
-                    torrent,
-                    release_override: None,
-                    downloader_id: None,
-                },
-            )],
-        )
-        .unwrap();
-    format!("{}:{enclosure}", subscribe.id)
+    task_handles::seed_confirmed_action(
+        &store,
+        subscribe.id,
+        &store::PendingDownload {
+            submitted_at: Some(3),
+            torrent,
+            release_override: None,
+            downloader_id: None,
+        },
+        3,
+    )
 }
 
 fn make_state(root: &Path, downloader: Arc<dyn Downloader>) -> ApiState {
     ApiState::new(
         Store::open(root.join("data")).unwrap(),
         "management-secret".into(),
-        ProfileSet::load(None).unwrap(),
+        RegistrySnapshot::builtin().unwrap(),
         Arc::new(NoFetch),
         downloader,
     )

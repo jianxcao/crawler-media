@@ -46,11 +46,7 @@ pub(crate) async fn refresh_item_chapters(
     let requested_season = unit
         .episode_coordinates()
         .map_or(1, |coordinates| coordinates.0);
-    if row.units.len() != 1
-        || rows.iter().any(|candidate| {
-            covers_season(candidate, requested_season) && candidate.units.len() != 1
-        })
-    {
+    if row.units.len() != 1 {
         tracing::error!(%media_id, season = requested_season, error_kind = "unit_time_mapping_unsupported",
             "chapter refresh rejected: multiunit file needs unit time mapping");
         return err(
@@ -84,7 +80,7 @@ pub(crate) async fn refresh_item_chapters(
         .map_or(1, |coordinates| coordinates.0);
     let fingerprint_rows: Vec<_> = rows
         .iter()
-        .filter(|candidate| covers_season(candidate, season))
+        .filter(|candidate| covers_season(candidate, season) && candidate.units.len() == 1)
         .cloned()
         .collect();
     let items = match chapter_items_off_executor(&state, row, refreshed).await {
@@ -118,13 +114,24 @@ async fn finalize_chapter_refresh(
         .http_work
         .run_to_completion(move || {
             let outcome = crate::http::store_wait::with_foreground_store(&worker, |store| {
-                let _ = store;
-                let (job_created, probe_queued, season_probe_was_active) =
+                let (job_created, probe_queued, season_probe_was_active, exact_job_id) =
                     enqueue_season_refresh(&worker, &media, &rows, season, capture_policy);
-                let marker_job = worker
-                    .probe
-                    .marker_refresh_job(media_id, season)
-                    .map_err(chapter_store_error)?;
+                let marker_job = match (exact_job_id, rows.first().map(|r| r.file.library_id)) {
+                    (Some(jid), Some(lib_id)) => store
+                        .marker_job_in_library(&jid, lib_id)
+                        .map_err(chapter_store_error)?,
+                    (None, Some(lib_id)) => store
+                        .active_or_latest_marker_job_for_season(
+                            lib_id,
+                            &media_id.to_string(),
+                            season,
+                        )
+                        .map_err(chapter_store_error)?,
+                    _ => worker
+                        .probe
+                        .marker_refresh_job(media_id, season)
+                        .map_err(chapter_store_error)?,
+                };
                 Ok::<_, Response>((
                     job_created,
                     probe_queued,
@@ -194,14 +201,20 @@ fn enqueue_season_refresh(
     fingerprint_rows: &[domain::FileCoverage],
     season: u32,
     capture_policy: crate::fingerprint_job::CapturePolicy,
-) -> (bool, usize, bool) {
-    let season_probe_was_active = !state.probe.background_is_paused()
+) -> (bool, usize, bool, Option<String>) {
+    use crate::probe_manager::MarkerDetectEnqueue;
+
+    let mut season_probe_was_active = !state.probe.fingerprint_dispatch_paused()
         && fingerprint_rows
             .iter()
             .any(|candidate| state.probe.is_queued(&candidate.file.file_id.to_string()));
     let mut job_created = false;
     let mut probe_queued = 0;
-    if should_queue_voiceprint_refresh(media.kind) && !season_probe_was_active {
+    let mut exact_job_id = None;
+    if should_queue_voiceprint_refresh(media.kind)
+        && !season_probe_was_active
+        && let Some(lib_id) = fingerprint_rows.first().map(|r| r.file.library_id)
+    {
         let units = fingerprint_rows
             .iter()
             .map(|candidate_row| crate::probe_manager::ProbeUnit {
@@ -215,28 +228,43 @@ fn enqueue_season_refresh(
                 job_id: None,
             })
             .collect();
-        (job_created, probe_queued) = state
+        match state
             .probe
-            .enqueue_marker_refresh_job_with_policy(units, capture_policy);
-        if job_created {
-            tracing::info!(
-                media = %media.title,
-                season,
-                rows = fingerprint_rows.len(),
-                queued = probe_queued,
-                "【片头片尾】用户强制刷新，已排队同季完整声纹探测"
-            );
+            .enqueue_library_marker_refresh(lib_id, units, capture_policy)
+        {
+            MarkerDetectEnqueue::Queued { job_id, dispatched } => {
+                job_created = true;
+                probe_queued = dispatched;
+                exact_job_id = Some(job_id);
+                tracing::info!(
+                    media = %media.title,
+                    season,
+                    rows = fingerprint_rows.len(),
+                    queued = probe_queued,
+                    "【片头片尾】用户强制刷新，已排队同季完整声纹探测"
+                );
+            }
+            MarkerDetectEnqueue::AlreadyRunning { job_id } => {
+                season_probe_was_active = true;
+                exact_job_id = Some(job_id);
+            }
+            MarkerDetectEnqueue::Conflict | MarkerDetectEnqueue::Failed(_) => {}
         }
     } else if season_probe_was_active {
         tracing::info!(
             media = %media.title,
             season,
             rows = fingerprint_rows.len(),
-            "【片头片尾】该剧该季已有探测任务，跳过重复刷新"
+            "【片头片尾】该季已有探测任务，跳过重复刷新"
         );
     }
 
-    (job_created, probe_queued, season_probe_was_active)
+    (
+        job_created,
+        probe_queued,
+        season_probe_was_active,
+        exact_job_id,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -292,7 +320,7 @@ pub(crate) async fn probe_status(
                 ));
             }
             let job = store
-                .latest_marker_refresh_for_season(&media_id.to_string(), season)
+                .latest_marker_refresh_for_library_season(library_id, &media_id.to_string(), season)
                 .map_err(|error| {
                     tracing::error!(%error, %media_id, season, "读取片头片尾任务状态失败");
                     err(
@@ -323,6 +351,9 @@ fn probe_job_json(job: &crate::store::ProbeJob) -> Value {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or_default();
+    let queue_wait_ms = job
+        .started_at_ms
+        .map(|start| start.saturating_sub(job.created_at_ms).max(0));
     json!({
         "id": job.id,
         "kind": job.kind,
@@ -331,12 +362,13 @@ fn probe_job_json(job: &crate::store::ProbeJob) -> Value {
         "total": job.total,
         "completed": job.completed,
         "succeeded": job.succeeded,
+        "partial": job.partial,
         "failed": job.failed,
         "error": job.error,
         "elapsed_ms": job.elapsed_ms(now_ms),
         "phase": Value::Null,
         "sampling_mode": Value::Null,
-        "queue_wait_ms": Value::Null,
+        "queue_wait_ms": queue_wait_ms,
         "priority_wait_ms": Value::Null,
         "metrics": {
             "input_bytes": Value::Null,

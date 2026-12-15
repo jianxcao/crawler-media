@@ -158,6 +158,47 @@ async fn locked_manual_marker_is_unchanged_by_partial_refresh() {
         "manual lock preserves the actual published kind despite fresh recognition"
     );
 }
+async fn query_season1_markers_http(s: &ProbeScenario) -> serde_json::Value {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let token = "marker-pub-secret";
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let state = api::ApiState::new_arc(
+        s.store.clone(),
+        token.into(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
+        Arc::new(api::HttpFetcher::new()),
+        Arc::new(downloader::MemoryDownloader::new(dir.path().join("stage"))),
+    )
+    .unwrap();
+    let app = api::router(state);
+    let row = &s.ledgers[0];
+    let url = format!(
+        "/api/v1/libraries/{}/items/{}/markers?season=1",
+        row.file.library_id, row.file.media_id
+    );
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&url)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    body["data"].clone()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strict_no_match_clears_only_covered_outro() {
     for covered in [true, false] {
@@ -196,6 +237,52 @@ async fn strict_no_match_clears_only_covered_outro() {
             outcome["kinds"]["outro"]["status"],
             if covered { "no_match" } else { "uncertain" }
         );
+
+        let diag = query_season1_markers_http(&s).await;
+        let fid_s = s.ledgers[0].file.file_id.to_string();
+        let row = diag["episodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["file_id"] == fid_s)
+            .expect("target file_id row must exist in markers response");
+        assert_eq!(row["detection"]["intro"]["status"], "verified");
+        assert_eq!(row["detection"]["intro"]["reason_label"], "声纹共识已验证");
+        assert_eq!(row["detection"]["outro"]["decision"], "no_match");
+        if covered {
+            assert_eq!(row["detection"]["outro"]["status"], "no_match");
+            assert_eq!(row["detection"]["outro"]["reason_label"], "无匹配片段");
+            assert!(row["marker"]["outro_start_ms"].is_null());
+            assert!(row["marker"]["outro_end_ms"].is_null());
+        } else {
+            assert_eq!(row["detection"]["outro"]["status"], "uncertain");
+            assert!(
+                row["detection"]["outro"]["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("previous_interval_outside_complete_capture"),
+                "unexpected outro reason: {row}"
+            );
+            assert_eq!(
+                row["detection"]["outro"]["reason_label"],
+                "采样未完整覆盖原标记，保留原标记"
+            );
+            assert_eq!(row["marker"]["outro_start_ms"].as_i64(), old.outro_start_ms);
+            assert_eq!(row["marker"]["outro_end_ms"].as_i64(), old.outro_end_ms);
+        }
+
+        // Control: another episode in the same season with no previous outro marker is definite no_match.
+        let fid1_s = s.ledgers[1].file.file_id.to_string();
+        if let Some(ep1) = diag["episodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["file_id"] == fid1_s)
+            && !ep1["detection"]["outro"].is_null()
+        {
+            assert_eq!(ep1["detection"]["outro"]["status"], "no_match");
+            assert_eq!(ep1["detection"]["outro"]["reason_label"], "无匹配片段");
+        }
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

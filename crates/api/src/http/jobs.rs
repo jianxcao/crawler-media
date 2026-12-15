@@ -212,6 +212,14 @@ pub(crate) async fn toggle_job(
     }
 }
 
+fn plugin_task_configuration_conflict() -> Response {
+    err(
+        StatusCode::CONFLICT,
+        "job.use_plugin_tasks",
+        "请通过插件设置更新该任务的启停或周期",
+    )
+}
+
 fn toggle_job_blocking(state: &ApiState, id: JobDefId, enabled: bool) -> Response {
     let queue = match state.jobs.acquire() {
         Ok(queue) => queue,
@@ -230,6 +238,9 @@ fn toggle_job_blocking(state: &ApiState, id: JobDefId, enabled: bool) -> Respons
     let Some(def) = defs.into_iter().find(|d| d.id == id) else {
         return err(StatusCode::NOT_FOUND, "job.missing", "任务不存在");
     };
+    if def.kind == jobs::JobKind::PluginTask {
+        return plugin_task_configuration_conflict();
+    }
     if let Err(error) = queue.set_def_enabled_by_id(def.id, enabled) {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -296,6 +307,9 @@ fn update_job_schedule_blocking(
     let Some(def) = defs.into_iter().find(|d| d.id == id) else {
         return err(StatusCode::NOT_FOUND, "job.missing", "任务不存在");
     };
+    if def.kind == jobs::JobKind::PluginTask {
+        return plugin_task_configuration_conflict();
+    }
 
     let new_schedule = match interval_secs {
         Some(secs) => {

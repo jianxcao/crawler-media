@@ -7,11 +7,14 @@ pub(crate) mod finish_search;
 use finish_search::finish_search;
 mod search;
 pub use search::{page_is_full_and_irrelevant, search_keywords_for};
-pub(crate) use search::{report_site_failures, search_torrents_for_subscribe};
+pub(crate) use search::{
+    report_site_failures, search_torrents_for_subscribe,
+    search_torrents_for_subscribe_with_snapshot,
+};
 pub(crate) mod transfer;
 pub use transfer::transfer_one;
 
-type RssBatch = (Vec<domain::Torrent>, bool, Vec<String>);
+pub(crate) type RssBatch = (Vec<domain::Torrent>, bool, Vec<String>);
 
 pub(crate) fn notify_public(state: &ApiState, title: &str, content: &str) {
     notify(state, title, content);
@@ -43,14 +46,42 @@ pub(crate) fn notify(state: &ApiState, title: &str, content: &str) {
     });
 }
 
-fn rss_torrents_for_sites(
+fn rss_torrents_for_sites(state: &ApiState, sites: &[domain::Site]) -> RssBatch {
+    let snapshot = state.indexer.snapshot();
+    rss_torrents_for_sites_with_snapshot(state, &snapshot, sites)
+}
+
+pub(crate) fn rss_torrents_for_sites_with_snapshot(
     state: &ApiState,
+    snapshot: &indexer::RegistrySnapshot,
     sites: &[domain::Site],
-) -> (Vec<domain::Torrent>, bool, Vec<String>) {
-    let outcome = state.indexer.rss(sites);
+) -> RssBatch {
+    let sb = crate::plugins::hooks_runtime::run_search_before(
+        state,
+        sites.to_vec(),
+        String::new(),
+        1,
+        Vec::new(),
+    );
+    if sb.rejected_reason.is_some() || sb.sites.is_empty() {
+        tracing::info!(
+            rejected_reason = ?sb.rejected_reason,
+            "search.before 过滤跳过订阅 RSS 抓取"
+        );
+        return (Vec::new(), true, Vec::new());
+    }
+    let outcome = state.indexer.rss_with_snapshot(snapshot, &sb.sites);
     let mut failures = Vec::new();
-    let succeeded = report_site_failures(&outcome, sites, "rss", &mut failures);
-    (outcome.torrents, succeeded, failures)
+    let succeeded = report_site_failures(&outcome, &sb.sites, "rss", &mut failures);
+    let torrents = search::apply_subscribe_search_hooks(
+        state,
+        &sb.sites,
+        &sb.keyword,
+        1,
+        &sb.categories,
+        outcome,
+    );
+    (torrents, succeeded, failures)
 }
 
 pub struct StateRunner {
@@ -83,6 +114,9 @@ impl Runner for StateRunner {
                 crate::http::browser_settings::reconcile_obscura(&self.state);
                 Ok(())
             }
+            JobKind::PluginTask => crate::plugins::run_task_job(&self.state, job),
+            JobKind::PluginCommand => crate::plugins::run_command_job(&self.state, job),
+            JobKind::PluginReconcile => crate::plugins::run_reconcile_job(&self.state, job),
         }
     }
 }
@@ -148,12 +182,19 @@ fn search(
             // FetchMode::Both = RSS + 关键词搜索都要：按 enclosure 去重合并，
             // 不能只走关键词搜索（旧行为让「两者」实际只有搜索）。
             (_, FetchMode::Both) => {
+                let snapshot = state.indexer.snapshot();
                 let (mut merged, keywords, search_succeeded, mut failures) =
-                    search_torrents_for_subscribe(&state, &sites, &media, &subscribe.coverage);
+                    search_torrents_for_subscribe_with_snapshot(
+                        state,
+                        &snapshot,
+                        &sites,
+                        &media,
+                        &subscribe.coverage,
+                    );
                 let mut seen: std::collections::HashSet<String> =
                     merged.iter().map(|t| t.enclosure.clone()).collect();
                 let (rss_torrents, rss_succeeded, rss_failures) =
-                    rss_torrents_for_sites(state, &sites);
+                    rss_torrents_for_sites_with_snapshot(state, &snapshot, &sites);
                 failures.extend(rss_failures);
                 for torrent in rss_torrents {
                     if seen.insert(torrent.enclosure.clone()) {
@@ -300,7 +341,7 @@ pub(crate) fn notify_subscription_complete(
 }
 
 /// 一轮搜索后物化工单历史：仍在追踪的单元累加 search_attempts，
-/// chosen 的种子记 grabbed + 种子名，被规则组拒绝的候选记拒绝原因。
+/// 被规则组拒绝的候选记拒绝原因。grabbed 由下载操作确认时在同一事务中记录。
 fn record_wanted_round<D: downloader::Downloader + ?Sized>(
     state: &ApiState,
     subscribe: &domain::Subscribe,
@@ -347,13 +388,6 @@ fn record_wanted_round<D: downloader::Downloader + ?Sized>(
             .touch_wanted_searches(subscribe.id, &tracked, now)
             .map_err(|e| e.to_string())?;
     }
-    for scored in &added.chosen {
-        for (season, episode) in covered_units(&scored.release) {
-            store
-                .record_wanted_grab(subscribe.id, season, episode, &scored.torrent.title, now)
-                .map_err(|e| e.to_string())?;
-        }
-    }
     let site_names: std::collections::HashMap<domain::SiteId, String> = store
         .list_enabled_sites()
         .unwrap_or_default()
@@ -379,7 +413,7 @@ fn record_wanted_round<D: downloader::Downloader + ?Sized>(
 }
 
 /// 一个 Release 覆盖到的单元（season 未知时按 movie 单元记）。
-fn covered_units(release: &domain::Release) -> Vec<(Option<u32>, Option<u32>)> {
+pub(crate) fn covered_units(release: &domain::Release) -> Vec<(Option<u32>, Option<u32>)> {
     if release.season.is_none() {
         return vec![(None, None)];
     }
@@ -485,6 +519,8 @@ mod tests {
             downloader_id: None,
             enabled: true,
             maintenance_via: domain::MaintenanceVia::Http,
+            browser_search: false,
+            timezone: "UTC".into(),
         }
     }
 
@@ -492,11 +528,15 @@ mod tests {
     fn all_site_failures_mark_a_search_round_failed_but_partial_failure_does_not() {
         let sites = [site(), site()];
         let outcome = indexer::SearchOutcome {
+            generation: 1,
             torrents: Vec::new(),
             failures: sites
                 .iter()
                 .map(|site| indexer::SiteFailure {
                     site_id: site.id,
+                    provider_id: Some(site.profile_id.clone()),
+                    generation: 1,
+                    kind: indexer::SiteFailureKind::Fetch,
                     error: "offline".into(),
                 })
                 .collect(),
@@ -512,9 +552,13 @@ mod tests {
         assert_eq!(failures[0], "site: offline");
 
         let partial = indexer::SearchOutcome {
+            generation: 1,
             torrents: Vec::new(),
             failures: vec![indexer::SiteFailure {
                 site_id: sites[0].id,
+                provider_id: Some(sites[0].profile_id.clone()),
+                generation: 1,
+                kind: indexer::SiteFailureKind::Fetch,
                 error: "offline".into(),
             }],
         };

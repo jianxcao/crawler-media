@@ -193,7 +193,7 @@ fn has_truncated_unmatched(
             if evidence.ledger_id != ledger_id || evidence.kind != kind {
                 return false;
             }
-            !marker::boundary::evidence::complete_pcm(&evidence.capture)
+            !marker::boundary::evidence::complete_eof_pcm(&evidence.capture, evidence.duration_ms)
         })
     })
 }

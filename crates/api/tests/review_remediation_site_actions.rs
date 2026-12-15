@@ -23,7 +23,7 @@ fn app(root: &std::path::Path) -> (axum::Router, ApiState) {
     let state = ApiState::new(
         api::Store::open(root.join("data")).unwrap(),
         "management-secret".into(),
-        indexer::ProfileSet::load(Some(&overlay)).unwrap(),
+        indexer::RegistrySnapshot::load_with_overlay(Some(&overlay)).unwrap(),
         Arc::new(common::Fixtures {
             requests: Mutex::new(Vec::new()),
             bodies: HashMap::new(),
@@ -254,5 +254,210 @@ async fn missing_login_credentials_return_actionable_error_without_http_submissi
     assert!(
         error["message"].as_str().unwrap().contains("Cookie"),
         "{error}"
+    );
+}
+
+#[tokio::test]
+async fn verify_site_reprobes_live_after_completion_and_fails_when_cookie_breaks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Arc::new(api::Store::open(root.path().join("data")).unwrap());
+    let state = ApiState::new_arc(
+        store.clone(),
+        "management-secret".into(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
+        Arc::new(api::HttpFetcher::with_store(store)),
+        Arc::new(MemoryDownloader::new(root.path().join("stage"))),
+    )
+    .unwrap();
+    let app = router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = hits.clone();
+    let server = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /__stop ") || n == 0 {
+                break;
+            }
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let body = if req.contains("uid=good") {
+                "<html><body><a href='logout.php'>退出</a></body></html>"
+            } else {
+                LOGIN_FORM
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let stop_server = || {
+        if let Ok(mut s) =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
+        {
+            let _ = s.write_all(b"GET /__stop HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        }
+    };
+
+    let id = create(&app, &format!("http://{addr}/"), json!("uid=good; pass=ok")).await;
+    let v1 = action(&app, id, "verify").await;
+    assert_eq!(v1.status(), StatusCode::OK);
+    assert_eq!(common::json_data(v1).await["ok"], true);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Break the cookie and verify again -> must probe live and fail instead of returning cached ok:true.
+    let patched = app
+        .clone()
+        .oneshot(common::request(
+            "PATCH",
+            &format!("/api/v1/sites/{id}"),
+            Some("management-secret"),
+            json!({ "cookie": "uid=broken; pass=expired" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), StatusCode::OK);
+
+    let v2 = action(&app, id, "verify").await;
+    stop_server();
+    server.join().unwrap();
+    assert_eq!(v2.status(), StatusCode::OK);
+    let v2_data = common::json_data(v2).await;
+    assert_eq!(
+        v2_data["ok"], false,
+        "expected live verify failure: {v2_data}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn plugin_status_and_explicit_provider_respect_supports_check_in_and_native_api() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Arc::new(api::Store::open(root.path().join("data")).unwrap());
+    let state = ApiState::new_arc(
+        store.clone(),
+        "management-secret".into(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
+        Arc::new(api::HttpFetcher::with_store(store)),
+        Arc::new(MemoryDownloader::new(root.path().join("stage"))),
+    )
+    .unwrap();
+    let app = router(state);
+
+    // 1. Audiences (supports_check_in = false): plugin-status must omit check-in, and explicit provider check-in must be rejected.
+    let aud_res = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            "/api/v1/sites",
+            Some("management-secret"),
+            json!({
+                "name": "AudiencesGate",
+                "url": "https://audiences.me",
+                "profile_id": "audiences",
+                "cookie": "c_secure_uid=1"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(aud_res.status(), StatusCode::CREATED);
+    let aud_id = common::json_data(aud_res).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let aud_status_res = app
+        .clone()
+        .oneshot(common::request(
+            "GET",
+            &format!("/api/v1/sites/{aud_id}/plugin-status"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(aud_status_res.status(), StatusCode::OK);
+    let etag = aud_status_res
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let aud_status = common::json_data(aud_status_res).await;
+    assert_eq!(
+        aud_status["maintenance_provider"]["actions"],
+        json!(["verify-session"])
+    );
+
+    let act_req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/sites/{aud_id}/plugin-actions"))
+        .header("authorization", "Bearer management-secret")
+        .header("content-type", "application/json")
+        .header("if-match", etag)
+        .header("idempotency-key", "aud-explicit-ci-1")
+        .body(axum::body::Body::from(
+            json!({
+                "action": "check-in",
+                "provider_id": "plugin:builtin.nexusphp-maintenance/default"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let act_res = app.clone().oneshot(act_req).await.unwrap();
+    assert_eq!(act_res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        common::json_error(act_res).await["code"],
+        "site.maintenance_unsupported"
+    );
+
+    // 2. HDArea with API key: plugin-status must report native.api check-in provider.
+    let hda_res = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            "/api/v1/sites",
+            Some("management-secret"),
+            json!({
+                "name": "HDAreaStatus",
+                "url": "https://hdarea.club",
+                "profile_id": "hdarea",
+                "api_key": "0123456789abcdef0123456789abcdef"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(hda_res.status(), StatusCode::CREATED);
+    let hda_id = common::json_data(hda_res).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hda_status_res = app
+        .oneshot(common::request(
+            "GET",
+            &format!("/api/v1/sites/{hda_id}/plugin-status"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(hda_status_res.status(), StatusCode::OK);
+    let hda_status = common::json_data(hda_status_res).await;
+    assert_eq!(
+        hda_status["maintenance_provider"]["plugin_id"],
+        "native.api"
+    );
+    assert_eq!(
+        hda_status["maintenance_provider"]["actions"],
+        json!(["check-in"])
     );
 }

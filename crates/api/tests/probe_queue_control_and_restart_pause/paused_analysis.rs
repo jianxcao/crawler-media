@@ -113,6 +113,9 @@ async fn paused_analysis_runs_for_exempt_episode_sorting_after_16_non_exempt_row
     std::fs::create_dir_all(&tv_root).unwrap();
     let (show, ep_ids) = {
         let store = api::Store::open(dir.path().join("data")).unwrap();
+        store
+            .save_raw_scrape_settings(r#"{"fingerprint_sampling_mode":"full_window"}"#)
+            .unwrap();
         seed_tv_episodes(&store, &tv_root, 18)
     };
     let tracks = CountingTracks::new(false);

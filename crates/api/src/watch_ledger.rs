@@ -1,5 +1,6 @@
 //! Scan publication: prepare DB context, observe files without Store, then commit.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use domain::{Confidence, LedgerId, Media, MediaId, MediaKind, QualitySource, Release, UnitKey};
@@ -10,8 +11,10 @@ use store::metadata::nfo_input::{
 
 use crate::Store;
 
+mod intake;
 #[cfg(test)]
 mod tests;
+pub(crate) use intake::reserve_intake_destination;
 
 pub(crate) struct ScanLedgerPlan {
     files: Vec<PlannedFile>,
@@ -24,6 +27,7 @@ struct PlannedFile {
     kind: MediaKind,
     context: store::ScanWriteContext,
     locale: String,
+    pending_watch: Option<store::WatchIntakeProof>,
 }
 
 struct ExistingFile {
@@ -35,6 +39,7 @@ struct ExistingFile {
 pub(crate) struct ObservedScanFiles {
     rows: Vec<ScannedLedger>,
     contexts: Vec<store::ScanWriteContext>,
+    watch_proofs: Vec<Option<store::WatchIntakeProof>>,
     existing: Vec<(
         domain::LibraryFile,
         store::ScanWriteContext,
@@ -42,13 +47,31 @@ pub(crate) struct ObservedScanFiles {
     )>,
 }
 
+pub(crate) struct IntakeLedgerPin {
+    pub(crate) file_id: LedgerId,
+    pub(crate) library_id: domain::LibraryId,
+    pub(crate) proof: IntakeLedgerBinding,
+}
+
+pub(crate) enum IntakeLedgerBinding {
+    Published(domain::FileVersion),
+    Pending(store::WatchIntakeProof),
+}
+
 /// DB-only planning. The caller releases Store and its publication gate before observe.
 pub(crate) fn plan_paths(
     store: &Store,
     paths: impl IntoIterator<Item = library::TransferredFile>,
 ) -> Result<ScanLedgerPlan, String> {
+    plan_paths_with_intake_pins(store, paths.into_iter().map(|file| (file, None)))
+}
+
+pub(crate) fn plan_paths_with_intake_pins(
+    store: &Store,
+    paths: impl IntoIterator<Item = (library::TransferredFile, Option<IntakeLedgerPin>)>,
+) -> Result<ScanLedgerPlan, String> {
     let mut plan = ScanLedgerPlan::new(store);
-    for file in paths {
+    for (file, intake_pin) in paths {
         if store
             .path_claimed_by_active_rename(&file.path)
             .map_err(|e| e.to_string())?
@@ -56,36 +79,50 @@ pub(crate) fn plan_paths(
             tracing::debug!(path = %file.path.display(), "跳过正在整理中的扫描路径");
             continue;
         }
-        if plan.reuse(store, &file.path, true)? {
+        if let Some(pin) = &intake_pin
+            && let IntakeLedgerBinding::Pending(proof) = &pin.proof
+        {
+            plan.files.push(intake::plan_pending_watch_file(
+                store, &file.path, pin, proof,
+            )?);
             continue;
         }
-        let parsed = file.identified_release.unwrap_or_else(|| {
-            release::parse(
-                file.path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default(),
-            )
-        });
-        let mut incoming = media_from_release(&parsed);
-        if let Some(identity) = file.nfo_identity {
-            incoming.kind = identity.kind;
-            incoming.title = identity.title.unwrap_or(incoming.title);
-            incoming.year = identity.year;
-            incoming.original_title = identity.original_title;
-            incoming.tmdb_id = identity.tmdb_id;
-            incoming.douban_id = identity.douban_id;
-            incoming.tvdb_id = identity.tvdb_id;
-            incoming.bangumi_id = identity.bangumi_id;
-            incoming.anilist_id = identity.anilist_id;
+        if plan.reuse(store, &file.path, true, intake_pin.as_ref())? {
+            continue;
         }
-        let media = store
-            .resolve_scanned_media(incoming)
-            .map_err(|e| e.to_string())?;
-        plan.files
-            .push(planned_file(store, file.path, media, Some(parsed))?);
+        plan.files.push(plan_transferred_file(store, file)?);
     }
     Ok(plan)
+}
+
+fn plan_transferred_file(
+    store: &Store,
+    file: library::TransferredFile,
+) -> Result<PlannedFile, String> {
+    let parsed = file.identified_release.unwrap_or_else(|| {
+        release::parse(
+            file.path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default(),
+        )
+    });
+    let mut incoming = media_from_release(&parsed);
+    if let Some(identity) = file.nfo_identity {
+        incoming.kind = identity.kind;
+        incoming.title = identity.title.unwrap_or(incoming.title);
+        incoming.year = identity.year;
+        incoming.original_title = identity.original_title;
+        incoming.tmdb_id = identity.tmdb_id;
+        incoming.douban_id = identity.douban_id;
+        incoming.tvdb_id = identity.tvdb_id;
+        incoming.bangumi_id = identity.bangumi_id;
+        incoming.anilist_id = identity.anilist_id;
+    }
+    let media = store
+        .resolve_scanned_media(incoming)
+        .map_err(|e| e.to_string())?;
+    planned_file(store, file.path, media, Some(parsed))
 }
 
 pub(crate) fn plan_video_paths(
@@ -101,7 +138,7 @@ pub(crate) fn plan_video_paths(
             tracing::debug!(path = %path.display(), "跳过正在整理中的扫描视频路径");
             continue;
         }
-        if plan.reuse(store, &path, false)? {
+        if plan.reuse(store, &path, false, None)? {
             continue;
         }
         let title = path
@@ -165,6 +202,7 @@ fn planned_file(
         kind: media.kind,
         context,
         locale,
+        pending_watch: None,
         row: ScannedLedger {
             file_id: LedgerId::new(),
             media_id: media.id,
@@ -200,11 +238,32 @@ impl ScanLedgerPlan {
         }
     }
 
-    fn reuse(&mut self, store: &Store, path: &std::path::Path, nfo: bool) -> Result<bool, String> {
-        let Some(row) = store
+    fn reuse(
+        &mut self,
+        store: &Store,
+        path: &std::path::Path,
+        nfo: bool,
+        intake_pin: Option<&IntakeLedgerPin>,
+    ) -> Result<bool, String> {
+        let row = store
             .file_coverage_by_path(&path.to_string_lossy())
-            .map_err(|e| e.to_string())?
-        else {
+            .map_err(|e| e.to_string())?;
+        if let Some(pin) = intake_pin {
+            let matches = match (&pin.proof, row.as_ref()) {
+                (IntakeLedgerBinding::Published(version), Some(row)) => {
+                    row.file.file_id == pin.file_id
+                        && row.file.library_id == pin.library_id
+                        && &row.file.version == version
+                        && row.file.publication == domain::FilePublication::Published
+                        && row.file.presence == domain::FilePresence::Present
+                }
+                _ => false,
+            };
+            if !matches {
+                return Err(format!("Watch intake 目标记录已变更: {}", path.display()));
+            }
+        }
+        let Some(row) = row else {
             return Ok(false);
         };
         let reconcile = if nfo {
@@ -229,15 +288,33 @@ impl ScanLedgerPlan {
     pub(crate) fn observe(self) -> Result<ObservedScanFiles, String> {
         let mut rows = Vec::with_capacity(self.files.len());
         let mut contexts = Vec::with_capacity(self.files.len());
+        let mut watch_proofs = Vec::with_capacity(self.files.len());
         for PlannedFile {
             mut row,
             kind,
             context,
             locale,
+            pending_watch,
         } in self.files
         {
             let path = std::path::Path::new(&row.path);
+            if pending_watch.is_some() && !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+            {
+                return Err(format!(
+                    "Watch placement is not a regular file: {}",
+                    path.display()
+                ));
+            }
             let source = library::observe_source(path).map_err(|e| e.to_string())?;
+            if pending_watch
+                .as_ref()
+                .is_some_and(|p| p.destination_version != source.source_version)
+            {
+                return Err(format!(
+                    "Watch placement changed before observation: {}",
+                    path.display()
+                ));
+            }
             row.source_version = source.source_version;
             row.source_digest = source.content_digest;
             row.size_bytes = source.size_bytes.and_then(|size| i64::try_from(size).ok());
@@ -265,6 +342,7 @@ impl ScanLedgerPlan {
             }
             rows.push(row);
             contexts.push(context);
+            watch_proofs.push(pending_watch);
         }
         let mut existing = Vec::with_capacity(self.existing.len());
         for prepared in self.existing {
@@ -280,12 +358,31 @@ impl ScanLedgerPlan {
         Ok(ObservedScanFiles {
             rows,
             contexts,
+            watch_proofs,
             existing,
         })
     }
 }
 
 impl ObservedScanFiles {
+    /// Recheck the managed paths after cold observations and before the caller
+    /// enters any Store writer. Ordinary scan plans contain no Watch receipts.
+    pub(crate) fn verify_watch_placements(&self) -> Result<(), String> {
+        for (row, proof) in self.rows.iter().zip(&self.watch_proofs) {
+            let Some(proof) = proof else { continue };
+            let path = std::path::Path::new(&row.path);
+            if !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                || library::current_source_version(path) != proof.destination_version
+            {
+                return Err(format!(
+                    "Watch placement changed before publication: {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// DB-only commit. The caller revalidates the scan scope in its publication gate.
     pub(crate) fn record(self, store: &Store) -> Result<Vec<PathBuf>, String> {
         let mut inserted = Vec::new();
@@ -298,15 +395,66 @@ impl ObservedScanFiles {
                 inserted.push(file.path);
             }
         }
-        let now_ms = crate::job_loop::unix_now() * 1000;
-        for (batch, contexts) in self
+        let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
+        let roots_by_lib: HashMap<String, Vec<PathBuf>> = if self.rows.is_empty() {
+            HashMap::new()
+        } else {
+            store
+                .list_libraries()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|lib| (lib.id, lib.root_paths))
+                .collect()
+        };
+        for ((batch, contexts), watch_proofs) in self
             .rows
             .chunks(store::MAX_SCAN_BATCH)
             .zip(self.contexts.chunks(store::MAX_SCAN_BATCH))
+            .zip(self.watch_proofs.chunks(store::MAX_SCAN_BATCH))
         {
-            store
-                .insert_scanned_files_in_contexts(batch, contexts, now_ms)
-                .map_err(|e| e.to_string())?;
+            let outbox_events: Vec<store::plugin_events::EmitOutboxEventInput> = batch
+                .iter()
+                .zip(contexts.iter())
+                .filter_map(|(row, ctx)| {
+                    let roots = roots_by_lib
+                        .get(&ctx.library_id.to_string())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let rel_path = crate::plugins::events::strip_library_root_rel(
+                        roots,
+                        std::path::Path::new(&row.path),
+                    );
+                    crate::plugins::events::build_transfer_completed_event(
+                        row.media_id,
+                        ctx.library_id,
+                        None,
+                        rel_path,
+                        1,
+                        row.size_bytes
+                            .and_then(|v| u64::try_from(v).ok())
+                            .unwrap_or(0),
+                        format!("transfer:watch:{}", row.file_id),
+                        now_ms,
+                    )
+                })
+                .collect();
+            if watch_proofs.iter().any(Option::is_some) {
+                store.publish_watch_intake_files(
+                    batch,
+                    contexts,
+                    now_ms,
+                    &outbox_events,
+                    watch_proofs,
+                )
+            } else {
+                store.insert_scanned_files_in_contexts_with_outbox(
+                    batch,
+                    contexts,
+                    now_ms,
+                    &outbox_events,
+                )
+            }
+            .map_err(|e| e.to_string())?;
         }
         inserted.extend(self.rows.into_iter().map(|row| PathBuf::from(row.path)));
         Ok(inserted)

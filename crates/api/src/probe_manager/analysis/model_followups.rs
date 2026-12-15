@@ -39,19 +39,13 @@ pub(super) fn prepare(
         {
             continue;
         }
-        let id = &reference.dispatch().ledger_id;
-        let Some(job) = manager.store.latest_probe_job_for_ledger(id)? else {
-            continue;
-        };
-        let units = manager.store.probe_job_units(&job)?;
-        let Some(raw) = units
-            .iter()
-            .find(|unit| &unit.ledger_id == id)
-            .and_then(|unit| unit.detection_outcome_json.as_deref())
+        let Some(raw) = manager
+            .store
+            .current_probe_analysis_outcome(&reference.context().target.file)?
         else {
             continue;
         };
-        let outcome: serde_json::Value = serde_json::from_str(raw)?;
+        let outcome: serde_json::Value = serde_json::from_str(&raw)?;
         let old_ids = outcome["model_reference_key"]
             .as_array()
             .into_iter()

@@ -468,18 +468,31 @@ async fn manual_tv_probe_refreshes_both_merged_and_single_episode_files() {
         assert_eq!(cov.file.duration_ms, Some(1_500_000));
         assert_eq!(cov.file.codec.as_deref(), Some("hevc"));
     }
+    let marker_job = store
+        .latest_probe_job_for_scope(&format!("marker-refresh:{media_id}:all"))
+        .unwrap()
+        .expect("marker refresh job");
+    let attempts = store
+        .list_fingerprint_attempts_for_job(&marker_job.id)
+        .unwrap();
     assert!(
         store
             .get_fingerprint_cache(&merged_id.to_string())
             .unwrap()
-            .is_none(),
+            .is_none()
+            && attempts
+                .iter()
+                .all(|a| a.ledger_id != merged_id.to_string()),
         "merged episode file must not write per-episode fingerprint/markers"
     );
     assert!(
         store
             .get_fingerprint_cache(&single_id.to_string())
             .unwrap()
-            .is_some(),
+            .is_some()
+            || attempts
+                .iter()
+                .any(|a| a.ledger_id == single_id.to_string() && a.status == "succeeded"),
         "single-episode file must complete marker/fingerprint stage"
     );
     st.probe.shutdown_workers().await.unwrap();

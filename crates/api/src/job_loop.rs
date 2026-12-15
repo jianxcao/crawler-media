@@ -239,6 +239,12 @@ async fn recover_startup_work(state: &ApiState) {
                 "Collection deletion",
                 reference_state.store.recover_collection_deletions(),
             ),
+            (
+                "Downloader deletion",
+                reference_state
+                    .store
+                    .recover_downloader_deletions(unix_now()),
+            ),
             ("orphan Media", reference_state.store.recover_orphan_media()),
         ] {
             if let Err(error) = result {
@@ -274,6 +280,14 @@ async fn recover_startup_work(state: &ApiState) {
     .await
     {
         tracing::error!(%error, "恢复未完成的用户删除操作失败");
+    }
+    let plugin_state = state.clone();
+    if let Some(Err(error)) = off_executor("recover_plugin_work", move || {
+        crate::plugins::recover_startup(&plugin_state)
+    })
+    .await
+    {
+        tracing::error!(%error, "恢复未完成的插件任务与命令投影失败");
     }
 }
 
@@ -412,6 +426,10 @@ pub(crate) fn run_pending_jobs_with_clock(
             "Collection deletion",
             state.store.recover_collection_deletions(),
         ),
+        (
+            "Downloader deletion",
+            state.store.recover_downloader_deletions(now),
+        ),
         ("orphan Media", state.store.recover_orphan_media()),
     ] {
         if let Err(error) = result {
@@ -419,6 +437,7 @@ pub(crate) fn run_pending_jobs_with_clock(
         }
     }
     crate::subscribe_job_sync::reconcile_pending(state)?;
+    crate::plugins::reconcile_pending_in_loop(state, now)?;
     let (claimed, skipped_maintenance) = claim_pending_jobs(state, now, source)?;
     let runner = StateRunner {
         state: state.clone(),
@@ -488,16 +507,25 @@ fn claim_non_maintenance(
     now: i64,
     limit: usize,
 ) -> Result<Vec<Job>, JobError> {
-    let all = queue.claim(now, limit)?;
     let mut claimed = Vec::new();
-    for job in all {
-        if job.kind.is_maintenance() {
-            // 将其无惩罚放回 queued 状态，不增加 attempt 也不记录错误
-            if let Err(error) = queue.requeue_without_attempt(&job) {
-                tracing::error!(job_id = %job.id, %error, "将维护任务放回队列失败");
+    let mut skipped = Vec::new();
+    while claimed.len() < limit {
+        let batch = queue.claim(now, limit - claimed.len())?;
+        if batch.is_empty() {
+            break;
+        }
+        for job in batch {
+            if job.kind.is_maintenance() {
+                skipped.push(job);
+            } else {
+                claimed.push(job);
             }
-        } else {
-            claimed.push(job);
+        }
+    }
+    for job in skipped {
+        // 将其无惩罚放回 queued 状态，不增加 attempt 也不记录错误
+        if let Err(error) = queue.requeue_without_attempt(&job) {
+            tracing::error!(job_id = %job.id, %error, "将维护任务放回队列失败");
         }
     }
     Ok(claimed)

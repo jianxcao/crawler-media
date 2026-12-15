@@ -55,7 +55,7 @@ pub struct ScrapeConfigSetting {
     /// 空 = 跟随默认 180（3 分钟）。STRM 挂载越小越省流量。
     #[serde(default)]
     pub fingerprint_duration_secs: Option<u32>,
-    /// 声纹采样模式："full_window" | "adaptive"。空 = 跟随默认 "full_window"。
+    /// 声纹采样模式："full_window" | "adaptive"。空 = 跟随默认 "adaptive"。
     #[serde(default)]
     pub fingerprint_sampling_mode: Option<String>,
 }
@@ -255,7 +255,7 @@ pub fn effective_of(setting: &ScrapeConfigSetting) -> EffectiveScrapeConfig {
             .as_deref()
             .map(|s| s.trim())
             .filter(|s| *s == "adaptive" || *s == "full_window")
-            .unwrap_or("full_window")
+            .unwrap_or("adaptive")
             .to_string(),
     }
 }

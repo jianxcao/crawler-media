@@ -5,6 +5,61 @@ use crate::management::ApiState;
 
 use super::deletion::TorrentRemovalTarget;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RemovalDecision {
+    Live {
+        task_instance_id: Option<String>,
+        session_id: Option<String>,
+    },
+    Absent,
+    Preserve,
+}
+
+/// Verify the exact operation captured with the pending row, not any
+/// newer same-hash ownership row. A hash names content, not a daemon task.
+pub(super) fn verify_removal_target(
+    client: &dyn Downloader,
+    hash: &str,
+    operation: &store::DownloadOperationRecord,
+) -> Result<RemovalDecision, DownloaderError> {
+    let query = client.query_task_status(hash, &operation.ownership_tag)?;
+    if !query.exists {
+        return Ok(RemovalDecision::Absent);
+    }
+    if !query
+        .info_hash
+        .as_deref()
+        .is_some_and(|live| live.eq_ignore_ascii_case(hash))
+    {
+        return Ok(RemovalDecision::Preserve);
+    }
+    let identifies_instance = match (&operation.session_id, &operation.task_instance_id) {
+        (Some(session), Some(id)) => {
+            query.session_id.as_ref() == Some(session)
+                && query.task_instance_id.as_ref() == Some(id)
+        }
+        _ => query.owned_by_tag,
+    };
+    let requires_pinned_instance = operation
+        .endpoint_fingerprint
+        .as_deref()
+        .is_some_and(|endpoint| endpoint.starts_with("transmission|"));
+    let can_pin_instance = query
+        .task_instance_id
+        .as_deref()
+        .zip(query.session_id.as_deref())
+        .is_some_and(|(id, session)| {
+            id.parse::<i64>().is_ok_and(|id| id > 0) && !session.trim().is_empty()
+        });
+    if !identifies_instance || (requires_pinned_instance && !can_pin_instance) {
+        return Ok(RemovalDecision::Preserve);
+    }
+    Ok(RemovalDecision::Live {
+        task_instance_id: query.task_instance_id,
+        session_id: query.session_id,
+    })
+}
+
 /// Identity of the physical Downloader task a pending row names.
 ///
 /// `Some` when the client still holds the task (live hash) or when the
@@ -19,6 +74,21 @@ pub(super) fn proven_task_identity(
         Some(hash) => Some(hash),
         None => downloader::magnet_info_hash(&torrent.enclosure),
     })
+}
+
+pub(super) fn proven_task_identity_for_pending(
+    state: &ApiState,
+    subscribe_id: domain::SubscribeId,
+    client: &dyn Downloader,
+    torrent: &Torrent,
+) -> Result<Option<String>, DownloaderError> {
+    if let Some(hash) = proven_task_identity(client, torrent)? {
+        return Ok(Some(hash));
+    }
+    state
+        .store
+        .pending_hash_for_removal(subscribe_id, &torrent.enclosure)
+        .map_err(|error| DownloaderError::Message(error.to_string()))
 }
 
 /// Whether this task must be preserved because a surviving reference still needs it.
@@ -42,19 +112,19 @@ pub(super) fn is_task_protected(
         if !shares_planned_route(
             state,
             pending.downloader_id,
-            target.downloader_id,
+            target.downloader_id(),
             planned_endpoint,
         )? {
             continue;
         }
-        if pending.torrent.enclosure == target.torrent.enclosure {
-            tracing::warn!(torrent = %target.torrent.title, subscribe_id = %id,
+        if pending.torrent.enclosure == target.torrent().enclosure {
+            tracing::warn!(torrent = %target.torrent().title, subscribe_id = %id,
                 "preserving download still referenced by a surviving entry");
             return Ok(true);
         }
-        match proven_task_identity(client, &pending.torrent)? {
-            Some(shared) if shared == identity => {
-                tracing::warn!(torrent = %target.torrent.title, subscribe_id = %id,
+        match proven_task_identity_for_pending(state, id, client, &pending.torrent)? {
+            Some(shared) if shared.eq_ignore_ascii_case(identity) => {
+                tracing::warn!(torrent = %target.torrent().title, subscribe_id = %id,
                     "preserving download with shared identity");
                 return Ok(true);
             }

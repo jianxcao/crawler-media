@@ -10,17 +10,18 @@ use std::time::Duration;
 use api::{ApiState, HttpFetcher, router};
 use axum::http::StatusCode;
 use downloader::MemoryDownloader;
-use indexer::ProfileSet;
+use indexer::RegistrySnapshot;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 fn build_app(root: &std::path::Path) -> (axum::Router, ApiState) {
-    let state = ApiState::new(
-        api::Store::open(root.join("data")).unwrap(),
+    let store = Arc::new(api::Store::open(root.join("data")).unwrap());
+    let state = ApiState::new_arc(
+        store.clone(),
         "management-secret".into(),
-        ProfileSet::load(None).unwrap(),
-        Arc::new(HttpFetcher),
+        RegistrySnapshot::builtin().unwrap(),
+        Arc::new(HttpFetcher::with_store(store)),
         Arc::new(MemoryDownloader::new(root.join("stage"))),
     )
     .unwrap();
@@ -234,20 +235,69 @@ async fn hdarea_verify_and_check_in_use_rest_v1_api_key_contract() {
     assert_eq!(verify_data["ok"], true);
     assert_eq!(verify_data["torrent_count"], 1);
 
-    for _ in 0..2 {
-        let checkin_res = app
-            .clone()
-            .oneshot(common::request(
-                "POST",
-                &format!("/api/v1/sites/{site_id}/check-in"),
-                Some("management-secret"),
-                Value::Null,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(checkin_res.status(), StatusCode::OK);
-        assert_eq!(common::json_data(checkin_res).await["ok"], true);
-    }
+    let first_checkin = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("/api/v1/sites/{site_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first_checkin.status(), StatusCode::OK);
+    let first_json = common::json_data(first_checkin).await;
+    assert_eq!(first_json["ok"], true);
+    assert_eq!(first_json["deduplicated"], false);
+
+    let repeat_checkin = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("/api/v1/sites/{site_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(repeat_checkin.status(), StatusCode::OK);
+    let repeat_json = common::json_data(repeat_checkin).await;
+    assert_eq!(repeat_json["ok"], true);
+    assert_eq!(repeat_json["deduplicated"], true);
+
+    // A fresh site encountering server-side "今日已签到" still succeeds cleanly.
+    let created_repeat_site = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            "/api/v1/sites",
+            Some("management-secret"),
+            json!({
+                "name": "HDAreaRepeat",
+                "url": stub.base_url(),
+                "profile_id": "hdarea",
+                "api_key": "0123456789abcdef0123456789abcdef",
+                "enabled": false
+            }),
+        ))
+        .await
+        .unwrap();
+    let repeat_site_id = common::json_data(created_repeat_site).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let already_res = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("/api/v1/sites/{repeat_site_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(already_res.status(), StatusCode::OK);
+    assert_eq!(common::json_data(already_res).await["ok"], true);
 
     let login_res = app
         .oneshot(common::request(
@@ -501,4 +551,170 @@ async fn patch_site_switches_between_cookie_and_apikey_cleanly() {
     let saved3 = state.store().get_site(site_id).unwrap().unwrap();
     assert_eq!(saved3.api_key, None);
     assert_eq!(saved3.cookie.as_deref(), Some("c_secure_uid=2"));
+}
+
+#[tokio::test]
+async fn hdarea_api_check_in_persists_receipt_and_deduplicates_per_window() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, state) = build_app(root.path());
+    let stub = StubServer::start(vec![(
+        200,
+        r#"{"success":true,"code":0,"message":"签到成功，获得 50 魔力值"}"#,
+    )]);
+    let created = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            "/api/v1/sites",
+            Some("management-secret"),
+            json!({
+                "name": "HDAreaReceipt",
+                "url": stub.base_url(),
+                "profile_id": "hdarea",
+                "api_key": "0123456789abcdef0123456789abcdef",
+                "enabled": true
+            }),
+        ))
+        .await
+        .unwrap();
+    let site_id: domain::SiteId = common::json_data(created).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let first = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("/api/v1/sites/{site_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_data = common::json_data(first).await;
+    assert_eq!(first_data["deduplicated"], false);
+
+    let second = app
+        .oneshot(common::request(
+            "POST",
+            &format!("/api/v1/sites/{site_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_data = common::json_data(second).await;
+    assert_eq!(second_data["deduplicated"], true);
+    assert_eq!(stub.requests().len(), 1);
+
+    let receipts = state
+        .store()
+        .list_site_maintenance_receipts(
+            &store::SiteMaintenanceReceiptFilter {
+                site_id: Some(site_id),
+                action: Some(store::SiteMaintenanceAction::CheckIn),
+                state: None,
+            },
+            None,
+            Some(10),
+        )
+        .unwrap();
+    assert_eq!(receipts.items.len(), 1);
+    assert_eq!(
+        receipts.items[0].state,
+        store::SiteMaintenanceState::Completed
+    );
+    assert_eq!(receipts.items[0].plugin_id, "native.api");
+}
+
+#[tokio::test]
+async fn audiences_check_in_returns_unsupported_and_btschool_uses_addbonus_get() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let stub = StubServer::start(vec![(
+        200,
+        "<html><body><a href='logout.php'>退出</a><p>今天签到您获得 25 点魔力值</p></body></html>",
+    )]);
+    let (app, _state) = build_app(dir.path());
+
+    // 1. Audiences declares supports_check_in: false -> check-in must report unsupported without hitting site.
+    let aud_created = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            "/api/v1/sites",
+            Some("management-secret"),
+            json!({
+                "name": "AudiencesTest",
+                "url": stub.base_url(),
+                "profile_id": "audiences",
+                "cookie": "c_secure_uid=1"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(aud_created.status(), StatusCode::CREATED);
+    let aud_id: domain::SiteId = common::json_data(aud_created).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let aud_ci = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("/api/v1/sites/{aud_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(aud_ci.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        stub.requests().is_empty(),
+        "Audiences check-in must not send HTTP request"
+    );
+
+    // 2. BTSchool declares check_in_path: /index.php?action=addbonus -> issues GET and completes.
+    let bt_created = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            "/api/v1/sites",
+            Some("management-secret"),
+            json!({
+                "name": "BTSchoolTest",
+                "url": stub.base_url(),
+                "profile_id": "btschool",
+                "cookie": "c_secure_uid=1"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bt_created.status(), StatusCode::CREATED);
+    let bt_id: domain::SiteId = common::json_data(bt_created).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bt_ci = app
+        .oneshot(common::request(
+            "POST",
+            &format!("/api/v1/sites/{bt_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bt_ci.status(), StatusCode::OK);
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs[0].starts_with("GET /index.php?action=addbonus "),
+        "expected GET /index.php?action=addbonus, got: {}",
+        reqs[0]
+    );
 }

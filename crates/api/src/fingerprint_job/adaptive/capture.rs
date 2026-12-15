@@ -41,6 +41,7 @@ pub(crate) async fn capture_bounded_sample(
     request: &EpisodeCaptureRequest,
     kind: SegmentKind,
     window: &SampleWindow,
+    phase: &str,
     attempt_count: &mut usize,
 ) -> Result<EpisodeEvidence, String> {
     if window.validate().is_err() || window.duration_ms() > 300_000 {
@@ -53,7 +54,7 @@ pub(crate) async fn capture_bounded_sample(
         window,
         attempt_count,
         CaptureOptions {
-            phase: "scheduled_capture".into(),
+            phase: phase.into(),
             max_budget: request.policy.max_attempts_per_kind,
             max_window_ms: Some(300_000),
         },
@@ -178,6 +179,9 @@ async fn run_capture_attempt(
     let mut running = attempt.clone();
     let (result, started_at_ms, store_failure) = match tokio::task::spawn_blocking(move || {
         let control = gate.work_control(&row);
+        if control.is_cancelled() {
+            return Err("Library work cancelled".to_string());
+        }
         let mut store_failure = None;
         let result = capture.capture_window_after_metadata_controlled(
             &capture_req,
@@ -197,11 +201,11 @@ async fn run_capture_attempt(
                 })
             },
         );
-        (result, running.started_at_ms, store_failure)
+        Ok((result, running.started_at_ms, store_failure))
     })
     .await
     {
-        Ok(result) => result,
+        Ok(result) => result?,
         Err(error) => {
             return Ok(Err(marker::CaptureFailure {
                 kind: CaptureFailureKind::Io,
