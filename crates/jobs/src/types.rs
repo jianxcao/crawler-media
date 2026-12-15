@@ -75,6 +75,8 @@ pub enum JobError {
     Identity(String),
     #[error("Job definition already exists: {0}")]
     Conflict(String),
+    #[error("plugin task dispatch was closed without a Job")]
+    PluginTaskDispatchClosed,
     #[error("invalid jobs database: {0}")]
     Layout(String),
     #[error(transparent)]
