@@ -637,3 +637,58 @@ async fn assert_failed_metadata_explicit_detect_stays_in_diagnostics() {
     );
     state2.probe.shutdown_workers().await.unwrap();
 }
+
+#[tokio::test]
+async fn chapter_refresh_does_not_report_an_episode_job_as_a_season_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = dir.path().join("chapter-scope");
+    std::fs::create_dir_all(&tv).unwrap();
+    let state = test_state(dir.path(), ControllableFingerprint::fast());
+    let app = api::router(state.clone());
+    let store = state.store();
+    let (lib, show) = seed_tv_library_and_show(&store, &tv, "Chapter Scope", true);
+    let episode = |number| {
+        insert_file_in_root(
+            &store,
+            &tv,
+            &format!("Scope.S01E{number:02}.mkv"),
+            show,
+            UnitKey::new(1, number),
+            true,
+        )
+        .0
+    };
+    let (first, second) = (episode(1), episode(2));
+    // Leave the queue idle: a genuine single-episode receipt owns only E01.
+    let base = format!("/api/v1/libraries/{lib}/items/{show}");
+    let (status, single) = post_json(
+        &app,
+        &format!("{base}/markers/detect"),
+        json!({"season":1,"episode":1,"file_id":first.to_string(),"mode":"recapture"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(single["queued"], true, "{single}");
+    let job_id = single["job"]["id"].as_str().unwrap();
+    let (status, refresh) = post_json(
+        &app,
+        &format!("{base}/chapters/refresh?file_id={second}&season=1&episode=2"),
+        json!({"capture_policy":"recapture"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{refresh}");
+    assert!(refresh["chapters"].is_array());
+    assert_eq!(
+        refresh["fingerprint_refresh_already_running"], false,
+        "{refresh}"
+    );
+    assert_eq!(refresh["fingerprint_refresh_queued"], false);
+    assert!(refresh["fingerprint_refresh_job"].is_null());
+    assert!(
+        refresh["fingerprint_refresh_error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty())
+    );
+    assert!(store.get_probe_job(job_id).unwrap().unwrap().is_active());
+    assert!(!store.is_probe_queued(&second.to_string()).unwrap());
+}

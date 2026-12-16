@@ -195,6 +195,7 @@ export function useItemChaptersAndProbe({
     const { session, delegatedMarkerJobs } = chapter;
     const controller = new AbortController();
     const observedActive = new Set<number>();
+    let lastSettledTargetJob: string | undefined;
     const read = async () => {
       let active = false;
       for (const season of probeSeasonsKey.split(",").map(Number)) {
@@ -214,7 +215,11 @@ export function useItemChaptersAndProbe({
           const wasActive = observedActive.delete(season);
           // A receipt can adopt a job that this legacy poll already saw.
           const delegated = status.job != null && delegatedMarkerJobs.has(status.job.id);
-          if (target.season === season && !delegated && (wasActive || status.job)) {
+          // Other seasons can keep this loop running for hours. The endpoint
+          // returns the latest terminal job, not a stream of new completions.
+          const newResult = status.job != null && status.job.id !== lastSettledTargetJob;
+          if (target.season === season && !delegated && (wasActive || newResult)) {
+            lastSettledTargetJob = status.job?.id;
             await session.discover();
           }
           if (controller.signal.aborted) return false;

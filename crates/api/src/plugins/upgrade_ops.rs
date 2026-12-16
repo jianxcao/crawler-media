@@ -39,7 +39,7 @@ fn validate_upgrade_config_and_digest(
     credential_bound: bool,
     site_obs: Option<&store::SiteObservation>,
     schema: &ValidatedConfigSchema,
-    mut input: UpgradeTargetConfigInput,
+    input: UpgradeTargetConfigInput,
     summary_secrets: &[store::plugins::PluginSecretMetadata],
 ) -> Result<(PluginUpgradeConfig, String), PluginServiceError> {
     if !input.schema_revision.is_empty() && input.schema_revision != schema.schema_revision() {
@@ -49,16 +49,11 @@ fn validate_upgrade_config_and_digest(
         ));
     }
     let invalid = |fields| PluginServiceError::config_invalid("invalid target_config", fields);
-    if input.use_schema_defaults {
-        input.values = schema
-            .validate_values(&input.values, true)
-            .map_err(invalid)?;
-    }
     let specific_site = site_obs.filter(|_| credential_bound).map(|o| o.site().id);
     let resolved = super::config_ops::resolve_config_write_for_scopes(
         store,
         schema,
-        &input.values,
+        (!input.use_schema_defaults).then_some(&input.values),
         &input.secrets,
         summary_secrets,
         credential_bound,
@@ -480,18 +475,10 @@ fn evaluate_existing_config_for_upgrade(
     specific_site: Option<domain::SiteId>,
     require_existing: bool,
 ) -> Result<(bool, Vec<plugin_package::SchemaFieldError>), PluginServiceError> {
-    let materialized = match if no_saved_config {
-        new_schema.validate_values(existing_values, true)
-    } else {
-        Ok(existing_values.clone())
-    } {
-        Ok(m) => m,
-        Err(errs) => return Ok((false, errs)),
-    };
     match super::config_ops::resolve_config_write_for_scopes(
         store,
         new_schema,
-        &materialized,
+        (!no_saved_config).then_some(existing_values),
         &BTreeMap::new(),
         summary_secrets,
         credential_bound,

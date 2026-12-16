@@ -35,20 +35,10 @@ fn verify_preserve_rollforward_config<L: PluginConfigLookup>(
 ) -> Result<Option<(Option<PluginUpgradeConfig>, PluginConfig)>, PluginServiceError> {
     let existing_cfg = lookup.get_plugin_config(plugin_id)?;
     let summary = lookup.get_plugin_config_summary(plugin_id)?;
-    let raw_values = existing_cfg
-        .as_ref()
-        .map(|c| c.values.clone())
-        .unwrap_or_else(|| serde_json::json!({}));
-    let Ok(materialized) = validated
-        .config_schema
-        .validate_values(&raw_values, existing_cfg.is_none())
-    else {
-        return Ok(None);
-    };
     let Ok(resolved) = super::config_ops::resolve_config_write_for_scopes(
         lookup,
         &validated.config_schema,
-        &materialized,
+        existing_cfg.as_ref().map(|c| &c.values),
         &BTreeMap::new(),
         &summary.secrets,
         validated.credential_bound,
@@ -83,7 +73,7 @@ fn verify_preserve_rollforward_config<L: PluginConfigLookup>(
         by_scope.iter().any(|(_, scope_keys)| {
             if validated
                 .config_schema
-                .resolve_config_write(&materialized, &BTreeMap::new(), scope_keys)
+                .resolve_config_write(&resolved.public_values, &BTreeMap::new(), scope_keys)
                 .is_err()
             {
                 return false;

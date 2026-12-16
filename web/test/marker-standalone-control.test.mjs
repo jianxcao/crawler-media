@@ -6069,6 +6069,10 @@ async function renderRound29Chapters(t, { isTv = true, scenario } = {}) {
   const deleteGate = deferred();
   const saveGate = deferred();
   const syncGate = deferred();
+  const generationGate = deferred();
+  const generationSignals = [];
+  let frameTask = null;
+  let settledJobId = "completed-first";
   const diagnosticRequests = [];
   let nextDiagnostics = null;
   const initialProbeJob = scenario === "local-active-shared" || scenario === "local-active-independent";
@@ -6140,10 +6144,23 @@ async function renderRound29Chapters(t, { isTv = true, scenario } = {}) {
             paused: false, job: null, episodes: rows,
           } };
         }
+        if (url.pathname.endsWith("/chapters/generate") && method === "POST") {
+          generationSignals.push(signal);
+          await generationGate.promise;
+          if (signal.aborted) throw new Error("generation aborted");
+          frameTask = { state: "completed", task_id: "new", generation: "g", attempt: 1, ready: 2, total: 2, failed: 0 };
+          return { ok: true, data: { task: frameTask, empty: false } };
+        }
         if (url.pathname.endsWith("/chapters/frame-status")) {
-          return { ok: true, data: { task: null, empty: false } };
+          return { ok: true, data: { task: frameTask, empty: false } };
         }
         if (endpoint === "probe-status") {
+          if (scenario === "other-season-running") {
+            const active = url.searchParams.get("season") === "2";
+            return { ok: true, data: {
+              active, job: { id: active ? "other" : settledJobId, status: active ? "running" : "succeeded" },
+            } };
+          }
           const hasJob = initialProbeJob && rows === originRows && url.searchParams.get("season") === "1";
           const id = scenario === "local-active-shared" ? ownJobId : "independent-job";
           return { ok: true, data: {
@@ -6202,7 +6219,7 @@ async function renderRound29Chapters(t, { isTv = true, scenario } = {}) {
     return React.createElement(ItemChaptersSection, {
       ...hook, libraryId, mediaItemId: mediaId, seasons: detail.seasons,
       isTv, canManageLibraries, resumeMs: null,
-      onRefreshChapters: noop, onRegenerateChapters: noop, onProbeMedia: noop, onPlayChapter: noop,
+      onRefreshChapters: noop, onRegenerateChapters: hook.regenerateChapters, onProbeMedia: noop, onPlayChapter: noop,
       onMarkersChanged(change) {
         changes.push({ notify, change });
         hook.reloadChaptersAndFrames(change);
@@ -6226,7 +6243,8 @@ async function renderRound29Chapters(t, { isTv = true, scenario } = {}) {
   await click("片头片尾控制");
   return {
     chapterRequests, changes, deleteGate, saveGate, syncGate, rows: originRows, click, unmount,
-    diagnosticRequests, finishLocal,
+    diagnosticRequests, finishLocal, generationGate, generationSignals,
+    setSettledJob: (id) => { settledJobId = id; },
     gateNextDiagnostics: () => (nextDiagnostics = deferred()),
     setMode: async (value) => {
       await act(async () => {
@@ -6249,6 +6267,42 @@ async function renderRound29Chapters(t, { isTv = true, scenario } = {}) {
     text: () => collectText(renderer.root),
   };
 }
+
+test("another active season does not keep reloading the same completed chapter job", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const view = await renderRound29Chapters(t, { scenario: "other-season-running" });
+  await view.click("收起片头片尾控制");
+  const before = view.chapterRequests.length;
+  await act(async () => { t.mock.timers.tick(5000); });
+  assert.equal(view.chapterRequests.length, before);
+  view.finishLocal();
+  view.setSettledJob("completed-next");
+  await act(async () => { t.mock.timers.tick(5000); });
+  assert.equal(view.introChapterButton(), "从 0:23 播放：片头");
+  const after = view.chapterRequests.length;
+  await act(async () => { t.mock.timers.tick(5000); });
+  assert.equal(view.chapterRequests.length, after);
+});
+
+test("a completed marker job does not cancel an in-flight scene generation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const view = await renderRound29Chapters(t, { scenario: "local-active" });
+  await view.setMode("recapture");
+  await view.click("检测本季");
+  await act(async () => { view.syncGate.resolve(); });
+  await view.click("收起片头片尾控制");
+  await view.click("生成场景图");
+  assert.equal(view.generationSignals.length, 1);
+  const before = view.chapterRequests.length;
+  await act(async () => { view.finishLocal(); t.mock.timers.tick(2000); });
+  assert.equal(view.generationSignals[0].aborted, false);
+  await act(async () => { view.generationGate.resolve(); });
+  assert.equal(view.generationSignals.length, 1);
+  assert.match(view.text(), /已完成 2\/2/);
+  assert.equal(view.introChapterButton(), "从 0:23 播放：片头");
+  const reads = view.chapterRequests.slice(before);
+  assert.ok(reads.length > 0 && reads.every((r) => r.storedOnly));
+});
 
 test("Round 29 collapse while clearing refreshes the visible chapters from storage", async (t) => {
   const view = await renderRound29Chapters(t);

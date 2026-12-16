@@ -16,12 +16,12 @@ use crate::{Store, StoreError};
 // subscriber rows do not exist yet. An expired lease still takes precedence
 // over a requeued delivery, but never over an unresolved earlier fanout.
 pub(super) fn due_delivery_filter() -> String {
-    // Probe at most 17 entries once per statement. With sparse fanout, scan
-    // only the tiny pending index, not a hot entity's entire seeded history.
-    // For larger backlogs seek by (entity_type, entity_id, entity_sequence)
-    // instead. Both paths inspect all potential predecessors, not a sample.
-    const PENDING_PREDECESSOR: &str = "earlier.fanout_state = 'pending'
-        AND earlier.entity_type = d.entity_type
+    // Sparse fanout: scan the tiny partial index. For a long history, index
+    // pending keys once instead of walking old rows for every subscriber.
+    // Cap that temporary index at 2,048 keys: a huge unrelated backlog must
+    // not be copied to list one delivery. Otherwise seek by entity/sequence.
+    // The bounded probes only choose a plan; no predecessor is sampled out.
+    const PREDECESSOR: &str = "earlier.entity_type = d.entity_type
         AND earlier.entity_id = d.entity_id
         AND earlier.entity_sequence < d.entity_sequence";
     format!(
@@ -44,15 +44,28 @@ pub(super) fn due_delivery_filter() -> String {
                AND prev.entity_sequence < d.entity_sequence
                AND prev.status IN ('pending', 'delivering')
          ))
-         AND CASE WHEN EXISTS (
+         AND CASE WHEN NOT EXISTS (
              SELECT 1 FROM plugin_event_outbox INDEXED BY plugin_event_outbox_pending_fanout_idx
              WHERE fanout_state = 'pending' LIMIT 1 OFFSET 16
          ) THEN NOT EXISTS (
-             SELECT 1 FROM plugin_event_outbox earlier
-             WHERE {PENDING_PREDECESSOR}
-         ) ELSE NOT EXISTS (
              SELECT 1 FROM plugin_event_outbox earlier INDEXED BY plugin_event_outbox_pending_fanout_idx
-             WHERE {PENDING_PREDECESSOR}
+             WHERE earlier.fanout_state = 'pending' AND {PREDECESSOR}
+         ) WHEN d.entity_sequence <= 256 OR NOT EXISTS (
+             SELECT 1 FROM plugin_event_outbox earlier
+             WHERE {PREDECESSOR} LIMIT 1 OFFSET 16
+         ) OR EXISTS (
+             SELECT 1 FROM plugin_event_outbox INDEXED BY plugin_event_outbox_pending_fanout_idx
+             WHERE fanout_state = 'pending' LIMIT 1 OFFSET 2048
+         ) THEN NOT EXISTS (
+             SELECT 1 FROM plugin_event_outbox earlier
+             WHERE earlier.fanout_state = 'pending' AND {PREDECESSOR}
+         ) ELSE NOT EXISTS (
+             WITH pending AS MATERIALIZED (
+                 SELECT entity_type, entity_id, entity_sequence
+                 FROM plugin_event_outbox INDEXED BY plugin_event_outbox_pending_fanout_idx
+                 WHERE fanout_state = 'pending'
+             )
+             SELECT 1 FROM pending earlier WHERE {PREDECESSOR}
          ) END"
     )
 }

@@ -150,3 +150,148 @@ async fn brush_cleanup_preview_selection_never_elevates_to_plan_mode() {
         "plugin.cleanup_plan_expired",
     );
 }
+
+#[tokio::test]
+async fn cleanup_selection_keeps_other_selected_tasks_as_siblings() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let stage = dir.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let dl = Arc::new(BoostTestDownloader::new(stage.clone()));
+    let (state, site_id, dl_id) = support::setup_state(dir.path(), dl, None);
+    let env = HttpEnv {
+        _dir: dir,
+        app: router(state.clone()),
+        state,
+        member_token: String::new(),
+    };
+    let store = env.state.store();
+    let retained = |key: &str, hash: &str, file: &Path| {
+        let tid = seed_boost_task(
+            store.as_ref(),
+            dl_id,
+            site_id,
+            key,
+            hash,
+            BoostTaskState::Seeding,
+            100,
+            0,
+            Some(false),
+            None,
+        );
+        let plan = json!({ "paths": [file] }).to_string();
+        store
+            .mark_boost_task_retained_with_paths(
+                &tid,
+                1,
+                100,
+                Some(&plan),
+                api::job_loop::unix_now(),
+            )
+            .unwrap();
+        tid
+    };
+    let shared = stage.join("Shared.mkv");
+    let separate = stage.join("Separate.mkv");
+    std::fs::write(&shared, b"keep").unwrap();
+    std::fs::write(&separate, b"own").unwrap();
+    let a = retained("first", &"a".repeat(40), &shared);
+    let b = retained("second", &"b".repeat(40), &stage.join("./Shared.mkv"));
+    let c = retained("separate", &"c".repeat(40), &separate);
+    for selection in [a.clone(), format!("{a},{b},{c},separate")] {
+        let (status, _, body) = env
+            .send(req_json(
+                "GET",
+                &format!("/api/v1/plugins/cm.boost/brush-cleanup-preview?task_ids={selection}"),
+                Some(TOKEN),
+                &[],
+                None,
+            ))
+            .await;
+        let dto = assert_ok(status, &body, StatusCode::OK);
+        assert_eq!(
+            dto["tasks"][0]["blocked_reason"], "shared-with-active-task",
+            "{dto}"
+        );
+        if selection != a {
+            assert_eq!(dto["tasks"][1]["blocked_reason"], "shared-with-active-task");
+            assert_eq!(dto["tasks"][2]["task_id"], c);
+            assert_eq!(dto["tasks"][2]["eligible"], true);
+            assert_eq!(dto["eligible_count"], 1);
+            assert_eq!(dto["blocked_count"], 2);
+            assert_eq!(dto["total_retained_bytes"], 300);
+        }
+        assert!(dto["confirmation_token"].is_null());
+    }
+    assert_eq!(std::fs::read(shared).unwrap(), b"keep");
+    assert_eq!(std::fs::read(separate).unwrap(), b"own");
+}
+
+#[tokio::test]
+async fn cleanup_selection_includes_selected_live_tasks_in_protections() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let stage = dir.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let dl = Arc::new(BoostTestDownloader::new(stage.clone()));
+    let (state, site_id, dl_id) = support::setup_state(dir.path(), dl.clone(), None);
+    let env = HttpEnv {
+        _dir: dir,
+        app: router(state.clone()),
+        state,
+        member_token: String::new(),
+    };
+    let store = env.state.store();
+    let hash = "a".repeat(40);
+    dl.seed_active_magnet(&hash, "live");
+    let live = seed_boost_task(
+        store.as_ref(),
+        dl_id,
+        site_id,
+        "live",
+        &hash,
+        BoostTaskState::Downloading,
+        100,
+        0,
+        Some(false),
+        None,
+    );
+    let retained = seed_boost_task(
+        store.as_ref(),
+        dl_id,
+        site_id,
+        "retained",
+        &"b".repeat(40),
+        BoostTaskState::Seeding,
+        100,
+        0,
+        Some(false),
+        None,
+    );
+    // The fake Downloader reports the magnet hash as its directory name before files arrive.
+    let plan = json!({ "paths": [stage.join(hash).join("Shared.mkv")] }).to_string();
+    store
+        .mark_boost_task_retained_with_paths(
+            &retained,
+            1,
+            100,
+            Some(&plan),
+            api::job_loop::unix_now(),
+        )
+        .unwrap();
+    for selection in [retained.clone(), format!("{retained},{live}")] {
+        let (status, _, body) = env
+            .send(req_json(
+                "GET",
+                &format!("/api/v1/plugins/cm.boost/brush-cleanup-preview?task_ids={selection}"),
+                Some(TOKEN),
+                &[],
+                None,
+            ))
+            .await;
+        let dto = assert_ok(status, &body, StatusCode::OK);
+        assert_eq!(
+            dto["tasks"][0]["blocked_reason"], "shared-with-active-task",
+            "{dto}"
+        );
+        assert_eq!(dto["eligible_count"], 0);
+    }
+}

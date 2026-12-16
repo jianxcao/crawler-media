@@ -11,6 +11,7 @@ use super::{
 };
 use crate::http::{err, ok};
 use crate::management::ApiState;
+use crate::probe_manager::MarkerDetectEnqueue;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,71 +108,62 @@ async fn finalize_chapter_refresh(
     items: Vec<Value>,
 ) -> Response {
     let worker = state.clone();
-    let media_id = media.id;
     let media = media.clone();
     let rows = fingerprint_rows.to_vec();
     let after = state
         .http_work
         .run_to_completion(move || {
-            let outcome = crate::http::store_wait::with_foreground_store(&worker, |store| {
-                let (job_created, probe_queued, season_probe_was_active, exact_job_id) =
-                    enqueue_season_refresh(&worker, &media, &rows, season, capture_policy);
-                let marker_job = match (exact_job_id, rows.first().map(|r| r.file.library_id)) {
-                    (Some(jid), Some(lib_id)) => store
-                        .marker_job_in_library(&jid, lib_id)
-                        .map_err(chapter_store_error)?,
-                    (None, Some(lib_id)) => store
-                        .active_or_latest_marker_job_for_season(
-                            lib_id,
-                            &media_id.to_string(),
-                            season,
-                        )
-                        .map_err(chapter_store_error)?,
-                    _ => worker
-                        .probe
-                        .marker_refresh_job(media_id, season)
-                        .map_err(chapter_store_error)?,
+            crate::http::store_wait::with_foreground_store(&worker, |store| {
+                if !should_queue_voiceprint_refresh(media.kind) {
+                    return Ok::<_, Response>((false, false, None, None));
+                }
+                let Some(first) = rows.first() else {
+                    return Ok((false, false, Some("声纹刷新任务未能入队"), None));
                 };
-                Ok::<_, Response>((
-                    job_created,
-                    probe_queued,
-                    season_probe_was_active,
-                    marker_job,
-                ))
-            })??;
-            let (job_created, probe_queued, season_probe_was_active, marker_job) = outcome;
-            let marker_job_active = marker_job.as_ref().is_some_and(|job| job.is_active());
-            let active_after_enqueue = rows
-                .iter()
-                .any(|candidate| worker.probe.is_queued(&candidate.file.file_id.to_string()));
-            let already_running = !job_created
-                && probe_queued == 0
-                && (marker_job_active || season_probe_was_active || active_after_enqueue);
-            let enqueue_failed = should_queue_voiceprint_refresh(media.kind)
-                && !job_created
-                && probe_queued == 0
-                && !already_running;
-            Ok::<_, Response>((
-                job_created,
-                probe_queued,
-                marker_job_active,
-                already_running,
-                enqueue_failed,
-                marker_job,
-            ))
+                // Only admission can prove that every current file in this season
+                // is covered. A pending episode or metadata job is not a receipt.
+                let library_id = first.file.library_id;
+                let admission = enqueue_season_refresh(
+                    &worker,
+                    &media,
+                    library_id,
+                    &rows,
+                    season,
+                    capture_policy,
+                );
+                let (job_id, already_running) = match admission {
+                    MarkerDetectEnqueue::Queued { job_id, .. } => (job_id, false),
+                    MarkerDetectEnqueue::AlreadyRunning { job_id } => (job_id, true),
+                    MarkerDetectEnqueue::Conflict => {
+                        return Ok((
+                            false,
+                            false,
+                            Some("该季存在冲突的探测任务，请稍后重试"),
+                            None,
+                        ));
+                    }
+                    MarkerDetectEnqueue::Failed(_) => {
+                        return Ok((false, false, Some("声纹刷新任务未能入队"), None));
+                    }
+                };
+                let job = store
+                    .marker_job_in_library(&job_id, library_id)
+                    .map_err(chapter_store_error)?;
+                let queued = !already_running || job.as_ref().is_some_and(|job| job.is_active());
+                Ok((queued, already_running, None, job))
+            })?
         })
         .await;
-    let (job_created, probe_queued, marker_job_active, already_running, enqueue_failed, marker_job) =
-        match after {
-            Ok(Ok(after)) => after,
-            Ok(Err(response)) => return response,
-            Err(error) => return crate::http::library::browse_work_error(error),
-        };
+    let (queued, already_running, enqueue_error, marker_job) = match after {
+        Ok(Ok(after)) => after,
+        Ok(Err(response)) => return response,
+        Err(error) => return crate::http::library::browse_work_error(error),
+    };
     ok(json!({
         "chapters": items,
-        "fingerprint_refresh_queued": job_created || probe_queued > 0 || marker_job_active,
+        "fingerprint_refresh_queued": queued,
         "fingerprint_refresh_already_running": already_running,
-        "fingerprint_refresh_error": enqueue_failed.then_some("声纹刷新任务未能入队"),
+        "fingerprint_refresh_error": enqueue_error,
         "fingerprint_refresh_job": marker_job.as_ref().map(probe_job_json),
     }))
     .into_response()
@@ -198,73 +190,34 @@ fn chapter_refresh_error(error: crate::marker_resolver::ChapterRefreshError) -> 
 fn enqueue_season_refresh(
     state: &ApiState,
     media: &domain::Media,
+    library_id: domain::LibraryId,
     fingerprint_rows: &[domain::FileCoverage],
     season: u32,
     capture_policy: crate::fingerprint_job::CapturePolicy,
-) -> (bool, usize, bool, Option<String>) {
-    use crate::probe_manager::MarkerDetectEnqueue;
-
-    let mut season_probe_was_active = !state.probe.fingerprint_dispatch_paused()
-        && fingerprint_rows
-            .iter()
-            .any(|candidate| state.probe.is_queued(&candidate.file.file_id.to_string()));
-    let mut job_created = false;
-    let mut probe_queued = 0;
-    let mut exact_job_id = None;
-    if should_queue_voiceprint_refresh(media.kind)
-        && !season_probe_was_active
-        && let Some(lib_id) = fingerprint_rows.first().map(|r| r.file.library_id)
-    {
-        let units = fingerprint_rows
-            .iter()
-            .map(|candidate_row| crate::probe_manager::ProbeUnit {
-                row: candidate_row.clone(),
-                kind: media.kind,
-                force_fingerprint: true,
-                reuse_fingerprint_cache: false,
-                overwrite_markers: true,
-                reuse_media_info_cache: true,
-                marker_refresh_id: None,
-                job_id: None,
-            })
-            .collect();
-        match state
-            .probe
-            .enqueue_library_marker_refresh(lib_id, units, capture_policy)
-        {
-            MarkerDetectEnqueue::Queued { job_id, dispatched } => {
-                job_created = true;
-                probe_queued = dispatched;
-                exact_job_id = Some(job_id);
-                tracing::info!(
-                    media = %media.title,
-                    season,
-                    rows = fingerprint_rows.len(),
-                    queued = probe_queued,
-                    "【片头片尾】用户强制刷新，已排队同季完整声纹探测"
-                );
-            }
-            MarkerDetectEnqueue::AlreadyRunning { job_id } => {
-                season_probe_was_active = true;
-                exact_job_id = Some(job_id);
-            }
-            MarkerDetectEnqueue::Conflict | MarkerDetectEnqueue::Failed(_) => {}
-        }
-    } else if season_probe_was_active {
+) -> MarkerDetectEnqueue {
+    let units = fingerprint_rows
+        .iter()
+        .map(|candidate_row| crate::probe_manager::ProbeUnit {
+            row: candidate_row.clone(),
+            kind: media.kind,
+            force_fingerprint: true,
+            reuse_fingerprint_cache: false,
+            overwrite_markers: true,
+            reuse_media_info_cache: true,
+            marker_refresh_id: None,
+            job_id: None,
+        })
+        .collect();
+    let admission = state
+        .probe
+        .enqueue_library_marker_refresh(library_id, units, capture_policy);
+    if let MarkerDetectEnqueue::Queued { dispatched, .. } = &admission {
         tracing::info!(
-            media = %media.title,
-            season,
-            rows = fingerprint_rows.len(),
-            "【片头片尾】该季已有探测任务，跳过重复刷新"
+            media = %media.title, season, rows = fingerprint_rows.len(), queued = dispatched,
+            "【片头片尾】用户强制刷新，已排队同季完整声纹探测"
         );
     }
-
-    (
-        job_created,
-        probe_queued,
-        season_probe_was_active,
-        exact_job_id,
-    )
+    admission
 }
 
 #[derive(serde::Deserialize)]

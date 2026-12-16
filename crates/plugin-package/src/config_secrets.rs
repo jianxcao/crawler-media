@@ -43,6 +43,25 @@ pub struct SplitConfigResult {
 }
 
 impl ValidatedConfigSchema {
+    /// Materialize public defaults only. A kept secret activates its optional
+    /// parent even when that parent has no object-level default. The caller
+    /// must still validate required secrets independently for each live scope.
+    pub fn materialize_public_defaults(
+        &self,
+        configured: &BTreeSet<String>,
+    ) -> Result<Value, Vec<SchemaFieldError>> {
+        let (active, synthetic) = materialize_active_secret_ancestors(
+            self,
+            &serde_json::json!({}),
+            &BTreeMap::new(),
+            configured,
+            true,
+        );
+        let mut values = self.validate_values(&active, true)?;
+        prune_empty_synthetic_ancestors(&mut values, &synthetic);
+        Ok(values)
+    }
+
     pub fn resolve_config_write(
         &self,
         values: &Value,
@@ -50,8 +69,13 @@ impl ValidatedConfigSchema {
         existing_configured: &BTreeSet<String>,
     ) -> Result<ValidatedConfigWrite, Vec<SchemaFieldError>> {
         let mut errors = Vec::new();
-        let (materialized_values, synthetic_paths) =
-            materialize_active_secret_ancestors(self, values, secret_actions, existing_configured);
+        let (materialized_values, synthetic_paths) = materialize_active_secret_ancestors(
+            self,
+            values,
+            secret_actions,
+            existing_configured,
+            false,
+        );
         let mut public_values = match self.validate_values(&materialized_values, false) {
             Ok(v) => v,
             Err(mut errs) => {
@@ -147,6 +171,7 @@ fn materialize_active_secret_ancestors(
     values: &Value,
     secret_actions: &BTreeMap<String, SecretWriteAction>,
     existing_configured: &BTreeSet<String>,
+    use_defaults: bool,
 ) -> (Value, Vec<Vec<String>>) {
     let mut cloned = values.clone();
     let mut synthetic: Vec<Vec<String>> = Vec::new();
@@ -182,24 +207,28 @@ fn materialize_active_secret_ancestors(
                         .is_some_and(|arr| arr.iter().any(|r| r.as_str() == Some(seg.as_str())))
                 })
             });
+            schema_chain = schema_chain.and_then(|chain| {
+                let next_node = chain.iter().find_map(|n| n.get("properties")?.get(seg))?;
+                schema.resolve_node_chain(next_node).ok()
+            });
             if !map.contains_key(seg) {
-                if in_required {
+                let declared = schema_chain
+                    .as_ref()
+                    .filter(|_| use_defaults)
+                    .and_then(|chain| chain.iter().find_map(|n| n.get("default")));
+                if let Some(default) = declared {
+                    map.insert(seg.clone(), default.clone());
+                } else if in_required {
                     break;
-                }
-                map.insert(seg.clone(), Value::Object(serde_json::Map::new()));
-                let path = spec.path_segments[..=depth].to_vec();
-                if !synthetic.contains(&path) {
-                    synthetic.push(path);
+                } else {
+                    map.insert(seg.clone(), Value::Object(serde_json::Map::new()));
+                    synthetic.push(spec.path_segments[..=depth].to_vec());
                 }
             }
             let Some(next) = map.get_mut(seg) else {
                 break;
             };
             cur = next;
-            schema_chain = schema_chain.and_then(|chain| {
-                let next_node = chain.iter().find_map(|n| n.get("properties")?.get(seg))?;
-                schema.resolve_node_chain(next_node).ok()
-            });
         }
     }
     synthetic.sort_by_key(|b| std::cmp::Reverse(b.len()));

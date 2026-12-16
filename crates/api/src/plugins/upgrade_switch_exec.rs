@@ -284,7 +284,7 @@ fn revalidate_switch_config_in_app(
         if super::config_ops::resolve_config_write_for_scopes(
             app,
             schema,
-            &cfg.values,
+            Some(&cfg.values),
             &BTreeMap::new(),
             &summary.secrets,
             credential_bound,

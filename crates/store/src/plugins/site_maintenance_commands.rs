@@ -70,9 +70,9 @@ pub(super) fn bind_site_command_payload(
         return Err(PluginError::Conflict.into());
     }
     let mut json: serde_json::Value = serde_json::from_slice(payload)?;
-    let obj = json
-        .as_object_mut()
-        .ok_or_else(|| PluginError::Invalid("Site maintenance payload must be an object"))?;
+    let obj = json.as_object_mut().ok_or(PluginError::Invalid(
+        "Site maintenance payload must be an object",
+    ))?;
     obj.insert("expected_site_revision".into(), observed.revision().into());
     obj.insert("expected_credential_epoch".into(), epoch.into());
     let mut bytes = HOST_SITE_COMMAND.to_vec();

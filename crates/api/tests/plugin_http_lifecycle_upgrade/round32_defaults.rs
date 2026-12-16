@@ -151,3 +151,114 @@ async fn explicit_defaults_reject_overrides_missing_secrets_and_state_mismatch()
     );
     assert_eq!(env.get_plugin_rev(PID).await, revision);
 }
+
+fn nested_secret_pkg(version: &str, schema: &Value) -> Vec<u8> {
+    let manifest = task_manifest_with_options(PID, version, 1, false, &[]);
+    build_stored_zip(&[
+        ("plugin.toml", manifest.as_bytes()),
+        ("schemas/config.schema.json", &serde_json::to_vec(schema).unwrap()),
+        ("schemas/task.schema.json", br#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"properties":{}}"#),
+        ("components/worker.wasm", task_wasm()),
+    ])
+}
+
+#[tokio::test]
+async fn explicit_defaults_fill_public_siblings_of_a_kept_nested_secret() {
+    let env = HttpEnv::new().await;
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object", "additionalProperties": false,
+        "properties": {
+            "auth": {
+                "type": "object", "additionalProperties": false, "required": ["label", "token"],
+                "properties": {
+                    "label": { "type": "string", "default": "standard" },
+                    "token": { "type": "string", "x-ui": { "widget": "password" } }
+                }
+            }
+        }
+    });
+    let detail = env
+        .install_pkg(&nested_secret_pkg("1.0.0", &schema), None, json!([]))
+        .await;
+    let schema_revision = plugin_package::validate_config_schema(&schema)
+        .unwrap()
+        .schema_revision()
+        .to_string();
+    let (status, _, body) = env
+        .send(req_json(
+            "PUT",
+            &format!("/api/v1/plugins/{PID}/config"),
+            Some(TOKEN),
+            &[
+                ("if-match", &format!("\"{}\"", detail["revision"])),
+                ("idempotency-key", "nested"),
+            ],
+            Some(json!({
+                "schema_revision": schema_revision,
+                "values": { "auth": { "label": "custom" } },
+                "secrets": { "auth.token": { "action":"replace", "value":"fixture-token" } }
+            })),
+        ))
+        .await;
+    assert_eq!(
+        assert_ok(status, &body, StatusCode::OK)["secrets"]["auth.token"]["configured"],
+        true
+    );
+
+    let upload = env
+        .upload_pkg(&nested_secret_pkg("1.1.0", &schema), None, "upload-nested")
+        .await;
+    let (status, body) = prepare(&env, "ordinary", &upload, json!({"values": {}})).await;
+    assert_err(
+        status,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "plugin.config_invalid",
+    );
+    let (status, body) = prepare(&env, "defaults-nested", &upload, defaults()).await;
+    let prep = &assert_ok(status, &body, StatusCode::ACCEPTED)["result"];
+    let expected = json!({"auth":{"label":"standard"}});
+    let canonical = serde_json::to_vec(&json!({
+        "schema_revision": schema_revision, "values": expected, "secrets": {}
+    }))
+    .unwrap();
+    assert_eq!(
+        prep["target_config_digest"],
+        format!("sha256:{:x}", Sha256::digest(canonical))
+    );
+
+    let revision = format!("\"{}\"", env.get_plugin_rev(PID).await);
+    let (status, _, body) = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/plugins/{PID}/upgrade"),
+            Some(TOKEN),
+            &[
+                ("if-match", &revision),
+                ("idempotency-key", "execute-nested"),
+            ],
+            Some(json!({
+                "preparation_id": prep["preparation_id"], "consent_token": prep["consent_token"],
+                "target_config_digest": prep["target_config_digest"],
+                "state_policy": "preserve", "grants": []
+            })),
+        ))
+        .await;
+    assert_eq!(
+        assert_ok(status, &body, StatusCode::ACCEPTED)["state"],
+        "succeeded"
+    );
+    let (status, _, body) = env
+        .send(req_json(
+            "GET",
+            &format!("/api/v1/plugins/{PID}/config"),
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    let cfg = assert_ok(status, &body, StatusCode::OK);
+    assert_eq!(cfg["values"], expected);
+    assert_eq!(cfg["secrets"]["auth.token"]["configured"], true);
+}

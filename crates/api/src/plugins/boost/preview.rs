@@ -11,6 +11,7 @@ use super::snapshot::{
 };
 use crate::download_service::plugin_command_ops::{
     ProtectedSiblingRoots, collect_db_sibling_paths, extend_sibling_paths_from_live_downloaders,
+    is_active_boost_task_state,
 };
 use crate::http::store_wait::store_read;
 use crate::job_loop::unix_now;
@@ -100,11 +101,10 @@ fn evaluate_task_cleanup_block(
     if paths.iter().any(|p| path_is_in_set(p, sibling_paths)) {
         return Some("shared-with-active-task".into());
     }
-    if matches!(
-        tf.state,
-        BoostTaskState::RetainedOnly | BoostTaskState::CleanupPlanned
-    ) && (paths.is_empty() || paths.iter().any(|p| p.trim().is_empty()))
-    {
+    if is_active_boost_task_state(tf.state) {
+        return Some("task-still-active".into());
+    }
+    if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty()) {
         return Some("manual-cleanup-required".into());
     }
     None
@@ -162,6 +162,7 @@ async fn load_preview_context(
             let selected = match &query {
                 CleanupPreviewQuery::Selection { task_ids } => {
                     let mut found = Vec::new();
+                    let mut seen = HashSet::new();
                     for tid in task_ids {
                         let tf = store
                             .find_boost_task_fact_by_handle(&pid, tid)?
@@ -171,7 +172,10 @@ async fn load_preview_context(
                                     format!("boost task `{tid}` not found"),
                                 )
                             })?;
-                        found.push(tf);
+                        // A task handle, ownership tag and hash can resolve to the same fact.
+                        if seen.insert(tf.task_fact_id.clone()) {
+                            found.push(tf);
+                        }
                     }
                     found
                 }
@@ -204,6 +208,23 @@ async fn load_preview_context(
     Ok((plugin, selected_tasks, all_tasks, protections, is_plan))
 }
 
+// Each cleanup can target only one task. Scan both directions so every
+// selected row sees its peers, but never its own aliases or parent paths.
+// Reuse the same canonical/ancestor checks as prepare, without re-probing
+// a Downloader or enumerating the cross product of selected tasks.
+fn mark_shared_paths<'a>(tasks: impl Iterator<Item = &'a mut CleanupPreviewTaskDto>) {
+    let mut previous = HashSet::new();
+    for task in tasks {
+        if task.eligible && task.paths.iter().any(|p| path_is_in_set(p, &previous)) {
+            task.eligible = false;
+            task.blocked_reason = Some("shared-with-active-task".into());
+        }
+        let mut keys = task.paths.iter().cloned().collect();
+        expand_path_set_off_lock(&mut keys);
+        previous.extend(keys);
+    }
+}
+
 fn build_preview_tasks(
     state: &ApiState,
     selected_tasks: &[BoostTaskFactRecord],
@@ -211,17 +232,19 @@ fn build_preview_tasks(
     protections: &store::download_operations::BoostProtectionSets,
     now: i64,
 ) -> Result<(Vec<CleanupPreviewTaskDto>, u64, usize, usize), PluginServiceError> {
-    let selected_ids: HashSet<String> = selected_tasks
+    // Live tasks cannot be file-cleanup targets. Even if selected, their
+    // current files and any unavailable Downloader roots remain protected.
+    let retained: Vec<_> = selected_tasks
         .iter()
-        .map(|t| t.task_fact_id.clone())
+        .filter(|t| !is_active_boost_task_state(t.state))
+        .cloned()
         .collect();
+    let retained_ids = retained.iter().map(|t| t.task_fact_id.clone()).collect();
     let (sibling_paths, protected_roots) =
-        sibling_active_paths(state, selected_tasks, all_tasks, &selected_ids, protections)?;
+        sibling_active_paths(state, &retained, all_tasks, &retained_ids, protections)?;
 
     let mut tasks_dto = Vec::with_capacity(selected_tasks.len());
     let mut total_retained_bytes = 0u64;
-    let mut eligible_count = 0usize;
-    let mut blocked_count = 0usize;
     for tf in selected_tasks {
         let paths = extract_plan_paths(tf);
         let blocked = evaluate_task_cleanup_block(tf, &paths, protections, &sibling_paths, now)
@@ -231,11 +254,6 @@ fn build_preview_tasks(
                     .then(|| "shared-with-active-task".into())
             });
         let eligible = blocked.is_none();
-        if eligible {
-            eligible_count += 1;
-        } else {
-            blocked_count += 1;
-        }
         let retained = u64::try_from(tf.retained_bytes).unwrap_or(0);
         total_retained_bytes = total_retained_bytes.saturating_add(retained);
         tasks_dto.push(CleanupPreviewTaskDto {
@@ -249,6 +267,12 @@ fn build_preview_tasks(
             blocked_reason: blocked,
         });
     }
+    if tasks_dto.len() > 1 {
+        mark_shared_paths(tasks_dto.iter_mut());
+        mark_shared_paths(tasks_dto.iter_mut().rev());
+    }
+    let eligible_count = tasks_dto.iter().filter(|task| task.eligible).count();
+    let blocked_count = tasks_dto.len() - eligible_count;
     Ok((
         tasks_dto,
         total_retained_bytes,

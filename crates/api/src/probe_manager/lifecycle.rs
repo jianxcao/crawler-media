@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use super::synthetic_coverage;
 use super::{ProbeManager, ProbeUnit, now_ms, single_episode, timings};
-use domain::MediaId;
 
 impl ProbeManager {
     pub(super) fn reconcile_marker_refresh_after_retirement(
@@ -196,15 +195,6 @@ impl ProbeManager {
     /// True only while this ledger sits in the in-memory dispatch window.
     pub fn holds_dispatch_id(&self, ledger_id: &str) -> bool {
         self.has_seen(ledger_id)
-    }
-
-    pub(crate) fn marker_refresh_job(
-        &self,
-        media_id: MediaId,
-        season: u32,
-    ) -> Result<Option<crate::store::ProbeJob>, crate::store::StoreError> {
-        self.store
-            .latest_marker_refresh_for_season(&media_id.to_string(), season)
     }
 
     #[cfg(test)]

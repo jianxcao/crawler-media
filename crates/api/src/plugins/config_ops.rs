@@ -28,7 +28,7 @@ fn validate_secret_actions_for_scopes<L: ConfigObjectLookup>(
     let resolved = resolve_config_write_for_scopes(
         lookup,
         schema,
-        values,
+        Some(values),
         secrets,
         stored_secrets,
         credential_bound,
@@ -177,10 +177,11 @@ pub(super) fn live_secret_keys_by_scope<L: ConfigObjectLookup>(
     Ok(by_scope)
 }
 
+/// None selects schema defaults; Some({}) is an explicit empty public config.
 pub(super) fn resolve_config_write_for_scopes<L: ConfigObjectLookup>(
     lookup: &L,
     schema: &plugin_package::ValidatedConfigSchema,
-    values: &serde_json::Value,
+    values: Option<&serde_json::Value>,
     actions: &BTreeMap<String, SecretWriteAction>,
     secrets: &[PluginSecretMetadata],
     credential_bound: bool,
@@ -190,6 +191,22 @@ pub(super) fn resolve_config_write_for_scopes<L: ConfigObjectLookup>(
     PluginServiceError,
 > {
     let by_scope = live_secret_keys_by_scope(lookup, secrets, credential_bound, specific_site)?;
+    let defaults;
+    let values = if let Some(values) = values {
+        values
+    } else {
+        // The union only activates public object parents. Never use it to
+        // satisfy required secrets: each candidate below uses a single scope.
+        let active = by_scope
+            .iter()
+            .flat_map(|(_, keys)| keys.iter().cloned())
+            .collect();
+        defaults = match schema.materialize_public_defaults(&active) {
+            Ok(values) => values,
+            Err(errors) => return Ok(Err(errors)),
+        };
+        &defaults
+    };
     if !credential_bound || specific_site.is_some() {
         let keys = by_scope
             .into_iter()
@@ -692,28 +709,13 @@ pub(super) fn validate_config_for_enable<L: PluginConfigLookup>(
         })?;
     let schema =
         validate_config_schema(&raw_schema).map_err(|e| ("config-invalid", e.to_string()))?;
-    let values = saved_config
-        .map(|c| c.values.clone())
-        .unwrap_or_else(|| serde_json::json!({}));
     let summary = lookup
         .get_plugin_config_summary(plugin_id)
         .map_err(|e| ("config-invalid", e.to_string()))?;
-    let materialized = schema
-        .validate_values(&values, saved_config.is_none())
-        .map_err(|fields| {
-            (
-                "config-invalid",
-                fields
-                    .into_iter()
-                    .map(|f| format!("{}: {}", f.path, f.message))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            )
-        })?;
     let resolved = resolve_config_write_for_scopes(
         lookup,
         &schema,
-        &materialized,
+        saved_config.map(|c| &c.values),
         &BTreeMap::new(),
         &summary.secrets,
         version.credential_bound,

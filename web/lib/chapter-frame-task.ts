@@ -47,8 +47,10 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
   let stopPoll: (() => void) | undefined;
   let task: FrameTask | null = null;
   let defaultStoredOnly = false;
+  type Write = { refresh?: ChapterLoadOptions };
+  let activeWrite: Write | null = null;
   const invalidate = () => { epoch++; controller?.abort(); stopPoll?.(); stopPoll = undefined; };
-  const begin = (initialLoadOptions?: ChapterLoadOptions) => {
+  const begin = (initialLoadOptions: ChapterLoadOptions | undefined, write: Write | null) => {
     invalidate();
     const token = epoch;
     controller = new AbortController();
@@ -58,17 +60,23 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
     let activeLoadOptions = initialLoadOptions;
     const reload = async () => {
       if (!current()) return;
+      if (write?.refresh) {
+        if (write.refresh.storedOnly) activeLoadOptions = write.refresh;
+        write.refresh = undefined;
+      }
       reloadPending = true;
       try {
         const storedOnly = activeLoadOptions?.storedOnly ?? defaultStoredOnly;
         const effectiveOptions = storedOnly ? { storedOnly: true } : activeLoadOptions;
         const chapters = await options.loadChapters(signal, effectiveOptions);
-        if (!current()) return;
+        // A marker clear can arrive after this GET began. Discard the old
+        // snapshot even if the queued storage-only read then needs a retry.
+        if (!current() || write?.refresh) return;
         options.onChapters(chapters);
         options.onError(null);
         reloadPending = false;
       } catch {
-        if (current()) options.onError("章节暂不可用");
+        if (current() && !write?.refresh) options.onError("章节暂不可用");
       }
     };
     const accept = async (response: FrameStatus, explicit: boolean) => {
@@ -113,7 +121,7 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
         const response = await options.loadStatus(undefined, signal);
         if (!current()) return;
         await accept(response, true);
-        if (current()) follow();
+        if (current() && !write) follow();
       } catch {
         if (!current()) return;
         options.onError("状态暂不可用");
@@ -131,39 +139,52 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
         }, 1000, options.clock);
       }
     };
-    return { signal, current, discover, ...{ accept, follow } };
+    return { signal, current, discover, accept, follow, reload };
   };
-  const run = async (
-    work: (operation: ChapterFrameOperation) => Promise<void>,
-    loadOptions?: ChapterLoadOptions,
+  const runOperation = async (
+    work: (operation: ReturnType<typeof begin>) => Promise<void>,
+    loadOptions: ChapterLoadOptions | undefined,
+    write: Write | null,
   ) => {
     if (stopped) return;
-    const operation = begin(loadOptions);
+    activeWrite = write;
+    const operation = begin(loadOptions, write);
     options.onBusy(true);
     options.onError(null);
+    let failure: string | null = null;
     try { await work(operation); }
     catch (error) {
-      if (operation.current()) {
-        options.onError(error instanceof Error ? error.message : "章节暂不可用");
-        operation.follow();
-      }
+      failure = error instanceof Error ? error.message : "章节暂不可用";
     }
-    finally { if (operation.current()) options.onBusy(false); }
+    // A notification that arrived during the last read still needs a fresh
+    // snapshot. Finish it before polling, without submitting another write.
+    while (operation.current() && write?.refresh) await operation.reload();
+    if (!operation.current()) return;
+    activeWrite = null;
+    if (failure !== null) options.onError(failure);
+    if (write && !stopPoll) operation.follow();
+    options.onBusy(false);
   };
   return {
-    run,
-    discover: (loadOptions?: ChapterLoadOptions) =>
-      run((operation) => operation.discover(loadOptions), loadOptions),
-    generate: (load: (signal: AbortSignal) => Promise<FrameStatus>) => run(async (operation) => {
+    run: (work: (operation: ChapterFrameOperation) => Promise<void>, loadOptions?: ChapterLoadOptions) =>
+      runOperation(work, loadOptions, {}),
+    discover: async (loadOptions?: ChapterLoadOptions) => {
+      if (stopped) return;
+      if (activeWrite) {
+        // Background marker/probe updates must not abort a user POST. The
+        // strictest read wins so a clear cannot republish a cloud answer.
+        if (!activeWrite.refresh?.storedOnly) activeWrite.refresh = loadOptions ?? {};
+        return;
+      }
+      await runOperation((operation) => operation.discover(loadOptions), loadOptions, null);
+    },
+    generate: (load: (signal: AbortSignal) => Promise<FrameStatus>) => runOperation(async (operation) => {
       const response = await load(operation.signal);
-      if (!operation.current()) return;
-      const internal = operation as ReturnType<typeof begin>;
-      await internal.accept(response, true);
-      if (operation.current()) internal.follow();
-    }),
+      if (operation.current()) await operation.accept(response, true);
+    }, undefined, {}),
     version: () => epoch,
     active: (version: number) => !stopped && epoch === version,
     setStoredOnly: (value: boolean) => { defaultStoredOnly = value; },
-    stop: () => { stopped = true; invalidate(); },
+    stop: () => { stopped = true; activeWrite = null; invalidate(); },
   };
 }
