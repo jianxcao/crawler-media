@@ -681,29 +681,6 @@ fn finalize_maintenance_run(
     }
 }
 
-pub(crate) fn run_scheduled_check_in_for_site(
-    state: &ApiState,
-    observed: SiteObservation,
-) -> Result<(), String> {
-    let site = observed.site().clone();
-    let now = store::unix_now();
-    match execute_receipt_maintenance(
-        state,
-        &observed,
-        MaintenanceAction::CheckIn,
-        None,
-        now,
-        &format!("check-in:{}", site.id),
-    ) {
-        Ok(_) => Ok(()),
-        Err(MaintenanceError::Unsupported(reason)) => {
-            tracing::info!(site = %site.name, site_id = %site.id, %reason, "【站点签到】无可用维护 provider，跳过签到");
-            Ok(())
-        }
-        Err(err) => Err(err.to_string()),
-    }
-}
-
 pub fn perform_login(
     state: &ApiState,
     site: &Site,

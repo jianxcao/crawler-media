@@ -40,6 +40,10 @@ export interface JobDef {
   payload_token?: string;
   /** 最近一次维护运行报告（`job.progress` 的原始 JSON 字符串，可能为 null）。 */
   last_report?: string | null;
+  /** 插件周期任务的来源插件元数据（仅 `kind === "plugin_task"` 返回）。 */
+  plugin_id?: string | null;
+  plugin_name?: string | null;
+  task_id?: string | null;
 }
 
 /** 维护任务策略摘要（与后端 `MaintenancePolicy` 的 typed 投影一致）。 */

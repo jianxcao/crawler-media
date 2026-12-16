@@ -207,40 +207,20 @@ async fn actual_http_login_verifies_existing_session_using_profile_success_selec
 }
 
 #[tokio::test]
-async fn scheduled_job_retries_when_actual_http_returns_a_login_form() {
+async fn check_in_returns_actionable_error_when_actual_http_returns_a_login_form() {
     let root = tempfile::tempdir().unwrap();
     let (app, _) = app(root.path());
     let (url, server) = fake_http(LOGIN_FORM, "");
-    create(&app, &url, json!("uid=old; pass=secret")).await;
-    let mut ran = false;
-    for now in [1, 31, 61, 91, 121, 151, 181, 211] {
-        let response = app
-            .clone()
-            .oneshot(common::request(
-                "POST",
-                &format!("/api/v1/jobs/tick?now={now}"),
-                Some("management-secret"),
-                Value::Null,
-            ))
-            .await
-            .unwrap();
-        let body = common::json_data(response).await;
-        if body["kinds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|kind| kind == "check_in")
-        {
-            ran = true;
-            break;
-        }
-    }
-    assert!(ran, "Check-in Job did not run");
+    let id = create(&app, &url, json!("uid=old; pass=secret")).await;
+    let response = action(&app, id, "check-in").await;
     server.join().unwrap();
-    let jobs = rusqlite::Connection::open(root.path().join("data/jobs.db")).unwrap();
-    let (status, error): (String, String) = jobs.query_row("SELECT status, error FROM jobs WHERE kind = 'check_in' ORDER BY run_after DESC LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-    assert_eq!(status, "queued");
-    assert!(error.contains("登录表单"), "{error}");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = common::json_error(response).await;
+    assert_eq!(error["code"], "site.check_in_failed");
+    assert!(
+        error["message"].as_str().unwrap().contains("登录表单"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

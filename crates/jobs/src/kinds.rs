@@ -6,7 +6,6 @@ pub enum JobKind {
     SubscribeRss,
     Transfer,
     Scrape,
-    CheckIn,
     CatalogRefresh,
     WatchIntake,
     /// 数据库维护（optimize / 受控 VACUUM）。见 DB8 方案。
@@ -57,7 +56,6 @@ impl JobKind {
             Self::SubscribeRss => "subscribe_rss",
             Self::Transfer => "transfer",
             Self::Scrape => "scrape",
-            Self::CheckIn => "check_in",
             Self::CatalogRefresh => "catalog_refresh",
             Self::WatchIntake => "watch_intake",
             Self::DatabaseMaintenance => "database_maintenance",
@@ -82,7 +80,6 @@ impl FromStr for JobKind {
             "subscribe_rss" => Ok(Self::SubscribeRss),
             "transfer" => Ok(Self::Transfer),
             "scrape" => Ok(Self::Scrape),
-            "check_in" => Ok(Self::CheckIn),
             "catalog_refresh" => Ok(Self::CatalogRefresh),
             "watch_intake" => Ok(Self::WatchIntake),
             "database_maintenance" => Ok(Self::DatabaseMaintenance),

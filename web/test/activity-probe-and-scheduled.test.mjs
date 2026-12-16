@@ -375,10 +375,22 @@ test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast inst
         {
           id: "plugin-nightly",
           kind: "plugin_task",
-          name: "插件签到",
+          name: "plugin:cm.checkin:check-in",
+          friendly_name: "站点自动签到",
+          plugin_id: "cm.checkin",
+          plugin_name: "站点自动签到",
+          task_id: "check-in",
           enabled: true,
           schedule: { interval_secs: 3600 },
           last_status: "succeeded",
+        },
+        {
+          id: "plugin-fallback",
+          kind: "plugin_task",
+          name: "插件签到",
+          enabled: false,
+          schedule: { interval_secs: 86400 },
+          last_status: null,
         },
       ],
       runJob: async (id) => {
@@ -402,7 +414,9 @@ test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast inst
   const content = collectText(renderer.toJSON());
   assert.match(content, /RSS 订阅巡检/);
 
+  assert.match(content, /站点自动签到/);
   assert.match(content, /插件签到/);
+  assert.equal(renderer.root.findByProps({ href: "/settings/plugins/cm.checkin" }).type, "a");
   assert.equal(renderer.root.findByProps({ href: "/settings/plugins" }).type, "a");
   const runButtons = renderer.root
     .findAllByType("button")

@@ -201,8 +201,26 @@ priority = 10
     });
     let s1_id = create_site(&env, &srv_ok.url()).await;
 
-    api::check_in_run_for_test(&env.state).unwrap();
-    api::check_in_run_for_test(&env.state).unwrap();
+    let (st1, _, _) = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/sites/{s1_id}/check-in"),
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(st1, axum::http::StatusCode::OK);
+    let (st1_dup, _, _) = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/sites/{s1_id}/check-in"),
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(st1_dup, axum::http::StatusCode::OK);
     api::drain_plugin_events_for_test(&env.state, store::unix_now_ms().unwrap()).await;
     let traces = env.state.plugins().take_recent_checkin_traces_for_test();
     assert_eq!(traces.len(), 1);
@@ -214,7 +232,26 @@ priority = 10
     let srv_unk = StubServer::start(|| (200, "<html><body>plain</body></html>".into()));
     let s3_id = create_site(&env, &srv_unk.url()).await;
 
-    assert!(api::check_in_run_for_test(&env.state).is_err());
+    let (st2, _, _) = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/sites/{s2_id}/check-in"),
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(st2, axum::http::StatusCode::BAD_REQUEST);
+    let (st3, _, _) = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/sites/{s3_id}/check-in"),
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(st3, axum::http::StatusCode::BAD_REQUEST);
     api::drain_plugin_events_for_test(&env.state, store::unix_now_ms().unwrap()).await;
     let traces2 = env.state.plugins().take_recent_checkin_traces_for_test();
     assert!(

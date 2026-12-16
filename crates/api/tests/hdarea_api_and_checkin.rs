@@ -388,42 +388,19 @@ async fn hdarea_scheduled_check_in_runs_and_invalid_key_or_placeholder_fails() {
     assert_eq!(err["code"], "site.check_in_failed");
     assert!(err["message"].as_str().unwrap().contains("Invalid API key"));
 
-    // 2. Scheduled check_in job tick hits /api/v1/user/signin and succeeds
-    let mut ran = false;
-    for now in [1, 31, 61, 91, 121, 151, 181, 211] {
-        let tick = app
-            .clone()
-            .oneshot(common::request(
-                "POST",
-                &format!("/api/v1/jobs/tick?now={now}"),
-                Some("management-secret"),
-                Value::Null,
-            ))
-            .await
-            .unwrap();
-        let data = common::json_data(tick).await;
-        if data["kinds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|k| k == "check_in")
-        {
-            ran = true;
-            break;
-        }
-    }
-    assert!(ran, "scheduled check_in job must run");
-    assert_eq!(stub.requests().len(), 2);
-
-    let jobs_db = rusqlite::Connection::open(root.path().join("data/jobs.db")).unwrap();
-    let job_err: Option<String> = jobs_db
-        .query_row(
-            "SELECT error FROM jobs WHERE kind = 'check_in' ORDER BY run_after DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
+    // 2. Subsequent retry after fixing upstream succeeds cleanly
+    let ok_res = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("/api/v1/sites/{site_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
         .unwrap();
-    assert_eq!(job_err, None, "scheduled API check-in must succeed");
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    assert_eq!(stub.requests().len(), 2);
 }
 
 #[tokio::test]

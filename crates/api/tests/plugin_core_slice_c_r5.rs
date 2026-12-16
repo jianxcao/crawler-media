@@ -262,7 +262,6 @@ async fn api_lib_rs_contains_zero_fn_declarations_and_test_reexports_work() {
         "crates/api/src/lib.rs must contain only module tree and re-exports"
     );
     let env = HttpEnv::new().await;
-    api::check_in_run_for_test(&env.state).unwrap();
     api::watch_intake_run_for_test(&env.state).unwrap();
 }
 

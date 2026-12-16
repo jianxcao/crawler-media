@@ -228,9 +228,14 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                     </h3>
                     <div className="mt-1 flex flex-wrap items-center gap-2">
                       {pluginManaged ? (
-                        <span className="rounded bg-white/10 px-2 py-0.5 text-xs text-white/90">
-                          {intervalLabel}
-                        </span>
+                        <>
+                          <span className="rounded bg-indigo-500/20 px-2 py-0.5 text-xs font-medium text-indigo-300">
+                            插件
+                          </span>
+                          <span className="rounded bg-white/10 px-2 py-0.5 text-xs text-white/90">
+                            {intervalLabel}
+                          </span>
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -308,7 +313,18 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
 
                 {pluginManaged && (
                   <p className="mt-2 text-xs text-[var(--text-muted)]">
-                    在 <Link to="/settings/plugins" className="underline">插件设置</Link> 中启停周期任务或手动运行。修改周期需插件支持，或使用插件任务 API。
+                    在{" "}
+                    <Link
+                      to={
+                        job.plugin_id
+                          ? `/settings/plugins/${encodeURIComponent(job.plugin_id)}`
+                          : "/settings/plugins"
+                      }
+                      className="underline"
+                    >
+                      {job.plugin_name ? `${job.plugin_name} 插件设置` : "插件设置"}
+                    </Link>{" "}
+                    中启停周期任务或手动运行。修改周期需插件支持，或使用插件任务 API。
                   </p>
                 )}
 

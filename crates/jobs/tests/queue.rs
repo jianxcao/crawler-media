@@ -160,7 +160,7 @@ fn long_running_failure_starts_backoff_at_failure_time() {
 fn runner_failure_retries_until_attempt_five_stays_failed() {
     let (_dir, q) = queue();
     let job = q
-        .enqueue(jobs::JobIdentity::global(JobKind::CheckIn), "{}", 0)
+        .enqueue(jobs::JobIdentity::global(JobKind::DiscoverRefresh), "{}", 0)
         .unwrap();
     let mut last = job;
     let mut now = 0;
@@ -467,14 +467,14 @@ fn last_child_is_terminal_and_live_child_is_next() {
 fn same_concurrency_key_claims_only_one_while_running() {
     let (_dir, q) = queue();
     q.enqueue_with_key(
-        jobs::JobIdentity::global(JobKind::CheckIn),
+        jobs::JobIdentity::global(JobKind::DiscoverRefresh),
         "{}",
         0,
         Some("site:a"),
     )
     .unwrap();
     q.enqueue_with_key(
-        jobs::JobIdentity::global(JobKind::CheckIn),
+        jobs::JobIdentity::global(JobKind::DiscoverRefresh),
         "{}",
         0,
         Some("site:a"),
@@ -489,14 +489,14 @@ fn same_concurrency_key_claims_only_one_while_running() {
 fn different_concurrency_keys_claim_together() {
     let (_dir, q) = queue();
     q.enqueue_with_key(
-        jobs::JobIdentity::global(JobKind::CheckIn),
+        jobs::JobIdentity::global(JobKind::DiscoverRefresh),
         "{}",
         0,
         Some("site:a"),
     )
     .unwrap();
     q.enqueue_with_key(
-        jobs::JobIdentity::global(JobKind::CheckIn),
+        jobs::JobIdentity::global(JobKind::DiscoverRefresh),
         "{}",
         0,
         Some("site:b"),

@@ -16,10 +16,6 @@ pub use transfer::transfer_one;
 
 pub(crate) type RssBatch = (Vec<domain::Torrent>, bool, Vec<String>);
 
-pub(crate) fn notify_public(state: &ApiState, title: &str, content: &str) {
-    notify(state, title, content);
-}
-
 pub(crate) fn notify(state: &ApiState, title: &str, content: &str) {
     // Extract config synchronously (parking_lot guard must not cross await),
     // then send best-effort on the current runtime.
@@ -101,7 +97,6 @@ impl Runner for StateRunner {
             JobKind::Transfer => transfer(&self.state),
             JobKind::WatchIntake => crate::watch_intake::run(&self.state),
             JobKind::Scrape => crate::watch_scrape::run(&self.state),
-            JobKind::CheckIn => crate::check_in::run(&self.state),
             JobKind::CatalogRefresh => crate::catalog_refresh::run(&self.state, &job.payload),
             JobKind::DiscoverRefresh => crate::discover_refresh::run(&self.state),
             // 维护任务：策略解析、固定 cutoff、批间取消检查与报告都在

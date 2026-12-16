@@ -5,14 +5,13 @@ use api::router;
 use axum::http::StatusCode;
 use downloader::MemoryDownloader;
 use parking_lot::Mutex;
-use rusqlite::Connection;
 use serde_json::Value;
 use tower::ServiceExt;
 
 use super::common::*;
 
 #[tokio::test]
-async fn jobs_list_includes_check_in_def() {
+async fn jobs_list_excludes_core_check_in_def() {
     let tmp = tempfile::tempdir().unwrap();
     let app = router(state(
         tmp.path(),
@@ -34,47 +33,14 @@ async fn jobs_list_includes_check_in_def() {
     assert_eq!(response.status(), StatusCode::OK);
     let defs = json_data(response).await;
     let defs = defs.as_array().unwrap();
-    assert!(defs.iter().any(|row| row["kind"] == "check_in"), "{defs:?}");
+    assert!(
+        !defs.iter().any(|row| row["kind"] == "check_in"),
+        "scheduled check-in belongs solely to plugins, not core jobs: {defs:?}"
+    );
 }
 
 #[tokio::test]
-async fn job_tick_runs_check_in_when_a_site_exists() {
-    let tmp = tempfile::tempdir().unwrap();
-    let app = router(state(
-        tmp.path(),
-        Arc::new(Fixtures {
-            requests: Mutex::new(Vec::new()),
-            bodies: HashMap::new(),
-        }),
-        Arc::new(MemoryDownloader::new(tmp.path().join("stage"))),
-    ));
-    create_site(&app).await;
-
-    let mut saw_check_in = false;
-    for now in [1, 31, 61, 91, 121, 151, 181, 211] {
-        let response = app
-            .clone()
-            .oneshot(request(
-                "POST",
-                &format!("/api/v1/jobs/tick?now={now}"),
-                Some("management-secret"),
-                Value::Null,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = json_data(response).await;
-        let kinds = body["kinds"].as_array().unwrap();
-        if kinds.iter().any(|kind| kind == "check_in") {
-            saw_check_in = true;
-            break;
-        }
-    }
-    assert!(saw_check_in, "Check-in Job did not run");
-}
-
-#[tokio::test]
-async fn failed_site_check_in_fails_the_scheduled_job() {
+async fn missing_cookie_check_in_returns_actionable_error() {
     let tmp = tempfile::tempdir().unwrap();
     let app = router(state(
         tmp.path(),
@@ -87,7 +53,7 @@ async fn failed_site_check_in_fails_the_scheduled_job() {
     let mut site = site_payload();
     site["cookie"] = Value::Null;
     site["url"] = Value::String("http://127.0.0.1:1".into());
-    let response = app
+    let created = app
         .clone()
         .oneshot(request(
             "POST",
@@ -97,45 +63,24 @@ async fn failed_site_check_in_fails_the_scheduled_job() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let site_id = json_data(created).await["id"].as_str().unwrap().to_string();
 
-    let mut saw_check_in = false;
-    for now in [1, 31, 61, 91, 121, 151, 181, 211] {
-        let response = app
-            .clone()
-            .oneshot(request(
-                "POST",
-                &format!("/api/v1/jobs/tick?now={now}"),
-                Some("management-secret"),
-                Value::Null,
-            ))
-            .await
-            .unwrap();
-        let body = json_data(response).await;
-        if body["kinds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|kind| kind == "check_in")
-        {
-            saw_check_in = true;
-            break;
-        }
-    }
-    assert!(saw_check_in, "Check-in Job did not run");
-
-    let jobs = Connection::open(tmp.path().join("data/jobs.db")).unwrap();
-    let (status, error): (String, String) = jobs
-        .query_row(
-            "SELECT status, error FROM jobs WHERE kind = 'check_in' ORDER BY run_after DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/api/v1/sites/{site_id}/check-in"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
         .unwrap();
-    assert_eq!(status, "queued");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = json_error(response).await;
+    let msg = error["message"].as_str().unwrap();
     assert!(
-        error.contains("请人工登录并配置有效 Cookie"),
-        "缺 Cookie 必须给出可操作失败，而不是假装连接远端: {error}"
+        msg.contains("Cookie") || msg.contains("凭据"),
+        "缺 Cookie 必须给出可操作失败，而不是假装连接远端: {msg}"
     );
 }
 

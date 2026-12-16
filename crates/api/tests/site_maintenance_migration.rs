@@ -293,6 +293,45 @@ async fn builtin_plugins_bootstrap_idempotently_and_accept_site_maintenance_comm
     let (items, _) = assert_paged(st, &body);
     let t = items.iter().find(|i| i["id"] == "check-in").unwrap();
     assert_eq!(t["schedule"]["interval_secs"], 86400);
+    let task_rev = t["definition_revision"].as_i64().unwrap();
+    let (st_up, _, b_up) = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/plugins/{checkin_id}/tasks/check-in/update"),
+            Some(TOKEN),
+            &[
+                ("If-Match", &format!("\"{task_rev}\"")),
+                ("Idempotency-Key", "site-maint-enable-task"),
+            ],
+            Some(json!({ "enabled": true, "schedule": { "interval_secs": 86400 }, "config": {} })),
+        ))
+        .await;
+    assert_ok(st_up, &b_up, StatusCode::ACCEPTED);
+
+    // /api/v1/jobs?scope=system exposes the plugin's friendly manifest name
+    // (not the raw `plugin:cm.checkin:check-in` ID) and excludes legacy `check_in`.
+    let (st_jobs, _, body_jobs) = env
+        .send(req_json(
+            "GET",
+            "/api/v1/jobs?scope=system",
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    let job_defs = assert_ok(st_jobs, &body_jobs, StatusCode::OK);
+    let defs = job_defs.as_array().unwrap();
+    assert!(
+        !defs.iter().any(|row| row["kind"] == "check_in"),
+        "legacy core check_in job must not exist: {defs:?}"
+    );
+    let plugin_job = defs
+        .iter()
+        .find(|row| row["kind"] == "plugin_task" && row["plugin_id"] == "cm.checkin")
+        .unwrap_or_else(|| panic!("cm.checkin plugin task must appear in /api/v1/jobs: {defs:?}"));
+    assert_eq!(plugin_job["friendly_name"], "Checkin");
+    assert_eq!(plugin_job["plugin_name"], "Checkin");
+    assert_eq!(plugin_job["task_id"], "check-in");
 
     let rev = maint["revision"].as_i64().unwrap();
     let etag = format!("\"{rev}\"");
@@ -483,7 +522,7 @@ async fn assert_unknown_receipt_freezes_checkin(env: &HttpEnv, srv: &StubServer)
     assert_eq!(srv.calls.load(Ordering::SeqCst), calls_before);
 }
 
-fn assert_boost_check_deleted(env: &HttpEnv, site_id_str: &str) {
+async fn assert_boost_check_deleted(env: &HttpEnv, site_id_str: &str) {
     env.state
         .store()
         .put_setting(
@@ -491,7 +530,15 @@ fn assert_boost_check_deleted(env: &HttpEnv, site_id_str: &str) {
             &json!({ "enabled": true, "budget_bytes": 1 }).to_string(),
         )
         .unwrap();
-    let _ = api::check_in_run_for_test(&env.state);
+    let _ = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/sites/{site_id_str}/check-in"),
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
     let boost_raw = env
         .state
         .store()
@@ -578,7 +625,7 @@ async fn receipts_freeze_on_unknown_allow_retry_on_challenge_and_preserve_manual
     );
 
     assert_unknown_receipt_freezes_checkin(&env, &srv).await;
-    assert_boost_check_deleted(&env, site_id_str);
+    assert_boost_check_deleted(&env, site_id_str).await;
 }
 
 #[tokio::test]
@@ -748,12 +795,33 @@ search:
         })
         .unwrap();
 
-    api::check_in_run_for_test(&env.state).unwrap();
+    // 1) Framework::Api site WITH maintenance plugin -> executed via maintenance provider
+    let (st_api, _, body_api) = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/sites/{api_site_id}/check-in"),
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    let _ = assert_ok(st_api, &body_api, StatusCode::OK);
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
-        "Framework::Api site with enabled maintenance provider must not be skipped"
+        "Framework::Api site with enabled maintenance provider must execute plugin"
     );
+    // 2) Builtin Framework::Api site (mteam) WITHOUT maintenance provider -> rejected as unsupported
+    let (st_mteam, _, _) = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/sites/{mteam_id}/check-in"),
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(st_mteam, StatusCode::BAD_REQUEST);
 
     // Verify CAS cookie race preservation on NexusPHP site: if cookie changes mid-flight,
     // save_site_if_current preserves manual cookie while keeping Completed receipt.

@@ -15,52 +15,6 @@ use crate::management::ApiState;
 
 const MAX_CHECK_IN_BODY_BYTES: u64 = 5 * 1024 * 1024;
 
-pub fn run(state: &ApiState) -> Result<(), String> {
-    let sites = state
-        .store
-        .list_enabled_sites()
-        .map_err(|e| e.to_string())?;
-    tracing::info!(
-        "【站点签到】开始执行周期性签到与保活任务，已启用站点数量: {}",
-        sites.len()
-    );
-    let mut failures = Vec::new();
-    for site in sites {
-        let Some(observed) = state
-            .store
-            .observe_site(site.id)
-            .map_err(|e| e.to_string())?
-        else {
-            continue;
-        };
-        let site = observed.site().clone();
-        if !site.enabled {
-            continue;
-        }
-
-        tracing::info!(site = %site.name, site_id = %site.id, "【站点签到】正在执行站点签到/保活请求");
-        let result = crate::site_maintenance::run_scheduled_check_in_for_site(state, observed);
-        match result {
-            Ok(()) => {
-                tracing::info!(site = %site.name, site_id = %site.id, "【站点签到】签到/保活成功");
-            }
-            Err(error) => {
-                let clean = hooks::sanitize_reason(&error);
-                tracing::error!(site = %site.name, site_id = %site.id, error = %clean, "【站点签到】签到/保活失败");
-                let title = format!("站点签到失败：{}", site.name);
-                crate::worker::notify_public(state, &title, &clean);
-                failures.push(format!("{}: {clean}", site.name));
-            }
-        }
-    }
-    tracing::info!("【站点签到】本轮签到检查完成");
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("站点签到失败: {}", failures.join("; ")))
-    }
-}
-
 pub(crate) fn site_target_policy_from_parts(
     override_policy: Option<&TargetPolicy>,
     self_listen: Option<SocketAddr>,

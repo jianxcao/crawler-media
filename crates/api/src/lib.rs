@@ -40,8 +40,6 @@ mod watch_intake;
 mod watch_ledger;
 mod watch_scrape;
 pub mod worker;
-#[doc(hidden)]
-pub use check_in::run as check_in_run_for_test;
 pub use scrape_store::ScrapeStoreExt;
 #[doc(hidden)]
 pub use watch_intake::run as watch_intake_run_for_test;

@@ -43,16 +43,6 @@ pub fn seed_instance_defs(queue: &Queue) -> Result<(), jobs::JobError> {
         concurrency_key: Some("scrape".into()),
     })?;
     queue.ensure_def(NewDef {
-        kind: JobKind::CheckIn,
-        scope: jobs::JobScope::Global,
-        name: "Check-in".into(),
-        enabled: true,
-        schedule: Some(Schedule::Interval { secs: 86400 }),
-        payload: "{}".into(),
-        timeout_secs: Some(120),
-        concurrency_key: Some("check_in".into()),
-    })?;
-    queue.ensure_def(NewDef {
         kind: JobKind::DiscoverRefresh,
         scope: jobs::JobScope::Global,
         name: "发现页榜单每日预热".into(),

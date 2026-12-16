@@ -21,9 +21,17 @@ use crate::http::{err, ok, ok_list};
 use crate::maintenance::MaintenancePolicy;
 use crate::management::ApiState;
 
-fn job_friendly_name(name: &str, media_title: Option<&str>) -> String {
+fn job_friendly_name(name: &str, meta: &titles::DefDisplayMeta) -> String {
+    if let Some(plugin_name) = meta.plugin_name.as_deref() {
+        if meta.plugin_task_count > 1
+            && let Some(task_id) = meta.task_id.as_deref()
+        {
+            return format!("{plugin_name} · {task_id}");
+        }
+        return plugin_name.to_string();
+    }
     if name.starts_with("search ") || name.starts_with("catalog ") {
-        if let Some(title) = media_title {
+        if let Some(title) = meta.media_title.as_deref() {
             if name.starts_with("search ") {
                 format!("自动搜索《{title}》")
             } else {
@@ -38,7 +46,6 @@ fn job_friendly_name(name: &str, media_title: Option<&str>) -> String {
             "Transfer" => "媒体文件入库整理".into(),
             "Watch intake" => "监控目录变动吸纳入库".into(),
             "Scrape" => "元数据与封面刮削".into(),
-            "Check-in" => "站点每日自动签到".into(),
             _ => name.to_string(),
         }
     }
@@ -55,22 +62,6 @@ fn job_last_status<'a>(
         (_, Some(r)) => Some(r.status.as_str()),
         (Some(l), None) => Some(l.status.as_str()),
         (None, None) => None,
-    }
-}
-
-/// 渲染 def 需要的 media title（scope → Subscribe/Media → Store）。
-fn def_media_title(def: &jobs::JobDef, store: &crate::Store) -> Option<String> {
-    match def.scope {
-        jobs::JobScope::Subscribe(id) => store
-            .get_subscribe(id)
-            .ok()
-            .flatten()
-            .and_then(|subscribe| store.get_media(subscribe.media_id).ok().flatten())
-            .map(|media| media.title),
-        jobs::JobScope::Media(id) => store.get_media(id).ok().flatten().map(|media| media.title),
-        jobs::JobScope::Global
-        | jobs::JobScope::PluginTask(_)
-        | jobs::JobScope::PluginOperation(_) => None,
     }
 }
 
@@ -134,16 +125,16 @@ fn maintenance_report(live: Option<&jobs::Job>, last: Option<&jobs::Job>) -> Opt
         .or_else(|| live.and_then(|job| job.progress.clone()))
 }
 
-/// 纯渲染：调用方在锁外传入预先取好的 media title。
+/// 纯渲染：调用方在锁外传入预先取好的展示元数据（媒体名 / 插件名）。
 fn def_json(
     def: &jobs::JobDef,
     live: Option<&jobs::Job>,
     last: Option<&jobs::Job>,
-    media_title: Option<&str>,
+    meta: &titles::DefDisplayMeta,
     admin: bool,
 ) -> Value {
     let payload_val: Value = serde_json::from_str(&def.payload).unwrap_or_else(|_| json!({}));
-    let friendly_name = job_friendly_name(&def.name, media_title);
+    let friendly_name = job_friendly_name(&def.name, meta);
     let last_error = last
         .and_then(|job| job.error.as_deref())
         .or_else(|| live.and_then(|job| job.error.as_deref()))
@@ -191,11 +182,22 @@ fn def_json(
         if let Some(report) = maintenance_report(live, last) {
             object.insert("last_report".into(), Value::String(report));
         }
+        if def.kind == JobKind::PluginTask {
+            if let Some(plugin_id) = meta.plugin_id.as_ref() {
+                object.insert("plugin_id".into(), Value::String(plugin_id.clone()));
+            }
+            if let Some(plugin_name) = meta.plugin_name.as_ref() {
+                object.insert("plugin_name".into(), Value::String(plugin_name.clone()));
+            }
+            if let Some(task_id) = meta.task_id.as_ref() {
+                object.insert("task_id".into(), Value::String(task_id.clone()));
+            }
+        }
     }
     rendered
 }
 
-/// 单个 def 的渲染便捷入口（仍需 Store 取 media title）。
+/// 单个 def 的渲染便捷入口（仍需 Store 取媒体名 / 插件名）。
 fn def_json_with_store(
     def: &jobs::JobDef,
     live: Option<&jobs::Job>,
@@ -203,13 +205,8 @@ fn def_json_with_store(
     store: &crate::Store,
     admin: bool,
 ) -> Value {
-    def_json(
-        def,
-        live,
-        last,
-        def_media_title(def, store).as_deref(),
-        admin,
-    )
+    let meta = titles::single_display_meta(store, def);
+    def_json(def, live, last, &meta, admin)
 }
 
 #[derive(Deserialize)]
@@ -304,10 +301,11 @@ fn list_jobs_blocking(state: &ApiState, user_id: UserId, query: &ListJobsQuery) 
         }
     };
     let selected = select_rows(visible_defs, children, query);
-    // 4) Store 只读 scope：只取渲染所需的 media title。
-    let titles = match with_bounded_store(state, |store| titles::selected_titles(store, &selected))
-    {
-        Ok(Ok(titles)) => titles,
+    // 4) Store 只读 scope：只取渲染所需的媒体名与插件名。
+    let display_meta = match with_bounded_store(state, |store| {
+        titles::selected_display_meta(store, &selected)
+    }) {
+        Ok(Ok(meta)) => meta,
         Ok(Err(error)) => {
             return jobs_budget_response(crate::blocking_budget::BlockingError::Worker(
                 error.to_string(),
@@ -318,15 +316,9 @@ fn list_jobs_blocking(state: &ApiState, user_id: UserId, query: &ListJobsQuery) 
     // 5) 释放 reader 后渲染。
     let listed: Vec<Value> = selected
         .into_iter()
-        .zip(titles)
-        .map(|((def, live, last), title)| {
-            def_json(
-                &def,
-                live.as_ref(),
-                last.as_ref(),
-                title.as_deref(),
-                is_admin,
-            )
+        .zip(display_meta)
+        .map(|((def, live, last), meta)| {
+            def_json(&def, live.as_ref(), last.as_ref(), &meta, is_admin)
         })
         .collect();
     ok_list(listed).into_response()
