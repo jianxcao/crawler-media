@@ -145,10 +145,9 @@ async fn trust_keys_list_cursor_pagination_and_query_validation() {
             None => break,
         }
     }
-    assert!(seen_labels.contains(&"crawler-media Official Plugins".to_string()));
     assert!(seen_labels.contains(&"Key One".to_string()));
     assert!(seen_labels.contains(&"Key Two".to_string()));
-    assert_eq!(seen_labels.len(), 3);
+    assert_eq!(seen_labels.len(), 2);
 
     for bad_q in ["limit=0", "limit=201", "offset=0", "cursor="] {
         let (st_b, _, b_b) = env

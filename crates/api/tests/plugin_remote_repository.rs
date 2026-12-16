@@ -100,7 +100,7 @@ async fn setup_local_repo(env: &HttpEnv, addr: SocketAddr, key: &TestSigningKey)
 }
 
 #[tokio::test]
-async fn plugin_repositories_crud_and_official_trust_key_seeded() {
+async fn plugin_repositories_crud_without_seeding_official_trust_key() {
     let env = HttpEnv::new().await;
     let (st_mem, _) = get_json(&env, "/api/v1/plugin-repositories", &env.member_token).await;
     assert_eq!(st_mem, StatusCode::FORBIDDEN);
@@ -118,9 +118,8 @@ async fn plugin_repositories_crud_and_official_trust_key_seeded() {
     let (st_tk, b_tk) = get_json(&env, "/api/v1/plugin-trust-keys", TOKEN).await;
     let (keys, _) = assert_paged(st_tk, &b_tk);
     assert!(
-        keys.iter().any(|k| {
-            k["label"] == "crawler-media Official Plugins" && k["status"] == "trusted"
-        })
+        keys.is_empty(),
+        "bootstrap must not seed legacy official signing trust key: {keys:?}"
     );
 
     let save = json!({

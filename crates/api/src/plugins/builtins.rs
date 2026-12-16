@@ -11,13 +11,10 @@ use indexer::{
     MaintenanceState, ProviderAvailability, ProviderSource,
 };
 use parking_lot::Mutex;
-use plugin_package::{
-    ComponentManifest, MaintenanceManifest, PluginManifest, parse_minisign_public_key,
-};
+use plugin_package::{ComponentManifest, MaintenanceManifest, PluginManifest};
 use store::Store;
 use store::plugins::{
-    PinPluginTrustKey, PluginGrant, PluginGrantScope, PluginLifecycleObservation,
-    PluginVersionMetadata,
+    PluginGrant, PluginGrantScope, PluginLifecycleObservation, PluginVersionMetadata,
 };
 use uuid::Uuid;
 
@@ -27,7 +24,6 @@ use crate::management::ApiState;
 pub const BUILTIN_NEXUSPHP_MAINTENANCE_PLUGIN_ID: &str = "builtin.nexusphp-maintenance";
 pub const BUILTIN_NEXUSPHP_MAINTENANCE_PROVIDER_ID: &str =
     "plugin:builtin.nexusphp-maintenance/default";
-pub const OFFICIAL_PLUGIN_REPO_PUBLIC_KEY: &str = "untrusted comment: minisign public key 860ADD6B5472C243\nRWRDwnJUa90Khi7jSeMH9D+T2XVsggC75qPaPKucTtXW0e2m0fqxWAbu";
 
 fn nexusphp_manifest_json() -> String {
     let manifest = PluginManifest {
@@ -123,45 +119,6 @@ fn ensure_builtin_plugin(
     Ok(())
 }
 
-fn seed_official_repo_trust_key(store: &Store) {
-    let parsed = match parse_minisign_public_key(OFFICIAL_PLUGIN_REPO_PUBLIC_KEY) {
-        Ok(k) => k,
-        Err(err) => {
-            tracing::error!(error = %err, "Invalid embedded official plugin trust key");
-            return;
-        }
-    };
-    let mut after: Option<String> = None;
-    loop {
-        let page = match store.list_plugin_trust_keys(after.as_deref(), Some(200)) {
-            Ok(p) => p,
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed to list trust keys while seeding official key");
-                return;
-            }
-        };
-        if page.items.iter().any(|k| k.key.key_id == parsed.key_id) {
-            return;
-        }
-        match page.next_cursor {
-            Some(next) if after.as_deref() != Some(next.as_str()) => after = Some(next),
-            _ => break,
-        }
-    }
-    if let Err(err) = store.pin_plugin_trust_key(&PinPluginTrustKey {
-        key_id: parsed.key_id.clone(),
-        label: "crawler-media Official Plugins".into(),
-        public_key: OFFICIAL_PLUGIN_REPO_PUBLIC_KEY.into(),
-        fingerprint: parsed.fingerprint,
-        actor: "system".into(),
-    }) && !matches!(
-        err,
-        store::StoreError::Plugin(store::plugins::PluginError::Conflict)
-    ) {
-        tracing::warn!(error = %err, key_id = %parsed.key_id, "Failed to seed official plugin trust key");
-    }
-}
-
 pub(crate) fn bootstrap_builtin_plugins(state: &ApiState) {
     let maint_ver = PluginVersionMetadata {
         plugin_id: BUILTIN_NEXUSPHP_MAINTENANCE_PLUGIN_ID.into(),
@@ -196,7 +153,6 @@ pub(crate) fn bootstrap_builtin_plugins(state: &ApiState) {
     if let Err(err) = ensure_builtin_plugin(&state.store, maint_ver, maint_grants) {
         tracing::error!(error = %err, "Failed to bootstrap builtin.nexusphp-maintenance plugin");
     }
-    seed_official_repo_trust_key(&state.store);
 }
 
 pub(crate) struct BuiltinNexusPhpMaintenanceProvider {
