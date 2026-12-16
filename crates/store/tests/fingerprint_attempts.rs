@@ -352,3 +352,60 @@ fn list_season_fingerprint_attempts_selects_latest_across_more_than_64_episodes(
     assert_eq!(recent[46].attempt_id, "latest-e01");
     assert_eq!(recent[47].attempt_id, "multi-latest");
 }
+
+#[test]
+fn capture_attempt_budget_reads_only_the_requested_episode_and_kind() {
+    use store::stats::StatsScope;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Store::open(temp.path().join("data")).unwrap();
+    store.relax_sync_for_scale_seed();
+    for (i, status) in ["succeeded", "failed", "cancelled", "running"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut row = attempt(&format!("own-{i}"), status);
+        row.started_at_ms += i as i64;
+        if i == 3 {
+            row.window_start_ms = 120_000;
+        }
+        store.begin_fingerprint_attempt(&row).unwrap();
+    }
+    let mut outro = attempt("own-outro", "failed");
+    outro.kind = "outro".into();
+    store.begin_fingerprint_attempt(&outro).unwrap();
+    let mut previous_job = attempt("old-job", "succeeded");
+    previous_job.job_id = "job-0".into();
+    store.begin_fingerprint_attempt(&previous_job).unwrap();
+    let measure = || {
+        let (windows, stats) = store.with_stats(StatsScope::Library, || {
+            store.fingerprint_attempt_windows_for_target("job-1", "ledger-1", "intro")
+        });
+        assert_eq!(
+            windows.unwrap(),
+            [
+                (100_000, 140_000),
+                (100_000, 140_000),
+                (100_000, 140_000),
+                (120_000, 140_000)
+            ]
+        );
+        stats.vm_steps
+    };
+    let small = measure();
+    store
+        .with_writer(store::Db::Library, |conn| {
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO fingerprint_attempts
+             SELECT 'noise-'||i,'job-1','other-episode-'||i,'intro',
+                    0,180000,'seed_capture',0,1,'failed',NULL,'{}' FROM n",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let large = measure();
+    println!("capture budget SQLite VM steps: baseline {small}, large season {large}");
+    assert!(small > 0 && large <= small + 100, "{small} -> {large}");
+}

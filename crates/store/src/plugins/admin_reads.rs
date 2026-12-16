@@ -24,6 +24,7 @@ pub struct PluginConfigSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginTaskReceiptSummary {
     pub operation_id: uuid::Uuid,
+    pub job_id: Option<domain::JobId>,
     pub kind: String,
     pub generation: Option<i64>,
     pub state: PluginOperationState,
@@ -115,6 +116,17 @@ fn parse_state(raw: &str) -> rusqlite::Result<PluginOperationState> {
         "unknown" => Ok(PluginOperationState::Unknown),
         _ => Err(rusqlite::Error::InvalidQuery),
     }
+}
+
+fn task_dispatch_job_id(result: Option<&str>) -> Result<Option<domain::JobId>, StoreError> {
+    #[derive(serde::Deserialize)]
+    struct DispatchResult {
+        job_id: domain::JobId,
+    }
+    result
+        .map(|raw| serde_json::from_str::<DispatchResult>(raw).map(|r| r.job_id))
+        .transpose()
+        .map_err(Into::into)
 }
 
 impl App<'_> {
@@ -393,16 +405,34 @@ impl App<'_> {
             plugin_id: plugin_id.into(),
             task_id: task_id.into(),
         })?;
+        // Runtime commands are scoped by the task subject. Admin requests
+        // retain their actor subject for idempotency and record the target
+        // task in a host-generated cause. Do not match client request paths.
         let tx = crate::read_tx(self.app)?;
         let mut stmt = tx.prepare(
-            "SELECT o.operation_id,o.kind,o.generation,o.state,o.phase,c.effect,c.target_scopes,o.created_at,o.updated_at FROM plugin_operations o JOIN plugin_commands c ON c.operation_id=o.operation_id WHERE o.subject=?1 AND o.operation_id>?2 ORDER BY o.operation_id LIMIT ?3",
+            "SELECT o.operation_id,o.kind,o.generation,o.state,o.phase,c.effect,
+                    c.target_scopes,o.created_at,o.updated_at,result.value
+             FROM plugin_operations o
+             JOIN plugin_commands c ON c.operation_id=o.operation_id
+             LEFT JOIN settings result ON result.key=?7 || o.operation_id
+               AND c.command_class='management' AND o.kind='task-run'
+               AND o.state='succeeded' AND o.phase='dispatched'
+             WHERE o.operation_id>?2 AND o.plugin_id=?4
+               AND (o.subject=?1 OR (c.command_class='management'
+                    AND ((o.kind='task-run' AND c.cause_id=?5)
+                         OR (o.kind='task-update' AND c.cause_id=?6))))
+             ORDER BY o.operation_id LIMIT ?3",
         )?;
         let raw = stmt
             .query_map(
                 params![
                     subject,
                     after.map(|id| id.to_string()).unwrap_or_default(),
-                    (cap + 1) as i64
+                    (cap + 1) as i64,
+                    plugin_id,
+                    format!("task-run:{plugin_id}:{task_id}"),
+                    format!("task-update:{plugin_id}:{task_id}"),
+                    super::staged_operations::RESULT_PREFIX,
                 ],
                 |r| {
                     Ok((
@@ -415,6 +445,7 @@ impl App<'_> {
                         r.get::<_, String>(6)?,
                         r.get::<_, i64>(7)?,
                         r.get::<_, i64>(8)?,
+                        r.get::<_, Option<String>>(9)?,
                     ))
                 },
             )?
@@ -424,9 +455,21 @@ impl App<'_> {
         let items = raw
             .into_iter()
             .map(
-                |(id, kind, generation, state, phase, effect, targets, created_at, updated_at)| {
+                |(
+                    id,
+                    kind,
+                    generation,
+                    state,
+                    phase,
+                    effect,
+                    targets,
+                    created_at,
+                    updated_at,
+                    result,
+                )| {
                     Ok(PluginTaskReceiptSummary {
                         operation_id: uuid::Uuid::parse_str(&id)?,
+                        job_id: task_dispatch_job_id(result.as_deref())?,
                         kind,
                         generation,
                         state: parse_state(&state)
@@ -555,6 +598,16 @@ impl Store {
         plugin_id: &str,
     ) -> Result<Option<PluginOperation>, StoreError> {
         self.with_app_read(|app| app.get_active_plugin_operation(plugin_id))
+    }
+
+    pub fn count_unknown_plugin_operations(&self, plugin_id: &str) -> Result<usize, StoreError> {
+        self.with_app_read(|app| {
+            Ok(app.app.query_row(
+                "SELECT COUNT(*) FROM plugin_operations WHERE plugin_id=?1 AND state='unknown'",
+                [plugin_id],
+                |row| row.get(0),
+            )?)
+        })
     }
 
     pub fn list_plugin_operations_admin(

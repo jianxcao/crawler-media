@@ -348,7 +348,7 @@ impl PluginService {
                     .map(|r| TaskReceiptView {
                         command_id: r.operation_id,
                         operation_id: r.operation_id,
-                        job_id: None,
+                        job_id: r.job_id.map(|id| id.to_string()),
                         scope: r.targets,
                         generation: r.generation,
                         state: r.state,

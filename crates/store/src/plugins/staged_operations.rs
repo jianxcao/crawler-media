@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 const INTENT_PREFIX: &str = "plugin_op.intent.";
 const LOCK_PREFIX: &str = "plugin_op.install_lock.";
-const RESULT_PREFIX: &str = "plugin_op.result.";
+pub(super) const RESULT_PREFIX: &str = "plugin_op.result.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

@@ -280,20 +280,20 @@ async fn p1_spawned_event_dispatcher_releases_store_arc_when_state_drops() {
     state.chapter_frames().shutdown().await.unwrap();
     drop(state);
 
-    for _ in 0..10 {
-        if weak_plugins.upgrade().is_none() && weak_store.upgrade().is_none() {
-            break;
+    // The dispatcher can already be draining SQLite in spawn_blocking.
+    // Advancing Tokio's clock cannot advance that worker's real work.
+    tokio::time::resume();
+    let released = tokio::time::timeout(Duration::from_secs(5), async {
+        while weak_plugins.strong_count() != 0 || weak_store.strong_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::advance(Duration::from_secs(3)).await;
-        tokio::task::yield_now().await;
-    }
+    })
+    .await;
     assert!(
-        weak_plugins.upgrade().is_none(),
-        "background event dispatcher must not retain strong PluginService reference after ApiState drops"
-    );
-    assert!(
-        weak_store.upgrade().is_none(),
-        "background event dispatcher must not retain strong Store reference after ApiState drops"
+        released.is_ok(),
+        "dropping ApiState must release dispatcher refs, PluginService={}, Store={}",
+        weak_plugins.strong_count(),
+        weak_store.strong_count(),
     );
 }
 

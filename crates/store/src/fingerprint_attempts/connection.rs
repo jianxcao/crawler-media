@@ -161,6 +161,24 @@ impl crate::LibraryConnection<'_> {
         Ok(true)
     }
 
+    pub(super) fn fingerprint_attempt_windows_for_target(
+        &self,
+        job_id: &str,
+        file_id: &str,
+        kind: &str,
+    ) -> Result<Vec<(i64, i64)>, StoreError> {
+        let mut stmt = self.library.prepare(
+            "SELECT window_start_ms, window_end_ms FROM fingerprint_attempts
+             WHERE job_id = ?1 AND file_id = ?2 AND kind = ?3 ORDER BY started_at_ms ASC",
+        )?;
+        let windows = stmt
+            .query_map(params![job_id, file_id, kind], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(windows)
+    }
+
     pub fn list_fingerprint_attempts_for_job(
         &self,
         job_id: &str,

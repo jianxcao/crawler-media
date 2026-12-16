@@ -353,7 +353,26 @@ async fn task_update_run_receipts_and_trust_key_list_queries() {
         .list_task_receipts(&state, "org.example.tasks", "sync", None, Some(20))
         .await
         .unwrap();
-    assert!(receipts.items.is_empty());
+    assert_eq!(receipts.items.len(), 2, "{:?}", receipts.items);
+    let definition = receipts
+        .items
+        .iter()
+        .find(|receipt| receipt.operation_id == upd_op.operation_id)
+        .expect("configuration operation has a task receipt");
+    assert_eq!(definition.phase, "task-updated");
+    assert_eq!(definition.state, PluginOperationState::Succeeded);
+    assert!(
+        definition.job_id.is_none(),
+        "updating a definition does not dispatch a Job"
+    );
+    let dispatch = receipts
+        .items
+        .iter()
+        .find(|receipt| receipt.operation_id == run_op.operation_id)
+        .expect("manual run has a task receipt");
+    assert_eq!(dispatch.phase, "dispatched");
+    assert_eq!(dispatch.state, run_op.state);
+    assert_eq!(dispatch.job_id, run_op.job_id);
 
     let p_now = state
         .plugins()

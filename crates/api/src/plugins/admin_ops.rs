@@ -297,14 +297,7 @@ impl PluginService {
             let p = store.get_plugin(&pid)?.ok_or_else(|| {
                 PluginServiceError::not_found("plugin.missing", "plugin not found")
             })?;
-            let unknown_ops = store
-                .unresolved_plugin_commands(None, Some(200))?
-                .into_iter()
-                .filter(|u| {
-                    u.operation.plugin_id.as_deref() == Some(pid.as_str())
-                        && u.operation.state == PluginOperationState::Unknown
-                })
-                .count();
+            let unknown_ops = store.count_unknown_plugin_operations(&pid)?;
             Ok((p, unknown_ops))
         })
         .await?;

@@ -226,6 +226,7 @@ async fn capture_pending(
 ) -> Result<(), String> {
     let job_id = &request.job_id;
     let policy = &request.policy;
+    let ledger_id = unit.row.file.file_id.to_string();
     let mut captured_plan = plan.clone();
     initialize_searches(unit, request, &mut captured_plan)?;
     for index in 0..captured_plan.searches.len() {
@@ -237,19 +238,17 @@ async fn capture_pending(
             .clone()
             .unwrap_or_else(|| "scheduled_capture".into());
         let kind = captured_plan.searches[index].kind;
-        let receipts = manager
+        let windows = manager
             .store
-            .list_fingerprint_attempts_for_job(&job_id)
+            .fingerprint_attempt_windows_for_target(
+                job_id,
+                &ledger_id,
+                super::intro_search::name(kind),
+            )
             .map_err(|e| e.to_string())?;
         let search = &mut captured_plan.searches[index];
-        for receipt in receipts.iter().filter(|a| {
-            a.ledger_id == unit.row.file.file_id.to_string()
-                && a.kind == super::intro_search::name(kind)
-        }) {
-            search.record(marker::SampleWindow::new(
-                receipt.window_start_ms,
-                receipt.window_end_ms,
-            ));
+        for (start, end) in windows {
+            search.record(marker::SampleWindow::new(start, end));
         }
         if !search.windows.contains(&window) && search.windows.len() >= policy.max_windows_per_kind
         {
@@ -406,13 +405,13 @@ async fn capture_kind(
         .map_err(|e| e.to_string())?;
     let mut attempts = manager
         .store
-        .list_fingerprint_attempts_for_job(job_id)
+        .fingerprint_attempt_windows_for_target(
+            job_id,
+            &descriptor.ledger_id,
+            super::intro_search::name(kind),
+        )
         .map_err(|e| e.to_string())?
-        .iter()
-        .filter(|a| {
-            a.ledger_id == descriptor.ledger_id && a.kind == super::intro_search::name(kind)
-        })
-        .count();
+        .len();
     let result = crate::fingerprint_job::adaptive::capture::capture_bounded_sample(
         &context,
         &request,

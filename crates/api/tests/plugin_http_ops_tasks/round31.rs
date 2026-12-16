@@ -685,3 +685,56 @@ async fn round31_periodic_claim_cannot_start_under_a_new_task_revision() {
     api::plugins::run_task_job(&env.state, &new).unwrap();
     assert_eq!(*capture.0.lock(), vec![(next.id, None)]);
 }
+
+#[tokio::test]
+async fn manual_receipts_keep_their_exact_dispatched_job_after_pruning() {
+    let (env, _) = installed().await;
+    wait_for_next_run(&env);
+    let first = post(&env, "run", "receipt-first", json!({"input": {}})).await;
+    let first_job = job_id(&first);
+    {
+        let writer = env.state.jobs();
+        let queue = writer.acquire().unwrap();
+        assert_eq!(queue.claim(1010, 1).unwrap()[0].id, first_job);
+        queue.succeed(first_job, 1010).unwrap();
+        queue.prune_terminal_jobs(2000, 100, false).unwrap();
+        assert!(queue.get(first_job).unwrap().is_none());
+    }
+    let second = post(&env, "run", "receipt-second", json!({"input": {}})).await;
+    assert_ne!(first["job_id"], second["job_id"]);
+    let path = format!("/api/v1/plugins/{PID}/tasks/check-in/receipts");
+    let mut cursor = None;
+    let mut receipts = Vec::new();
+    loop {
+        let url = match &cursor {
+            None => format!("{path}?limit=1"),
+            Some(cursor) => format!("{path}?limit=1&cursor={cursor}"),
+        };
+        let (status, _, body) = env
+            .send(req_json("GET", &url, Some(TOKEN), &[], None))
+            .await;
+        let (items, next) = super::assert_paged(status, &body);
+        assert_eq!(items.len(), 1, "missing task receipt, response: {body}");
+        receipts.extend(items.iter().cloned());
+        assert!(receipts.len() <= 3, "receipt paging did not advance");
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(receipts.len(), 3);
+    for operation in [&first, &second] {
+        let receipt = receipts
+            .iter()
+            .find(|r| r["operation_id"] == operation["operation_id"])
+            .unwrap();
+        assert_eq!(receipt["state"], "succeeded");
+        assert_eq!(receipt["phase"], "dispatched");
+        assert_eq!(receipt["job_id"], operation["job_id"], "{receipt}");
+    }
+    let updated = receipts
+        .iter()
+        .find(|r| r["phase"] == "task-updated")
+        .unwrap();
+    assert!(updated["job_id"].is_null());
+}

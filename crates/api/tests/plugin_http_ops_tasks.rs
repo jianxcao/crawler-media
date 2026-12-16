@@ -556,3 +556,66 @@ mod round31;
 
 #[path = "plugin_http_ops_tasks/live_save.rs"]
 mod live_save;
+
+#[tokio::test]
+async fn plugin_metrics_counts_unknown_operations_beyond_the_first_global_page() {
+    let env = HttpEnv::new().await;
+    env.enable_dev_mode().await;
+    const PID: &str = "org.example.metricsoverflow";
+    const OTHER: &str = "org.example.metricsother";
+    for plugin_id in [PID, OTHER] {
+        let pkg = build_task_package(plugin_id, "1.0.0", 1, false);
+        env.install_pkg(&pkg, None, json!([])).await;
+    }
+    let store = env.state.store();
+    for (plugin_id, unknown_count) in [(PID, 201), (OTHER, 2)] {
+        let revision = store.get_plugin(plugin_id).unwrap().unwrap().revision;
+        for idx in 0..=unknown_count {
+            let key = format!("metrics-fixture-{plugin_id}-{idx}");
+            let op = store
+                .accept_plugin_operation(&AcceptPluginOperation {
+                    plugin_id: Some(plugin_id.into()),
+                    subject: PluginSubject::User(admin_id()),
+                    idempotency_key: key.clone(),
+                    request: CanonicalPluginRequest {
+                        method: "POST".into(),
+                        path: format!("/plugins/{plugin_id}/commands"),
+                        body_digest: [7u8; 32],
+                    },
+                    kind: "disable".into(),
+                    expected_revision: Some(revision),
+                    expected_generation: None,
+                    cause: PluginCommandCause::root(key),
+                })
+                .unwrap()
+                .operation;
+            // Leave one ordinary queued command for each plugin; do not count it.
+            if idx < unknown_count {
+                let claim = store
+                    .claim_plugin_command(op.operation_id, op.revision, None, 0, 1000)
+                    .unwrap();
+                store
+                    .record_plugin_command_interruption(
+                        op.operation_id,
+                        claim.revision(),
+                        None,
+                        claim.attempt(),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    for (plugin_id, expected) in [(PID, 201), (OTHER, 2)] {
+        let (status, _, body) = env
+            .send(req_json(
+                "GET",
+                &format!("/api/v1/plugins/{plugin_id}/metrics"),
+                Some(TOKEN),
+                &[],
+                None,
+            ))
+            .await;
+        let metrics = assert_ok(status, &body, StatusCode::OK);
+        assert_eq!(metrics["unknown_operations"], expected, "{metrics}");
+    }
+}

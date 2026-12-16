@@ -264,6 +264,22 @@ test("sdk.tasks does not implicitly enable a task and preserves pagination and r
               phase: "done",
               observed_at: "2026-11-24T00:00:00Z",
             },
+            {
+              operation_id: "op-scheduled",
+              scope: [],
+              job_id: "00000000-0000-0000-0000-000000000002",
+              state: "succeeded",
+              phase: "dispatched",
+              observed_at: "2026-11-24T00:00:01Z",
+            },
+            {
+              operation_id: "op-config",
+              scope: [],
+              job_id: null,
+              state: "succeeded",
+              phase: "task-updated",
+              observed_at: "2026-11-24T00:00:02Z",
+            },
           ],
           next_cursor: "cur-rc-2",
         }),
@@ -327,6 +343,10 @@ test("sdk.tasks does not implicitly enable a task and preserves pagination and r
   const rcPage = await disabledHost.sdk.tasks.receipts("check-in", { cursor: "00000000-0000-0000-0000-000000000001" });
   assert.equal(rcPage.items[0].site_id, "site-scoped-1");
   assert.equal(rcPage.items[0].state, "completed");
+  assert.equal(rcPage.items[1].operation_id, "op-scheduled");
+  assert.equal(rcPage.items[1].state, "unknown", "dispatch is not a business outcome");
+  assert.equal(rcPage.items[2].operation_id, "op-config");
+  assert.equal(rcPage.items[2].state, "unknown", "configuration update is not a business outcome");
   assert.equal(rcPage.next_cursor, "cur-rc-2");
   disabledHost.dispose();
 });

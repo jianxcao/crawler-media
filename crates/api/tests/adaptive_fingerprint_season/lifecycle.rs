@@ -62,12 +62,24 @@ pub(super) async fn drain(
         loop {
             clock.set(clock.now_ms() + 2_000);
             manager.wake_dispatch();
-            if rows.iter().all(|row| {
-                store
-                    .active_probe_unit_for_ledger(&row.file.file_id.to_string())
-                    .unwrap()
-                    .is_none()
-            }) {
+            // One analysis commit can finish a new episode and enqueue an
+            // older episode's successor. Separate reads could see the old
+            // episode before the commit and the new one after it.
+            let drained = store
+                .with_read_snapshot(
+                    &[store::Db::Library],
+                    std::time::Duration::from_secs(1),
+                    || {
+                        rows.iter().all(|row| {
+                            store
+                                .active_probe_unit_for_ledger(&row.file.file_id.to_string())
+                                .unwrap()
+                                .is_none()
+                        })
+                    },
+                )
+                .unwrap();
+            if drained {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

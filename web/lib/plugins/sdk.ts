@@ -313,13 +313,17 @@ function buildTasksSubSdk(
         `/plugins/${pluginIdEnc}/tasks/${encodeURIComponent(taskId)}/receipts?${qs.toString()}`,
       );
       return {
-        items: page.items.map((r) => ({
-          site_id: extractReceiptSiteId(r),
-          state: normalizeReceiptState(r.outcome, r.state),
-          observed_at: String(r.observed_at ?? r.updated_at ?? ""),
-          operation_id: typeof r.operation_id === "string" ? r.operation_id : null,
-          detail: typeof r.evidence === "string" ? r.evidence : null,
-        })),
+        items: page.items.map((r) => {
+          // Dispatch/configuration acknowledgments are not task outcomes.
+          const admissionOnly = r.phase === "dispatched" || r.phase === "task-updated";
+          return {
+            site_id: extractReceiptSiteId(r),
+            state: normalizeReceiptState(r.outcome, admissionOnly ? undefined : r.state),
+            observed_at: String(r.observed_at ?? r.updated_at ?? ""),
+            operation_id: typeof r.operation_id === "string" ? r.operation_id : null,
+            detail: typeof r.evidence === "string" ? r.evidence : null,
+          };
+        }),
         next_cursor: page.next_cursor,
       };
     },
