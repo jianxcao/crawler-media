@@ -73,6 +73,8 @@ impl api::catalog::Catalog for WrongYearCatalog {
             poster_path: None,
             backdrop_path: None,
             rating: None,
+            vote_count: None,
+            popularity: None,
             overview: None,
         }])
     }
@@ -132,6 +134,8 @@ impl api::catalog::Catalog for AliasYearCatalog {
                 poster_path: None,
                 backdrop_path: None,
                 rating: None,
+                vote_count: None,
+                popularity: None,
                 overview: None,
             }]);
         }
@@ -152,6 +156,8 @@ impl api::catalog::Catalog for AliasYearCatalog {
             poster_path: None,
             backdrop_path: None,
             rating: None,
+            vote_count: None,
+            popularity: None,
             overview: None,
         }])
     }
@@ -636,6 +642,8 @@ impl api::catalog::Catalog for NoStillCatalog {
             poster_path: None,
             backdrop_path: None,
             rating: None,
+            vote_count: None,
+            popularity: None,
             overview: None,
         }])
     }

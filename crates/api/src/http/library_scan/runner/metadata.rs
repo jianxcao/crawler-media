@@ -71,7 +71,9 @@ pub(super) fn resolve_scan_metadata(
         if scrape {
             // 见上：真实失败由 poster_fetch 内部记录，None 不是错误。
             let _ = crate::poster_fetch::attach_poster(state, &resolved, path);
-            let _ = crate::poster_fetch::attach_backdrop(state, &resolved, path);
+            if resolved.tmdb_id.is_some() {
+                let _ = crate::poster_fetch::attach_backdrop(state, &resolved, path);
+            }
             // Reread after alias convergence; stale coverage still carries the provisional ID.
             let (coverage, coverages) = {
                 let store = state.store.as_ref();

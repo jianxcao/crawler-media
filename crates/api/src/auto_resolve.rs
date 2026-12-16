@@ -2,7 +2,10 @@
 //! Inspired by MovieClaw & MoviePilot two-stage identification.
 
 mod matching;
-use matching::{find_catalog_match, search_queries};
+use matching::{
+    CatalogMatchOutcome, extract_year_from_path, find_catalog_match, format_candidates,
+    search_queries,
+};
 
 use crate::management::ApiState;
 use crate::scrape_store::ScrapeStoreExt;
@@ -48,18 +51,22 @@ fn resolve_media(
         return None;
     }
 
+    let effective_year = media.year.or_else(|| extract_year_from_path(sample_path));
     tracing::info!(
         title = %title,
+        year = ?effective_year,
         kind = ?media.kind,
         "扫描时自动解析媒体元数据（TMDB/目录）"
     );
 
     let queries = search_queries(title, sample_path);
     let mut best_hit = None;
+    let mut disambiguated_from = Vec::new();
+    let mut ambiguous: Option<(String, Vec<media::CatalogHit>)> = None;
     for query in &queries {
         let hits = match media.kind {
-            MediaKind::Movie => state.catalog.search_movie(query),
-            MediaKind::Tv => state.catalog.search_tv_year(query, media.year),
+            MediaKind::Movie => state.catalog.search_movie_year(query, effective_year),
+            MediaKind::Tv => state.catalog.search_tv_year(query, effective_year),
             MediaKind::Video => continue,
         };
         let hits = match hits {
@@ -69,9 +76,21 @@ fn resolve_media(
                 continue;
             }
         };
-        if let Some(hit) = find_catalog_match(state.catalog.as_ref(), media, query, &hits) {
-            best_hit = Some(hit);
-            break;
+        match find_catalog_match(state.catalog.as_ref(), media, effective_year, query, &hits) {
+            CatalogMatchOutcome::Matched {
+                hit,
+                disambiguated_from: peers,
+            } => {
+                best_hit = Some(*hit);
+                disambiguated_from = peers;
+                break;
+            }
+            CatalogMatchOutcome::Ambiguous { candidates } => {
+                if ambiguous.is_none() {
+                    ambiguous = Some((query.clone(), candidates));
+                }
+            }
+            CatalogMatchOutcome::NoMatch => {}
         }
     }
     if lease
@@ -81,7 +100,23 @@ fn resolve_media(
         return None;
     }
     let Some(best_hit) = best_hit else {
-        tracing::debug!(title = %title, year = ?media.year, "扫描时未找到可靠的 TMDB 匹配");
+        if let Some((query, candidates)) = ambiguous {
+            tracing::warn!(
+                title = %title,
+                year = ?effective_year,
+                query = %query,
+                candidate_count = candidates.len(),
+                candidates = %format_candidates(&candidates),
+                "扫描自动匹配存在多个同名候选，跳过自动绑定（请手动重新识别）"
+            );
+        } else {
+            tracing::info!(
+                title = %title,
+                year = ?effective_year,
+                queries = ?queries,
+                "扫描未找到匹配的 TMDB 条目"
+            );
+        }
         if media.kind == MediaKind::Tv {
             attach_episode_frames(state, media, sample_path);
         }
@@ -89,13 +124,25 @@ fn resolve_media(
     };
 
     let tmdb_id = best_hit.media.tmdb_id.clone()?;
-    tracing::info!(
-        title = %title,
-        matched_title = %best_hit.media.title,
-        tmdb_id = %tmdb_id,
-        year = ?best_hit.media.year,
-        "成功匹配 TMDB 媒体"
-    );
+    if !disambiguated_from.is_empty() {
+        tracing::info!(
+            title = %title,
+            matched_title = %best_hit.media.title,
+            tmdb_id = %tmdb_id,
+            year = ?best_hit.media.year,
+            candidate_count = disambiguated_from.len(),
+            candidates = %format_candidates(&disambiguated_from),
+            "同名同年存在多个 TMDB 候选，已按主条目消歧选中"
+        );
+    } else {
+        tracing::info!(
+            title = %title,
+            matched_title = %best_hit.media.title,
+            tmdb_id = %tmdb_id,
+            year = ?best_hit.media.year,
+            "成功匹配 TMDB 媒体"
+        );
+    }
 
     let updated = matched_media(media, &best_hit.media);
 

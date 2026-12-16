@@ -68,7 +68,7 @@ pub(super) fn files(
                 resolution.as_deref().unwrap_or(""),
             ));
         if let Some(added) = added {
-            c.added_ns = Some(c.added_ns.map_or(*added, |old| old.min(*added)));
+            c.added_ns = Some(c.added_ns.map_or(*added, |old| old.max(*added)));
         }
         let choice = Choice {
             file: id.clone(),

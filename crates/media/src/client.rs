@@ -107,7 +107,19 @@ impl<H: CatalogGet> Tmdb<H> {
     }
 
     pub fn search_movie(&self, query: &str) -> Result<Vec<CatalogHit>, TmdbError> {
-        let path = format!("/search/movie?query={}", form_encode(query));
+        self.search_movie_year(query, None)
+    }
+
+    /// Movie search constrained by release year when the library path has one.
+    pub fn search_movie_year(
+        &self,
+        query: &str,
+        year: Option<u16>,
+    ) -> Result<Vec<CatalogHit>, TmdbError> {
+        let mut path = format!("/search/movie?query={}", form_encode(query));
+        if let Some(year) = year {
+            path.push_str(&format!("&year={year}"));
+        }
         self.cached_search(MediaKind::Movie, &path)
     }
 

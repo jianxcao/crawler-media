@@ -31,6 +31,8 @@ fn movie() -> CatalogHit {
         poster_path: Some("https://image.tmdb.org/t/p/w342/matrix.jpg".into()),
         backdrop_path: Some("https://image.tmdb.org/t/p/w1280/matrix-back.jpg".into()),
         rating: Some(8.7),
+        vote_count: None,
+        popularity: None,
         overview: Some("A computer hacker learns from mysterious rebels...".into()),
     }
 }
@@ -53,6 +55,8 @@ fn show() -> CatalogHit {
         poster_path: Some("https://image.tmdb.org/t/p/w342/long-watch.jpg".into()),
         backdrop_path: None,
         rating: Some(7.5),
+        vote_count: None,
+        popularity: None,
         overview: None,
     }
 }

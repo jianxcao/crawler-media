@@ -361,3 +361,70 @@ fn incremental_reduction_matches_full_recompute() {
         .unwrap();
     fixture.assert_matches_full();
 }
+
+#[test]
+fn newer_episode_updates_added_at_sort_to_latest_and_reverts_when_withdrawn() {
+    let fixture = Fixture::new();
+    let read_added = || -> i64 {
+        fixture
+            .store
+            .with_read(crate::Db::Library, |conn| {
+                conn.query_row(
+                    "SELECT added_at_sort FROM library_items WHERE library_id = ?1 AND media_id = ?2",
+                    params![fixture.library.to_string(), fixture.media.to_string()],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap()
+    };
+
+    let ep1 = fixture.file(
+        LedgerId::new(),
+        "/tv/show/S01E01.mkv",
+        FilePresence::Present,
+        DomainPublication::Published,
+        "v1",
+        Some(1_000),
+        Some("1080p"),
+        None,
+        Some(1_000),
+        false,
+        false,
+        false,
+    );
+    fixture.publish(&ep1, &[UnitKey::new(1, 1)]);
+    assert_eq!(read_added(), 1_000);
+
+    let ep2 = fixture.file(
+        LedgerId::new(),
+        "/tv/show/S01E02.mkv",
+        FilePresence::Present,
+        DomainPublication::Published,
+        "v1",
+        Some(1_000),
+        Some("1080p"),
+        None,
+        Some(2_000),
+        false,
+        false,
+        false,
+    );
+    fixture.publish(&ep2, &[UnitKey::new(1, 2)]);
+    assert_eq!(
+        read_added(),
+        2_000,
+        "adding a newer episode must advance added_at_sort to the latest episode time"
+    );
+    fixture.assert_matches_full();
+
+    let mut ep2_pending = ep2;
+    ep2_pending.publication = DomainPublication::Pending;
+    fixture.publish(&ep2_pending, &[UnitKey::new(1, 2)]);
+    assert_eq!(
+        read_added(),
+        1_000,
+        "withdrawing the newest episode must fall back to the remaining latest episode time"
+    );
+    fixture.assert_matches_full();
+}

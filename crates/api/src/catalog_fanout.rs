@@ -259,7 +259,14 @@ impl Catalog for FanoutCatalog {
             .collect()
     }
     fn search_movie(&self, query: &str) -> Result<Vec<CatalogHit>, String> {
-        merge(self.sources.iter().map(|source| source.search_movie(query)))
+        self.search_movie_year(query, None)
+    }
+    fn search_movie_year(&self, query: &str, year: Option<u16>) -> Result<Vec<CatalogHit>, String> {
+        merge(
+            self.sources
+                .iter()
+                .map(|source| source.search_movie_year(query, year)),
+        )
     }
     fn search_tv(&self, query: &str) -> Result<Vec<CatalogHit>, String> {
         self.search_tv_year(query, None)

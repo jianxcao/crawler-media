@@ -134,6 +134,8 @@ fn hit(title: &str) -> CatalogHit {
         poster_path: Some("/poster.jpg".into()),
         backdrop_path: Some("/backdrop.jpg".into()),
         rating: Some(8.5),
+        vote_count: None,
+        popularity: None,
         overview: Some("complete result".into()),
     }
 }

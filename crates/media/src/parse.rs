@@ -15,8 +15,33 @@ pub struct CatalogHit {
     pub backdrop_path: Option<String>,
     /// 0–10 评分（TMDB vote_average / 豆瓣 rate）。
     pub rating: Option<f32>,
+    /// 投票人数（TMDB vote_count），用于同名同年多候选的保守主条目消歧。
+    pub vote_count: Option<u64>,
+    /// 热度值（TMDB popularity），用于同名同年多候选的保守主条目消歧。
+    pub popularity: Option<f32>,
     /// 一句话简介（hover 信息层 / 详情用）。
     pub overview: Option<String>,
+}
+
+/// 剥离 TMDB 等远端元数据中偶尔混入的不可见零宽格式字符，并修剪首尾空白。
+pub(crate) fn strip_zero_width(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+            )
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn clean_opt_text(input: Option<String>) -> Option<String> {
+    input
+        .map(|s| strip_zero_width(&s))
+        .filter(|s| !s.is_empty())
 }
 
 #[derive(Deserialize)]
@@ -59,7 +84,9 @@ pub fn paged_search_results(
                 poster_path: hit.poster_path.filter(|path| !path.is_empty()),
                 backdrop_path: hit.backdrop_path.filter(|path| !path.is_empty()),
                 rating: hit.vote_average,
-                overview: hit.overview.filter(|o| !o.is_empty()),
+                vote_count: hit.vote_count,
+                popularity: hit.popularity,
+                overview: clean_opt_text(hit.overview),
             })
         })
         .collect::<Result<Vec<_>, TmdbError>>()?;
@@ -77,6 +104,10 @@ struct SearchHit {
     backdrop_path: Option<String>,
     #[serde(default)]
     vote_average: Option<f32>,
+    #[serde(default)]
+    vote_count: Option<u64>,
+    #[serde(default)]
+    popularity: Option<f32>,
     #[serde(default)]
     release_date: Option<String>,
     #[serde(default)]
@@ -285,7 +316,9 @@ pub fn search_results(kind: MediaKind, body: &str) -> Result<Vec<CatalogHit>, Tm
                 poster_path: hit.poster_path.filter(|path| !path.is_empty()),
                 backdrop_path: hit.backdrop_path.filter(|path| !path.is_empty()),
                 rating: hit.vote_average,
-                overview: hit.overview.filter(|o| !o.is_empty()),
+                vote_count: hit.vote_count,
+                popularity: hit.popularity,
+                overview: clean_opt_text(hit.overview),
             })
         })
         .collect()
@@ -308,8 +341,8 @@ pub fn details(kind: MediaKind, body: &str) -> Result<Media, TmdbError> {
         for tr in &wrapper.translations {
             if tr.iso_639_1.as_deref() == Some("en") {
                 let en_name = tr.data.name.as_ref().or(tr.data.title.as_ref());
-                if let Some(en) = en_name.filter(|s| !s.is_empty()) {
-                    original_title = Some(en.clone());
+                if let Some(en) = clean_opt_text(en_name.cloned()) {
+                    original_title = Some(en);
                     break;
                 }
             }
@@ -324,18 +357,14 @@ pub fn details(kind: MediaKind, body: &str) -> Result<Media, TmdbError> {
 fn aliases_from_details(parsed: &Details, media: &Media) -> Vec<String> {
     let mut aliases = Vec::new();
     let mut push = |title: &Option<String>| {
-        let Some(title) = title
-            .as_deref()
-            .map(str::trim)
-            .filter(|title| !title.is_empty())
-        else {
+        let Some(title) = clean_opt_text(title.clone()) else {
             return;
         };
-        if title == media.title || media.original_title.as_deref() == Some(title) {
+        if title == media.title || media.original_title.as_deref() == Some(title.as_str()) {
             return;
         }
-        if aliases.iter().all(|existing| existing != title) {
-            aliases.push(title.to_string());
+        if aliases.iter().all(|existing| existing != &title) {
+            aliases.push(title);
         }
     };
     if let Some(alternative) = &parsed.alternative_titles {
@@ -371,8 +400,8 @@ fn to_media(
     year: Option<u16>,
     original_title: Option<String>,
 ) -> Result<Media, TmdbError> {
-    let title = title.ok_or_else(|| TmdbError::Parse("missing title".into()))?;
-    let orig = original_title.filter(|t| !t.is_empty() && t != &title);
+    let title = clean_opt_text(title).ok_or_else(|| TmdbError::Parse("missing title".into()))?;
+    let orig = clean_opt_text(original_title).filter(|t| t != &title);
     Ok(Media {
         id: MediaId::new(),
         kind,

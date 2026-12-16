@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
 use crate::client::TmdbError;
+use crate::parse::{clean_opt_text, strip_zero_width};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EpisodeMeta {
@@ -42,8 +43,8 @@ pub fn season_details(body: &str) -> Result<Vec<EpisodeMeta>, TmdbError> {
         .into_iter()
         .map(|row| EpisodeMeta {
             episode_number: row.episode_number,
-            name: row.name.filter(|n| !n.is_empty()),
-            overview: row.overview.filter(|o| !o.is_empty()),
+            name: clean_opt_text(row.name),
+            overview: clean_opt_text(row.overview),
             still_path: row.still_path.filter(|p| !p.is_empty()),
             air_date: row.air_date.filter(|date| !date.is_empty()),
             runtime_minutes: row.runtime.and_then(|runtime| u32::try_from(runtime).ok()),
@@ -287,16 +288,20 @@ pub fn details_meta_for(
         .runtime
         .or_else(|| episode_run_time.first().copied())
         .map(|runtime| runtime.to_string());
-    let overview = parsed
-        .overview
-        .clone()
-        .filter(|text| !text.trim().is_empty())
-        .or_else(|| translated_text(&parsed, metadata_languages, TranslationField::Overview));
-    let tagline = parsed
-        .tagline
-        .clone()
-        .filter(|text| !text.trim().is_empty())
-        .or_else(|| translated_text(&parsed, metadata_languages, TranslationField::Tagline));
+    let overview = clean_opt_text(parsed.overview.clone()).or_else(|| {
+        clean_opt_text(translated_text(
+            &parsed,
+            metadata_languages,
+            TranslationField::Overview,
+        ))
+    });
+    let tagline = clean_opt_text(parsed.tagline.clone()).or_else(|| {
+        clean_opt_text(translated_text(
+            &parsed,
+            metadata_languages,
+            TranslationField::Tagline,
+        ))
+    });
     let content_rating = selected_content_rating(&parsed, rating_countries);
     let parsed_genres = parsed.genres.unwrap_or_default();
     let genres: Vec<String> = parsed_genres
@@ -588,10 +593,10 @@ pub fn tv_seasons(body: &str) -> Result<Vec<TvSeason>, TmdbError> {
         .filter(|row| row.season_number > 0)
         .map(|row| TvSeason {
             season_number: row.season_number as u32,
-            name: row.name.unwrap_or_default(),
+            name: strip_zero_width(row.name.as_deref().unwrap_or_default()),
             episode_count: row.episode_count.and_then(|n| u32::try_from(n).ok()),
             air_date: row.air_date,
-            overview: row.overview.filter(|overview| !overview.is_empty()),
+            overview: clean_opt_text(row.overview),
             poster_path: row.poster_path.filter(|path| !path.is_empty()),
         })
         .collect())

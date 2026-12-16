@@ -50,6 +50,8 @@ fn hit() -> CatalogHit {
         poster_path: Some("/fixture.jpg".into()),
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     }
 }

@@ -75,6 +75,8 @@ impl api::catalog::Catalog for SingleSourceCatalog {
                 poster_path: None,
                 backdrop_path: None,
                 rating: None,
+                vote_count: None,
+                popularity: None,
                 overview: None,
             })
             .into_iter()
@@ -89,6 +91,8 @@ impl api::catalog::Catalog for SingleSourceCatalog {
                 poster_path: None,
                 backdrop_path: None,
                 rating: None,
+                vote_count: None,
+                popularity: None,
                 overview: None,
             })
             .into_iter()

@@ -7,9 +7,12 @@ use std::sync::Arc;
 use domain::{Media, MediaId, MediaKind};
 use parking_lot::Mutex;
 
+type RecordedQuery = (MediaKind, String, Option<u16>);
+
 struct NamesCatalog {
     hits: Vec<media::CatalogHit>,
     details: HashMap<String, Media>,
+    recorded_queries: Arc<Mutex<Vec<RecordedQuery>>>,
 }
 
 struct OfflineArtwork;
@@ -20,11 +23,31 @@ impl api::PosterFetch for OfflineArtwork {
 }
 
 impl api::catalog::Catalog for NamesCatalog {
-    fn search_movie(&self, _: &str) -> Result<Vec<media::CatalogHit>, String> {
+    fn search_movie(&self, query: &str) -> Result<Vec<media::CatalogHit>, String> {
+        self.search_movie_year(query, None)
+    }
+    fn search_movie_year(
+        &self,
+        query: &str,
+        year: Option<u16>,
+    ) -> Result<Vec<media::CatalogHit>, String> {
+        self.recorded_queries
+            .lock()
+            .push((MediaKind::Movie, query.to_string(), year));
         Ok(self.hits.clone())
     }
-    fn search_tv(&self, _: &str) -> Result<Vec<media::CatalogHit>, String> {
-        Ok(Vec::new())
+    fn search_tv(&self, query: &str) -> Result<Vec<media::CatalogHit>, String> {
+        self.search_tv_year(query, None)
+    }
+    fn search_tv_year(
+        &self,
+        query: &str,
+        year: Option<u16>,
+    ) -> Result<Vec<media::CatalogHit>, String> {
+        self.recorded_queries
+            .lock()
+            .push((MediaKind::Tv, query.to_string(), year));
+        Ok(self.hits.clone())
     }
     fn popular_movie(&self) -> Result<Vec<media::CatalogHit>, String> {
         Ok(Vec::new())
@@ -34,6 +57,22 @@ impl api::catalog::Catalog for NamesCatalog {
     }
     fn details(&self, _: MediaKind, id: &str) -> Result<Option<Media>, String> {
         Ok(self.details.get(id).cloned())
+    }
+}
+
+fn tv(title: &str, year: Option<u16>, id: Option<&str>) -> Media {
+    Media {
+        id: MediaId::new(),
+        kind: MediaKind::Tv,
+        title: title.into(),
+        year,
+        original_title: None,
+        aliases: Vec::new(),
+        tmdb_id: id.map(str::to_string),
+        douban_id: None,
+        tvdb_id: None,
+        bangumi_id: None,
+        anilist_id: None,
     }
 }
 
@@ -59,12 +98,64 @@ fn hit(media: Media) -> media::CatalogHit {
         poster_path: None,
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
+        overview: None,
+    }
+}
+
+fn rich_hit(
+    media: Media,
+    poster: Option<&str>,
+    backdrop: Option<&str>,
+    rating: f32,
+    vote_count: u64,
+    popularity: f32,
+) -> media::CatalogHit {
+    media::CatalogHit {
+        media,
+        poster_path: poster.map(str::to_string),
+        backdrop_path: backdrop.map(str::to_string),
+        rating: Some(rating),
+        vote_count: Some(vote_count),
+        popularity: Some(popularity),
         overview: None,
     }
 }
 
 fn resolve(wanted: &Media, hits: Vec<media::CatalogHit>) -> Option<Media> {
     resolve_with_details(wanted, hits, HashMap::new())
+}
+
+fn resolve_at_path(
+    wanted: &Media,
+    hits: Vec<media::CatalogHit>,
+    rel_path: &str,
+) -> (Option<Media>, Vec<RecordedQuery>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let state = common::state(
+        tmp.path(),
+        Arc::new(common::Fixtures {
+            requests: Mutex::new(Vec::new()),
+            bodies: HashMap::new(),
+        }),
+        Arc::new(downloader::MemoryDownloader::new(tmp.path().join("stage"))),
+    )
+    .with_catalog(Arc::new(NamesCatalog {
+        hits,
+        details: HashMap::new(),
+        recorded_queries: queries.clone(),
+    }))
+    .with_poster_fetch(Arc::new(OfflineArtwork));
+    state.store().insert_media(wanted).unwrap();
+    let target = tmp.path().join(rel_path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let resolved = api::auto_resolve::auto_resolve_media(&state, wanted, &target);
+    let captured = queries.lock().clone();
+    (resolved, captured)
 }
 
 fn resolve_with_details(
@@ -81,7 +172,11 @@ fn resolve_with_details(
         }),
         Arc::new(downloader::MemoryDownloader::new(tmp.path().join("stage"))),
     )
-    .with_catalog(Arc::new(NamesCatalog { hits, details }))
+    .with_catalog(Arc::new(NamesCatalog {
+        hits,
+        details,
+        recorded_queries: Arc::new(Mutex::new(Vec::new())),
+    }))
     .with_poster_fetch(Arc::new(OfflineArtwork));
     state.store().insert_media(wanted).unwrap();
     api::auto_resolve::auto_resolve_media(&state, wanted, &tmp.path().join("movie.mkv"))
@@ -153,4 +248,112 @@ fn matching_original_name_still_rejects_wrong_year() {
     catalog.original_title = Some(wanted.title.clone());
     catalog.year = Some(1993);
     assert!(resolve(&wanted, vec![hit(catalog)]).is_none());
+}
+
+#[test]
+fn same_name_same_year_picks_dominant_mainstream_over_zero_vote_noise() {
+    let wanted = tv("新生", Some(2024), None);
+    let main_drama = rich_hit(
+        tv("新生", Some(2024), Some("236617")),
+        Some("/poster.jpg"),
+        Some("/backdrop.jpg"),
+        7.1,
+        19,
+        4.24,
+    );
+    let micro_drama = rich_hit(
+        tv("新生", Some(2024), Some("277080")),
+        Some("/micro.jpg"),
+        None,
+        0.0,
+        0,
+        0.24,
+    );
+    let resolved = resolve(&wanted, vec![micro_drama, main_drama]).unwrap();
+    assert_eq!(resolved.tmdb_id.as_deref(), Some("236617"));
+}
+
+#[test]
+fn same_name_same_year_refuses_to_guess_when_both_have_votes() {
+    let wanted = tv("新生", Some(2024), None);
+    let first = rich_hit(
+        tv("新生", Some(2024), Some("236617")),
+        Some("/poster1.jpg"),
+        Some("/backdrop1.jpg"),
+        7.1,
+        19,
+        4.24,
+    );
+    let second = rich_hit(
+        tv("新生", Some(2024), Some("277080")),
+        Some("/poster2.jpg"),
+        Some("/backdrop2.jpg"),
+        6.5,
+        2,
+        1.1,
+    );
+    assert!(resolve(&wanted, vec![first, second]).is_none());
+}
+
+#[test]
+fn same_name_different_years_without_target_year_never_guesses_dominant() {
+    let wanted = tv("新生", None, None);
+    let y2024 = rich_hit(
+        tv("新生", Some(2024), Some("236617")),
+        Some("/poster.jpg"),
+        Some("/backdrop.jpg"),
+        7.1,
+        19,
+        4.24,
+    );
+    let y2015 = rich_hit(
+        tv("新生", Some(2015), Some("999999")),
+        None,
+        None,
+        0.0,
+        0,
+        0.1,
+    );
+    assert!(resolve(&wanted, vec![y2024, y2015]).is_none());
+}
+
+#[test]
+fn extracts_year_from_ancestor_dir_and_skips_season_dir_queries() {
+    let wanted = tv("新生", None, None);
+    let y2024 = hit(tv("新生", Some(2024), Some("236617")));
+    let y2015 = hit(tv("新生", Some(2015), Some("999999")));
+    let (resolved, queries) = resolve_at_path(
+        &wanted,
+        vec![y2015, y2024],
+        "新生 (2024)/Season 1/新生 - S01E01.strm",
+    );
+    assert_eq!(resolved.unwrap().tmdb_id.as_deref(), Some("236617"));
+    assert!(
+        queries
+            .iter()
+            .all(|(_, q, _)| !q.eq_ignore_ascii_case("Season 1")),
+        "Season 1 must never be sent as a search query: {queries:?}"
+    );
+    assert_eq!(queries[0], (MediaKind::Tv, "新生".to_string(), Some(2024)));
+}
+
+#[test]
+fn zero_width_characters_do_not_block_exact_title_matching() {
+    let wanted = tv("白日提灯", Some(2026), None);
+    let candidate = hit(tv("白日提灯\u{200b}", Some(2026), Some("258865")));
+    let resolved = resolve(&wanted, vec![candidate]).unwrap();
+    assert_eq!(resolved.tmdb_id.as_deref(), Some("258865"));
+}
+
+#[test]
+fn movie_auto_resolve_passes_release_year_to_catalog_search() {
+    let wanted = movie("流浪地球", None);
+    let candidate = hit(movie("流浪地球", Some("535167")));
+    let (resolved, queries) =
+        resolve_at_path(&wanted, vec![candidate], "流浪地球 (2023)/movie.mkv");
+    assert_eq!(resolved.unwrap().tmdb_id.as_deref(), Some("535167"));
+    assert_eq!(
+        queries[0],
+        (MediaKind::Movie, "流浪地球".to_string(), Some(2023))
+    );
 }

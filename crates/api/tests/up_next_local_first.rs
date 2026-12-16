@@ -100,6 +100,8 @@ impl Catalog for GatedCatalog {
             poster_path: None,
             backdrop_path: None,
             rating: None,
+            vote_count: None,
+            popularity: None,
             overview: None,
         }])
     }

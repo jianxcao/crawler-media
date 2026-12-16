@@ -621,6 +621,8 @@ fn online_identity_rebind_succeeds_when_reimported_library_reuses_removed_root()
                 poster_path: None,
                 backdrop_path: None,
                 rating: None,
+                vote_count: None,
+                popularity: None,
                 overview: None,
             };
             let online_catalog = Arc::new(OnlineCatalog {
