@@ -1460,6 +1460,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "url",
  "uuid",
 ]
 

@@ -280,7 +280,7 @@ fn strm_url_change_with_same_size_and_mtime_is_not_current() {
     let root = tmp.path().join("media");
     std::fs::create_dir_all(&root).unwrap();
     let file = root.join("Movie (2024).strm");
-    std::fs::write(&file, "https://a/video").unwrap();
+    std::fs::write(&file, "https://example.invalid/video_a").unwrap();
     let path = file.display().to_string();
 
     let library_id = publish_fixture_row(&store, &file);
@@ -295,7 +295,7 @@ fn strm_url_change_with_same_size_and_mtime_is_not_current() {
 
     let original_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
     // 同长度 URL 替换，并把 mtime 恢复成原值：size + mtime 完全一致。
-    std::fs::write(&file, "https://b/video").unwrap();
+    std::fs::write(&file, "https://example.invalid/video_b").unwrap();
     std::fs::File::options()
         .write(true)
         .open(&file)
@@ -305,6 +305,44 @@ fn strm_url_change_with_same_size_and_mtime_is_not_current() {
     assert!(
         !store.scan_seen_is_current(&op.id, &path).unwrap(),
         "同 size/同 mtime 的 STRM URL 变化必须视为变化"
+    );
+}
+
+#[test]
+fn strm_origin_only_change_remains_current_even_when_size_and_mtime_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("data")).unwrap();
+    let root = tmp.path().join("media");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("Movie (2024).strm");
+    std::fs::write(&file, "http://127.0.0.1:8082/api/302?fileid=12345").unwrap();
+    let path = file.display().to_string();
+
+    let library_id = publish_fixture_row(&store, &file);
+    let op = store.enqueue_scan(&library_id, "sig1", &[], 1000).unwrap();
+    let recorded = Store::scan_seen_stamp(&file);
+    store
+        .record_scan_seen(&op.id, std::slice::from_ref(&file))
+        .unwrap();
+
+    // Change scheme, host, port, and total byte length.
+    std::fs::write(
+        &file,
+        "https://media-proxy.example.com/api/302?fileid=12345\r\n",
+    )
+    .unwrap();
+    let current = Store::scan_seen_stamp(&file);
+    assert_ne!(
+        recorded.1, current.1,
+        "file size differs after domain migration"
+    );
+    assert!(
+        Store::scan_seen_stamp_matches(&recorded, &current),
+        "origin-only STRM change must match durable scan stamp"
+    );
+    assert!(
+        store.scan_seen_is_current(&op.id, &path).unwrap(),
+        "origin-only STRM change must stay current in scan_seen"
     );
 }
 
@@ -464,7 +502,7 @@ fn ledger_source_version_survives_operation_checkpoint_clear() {
     let root = tmp.path().join("media");
     std::fs::create_dir_all(&root).unwrap();
     let file = root.join("Movie (2024).strm");
-    std::fs::write(&file, "https://a/video").unwrap();
+    std::fs::write(&file, "https://example.invalid/video_a").unwrap();
     let path = file.display().to_string();
     let library_id = publish_fixture_row(&store, &file);
 
@@ -514,7 +552,7 @@ fn ledger_source_version_survives_operation_checkpoint_clear() {
 
     // 同 size/同 mtime 的 URL 替换：版本不再匹配，重新处理后前进。
     let original_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
-    std::fs::write(&file, "https://b/video").unwrap();
+    std::fs::write(&file, "https://example.invalid/video_b").unwrap();
     std::fs::File::options()
         .write(true)
         .open(&file)

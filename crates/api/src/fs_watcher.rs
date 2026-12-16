@@ -100,13 +100,13 @@ impl StrmGraceTracker {
         let mut map = self.pending.lock();
         if let Some(pending) = map.remove(path) {
             let same_content = match (&pending.previous_url, current_url) {
-                (Some(old_u), Some(new_u)) => old_u.trim() == new_u.trim(),
+                (Some(old_u), Some(new_u)) => library::strm_urls_equivalent(old_u, new_u),
                 _ => false,
             };
             if same_content {
                 tracing::info!(
                     path = %path.display(),
-                    "STRM 文件在宽限期内以相同 URL 重建，取消删除并跳过重新刮削"
+                    "STRM 文件在宽限期内以相同目标 URL 重建，取消删除并跳过重新刮削"
                 );
                 return false;
             } else {
@@ -117,9 +117,9 @@ impl StrmGraceTracker {
                 return true;
             }
         }
-        // 如果文件一直在磁盘上且 URL 未曾变化（如仅更新文件时间戳或写同 URL），不应触发标记失效与重刮削
+        // 如果文件一直在磁盘上且目标 URL 未曾变化（如仅更新时间戳、写同 URL 或仅变更域名），不应触发标记失效与重刮削
         if let (Some(prev), Some(curr)) = (prev_url, current_url)
-            && prev.trim() == curr.trim()
+            && library::strm_urls_equivalent(&prev, curr)
         {
             return false;
         }

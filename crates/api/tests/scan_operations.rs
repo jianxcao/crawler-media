@@ -175,7 +175,7 @@ async fn cross_operation_change_invalidates_derived_facts() {
     let mkv = fix.root.join("Movie1 (2024).mkv");
     let strm = fix.root.join("Movie2 (2024).strm");
     std::fs::write(&mkv, b"v1").unwrap();
-    std::fs::write(&strm, "https://a/video").unwrap();
+    std::fs::write(&strm, "https://example.invalid/video_a").unwrap();
     let strm_len = std::fs::metadata(&strm).unwrap().len();
     let strm_mtime = std::fs::metadata(&strm).unwrap().modified().unwrap();
     let sig = fix.scope_signature();
@@ -208,7 +208,7 @@ async fn cross_operation_change_invalidates_derived_facts() {
 
     // 文件变化：mkv 内容变长；strm 换成同长度 URL 并把 mtime 恢复成原值。
     std::fs::write(&mkv, b"v1-changed-content").unwrap();
-    std::fs::write(&strm, "https://b/video").unwrap();
+    std::fs::write(&strm, "https://example.invalid/video_b").unwrap();
     std::fs::File::options()
         .write(true)
         .open(&strm)
@@ -270,6 +270,83 @@ async fn cross_operation_change_invalidates_derived_facts() {
             });
         assert_eq!(obligation.reason, "scan_changed", "{label}");
     }
+}
+
+#[tokio::test]
+async fn cross_operation_origin_only_strm_change_preserves_derived_facts() {
+    let fix = PresenceFixture::new();
+    let strm = fix.root.join("Movie2 (2024).strm");
+    std::fs::write(&strm, "http://127.0.0.1:8082/api/302?fileid=42&spaceId=115").unwrap();
+    let sig = fix.scope_signature();
+
+    let op_a = fix
+        .state
+        .store()
+        .enqueue_scan(&fix.library_id, &sig, &[], 1000)
+        .unwrap();
+    fix.state.scan_coordinator.trigger_next(&fix.state);
+    let done_a = fix.wait_scan_terminal_op(&op_a.id).await;
+    assert_eq!(done_a.status, store::ScanOperationStatus::Completed);
+
+    let (strm_id, version_before) = {
+        let store = fix.state.store();
+        let guard = store.as_ref();
+        for obligation in guard.scan_probe_obligations(100).unwrap() {
+            assert!(
+                guard
+                    .ack_scan_probe_obligation_if_current(&obligation)
+                    .unwrap()
+            );
+        }
+        let rows = guard.list_file_coverage().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let tracks = library::Tracks {
+            video: Some(library::VideoTrack {
+                codec: Some("hevc".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        guard
+            .put_file_meta_versioned(
+                &row.file.file_id.to_string(),
+                &tracks,
+                Some(&row.file.version.source_version),
+                Some(1_000),
+            )
+            .unwrap();
+        (row.file.file_id, row.file.version.clone())
+    };
+
+    // Only change origin (scheme + host + port + whitespace), altering byte length & mtime.
+    std::fs::write(
+        &strm,
+        "https://proxy.example.com/api/302?fileid=42&spaceId=115\r\n",
+    )
+    .unwrap();
+
+    let op_b = fix
+        .state
+        .store()
+        .enqueue_scan(&fix.library_id, &sig, &[], 2000)
+        .unwrap();
+    fix.state.scan_coordinator.trigger_next(&fix.state);
+    let done_b = fix.wait_scan_terminal_op(&op_b.id).await;
+    assert_eq!(done_b.status, store::ScanOperationStatus::Completed);
+
+    let store = fix.state.store();
+    let guard = store.as_ref();
+    let row = guard.file_coverage_by_id(strm_id).unwrap().unwrap();
+    assert_eq!(row.file.version, version_before, "仅换域名不得推进源版本");
+    assert!(
+        guard.get_file_meta(&strm_id.to_string()).unwrap().is_some(),
+        "仅换域名必须保留已探测的媒体信息"
+    );
+    assert!(
+        guard.scan_probe_obligations(100).unwrap().is_empty(),
+        "仅换域名不得重挂探测义务"
+    );
 }
 
 /// 变化前的基线：了结 `rows` 的全部探测义务、为每行写入派生探测事实，
