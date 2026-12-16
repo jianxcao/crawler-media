@@ -47,6 +47,12 @@ pub(crate) fn manifest_required_capabilities(manifest: &PluginManifest) -> Vec<S
     caps.into_iter().collect()
 }
 
+pub(super) fn grant_is_sensitive(capability: &str) -> bool {
+    capability == "command:downloader.delete-files"
+        || capability.starts_with("hooks:")
+        || capability.starts_with("http")
+}
+
 pub(crate) fn validate_grants_within_manifest(
     grants: &[PluginGrant],
     allowed_caps: &[String],
@@ -573,7 +579,7 @@ fn build_install_prep_view(
         .map(|cap| PluginGrant {
             capability: cap.clone(),
             scope: PluginGrantScope::Global,
-            sensitive: false,
+            sensitive: grant_is_sensitive(cap),
         })
         .collect();
     let (sig_status, signing_key_id) =

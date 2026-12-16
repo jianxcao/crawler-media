@@ -3,61 +3,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
-import { useToast } from "@/components/feedback";
-import { Modal } from "@/components/modal";
+import { useRepositoryReview } from "@/components/plugins/useRepositoryReview";
 import {
-  prepareUpgradeWithSavedConfig,
-  runPreparedInstallOrUpgrade,
-} from "@/components/plugins/PluginUploadModal";
-import {
-  ensureOperationSucceeded,
-  extractHttpErrorCode,
   getPluginRepositoryCatalog,
-  type InstallationPreparationView,
   listPluginRepositories,
-  type PluginCatalogEntryView,
   type PluginRepositoryCatalogView,
   type PluginRepositoryView,
   type PluginSummaryView,
-  preparePluginInstall,
-  type UpgradePreparationView,
-  waitOperationTerminal,
 } from "@/lib/api/plugins";
-
-const UPGRADE_RECOVERY_CODES = new Set([
-  "plugin.state_schema_mismatch",
-  "plugin.state_schema_incompatible",
-  "plugin.config_invalid",
-]);
-
-interface UpgradeRecoveryModal {
-  entry: PluginCatalogEntryView;
-  preparing: boolean;
-  executing: boolean;
-  error: string | null;
-  upgradePrep: UpgradePreparationView | null;
-  upgradeBaseRev: number | null;
-  statePolicy: "preserve" | "reset";
-  resetConfigDefaults: boolean;
-  reauthPassword: string;
-}
-
-function recoveryDescription(recovery: UpgradeRecoveryModal): string {
-  const ver = `v${recovery.entry.version}`;
-  const suffix = recovery.upgradePrep?.impact.requires_reauth ? "，请输入管理员密码确认。" : "。";
-  const resetsState =
-    recovery.statePolicy === "reset" || Boolean(recovery.upgradePrep?.impact.resets_state);
-  if (resetsState) {
-    if (recovery.resetConfigDefaults) {
-      return `更新到 ${ver} 将重置该插件的旧状态数据并使用新版默认配置${suffix}`;
-    }
-    return `更新到 ${ver} 需要重置该插件的旧状态数据${suffix}`;
-  }
-  if (recovery.resetConfigDefaults) {
-    return `更新到 ${ver} 将使用新版默认配置覆盖旧配置（保留插件状态数据）${suffix}`;
-  }
-  return `更新到 ${ver} 需要确认升级${suffix}`;
-}
 
 export function PluginMarketTab({
   installedPlugins,
@@ -70,7 +23,6 @@ export function PluginMarketTab({
   onChanged: () => Promise<void> | void;
   onOpenSources: () => void;
 }) {
-  const toast = useToast();
   const [repos, setRepos] = useState<PluginRepositoryView[]>([]);
   const [selectedRepoId, setSelectedRepoId] = useState("");
   const [catalog, setCatalog] = useState<PluginRepositoryCatalogView | null>(null);
@@ -78,9 +30,6 @@ export function PluginMarketTab({
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
-  const [recovery, setRecovery] = useState<UpgradeRecoveryModal | null>(null);
-
   const selectedRepoIdRef = useRef(selectedRepoId);
   selectedRepoIdRef.current = selectedRepoId;
   const catalogReqSeqRef = useRef(0);
@@ -179,174 +128,10 @@ export function PluginMarketTab({
       : list;
   }, [catalog, query]);
 
-  async function handleOneClickInstall(entry: PluginCatalogEntryView) {
-    const repoId = selectedRepoIdRef.current;
-    if (!repoId) return;
-    setBusyPluginId(entry.id);
-    try {
-      const prepOp = await preparePluginInstall({
-        repo_id: repoId,
-        plugin_id: entry.id,
-        version: entry.version,
-      });
-      const term = ensureOperationSucceeded(await waitOperationTerminal(prepOp, 60_000));
-      const prep = term.result as InstallationPreparationView;
-      const res = await runPreparedInstallOrUpgrade({
-        installPrep: prep,
-        upgradePrep: null,
-        upgradeBaseRev: null,
-        selectedCaps: new Set(prep.grant_diff.required),
-        reauthPassword: "",
-        autoEnable: true,
-      });
-      if (res.enableWarning) {
-        toast.info(`已安装 ${entry.name}，请进入插件页面配置后启动`);
-      } else {
-        toast.success(`已安装并启动 ${entry.name} v${entry.version}`);
-      }
-      await onChanged();
-      await loadCatalog(selectedRepoIdRef.current);
-    } catch (err) {
-      toast.error((err as Error).message || `安装 ${entry.name} 失败`);
-    } finally {
-      setBusyPluginId(null);
-    }
-  }
-
-  async function handleOneClickUpgrade(entry: PluginCatalogEntryView) {
-    const repoId = selectedRepoIdRef.current;
-    if (!repoId) return;
-    setBusyPluginId(entry.id);
-    try {
-      let prep: UpgradePreparationView;
-      let baseRevision: number;
-      try {
-        const prepared = await prepareUpgradeWithSavedConfig(
-          entry.id,
-          { repo_id: repoId, version: entry.version },
-          "preserve",
-          false,
-        );
-        prep = prepared.prep;
-        baseRevision = prepared.baseRevision;
-      } catch (err) {
-        const code = extractHttpErrorCode(err);
-        if (code && UPGRADE_RECOVERY_CODES.has(code)) {
-          setRecovery({
-            entry,
-            preparing: false,
-            executing: false,
-            error: (err as Error).message || "更新预检失败",
-            upgradePrep: null,
-            upgradeBaseRev: null,
-            statePolicy: "preserve",
-            resetConfigDefaults: false,
-            reauthPassword: "",
-          });
-          return;
-        }
-        throw err;
-      }
-      if (prep.impact.requires_reauth) {
-        setRecovery({
-          entry,
-          preparing: false,
-          executing: false,
-          error: null,
-          upgradePrep: prep,
-          upgradeBaseRev: baseRevision,
-          statePolicy: "preserve",
-          resetConfigDefaults: false,
-          reauthPassword: "",
-        });
-        return;
-      }
-      const local = installedById.get(entry.id);
-      const res = await runPreparedInstallOrUpgrade({
-        installPrep: null,
-        upgradePrep: prep,
-        upgradeBaseRev: baseRevision,
-        selectedCaps: new Set(prep.grant_diff.required),
-        reauthPassword: "",
-        autoEnable: local ? local.enabled : true,
-      });
-      if (res.enableWarning) {
-        toast.info(`已更新 ${entry.name} v${entry.version}，但自动启动失败：${res.enableWarning}`);
-      } else {
-        toast.success(`已更新 ${entry.name} 到 v${entry.version}`);
-      }
-      await onChanged();
-      await loadCatalog(selectedRepoIdRef.current);
-    } catch (err) {
-      toast.error((err as Error).message || `更新 ${entry.name} 失败`);
-    } finally {
-      setBusyPluginId(null);
-    }
-  }
-
-  async function retryRecoveryPrepare(
-    entry: PluginCatalogEntryView,
-    policy: "preserve" | "reset",
-    useDefaultCfg: boolean,
-  ) {
-    const repoId = selectedRepoIdRef.current;
-    if (!repoId) return;
-    setRecovery({
-      entry,
-      preparing: true,
-      executing: false,
-      error: null,
-      upgradePrep: null,
-      upgradeBaseRev: null,
-      statePolicy: policy,
-      resetConfigDefaults: useDefaultCfg,
-      reauthPassword: "",
-    });
-    try {
-      const { prep, baseRevision } = await prepareUpgradeWithSavedConfig(
-        entry.id,
-        { repo_id: repoId, version: entry.version },
-        policy,
-        useDefaultCfg,
-      );
-      setRecovery((cur) =>
-        cur ? { ...cur, preparing: false, upgradePrep: prep, upgradeBaseRev: baseRevision } : null,
-      );
-    } catch (err) {
-      setRecovery((cur) =>
-        cur ? { ...cur, preparing: false, error: (err as Error).message || "更新预检失败" } : null,
-      );
-    }
-  }
-
-  async function handleConfirmRecovery(e: React.FormEvent) {
-    e.preventDefault();
-    if (!recovery?.upgradePrep || recovery.upgradeBaseRev === null) return;
-    setRecovery((cur) => (cur ? { ...cur, executing: true, error: null } : null));
-    try {
-      const local = installedById.get(recovery.entry.id);
-      const res = await runPreparedInstallOrUpgrade({
-        installPrep: null,
-        upgradePrep: recovery.upgradePrep,
-        upgradeBaseRev: recovery.upgradeBaseRev,
-        selectedCaps: new Set(recovery.upgradePrep.grant_diff.required),
-        reauthPassword: recovery.reauthPassword,
-        autoEnable: local ? local.enabled : true,
-      });
-      if (res.enableWarning) {
-        toast.info(`已更新 ${recovery.entry.name}，但自动启动失败：${res.enableWarning}`);
-      } else {
-        toast.success(`已更新 ${recovery.entry.name} 到 v${recovery.entry.version}`);
-      }
-      setRecovery(null);
-      await onChanged();
-      await loadCatalog(selectedRepoIdRef.current);
-    } catch (err) {
-      setRecovery((cur) =>
-        cur ? { ...cur, executing: false, error: (err as Error).message || "更新失败" } : null,
-      );
-    }
-  }
+  const { prepare, dialog, busyPluginId } = useRepositoryReview(async () => {
+    await onChanged();
+    await loadCatalog(selectedRepoIdRef.current);
+  });
 
   return (
     <div className="space-y-4">
@@ -380,7 +165,7 @@ export function PluginMarketTab({
         </div>
         <button
           type="button"
-          disabled={!selectedRepoId || loadingCatalog}
+          disabled={!selectedRepoId || loadingCatalog || busyPluginId !== null}
           onClick={() => void loadCatalog(selectedRepoId)}
           className="btn-glass px-3.5 py-1.5 text-sub font-medium"
         >
@@ -455,19 +240,19 @@ export function PluginMarketTab({
                     <button
                       type="button"
                       disabled={busyPluginId !== null}
-                      onClick={() => void handleOneClickInstall(entry)}
+                      onClick={() => void prepare({ repoId: selectedRepoId, entry, mode: "install" })}
                       className="btn-accent rounded-full px-4 py-1.5 text-caption font-semibold disabled:opacity-50"
                     >
-                      {busy ? "安装中…" : "安装"}
+                      {busy ? "预检中…" : "安装"}
                     </button>
                   ) : entry.update_available ? (
                     <button
                       type="button"
                       disabled={busyPluginId !== null}
-                      onClick={() => void handleOneClickUpgrade(entry)}
+                      onClick={() => void prepare({ repoId: selectedRepoId, entry, mode: "upgrade" })}
                       className="btn-accent rounded-full px-4 py-1.5 text-caption font-semibold disabled:opacity-50"
                     >
-                      {busy ? "更新中…" : `更新到 v${entry.version}`}
+                      {busy ? "预检中…" : `更新到 v${entry.version}`}
                     </button>
                   ) : (
                     <button type="button" disabled className="btn-glass px-3.5 py-1.5 text-caption font-medium opacity-60">
@@ -481,90 +266,7 @@ export function PluginMarketTab({
         </div>
       )}
 
-      {recovery && (
-        <Modal
-          open
-          onClose={recovery.preparing || recovery.executing ? () => {} : () => setRecovery(null)}
-          label={`更新 ${recovery.entry.name}`}
-          width="md"
-        >
-          <form onSubmit={(e) => void handleConfirmRecovery(e)} className="space-y-4 p-6">
-            <h2 className="text-title font-bold text-[var(--text)]">更新 {recovery.entry.name}</h2>
-            {recovery.preparing ? (
-              <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 text-sub text-[var(--text-muted)]">
-                正在检查插件兼容性…
-              </div>
-            ) : (
-              <>
-                {recovery.error && (
-                  <div role="alert" className="space-y-3 rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 p-4 text-caption text-[#ff6b6b]">
-                    <p>{recovery.error}</p>
-                    {!recovery.upgradePrep && (
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void retryRecoveryPrepare(recovery.entry, "reset", recovery.resetConfigDefaults)}
-                          className="btn-glass px-3 py-1 text-micro font-medium text-[var(--text)]"
-                        >
-                          以重置状态模式重试
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void retryRecoveryPrepare(recovery.entry, recovery.statePolicy, true)}
-                          className="btn-glass px-3 py-1 text-micro font-medium text-[var(--text)]"
-                        >
-                          使用新版默认配置重试
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-                {recovery.upgradePrep && (
-                  <>
-                    <p className="text-sub text-[var(--text-muted)]">
-                      {recoveryDescription(recovery)}
-                    </p>
-                    {recovery.upgradePrep.impact.requires_reauth && (
-                      <input
-                        type="password"
-                        required
-                        value={recovery.reauthPassword}
-                        onChange={(e) =>
-                          setRecovery((cur) => (cur ? { ...cur, reauthPassword: e.target.value } : null))
-                        }
-                        placeholder="管理员密码二次验证"
-                        className="input-glass w-full rounded-lg px-3 py-2 text-ui"
-                      />
-                    )}
-                  </>
-                )}
-              </>
-            )}
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                disabled={recovery.preparing || recovery.executing}
-                onClick={() => setRecovery(null)}
-                className="btn-glass px-4 py-2 text-sub"
-              >
-                取消
-              </button>
-              {!recovery.preparing && recovery.upgradePrep && (
-                <button
-                  type="submit"
-                  disabled={
-                    recovery.executing ||
-                    (Boolean(recovery.upgradePrep.impact.requires_reauth) && !recovery.reauthPassword)
-                  }
-                  className="btn-accent rounded-full px-4 py-2 text-sub font-semibold disabled:opacity-50"
-                >
-                  {recovery.executing ? "更新中…" : "确认更新"}
-                </button>
-              )}
-            </div>
-          </form>
-        </Modal>
-      )}
+      {dialog}
     </div>
   );
 }

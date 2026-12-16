@@ -475,7 +475,7 @@ test("PluginTasksTab toggles task enable/run and PluginAppPage renders shell act
             binding_id: "b1",
             plugin_id: "cm.checkin",
             definition_revision: enabled ? 2 : 1,
-            enabled,
+            enabled, projection_pending: false,
             schedule: { interval_secs: 86400 },
             config: {},
             last_job: null,

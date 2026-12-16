@@ -13,10 +13,7 @@ import {
   TrustGrantModal,
 } from "@/components/plugins/PluginDetailTabs";
 import { PluginMainPanel } from "@/components/plugins/PluginMainPanel";
-import {
-  type PendingUpgradeReauth,
-  PluginUpgradeReauthModal,
-} from "@/components/plugins/PluginUpgradeReauthModal";
+import { useRepositoryReview } from "@/components/plugins/useRepositoryReview";
 import { usePluginDetailActions } from "@/components/plugins/usePluginDetailActions";
 import {
   type AuditEventView,
@@ -276,13 +273,13 @@ export function PluginDetailView({
   const [trustPrep, setTrustPrep] = useState<UiTrustPreparationView | null>(null);
   const [reauthPassword, setReauthPassword] = useState("");
   const [trustBusy, setTrustBusy] = useState(false);
-  const [upgradeReauth, setUpgradeReauth] = useState<PendingUpgradeReauth | null>(null);
+  const review = useRepositoryReview(state.loadAll, pluginId);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advancedTab, setAdvancedTab] = useState<AdvancedTab>("overview");
   const actions = usePluginDetailActions({
     pluginId, detail: state.detail, uiDesc: state.uiDesc, perms: state.perms,
     trustPrep, reauthPassword, setBusyAction, setTrustPrep, setReauthPassword,
-    setTrustBusy, upgradeReauth, setUpgradeReauth, setReceiptsByTask: state.setReceiptsByTask,
+    setTrustBusy, setReceiptsByTask: state.setReceiptsByTask,
     loadAll: state.loadAll,
   });
 
@@ -361,11 +358,11 @@ export function PluginDetailView({
         <PluginPageHeader
           detail={state.detail}
           marketUpdate={state.marketUpdate}
-          busyAction={busyAction}
+          busyAction={review.busyPluginId ? "upgrade" : busyAction}
           onRunLifecycle={(act) => void actions.runLifecycle(act)}
           onUpgrade={() => {
-            if (state.marketUpdate) {
-              void actions.handleOneClickUpgrade(state.marketUpdate.repoId, state.marketUpdate.entry);
+            if (state.marketUpdate?.entry.id === pluginId) {
+              void review.prepare({ ...state.marketUpdate, mode: "upgrade" });
             }
           }}
           onOpenAdvanced={() => {
@@ -501,16 +498,7 @@ export function PluginDetailView({
         />
       )}
 
-      {upgradeReauth && (
-        <PluginUpgradeReauthModal
-          pending={upgradeReauth}
-          onPasswordChange={(password) =>
-            setUpgradeReauth((cur) => (cur ? { ...cur, password } : null))
-          }
-          onClose={() => setUpgradeReauth(null)}
-          onConfirm={(e) => void actions.handleConfirmUpgradeReauth(e)}
-        />
-      )}
+      {review.dialog}
     </div>
   );
 }

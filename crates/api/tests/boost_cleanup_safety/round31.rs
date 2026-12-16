@@ -16,6 +16,7 @@ const BYTES: [u8; 4096] = [7; 4096];
 enum Layout {
     Unmapped,
     SamePath,
+    UnsettledSibling,
     NestedHost,
     Split,
     MissingSecond,
@@ -38,6 +39,15 @@ fn qbit(root: &Path, layout: Layout) -> FakeServer {
         .collect();
     let present = AtomicBool::new(true);
     FakeServer::start(move |req, stream| {
+        if layout == Layout::UnsettledSibling
+            && req.raw.starts_with("GET /api/v2/torrents/info?hashes=")
+            && !req.raw.contains(HASH)
+        {
+            // An empty global list cannot settle the sibling admission: its
+            // individual reconciliation is still temporarily unavailable.
+            respond(stream, "503 Service Unavailable", "", b"pending");
+            return;
+        }
         let value = if req.raw.starts_with("GET /api/v2/torrents/info") {
             if present.load(Ordering::SeqCst) {
                 info.clone()
@@ -233,7 +243,7 @@ impl Retained {
         .await
     }
 
-    fn add_disabled_sibling(&self, root: Option<&Path>) -> String {
+    fn disabled_downloader(&self, root: Option<&Path>) -> DownloaderId {
         let store = self.env.state.store();
         let dl = self.env.insert_downloader("DisabledSibling");
         let mut row = store.get_downloader(dl).unwrap().unwrap();
@@ -243,6 +253,12 @@ impl Retained {
             .map(|p| PathMap::new("/shared", p))
             .collect();
         store.save_downloader(&row).unwrap();
+        dl
+    }
+
+    fn add_disabled_sibling(&self, root: Option<&Path>) -> String {
+        let store = self.env.state.store();
+        let dl = self.disabled_downloader(root);
         seed_boost_task(
             &store,
             dl,
@@ -257,6 +273,9 @@ impl Retained {
         )
     }
 }
+
+#[path = "round32.rs"]
+mod round32;
 
 #[tokio::test]
 async fn round31_unmapped_remote_cannot_create_a_host_plan() {

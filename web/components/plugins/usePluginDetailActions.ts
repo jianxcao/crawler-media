@@ -2,11 +2,6 @@ import type React from "react";
 import { useNavigate } from "react-router-dom";
 
 import { useConfirm, useToast } from "@/components/feedback";
-import type { PendingUpgradeReauth } from "@/components/plugins/PluginUpgradeReauthModal";
-import {
-  prepareUpgradeWithSavedConfig,
-  runPreparedInstallOrUpgrade,
-} from "@/components/plugins/PluginUploadModal";
 import {
   disablePlugin,
   enablePluginAndTasks,
@@ -18,7 +13,6 @@ import {
   listPluginTaskReceipts,
   newIdempotencyKey,
   notifyPluginsChanged,
-  type PluginCatalogEntryView,
   type PluginDetailView as PluginDetailData,
   type PluginGrantSpec,
   type PluginPermissionsView,
@@ -37,12 +31,7 @@ import {
   updatePluginTask,
   waitOperationTerminal,
 } from "@/lib/api/plugins";
-import {
-  clearFederationCache,
-  evictPluginFederationCache,
-  isRemoteLoaded,
-  reloadCurrentDocument,
-} from "@/lib/plugins/federation-loader";
+import { resetPluginRuntime } from "@/lib/plugins/federation-loader";
 
 export interface DetailActionsArgs {
   pluginId: string;
@@ -55,17 +44,9 @@ export interface DetailActionsArgs {
   setTrustPrep: (v: UiTrustPreparationView | null) => void;
   setReauthPassword: (v: string) => void;
   setTrustBusy: (v: boolean) => void;
-  upgradeReauth: PendingUpgradeReauth | null;
-  setUpgradeReauth: React.Dispatch<React.SetStateAction<PendingUpgradeReauth | null>>;
   setReceiptsByTask: React.Dispatch<React.SetStateAction<Record<string, TaskReceiptView[]>>>;
   loadAll: () => Promise<void>;
 }
-
-const UPGRADE_RECOVERY_CODES = new Set([
-  "plugin.state_schema_mismatch",
-  "plugin.state_schema_incompatible",
-  "plugin.config_invalid",
-]);
 
 function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
   const { pluginId, detail, uiDesc, trustPrep, reauthPassword, loadAll } = args;
@@ -101,8 +82,6 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
     let uninstalled = false;
     args.setBusyAction(action);
     try {
-      const wasRemoteLoaded =
-        action === "uninstall" && uiDesc ? isRemoteLoaded(uiDesc.remote_name) : false;
       if (action === "enable") {
         await enablePluginAndTasks(pluginId, detail.revision);
         toast.success(`已启动 ${detail.name}`);
@@ -116,13 +95,9 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
       }
       if (action === "uninstall") {
         uninstalled = true;
-        evictPluginFederationCache(pluginId);
+        if (resetPluginRuntime(pluginId, "/settings/plugins")) return;
         notifyPluginsChanged();
         navigate("/settings/plugins", { replace: true });
-        if (wasRemoteLoaded) {
-          clearFederationCache();
-          reloadCurrentDocument("/settings/plugins");
-        }
         return;
       }
     } catch (err) {
@@ -136,100 +111,15 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
     }
   }
 
-  async function handleOneClickUpgrade(repoId: string, entry: PluginCatalogEntryView) {
-    if (!detail) return;
-    let navigatedAway = false;
-    let awaitingReauth = false;
-    args.setBusyAction("upgrade");
-    try {
-      const { prep, baseRevision } = await prepareUpgradeWithSavedConfig(
-        pluginId,
-        { repo_id: repoId, version: entry.version },
-        "preserve",
-        false,
-      );
-      if (prep.impact.requires_reauth) {
-        awaitingReauth = true;
-        args.setUpgradeReauth({
-          pluginId,
-          pluginName: detail.name,
-          targetVersion: entry.version,
-          upgradePrep: prep,
-          baseRevision,
-          autoEnable: detail.enabled,
-          password: "",
-          executing: false,
-          error: null,
-        });
-        return;
-      }
-      const res = await runPreparedInstallOrUpgrade({
-        installPrep: null,
-        upgradePrep: prep,
-        upgradeBaseRev: baseRevision,
-        selectedCaps: new Set(prep.grant_diff.required),
-        reauthPassword: "",
-        autoEnable: detail.enabled,
-      });
-      if (res.enableWarning) {
-        toast.info(`已更新到 v${entry.version}，但自动启动失败：${res.enableWarning}`);
-      } else {
-        toast.success(`已更新 ${detail.name} 到 v${entry.version}`);
-      }
-    } catch (err) {
-      const code = extractHttpErrorCode(err);
-      if (code && UPGRADE_RECOVERY_CODES.has(code)) {
-        toast.info("该版本需要重置状态或使用新版默认配置，请前往「设置 → 插件 → 插件市场」确认更新");
-        navigatedAway = true;
-        navigate("/settings/plugins?tab=market");
-      } else {
-        toast.error((err as Error).message || "更新插件失败");
-      }
-    } finally {
-      if (!awaitingReauth) {
-        notifyPluginsChanged();
-        if (!navigatedAway) {
-          await loadAll();
-        }
-      }
-      args.setBusyAction(null);
-    }
-  }
-
-  async function handleConfirmUpgradeReauth(e: React.FormEvent) {
-    e.preventDefault();
-    const current = args.upgradeReauth;
-    if (!current) return;
-    args.setUpgradeReauth((cur) => (cur ? { ...cur, executing: true, error: null } : null));
-    try {
-      const res = await runPreparedInstallOrUpgrade({
-        installPrep: null,
-        upgradePrep: current.upgradePrep,
-        upgradeBaseRev: current.baseRevision,
-        selectedCaps: new Set(current.upgradePrep.grant_diff.required),
-        reauthPassword: current.password,
-        autoEnable: current.autoEnable,
-      });
-      if (res.enableWarning) {
-        toast.info(`已更新到 v${current.targetVersion}，但自动启动失败：${res.enableWarning}`);
-      } else {
-        toast.success(`已更新 ${current.pluginName} 到 v${current.targetVersion}`);
-      }
-      args.setUpgradeReauth(null);
-      notifyPluginsChanged();
-      await loadAll();
-    } catch (err) {
-      args.setUpgradeReauth((cur) =>
-        cur ? { ...cur, executing: false, error: (err as Error).message || "更新插件失败" } : null,
-      );
-    }
-  }
-
   async function handlePrepareTrust() {
     if (!detail) return;
     args.setBusyAction("prepare-trust");
     try {
       const prep = await preparePluginUiTrust(pluginId, detail.package_hash);
+      if (prep.plugin_id !== pluginId || prep.package_hash !== detail.package_hash ||
+          prep.package_sha256 !== detail.package_hash || !(Date.parse(prep.expires_at) > Date.now())) {
+        throw new Error("插件包已变更或预检已过期，请刷新后重新授权");
+      }
       args.setTrustPrep(prep);
       args.setReauthPassword("");
     } catch (err) {
@@ -241,7 +131,14 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
 
   async function handleConfirmTrust(e: React.FormEvent) {
     e.preventDefault();
-    if (!trustPrep) return;
+    if (!trustPrep || !reauthPassword) return;
+    if (detail?.id !== pluginId || trustPrep.plugin_id !== pluginId || detail.package_hash !== trustPrep.package_hash ||
+        !(Date.parse(trustPrep.expires_at) > Date.now())) {
+      args.setTrustPrep(null);
+      args.setReauthPassword("");
+      toast.error("插件包已变更或预检已过期，请刷新后重新授权");
+      return;
+    }
     args.setTrustBusy(true);
     try {
       const reauth = await reauthPluginAdmin(reauthPassword, "plugin-ui-trust");
@@ -260,6 +157,9 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
       toast.success("已授予插件 UI 信任");
       await loadAll();
     } catch (err) {
+      const code = extractHttpErrorCode(err);
+      if (code !== "auth.invalid" && code !== "auth.invalid_credentials") args.setTrustPrep(null);
+      args.setReauthPassword("");
       toast.error((err as Error).message || "授予 UI 信任失败");
     } finally {
       args.setTrustBusy(false);
@@ -277,19 +177,13 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
     if (!ok) return;
     args.setBusyAction("revoke-trust");
     try {
-      const wasLoaded = isRemoteLoaded(uiDesc.remote_name);
       await revokePluginUiTrust(
         pluginId,
         { package_hash: detail.package_hash, reason: "admin-ui-revoke" },
         uiDesc.trust.revision,
       );
-      evictPluginFederationCache(pluginId);
       toast.success("已撤销 UI 信任");
-      if (wasLoaded) {
-        clearFederationCache();
-        reloadCurrentDocument();
-        return;
-      }
+      if (resetPluginRuntime(pluginId)) return;
       await loadAll();
     } catch (err) {
       toast.error((err as Error).message || "撤销失败");
@@ -300,8 +194,6 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
 
   return {
     runLifecycle,
-    handleOneClickUpgrade,
-    handleConfirmUpgradeReauth,
     handlePrepareTrust,
     handleConfirmTrust,
     handleRevokeTrust,
@@ -327,7 +219,7 @@ function usePluginTaskActions(args: DetailActionsArgs) {
         newIdempotencyKey(),
       );
       ensureOperationSucceeded(await waitOperationTerminal(op));
-      toast.success(task.enabled ? `已停用任务 ${task.id}` : `已启用任务 ${task.id}`);
+      toast.success(`任务${task.enabled ? "停用" : "启用"}设置已保存：${task.id}`);
       await loadAll();
     } catch (err) {
       toast.error((err as Error).message || "更新任务状态失败");
@@ -364,6 +256,7 @@ function usePluginTaskActions(args: DetailActionsArgs) {
 function usePluginPermAndEventActions(args: DetailActionsArgs) {
   const { pluginId, detail, perms, loadAll } = args;
   const toast = useToast();
+  const confirm = useConfirm();
 
   async function handleGrantMissingPerms() {
     if (!detail || !perms) return;
@@ -371,15 +264,38 @@ function usePluginPermAndEventActions(args: DetailActionsArgs) {
       toast.error("请先停用插件并等待排空完成后再同步授予能力");
       return;
     }
-    const requested: PluginGrantSpec[] = perms.required_capabilities.map((capability) => ({
-      capability,
-      scope: "Global",
-      sensitive: capability === "command:downloader.delete-files",
-    }));
-    if (requested.length === 0) return;
+    if (perms.plugin_id !== pluginId || perms.package_hash !== detail.package_hash || perms.revision !== detail.revision) {
+      toast.error("授权信息已变更，请刷新后重新预检");
+      return;
+    }
+    // A granted object already covers the capability for this action. Never
+    // silently replace limited access with an additional Global grant.
+    const existing = new Set(perms.effective_grants.filter((g) => g.status === "granted").map((g) => g.capability));
+    const requested: PluginGrantSpec[] = perms.required_capabilities.filter((cap) => !existing.has(cap))
+      .map((capability) => ({
+        capability,
+        scope: "Global",
+        sensitive: capability === "command:downloader.delete-files" || capability.startsWith("hooks:") || capability.startsWith("http"),
+      }));
+    if (!requested.length) return toast.info("没有需要补充的权限");
     args.setBusyAction("grant-perms");
     try {
       const prep = await preparePermissions(pluginId, requested);
+      if (prep.plugin_id !== pluginId || prep.package_hash !== detail.package_hash ||
+          prep.base_revision !== detail.revision || !prep.consent_token || !(Date.parse(prep.expires_at) > Date.now()) ||
+          prep.grant_diff.added.length !== requested.length || prep.grant_diff.kept.length ||
+          prep.grant_diff.added.some((g, i) => g.scope !== "Global" || g.capability !== requested[i].capability ||
+            g.sensitive !== requested[i].sensitive)) {
+        throw new Error("授权预检不一致，请刷新后重新预检");
+      }
+      const ok = await confirm({
+        title: "确认补充全局权限？",
+        description: "以下权限将适用于所有对象 (Global)。已有授权范围不变。",
+        bullets: prep.grant_diff.added.map((g) => g.capability + (g.sensitive ? "（敏感）" : "")),
+        confirmLabel: "确认授予",
+      });
+      if (!ok) return;
+      if (!(Date.parse(prep.expires_at) > Date.now())) throw new Error("授权已过期，请刷新后重新预检");
       const op = await grantPermissions(
         pluginId,
         { consent_token: prep.consent_token, grants: requested },

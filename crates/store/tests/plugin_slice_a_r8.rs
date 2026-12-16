@@ -128,6 +128,8 @@ fn boost_final_reservation_rejects_negative_now_utc_without_underflow() {
             info_hash: "abcd0001".into(),
             bytes_digest: "dig-uf".into(),
             verified_bytes: 1024,
+            disk_headroom_bytes: u64::MAX,
+            disk_observation: store.observe_boost_disk(dl_id).unwrap(),
             budget_bytes: 1_000_000,
             max_add_per_hour: Some(5),
             max_active: None,

@@ -422,6 +422,8 @@ fn seed_submitting_boost_op(
             info_hash: sub_hash.into(),
             bytes_digest: "bd-1".into(),
             verified_bytes: 1024,
+            disk_headroom_bytes: u64::MAX,
+            disk_observation: store.observe_boost_disk(dl_id.unwrap()).unwrap(),
             budget_bytes: 10_000,
             max_add_per_hour: None,
             max_active: None,
@@ -591,9 +593,9 @@ async fn labelless_submitting_without_receipt_stays_unresolved_when_external_has
     let dl_id = domain::DownloaderId::from_uuid(uuid::Uuid::nil());
     let now = store::unix_now();
 
+    let store = env.state.store();
     let sub_op_id = domain::PluginOperationId::new().to_string();
-    env.state
-        .store()
+    store
         .accept_download_operation(&store::AcceptDownloadOperationInput {
             operation_id: sub_op_id.clone(),
             idempotency_key: "labelless-submitting-pre-send-1".into(),
@@ -614,9 +616,7 @@ async fn labelless_submitting_without_receipt_stays_unresolved_when_external_has
             now_utc: now,
         })
         .unwrap();
-    let prov = env
-        .state
-        .store()
+    let prov = store
         .reserve_boost_provisional(&store::ReserveBoostProvisionalInput {
             reservation_id: "res-r9-2".into(),
             operation_id: sub_op_id.clone(),
@@ -630,14 +630,15 @@ async fn labelless_submitting_without_receipt_stays_unresolved_when_external_has
             now_utc: now,
         })
         .unwrap();
-    env.state
-        .store()
+    store
         .commit_boost_final_reservation(&store::CommitBoostFinalInput {
             operation_id: sub_op_id.clone(),
             expected_reservation_revision: prov.revision,
             info_hash: hash.clone(),
             bytes_digest: "bd-r9-2".into(),
             verified_bytes: 4096,
+            disk_headroom_bytes: u64::MAX,
+            disk_observation: store.observe_boost_disk(dl_id).unwrap(),
             budget_bytes: 100_000,
             max_add_per_hour: None,
             max_active: None,
@@ -653,20 +654,13 @@ async fn labelless_submitting_without_receipt_stays_unresolved_when_external_has
     api::recover_plugin_startup_for_test(&env.state).unwrap();
     api::recover_plugin_startup_for_test(&env.state).unwrap();
 
-    let op = env
-        .state
-        .store()
-        .get_download_operation(&sub_op_id)
-        .unwrap()
-        .unwrap();
+    let op = store.get_download_operation(&sub_op_id).unwrap().unwrap();
     assert_eq!(
         op.state,
         store::DownloadOperationState::Submitting,
         "labelless Submitting op without receipt must stay unresolved when external hash exists"
     );
-    let owned = env
-        .state
-        .store()
+    let owned = store
         .list_download_ownership(
             None,
             Some(dl_id),
@@ -676,11 +670,9 @@ async fn labelless_submitting_without_receipt_stays_unresolved_when_external_has
         )
         .unwrap();
     assert_eq!(owned.items.len(), 0, "must not create any Owned record");
-    let facts = env.state.store().list_active_boost_task_facts().unwrap();
+    let facts = store.list_active_boost_task_facts().unwrap();
     assert_eq!(facts.len(), 0, "must not create any Boost task fact");
-    let res = env
-        .state
-        .store()
+    let res = store
         .get_boost_reservation_by_operation(&sub_op_id)
         .unwrap()
         .unwrap();

@@ -35,32 +35,36 @@ export interface LoadSurfaceOptions {
 const containerCache = new Map<string, Promise<FederatedContainer>>();
 const mountedStyles = new Map<string, HTMLLinkElement[]>();
 const loadedRemoteHashes = new Map<string, string>();
+// Evicting caches cannot unload scripts that have already started executing.
+const startedPluginIds = new Set<string>();
+let documentReloadScheduled = false;
 let customReloadHandler: ((targetPath?: string) => void) | null = null;
 
 export function setDocumentReloadHandlerForTest(
   handler: ((targetPath?: string) => void) | null,
 ): void {
   customReloadHandler = handler;
+  documentReloadScheduled = false;
 }
 
-export function reloadCurrentDocument(targetPath?: string): void {
-  if (customReloadHandler) {
-    customReloadHandler(targetPath);
-    return;
-  }
-  if (typeof window !== "undefined" && window.location) {
-    if (targetPath && typeof window.location.replace === "function") {
-      window.location.replace(targetPath);
-      return;
-    }
-    if (targetPath && typeof window.location.assign === "function") {
-      window.location.assign(targetPath);
-      return;
-    }
-    if (typeof window.location.reload === "function") {
-      window.location.reload();
-    }
-  }
+export function reloadCurrentDocument(targetPath?: string, beforeReload?: () => void): boolean {
+  if (documentReloadScheduled) return true;
+  const reload = customReloadHandler ?? (typeof window !== "undefined" && (() => {
+    if (targetPath) window.location.replace(targetPath);
+    else window.location.reload();
+  }));
+  if (!reload) return false;
+  documentReloadScheduled = true;
+  clearFederationCache();
+  beforeReload?.();
+  reload(targetPath);
+  return true;
+}
+
+// Call only after a durable switch, uninstall, or explicit trust revocation.
+export function resetPluginRuntime(pluginId: string, targetPath?: string, beforeReload?: () => void): boolean {
+  evictPluginFederationCache(pluginId);
+  return documentReloadScheduled || (startedPluginIds.has(pluginId) && reloadCurrentDocument(targetPath, beforeReload));
 }
 
 export function isRemoteLoaded(remoteName: string): boolean {
@@ -184,6 +188,7 @@ export async function loadFederatedSurface(
   expose: string,
   options: LoadSurfaceOptions = {},
 ): Promise<ComponentType<PluginSurfaceProps>> {
+  if (documentReloadScheduled) throw new Error("正在刷新页面，不加载插件脚本");
   const key = descriptorCacheKey(descriptor);
   const importRemote = options.importRemote ?? defaultImportRemote;
   const nextRemoteHash = `${descriptor.package_hash}:${descriptor.bundle_sha256}`;
@@ -193,10 +198,8 @@ export async function loadFederatedSurface(
     evictPluginFederationCache(descriptor.plugin_id);
     if (options.reloadPage) {
       options.reloadPage();
-    } else if (customReloadHandler) {
-      customReloadHandler();
-    } else if (!options.importRemote) {
-      reloadCurrentDocument();
+    } else if ((customReloadHandler || !options.importRemote) && reloadCurrentDocument()) {
+      throw new Error("插件界面已变更，正在刷新页面");
     }
   }
 
@@ -218,6 +221,7 @@ export async function loadFederatedSurface(
           ? descriptor.styles.map((p) => ({ path: p }))
           : [];
       assertStillActive();
+      startedPluginIds.add(descriptor.plugin_id);
       const container = await importRemote(descriptor.entry_url);
       assertStillActive();
       if (!container || typeof container.init !== "function" || typeof container.get !== "function") {

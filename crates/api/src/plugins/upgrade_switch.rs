@@ -9,13 +9,15 @@ use super::config_ops::run_app_write_tx;
 use super::idempotency::{
     OpBegin, is_consent_stale_err, is_reauth_invalid_err, load_app_operation_admin_view,
 };
-use super::install_ops::{validate_grant_targets, validate_grants_within_manifest};
+use super::install_ops::validate_grant_targets;
 use super::lifecycle_drain::drain_claimed_management_op_sync;
-use super::lifecycle_ops::{check_management_replay, check_management_replay_after_write};
+use super::lifecycle_ops::{
+    check_management_replay, check_management_replay_after_write, matches_task_snapshot,
+};
 use super::reauth::{ConsentPayload, now_unix};
 use super::service::{PluginService, run_app_read, run_blocking};
 use super::staging::gc_unreferenced_artifacts_with_store;
-use super::types::{OperationAdminView, PluginServiceError, ReauthPurpose};
+use super::types::{OperationAdminView, PluginServiceError, PluginTaskRevision, ReauthPurpose};
 use super::upgrade_switch_exec::execute_package_switch_sync;
 use crate::management::ApiState;
 
@@ -23,6 +25,7 @@ pub(super) struct SwitchRequest {
     pub actor_user_id: domain::UserId,
     pub op_kind: StagedPluginOpKind,
     pub expected_package_hash: Option<String>,
+    pub expected_tasks: Option<Vec<PluginTaskRevision>>,
     pub preparation_id: Uuid,
     pub consent_token: String,
     pub grants: Vec<PluginGrant>,
@@ -79,6 +82,8 @@ impl PluginService {
                 Ok(pair) => pair,
                 Err(replayed) => return Ok(replayed),
             };
+        // Store still validates on write. Reject duplicates before disabling a running plugin.
+        PluginGrant::validate_set(&req_in.grants)?;
         let reset_token_owned = reset_token.map(str::to_string);
         let drain_rev = match self.pre_drain_for_switch(state, plugin_id, &req_in).await? {
             Ok(rev) => rev,
@@ -314,7 +319,7 @@ fn validate_switch_consent_payload(
             pre_drained_to_revision,
             state_policy,
             target_config_digest,
-            allowed_capabilities,
+            grant_ceiling,
             ..
         } if pid == plugin_id
             && (*base_revision == req_in.expected_revision
@@ -327,7 +332,7 @@ fn validate_switch_consent_payload(
                 .is_none_or(|h| h == package_hash)
             && (req_in.op_kind != StagedPluginOpKind::Rollback || upload_id.is_none()) =>
         {
-            validate_grants_within_manifest(&req_in.grants, allowed_capabilities)
+            grant_ceiling.validate(&req_in.grants)
         }
         _ => Err(PluginServiceError::conflict(
             "plugin.consent_stale",
@@ -453,8 +458,17 @@ async fn ensure_drained_for_switch(
         let pid = plugin_id.to_string();
         let rev = current.revision;
         let actor = req_in.actor_user_id;
+        let expected_tasks = req_in.expected_tasks.clone();
         let st_guard = state.clone();
         let (draining, claim, _op_guard) = run_app_write_tx(state, move |app| {
+            if let Some(expected) = expected_tasks
+                && !matches_task_snapshot(app, &pid, &expected)?
+            {
+                return Err(PluginServiceError::conflict(
+                    "plugin.revision_conflict",
+                    "plugin task definitions changed before upgrade",
+                ));
+            }
             let accepted = app.accept_plugin_operation(&AcceptPluginOperation {
                 plugin_id: Some(pid.clone()),
                 subject: PluginSubject::User(actor),
@@ -587,6 +601,7 @@ async fn begin_and_claim_switch(
             actor_user_id: actor,
             op_kind,
             expected_package_hash: exp_pkg_hash,
+            expected_tasks: None,
             preparation_id: prep_id,
             consent_token: consent_tok.clone(),
             grants: grants_for_check,

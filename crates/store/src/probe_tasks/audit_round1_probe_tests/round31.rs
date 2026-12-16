@@ -6,7 +6,7 @@ fn round31_cancel_deferred_season_global_and_file_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let store = Store::open(&data).unwrap();
-        let (media, files) = seed_blocked_deferred(dir.path(), &store);
+        let (media, files) = seed_blocked_deferred(dir.path(), &store, false);
         let scope = FingerprintCancelScope {
             media_id: (target == "season").then(|| media.to_string()),
             season: (target == "season").then_some(1),
@@ -93,7 +93,7 @@ fn round31_cancel_deferred_rollback_keeps_the_capture_and_sibling_together() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let store = Store::open(&data).unwrap();
-    let (media, files) = seed_blocked_deferred(dir.path(), &store);
+    let (media, files) = seed_blocked_deferred(dir.path(), &store, false);
     store.with_library_write(|db| {
         db.library.execute_batch(
              "CREATE TEMP TRIGGER reject_revocation BEFORE UPDATE OF sampling_plan_json ON probe_job_units
@@ -139,7 +139,7 @@ fn round31_cancel_deferred_rollback_keeps_the_capture_and_sibling_together() {
 fn round31_cancel_deferred_distinct_library_matching_same_episode() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("data")).unwrap();
-    let (media, files) = seed_blocked_deferred(dir.path(), &store);
+    let (media, files) = seed_blocked_deferred(dir.path(), &store, false);
     let original = store
         .file_coverage_by_id(files[0].parse().unwrap())
         .unwrap()
@@ -230,7 +230,7 @@ fn round31_cancel_deferred_after_read_does_not_revive_stale_work() {
     for change in ["cancel", "retire", "replace"] {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("data")).unwrap();
-        let (media, files) = seed_blocked_deferred(dir.path(), &store);
+        let (media, files) = seed_blocked_deferred(dir.path(), &store, false);
         store
             .cancel_fingerprint_probe_work(
                 &FingerprintCancelScope {

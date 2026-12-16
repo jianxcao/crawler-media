@@ -1,15 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{UserId, UserRole};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use store::plugins::{PluginGrant, PluginSecurityScope};
+use store::plugins::{PluginGrant, PluginGrantScope, PluginGrantScopeKey, PluginSecurityScope};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
-use super::types::{PluginServiceError, ReauthPurpose, ReauthTokenView, format_rfc3339};
+use super::types::{
+    GrantDiffView, PluginServiceError, ReauthPurpose, ReauthTokenView, format_rfc3339,
+};
 use crate::http::store_wait::store_read;
 use crate::management::ApiState;
 
@@ -344,6 +346,53 @@ impl ReauthService {
     }
 }
 
+/// A switch may omit any candidate or narrow a proposed Global grant. A kept
+/// object grant only covers that object, including on rollback to an older package.
+#[derive(Clone)]
+pub(crate) struct UpgradeGrantCeiling(BTreeMap<String, BTreeSet<PluginGrantScopeKey>>);
+
+impl UpgradeGrantCeiling {
+    pub(super) fn from_diff(diff: &GrantDiffView) -> Result<Self, PluginServiceError> {
+        let mut scopes = BTreeMap::<String, BTreeSet<_>>::new();
+        for grant in diff.kept.iter().chain(&diff.added) {
+            scopes
+                .entry(grant.capability.clone())
+                .or_default()
+                .insert(Self::key(&grant.scope)?);
+        }
+        Ok(Self(scopes))
+    }
+
+    fn key(scope: &PluginGrantScope) -> Result<PluginGrantScopeKey, PluginServiceError> {
+        scope.canonical_key().ok_or_else(|| {
+            PluginServiceError::invalid("plugin.scope_invalid", "invalid grant scope")
+        })
+    }
+
+    pub(super) fn validate(&self, grants: &[PluginGrant]) -> Result<(), PluginServiceError> {
+        let global = Self::key(&PluginGrantScope::Global)?;
+        for grant in grants {
+            let Some(scopes) = self.0.get(&grant.capability) else {
+                return Err(PluginServiceError::invalid(
+                    "plugin.scope_invalid",
+                    format!(
+                        "capability `{}` is not declared in manifest",
+                        grant.capability
+                    ),
+                ));
+            };
+            let selected = Self::key(&grant.scope)?;
+            if !scopes.contains(&global) && !scopes.contains(&selected) {
+                return Err(PluginServiceError::conflict(
+                    "plugin.consent_stale",
+                    "grant scope exceeds the prepared upgrade; prepare again",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum ConsentPayload {
     TrustKey {
@@ -376,7 +425,7 @@ pub(crate) enum ConsentPayload {
         target_config_digest: String,
         target_config: Option<store::plugins::PluginUpgradeConfig>,
         reset_scopes: Option<Vec<PluginSecurityScope>>,
-        allowed_capabilities: Vec<String>,
+        grant_ceiling: UpgradeGrantCeiling,
     },
     StateReset {
         plugin_id: String,

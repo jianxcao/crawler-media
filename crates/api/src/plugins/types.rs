@@ -302,7 +302,7 @@ pub struct PluginConfigTaskChange {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PluginTaskRevision {
+pub struct PluginTaskRevision {
     pub task_id: String,
     pub binding_id: Uuid,
     pub definition_revision: i64,
@@ -500,6 +500,7 @@ pub struct ExecuteInstallInput {
 
 #[derive(Clone)]
 pub struct UpgradeTargetConfigInput {
+    pub use_schema_defaults: bool,
     pub schema_revision: String,
     pub values: serde_json::Value,
     pub secrets: BTreeMap<String, SecretWriteAction>,
@@ -585,6 +586,7 @@ impl fmt::Debug for UpgradePreparationView {
 #[derive(Clone)]
 pub struct ExecuteUpgradeInput {
     pub actor_user_id: UserId,
+    pub expected_tasks: Option<Vec<PluginTaskRevision>>,
     pub preparation_id: Uuid,
     pub consent_token: String,
     pub grants: Vec<PluginGrant>,
@@ -704,6 +706,7 @@ pub struct TaskAdminView {
     pub binding_id: Uuid,
     pub plugin_id: String,
     pub definition_revision: i64,
+    pub projection_pending: bool,
     pub enabled: bool,
     pub schedule: TaskScheduleView,
     pub config: serde_json::Value,

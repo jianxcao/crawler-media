@@ -395,7 +395,9 @@ pub(crate) fn map_store_error(error: StoreError) -> ApiError {
             | PluginError::IdempotencyConflict
             | PluginError::OperationActive(_)
             | PluginError::StateSchemaMismatch => api_err(ErrorCode::Conflict, &pe.to_string()),
-            PluginError::QuotaExceeded => api_err(ErrorCode::QuotaExceeded, &pe.to_string()),
+            PluginError::QuotaExceeded | PluginError::InsufficientDiskSpace => {
+                api_err(ErrorCode::QuotaExceeded, &pe.to_string())
+            }
             PluginError::Invalid(_) => api_err(ErrorCode::InvalidArgument, &pe.to_string()),
             PluginError::NotDrained => api_err(ErrorCode::Busy, &pe.to_string()),
         },

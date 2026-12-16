@@ -499,6 +499,7 @@ fn task_admin_view(
         .get(&PluginTaskBindingId::from_uuid(b.binding_id))
         .map(ToString::to_string);
     TaskAdminView {
+        projection_pending: b.projection_pending(),
         id: b.task_id,
         binding_id: b.binding_id,
         plugin_id: b.plugin_id,

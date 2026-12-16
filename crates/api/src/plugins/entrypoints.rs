@@ -8,8 +8,8 @@ pub fn recover_plugin_startup_for_test(state: &ApiState) -> Result<(), String> {
 }
 
 #[doc(hidden)]
-pub async fn drain_plugin_events_for_test(state: &ApiState, now_ms: i64) {
-    super::events::drain_once(state, now_ms).await;
+pub async fn drain_plugin_events_for_test(state: &ApiState, now_ms: i64) -> bool {
+    super::events::drain_once(state, now_ms).await
 }
 
 #[doc(hidden)]

@@ -250,40 +250,26 @@ fn boost_payload_guards_check_per_submit_disk_free_space() {
         default_free: 100 * 1024 * 1024 * 1024,
         override_free: Some(100),
     });
-    let (_dir, state) = make_state(dl.clone());
-    let dl_id = DownloaderId::new();
     let guard = |plugin_id, save_path| {
         check_boost_payload_guards(
-            &state,
             dl.as_ref(),
             Some(1024),
             plugin_id,
-            dl_id,
-            "op-1",
             1024,
             0,
             0,
             save_path,
             Some("boost"),
         )
+        .map_err(|(code, _)| code)
     };
     assert_eq!(
-        guard("cm.boost", Some("/other-volume/boost")).map(|(code, _)| code),
-        Some("insufficient_disk_space"),
+        guard("cm.boost", Some("/other-volume/boost")),
+        Err("insufficient_disk_space"),
         "override volume with 100B free must reject 1024B torrent"
     );
-    assert_eq!(guard("cm.boost", None), None);
-    // Invalid lookup key makes the real Store return an error without damaging the fixture.
-    assert!(
-        state
-            .store
-            .get_boost_snapshot_for_plugin("", &[], &[dl_id])
-            .is_err()
-    );
-    assert_eq!(
-        guard("", None).map(|(code, _)| code),
-        Some("reservation_unavailable")
-    );
+    assert_eq!(guard("cm.boost", None), Ok(100 * 1024 * 1024 * 1024));
+    assert_eq!(guard("", None), Err("reservation_unavailable"));
 }
 
 #[test]

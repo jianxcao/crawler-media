@@ -19,6 +19,8 @@ pub enum PluginError {
     Invalid(&'static str),
     #[error("plugin quota exceeded")]
     QuotaExceeded,
+    #[error("insufficient downloader free disk space for boost torrent")]
+    InsufficientDiskSpace,
     #[error("unknown command effect requires reconciliation")]
     UnknownEffect,
     #[error("confirmed command effect requires fenced host disposition")]
@@ -109,7 +111,16 @@ pub enum PluginGrantScope {
     Site(SiteId),
     Object { kind: String, id: String },
 }
+
+/// Opaque identity for comparing exact scopes using Store's grant admission rules.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PluginGrantScopeKey(String);
+
 impl PluginGrantScope {
+    pub fn canonical_key(&self) -> Option<PluginGrantScopeKey> {
+        super::authority::canonical_grant_scope_key(self).map(PluginGrantScopeKey)
+    }
+
     pub fn target_key(&self) -> String {
         match self {
             Self::Global => "global".into(),
@@ -124,6 +135,13 @@ pub struct PluginGrant {
     pub capability: String,
     pub scope: PluginGrantScope,
     pub sensitive: bool,
+}
+
+impl PluginGrant {
+    /// Apply the same exact-scope and uniqueness checks used by staged writes, without IO.
+    pub fn validate_set(grants: &[Self]) -> Result<(), crate::StoreError> {
+        super::grants::validate_grants(grants)
+    }
 }
 
 /// Explicit host evidence, captured after actual worker/effect reconciliation.

@@ -1,9 +1,17 @@
 #[path = "plugin_http_support/mod.rs"]
 mod plugin_http_support;
+#[path = "plugin_http_lifecycle_upgrade/round32_defaults.rs"]
+mod round32_defaults;
+#[path = "plugin_http_lifecycle_upgrade/round32_grants.rs"]
+mod round32_grants;
+#[path = "plugin_http_lifecycle_upgrade/round32_tasks.rs"]
+mod round32_tasks;
 
 use axum::http::StatusCode;
 use plugin_http_support::{
-    HttpEnv, TOKEN, assert_err, assert_ok, etag, location, pkg::build_task_package, req_json,
+    HttpEnv, TOKEN, assert_err, assert_ok, etag, location,
+    pkg::{build_task_package, build_task_package_custom},
+    req_json,
 };
 use serde_json::json;
 
@@ -154,6 +162,77 @@ async fn lifecycle_disable_and_uninstall_routes() {
     let op_un = assert_ok(st_un, &b_un, StatusCode::ACCEPTED);
     assert!(location(&h_un).starts_with("/api/v1/plugin-operations/"));
     assert_eq!(op_un["state"], "succeeded");
+}
+
+#[tokio::test]
+async fn round32_sensitive_diff_upgrade_keeps_each_existing_scope() {
+    let env = HttpEnv::new().await;
+    let pid = "org.example.upgradereview";
+    let old = build_task_package_custom(
+        pid,
+        "1.0.0",
+        1,
+        false,
+        None,
+        false,
+        &["read:sites", "read:downloads"],
+    );
+    let mut grants = Vec::new();
+    for name in ["A", "B"] {
+        grants.push(json!({
+            "capability": "read:sites", "sensitive": false,
+            "scope": { "Site": env.insert_site(name) }
+        }));
+        grants.push(json!({
+            "capability": "read:downloads", "sensitive": false,
+            "scope": { "Object": { "kind": "downloader", "id": env.insert_downloader(name) } }
+        }));
+    }
+    let detail = env.install_pkg(&old, None, json!(grants)).await;
+    let revision = detail["revision"].as_i64().unwrap();
+    let new = build_task_package_custom(
+        pid,
+        "1.1.0",
+        1,
+        false,
+        None,
+        false,
+        &[
+            "read:sites",
+            "read:downloads",
+            "command:downloader.delete-files",
+        ],
+    );
+    let upload = env.upload_pkg(&new, None, "upgrade-review-upload").await;
+    let (status, _, body) = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/plugins/{pid}/upgrades/prepare"),
+            Some(TOKEN),
+            &[
+                ("if-match", &format!("\"{revision}\"")),
+                ("idempotency-key", "upgrade-review"),
+            ],
+            Some(json!({
+                "version": "1.1.0", "upload_id": upload["upload_id"],
+                "target_config": { "values": { "mode": "ok" } }, "state_policy": "preserve"
+            })),
+        ))
+        .await;
+    let op = assert_ok(status, &body, StatusCode::ACCEPTED);
+    assert_eq!(op["state"], "succeeded");
+    assert_eq!(op["result"]["base_revision"], revision);
+    assert_eq!(env.get_plugin_rev(pid).await, revision);
+    let diff = &op["result"]["grant_diff"];
+    let kept = diff["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), grants.len());
+    for grant in grants {
+        assert!(kept.contains(&grant), "missing {grant}");
+    }
+    let added = diff["added"].as_array().unwrap();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0]["capability"], "command:downloader.delete-files");
+    assert_eq!(added[0]["sensitive"], true);
 }
 
 #[tokio::test]

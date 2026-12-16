@@ -254,21 +254,18 @@ async fn drain_ctx(ctx: &EventDispatchContext, now_ms: i64) -> bool {
         };
 
     let claim_store = ctx.store.clone();
-    let grouped = match tokio::task::spawn_blocking(move || {
+    let (grouped, claim_retry) = match tokio::task::spawn_blocking(move || {
         claim_due_grouped_by_plugin(&claim_store, now_ms)
     })
     .await
     {
-        Ok(Ok(grouped)) => grouped,
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "Failed to claim plugin event deliveries");
-            return true;
-        }
+        Ok(result) => result,
         Err(err) => {
             tracing::warn!(error = %err, "Plugin event claim worker panicked");
             return true;
         }
     };
+    any_retry |= claim_retry;
 
     if grouped.is_empty() {
         maybe_prune_delivered_outbox(ctx, now_ms).await;
@@ -593,14 +590,16 @@ fn fanout_pending_events(store: &Store, now_ms: i64) -> bool {
     retry
 }
 
-fn claim_due_grouped_by_plugin(
-    store: &Store,
-    now_ms: i64,
-) -> Result<BTreeMap<String, Vec<(OutboxDb, ClaimedOutboxDelivery)>>, store::StoreError> {
+type ClaimGroups = BTreeMap<String, Vec<(OutboxDb, ClaimedOutboxDelivery)>>;
+
+fn claim_due_grouped_by_plugin(store: &Store, now_ms: i64) -> (ClaimGroups, bool) {
     let clamped_now = now_ms.max(0);
-    let mut grouped: BTreeMap<String, Vec<(OutboxDb, ClaimedOutboxDelivery)>> = BTreeMap::new();
+    let mut grouped = ClaimGroups::new();
+    let mut retry = false;
     for db in OUTBOX_DBS {
-        let claimed = store.claim_due_deliveries(
+        // Each successful claim has already committed its lease and attempt.
+        // A failure in another database must not discard that work.
+        let claimed = match store.claim_due_deliveries(
             db,
             &ClaimDueDeliveriesInput {
                 plugin_id: None,
@@ -608,7 +607,18 @@ fn claim_due_grouped_by_plugin(
                 lease_duration_ms: EVENT_DELIVERY_LEASE_MS,
                 limit: Some(EVENT_CLAIM_BATCH),
             },
-        )?;
+        ) {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::warn!(
+                    db = db.as_str(),
+                    error = %err,
+                    "Failed to claim plugin event deliveries"
+                );
+                retry = true;
+                continue;
+            }
+        };
         for item in claimed {
             grouped
                 .entry(item.delivery.plugin_id.clone())
@@ -616,5 +626,5 @@ fn claim_due_grouped_by_plugin(
                 .push((db, item));
         }
     }
-    Ok(grouped)
+    (grouped, retry)
 }

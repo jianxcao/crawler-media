@@ -28,10 +28,10 @@ use super::types::{
 use super::wasm_runner::validate_installed_components;
 use crate::management::ApiState;
 
-// This runs only on the App writer of the disabling transaction. It must
+// This runs only on the App writer of the disable or upgrade-drain transaction. It must
 // match the complete binding set (including disabled tasks), not just the
 // caller's previously enabled subset. Pagination bounds each SQLite query.
-fn matches_task_snapshot(
+pub(super) fn matches_task_snapshot(
     app: &store::App<'_>,
     plugin_id: &str,
     expected: &[PluginTaskRevision],

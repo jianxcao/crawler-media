@@ -134,6 +134,8 @@ fn default_empty_json_obj() -> serde_json::Value {
 #[serde(deny_unknown_fields)]
 pub(super) struct UpgradeTargetConfigRequest {
     #[serde(default)]
+    pub use_schema_defaults: bool,
+    #[serde(default)]
     pub schema_revision: String,
     #[serde(default = "default_empty_json_obj")]
     pub values: serde_json::Value,
@@ -144,6 +146,7 @@ pub(super) struct UpgradeTargetConfigRequest {
 impl Default for UpgradeTargetConfigRequest {
     fn default() -> Self {
         Self {
+            use_schema_defaults: false,
             schema_revision: String::new(),
             values: default_empty_json_obj(),
             secrets: BTreeMap::new(),
@@ -202,6 +205,7 @@ pub(super) struct PrepareUpgradeRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExecuteUpgradeRequest {
+    pub expected_tasks: Option<Vec<PluginTaskRevision>>,
     pub preparation_id: Uuid,
     pub consent_token: String,
     pub grants: Vec<PluginGrant>,

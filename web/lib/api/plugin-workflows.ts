@@ -6,12 +6,15 @@ import {
   ensureOperationSucceeded,
   getPluginDetail,
   getPluginRepositoryCatalog,
+  ifMatchHeader,
+  isPluginConfigEditable,
   listPluginRepositories,
   listPluginTasks,
   newIdempotencyKey,
   type PluginCatalogEntryView,
   type PluginConfigView,
   type PluginDetailView,
+  type PluginTaskRevision,
   type PluginTaskView,
   type SecretWriteAction,
   updatePluginConfig,
@@ -27,34 +30,133 @@ export function notifyPluginsChanged(): void {
   }
 }
 
+export class PluginTaskEnableError extends Error {
+  constructor(
+    readonly stage: "list" | "update",
+    readonly pendingTaskIds: string[],
+  ) {
+    const reason = stage === "list"
+      ? "无法确认完整的任务列表，请刷新后检查"
+      : "请检查以下任务：" + pendingTaskIds.join("、");
+    super("插件已启用，任务未全部启动。" + reason);
+    this.name = "PluginTaskEnableError";
+  }
+}
+
 export async function enablePluginAndTasks(
   pluginId: string,
   expectedRevision: number | string,
 ): Promise<void> {
-  const op = await enablePlugin(pluginId, expectedRevision);
+  const before = await getPluginDetail(pluginId);
+  if (before.id !== pluginId || ifMatchHeader(before.revision) !== ifMatchHeader(expectedRevision)) {
+    throw configConflict("插件版本已变更，请刷新后重试");
+  }
+  return enableSnapshotAndTasks(before);
+}
+
+export async function captureUpgradeTasks(pluginId: string, revision: number) {
+  const current = await getPluginDetail(pluginId);
+  if (current.id !== pluginId || current.revision !== revision || !current.enabled ||
+      current.lifecycle !== "enabled" || current.active_operation_id) {
+    throw configConflict("升级前插件状态已变更，请刷新后重新预检");
+  }
+  const tasks = await readLiveTasks(pluginId);
+  if (tasks.size < current.task_count) throw new Error("升级前的任务列表不完整，请刷新后重新预检");
+  const definitions = [...tasks.values()];
+  return { expected: definitions.map(taskRevision), enabled: definitions.filter((task) => task.enabled) };
+}
+
+function taskRevision({ id, binding_id, definition_revision }: PluginTaskView): PluginTaskRevision {
+  return { task_id: id, binding_id, definition_revision };
+}
+
+export async function enableSnapshotAndTasks(
+  before: PluginDetailView,
+  upgradeTasks?: PluginTaskView[],
+): Promise<void> {
+  if (!isPluginConfigEditable(before) || !before.package_hash ||
+      !Number.isSafeInteger(before.generation) || !Number.isSafeInteger(before.revision)) {
+    throw configConflict("插件状态已变更，请刷新后重试");
+  }
+  const op = await enablePlugin(before.id, before.revision);
   ensureOperationSucceeded(await waitOperationTerminal(op, 30_000));
   try {
-    const { items } = await listPluginTasks(pluginId);
-    for (const task of items) {
-      if (!task.enabled) {
-        const taskOp = await updatePluginTask(
-          pluginId,
-          task.id,
-          {
-            enabled: true,
-            schedule: { interval_secs: task.schedule.interval_secs },
-            config: task.config ?? {},
-          },
-          task.definition_revision,
-          newIdempotencyKey(),
-        );
-        ensureOperationSucceeded(await waitOperationTerminal(taskOp, 15_000));
+    let detail: PluginDetailView;
+    let tasks: Map<string, PluginTaskView>;
+    try {
+      detail = await getPluginDetail(before.id);
+      // The operation's revision is not the plugin revision. Never take the
+      // generation from an intervening disable/re-enable or package switch.
+      if (!matchesTransition(before, detail, true)) throw new Error("插件状态已变更");
+      tasks = await readLiveTasks(before.id);
+      if (tasks.size < detail.task_count) throw new Error("任务列表不完整");
+    } catch {
+      throw new PluginTaskEnableError("list", []);
+    }
+    const pending: string[] = [];
+    const updated: PluginTaskView[] = [];
+    for (const previous of upgradeTasks ?? tasks.values()) {
+      const task = tasks.get(previous.id);
+      // Draining an enabled plugin and committing the switch each increment
+      // the definition once. Any extra edit or replacement needs a new decision.
+      if (!task || task.binding_id !== previous.binding_id ||
+          (upgradeTasks && task.definition_revision !== previous.definition_revision + 2)) {
+        pending.push(previous.id);
+        continue;
+      }
+      if (task.enabled) {
+        if (task.projection_pending !== false) pending.push(task.id);
+        continue;
+      }
+      try {
+        await enableBoundTask(detail, task);
+        updated.push(task);
+      } catch {
+        pending.push(task.id);
       }
     }
-  } catch {
-    // Task auto-enable is best-effort for plugins without scheduled tasks
+    pending.push(...await unconfirmedTaskProjections(detail.id, updated));
+    if (pending.length) throw new PluginTaskEnableError("update", pending);
+  } finally {
+    notifyPluginsChanged();
   }
-  notifyPluginsChanged();
+}
+
+async function enableBoundTask(detail: PluginDetailView, task: PluginTaskView) {
+  const interval = task.schedule?.interval_secs;
+  if ((interval !== null && !Number.isSafeInteger(interval)) || task.config == null) {
+    throw new Error("无法确认任务配置");
+  }
+  const op = await updatePluginTask(
+    detail.id,
+    task.id,
+    {
+      enabled: true,
+      schedule: { interval_secs: interval },
+      config: task.config,
+      restore_precondition: { binding_id: task.binding_id, generation: detail.generation },
+    },
+    task.definition_revision,
+    newIdempotencyKey(),
+  );
+  ensureOperationSucceeded(await waitOperationTerminal(op, 15_000));
+}
+
+// A successful task-update is a durable definition receipt, not a Jobs
+// receipt. Verify once after independent updates, without rewriting or polling.
+async function unconfirmedTaskProjections(pluginId: string, updated: PluginTaskView[]): Promise<string[]> {
+  if (!updated.length) return [];
+  let current: Awaited<ReturnType<typeof readLiveTasks>>;
+  try {
+    current = await readLiveTasks(pluginId);
+  } catch {
+    return updated.map((task) => task.id);
+  }
+  return updated.filter((task) => {
+    const now = current.get(task.id);
+    return !now?.enabled || now.binding_id !== task.binding_id ||
+      now.definition_revision !== task.definition_revision + 1 || now.projection_pending !== false;
+  }).map((task) => task.id);
 }
 
 export class PluginConfigRestartError extends Error {
@@ -154,40 +256,31 @@ async function restoreLiveTasks(
   change: PluginConfigView["task_revision_change"],
 ): Promise<string[]> {
   const pending: string[] = [];
+  const updated: PluginTaskView[] = [];
   for (const previous of enabled) {
     const task = current.get(previous.id);
     if (!task || task.binding_id !== previous.binding_id) {
       pending.push(previous.id);
       continue;
     }
-    if (task.enabled) continue;
-    const interval = task.schedule?.interval_secs;
-    if ((interval !== null && (typeof interval !== "number" || !Number.isSafeInteger(interval))) ||
-        !observedAfterOwnWrites(previous, task, change) || task.config == null) {
+    if (task.enabled) {
+      if (task.projection_pending !== false) pending.push(task.id);
+      continue;
+    }
+    if (!observedAfterOwnWrites(previous, task, change)) {
       pending.push(previous.id);
       continue;
     }
     try {
       // A config save may have changed the interval and the definition revision.
-      const op = await updatePluginTask(
-        restarted.id,
-        task.id,
-        {
-          enabled: true,
-          schedule: { interval_secs: interval },
-          config: task.config,
-          restore_precondition: { binding_id: previous.binding_id, generation: restarted.generation },
-        },
-        task.definition_revision,
-        newIdempotencyKey(),
-      );
-      ensureOperationSucceeded(await waitOperationTerminal(op, 15_000));
+      await enableBoundTask(restarted, task);
+      updated.push(task);
     } catch {
       // Independent bindings can still be restored; report all incomplete IDs together.
       pending.push(previous.id);
     }
   }
-  return pending;
+  return [...pending, ...await unconfirmedTaskProjections(restarted.id, updated)];
 }
 
 export async function savePluginConfigLive(
@@ -217,10 +310,7 @@ export async function savePluginConfigLive(
   const tasks = await readLiveTasks(pluginId);
   // Detail counts one capped page, so this is a lower bound, not an exact total.
   if (tasks.size < detail.task_count) throw new Error("插件任务列表不完整，请刷新重试");
-  const expectedTasks = Array.from(
-    tasks.values(),
-    ({ id, binding_id, definition_revision }) => ({ task_id: id, binding_id, definition_revision }),
-  );
+  const expectedTasks = Array.from(tasks.values(), taskRevision);
   const enabled = Array.from(tasks.values()).filter((task) => task.enabled);
   const taskIds = enabled.map((task) => task.id);
 

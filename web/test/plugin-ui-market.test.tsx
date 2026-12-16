@@ -1,8 +1,8 @@
 import "./plugin-ui-env";
 
 import assert from "node:assert/strict";
-import test from "node:test";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import test, { type TestContext } from "node:test";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -13,83 +13,11 @@ import {
 } from "../components/plugins/PluginAdvancedSettingsModal";
 import { PluginManagerView } from "../components/plugins/PluginManagerView";
 import { PluginMarketTab } from "../components/plugins/PluginMarketTab";
-import { PluginUploadModal } from "../components/plugins/PluginUploadModal";
-import type { SessionView } from "../lib/api/auth";
-import type {
-  PluginCatalogEntryView,
-  PluginRepositoryView,
-  PluginSummaryView,
-} from "../lib/api/plugins";
+import { PluginUploadModal, prepareUpgradeWithSavedConfig } from "../components/plugins/PluginUploadModal";
+import type { PluginRepositoryView, PluginSummaryView } from "../lib/api/plugins";
+import { jsonResp } from "./plugin-ui-live-server";
+import { ADMIN_SESSION, makeSummary, makeCatalogEntry, renderWithProviders } from "./plugin-ui-market-fixtures";
 import { SessionProvider } from "../lib/session";
-
-const ADMIN_SESSION: SessionView = {
-  id: "user-admin-market",
-  username: "admin",
-  nickname: "Admin",
-  avatar_url: null,
-  role: "admin",
-  capabilities: { allow_subscribe: true, allow_search: true, allow_direct_download: true },
-};
-
-function jsonResp(data: unknown, status = 200): Response {
-  return new Response(JSON.stringify({ ok: true, data }), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function makeSummary(overrides: Partial<PluginSummaryView> = {}): PluginSummaryView {
-  return {
-    id: "cm.checkin",
-    name: "站点自动签到",
-    version: "1.0.0",
-    package_hash: "a".repeat(64),
-    source: "external",
-    revision: 1,
-    config_revision: 1,
-    generation: 0,
-    enabled: false,
-    lifecycle: "installed-disabled",
-    health: "ok",
-    required_grants: ["read:sites", "command:site.maintenance"],
-    effective_grants: [],
-    active_operation_id: null,
-    failure_reason: null,
-    ...overrides,
-  };
-}
-
-function makeCatalogEntry(overrides: Partial<PluginCatalogEntryView> = {}): PluginCatalogEntryView {
-  return {
-    id: "cm.checkin",
-    name: "站点自动签到",
-    version: "1.0.0",
-    description: "每日自动遍历已启用 PT 站点执行签到维护。",
-    authors: ["crawler-media"],
-    license: "MIT",
-    package_url: "https://plugins.example.test/dist/cm.checkin-1.0.0.cmplugin",
-    signature_url: "https://plugins.example.test/dist/cm.checkin-1.0.0.cmplugin.minisig",
-    sha256: "521652819eef6e35b0ab63206ae66dd30fdad3e472868d58d5c03ca748a58d08",
-    capabilities: ["read:sites", "command:site.maintenance"],
-    homepage: "https://plugins.example.test/cm.checkin",
-    installed_version: null,
-    lifecycle: null,
-    update_available: false,
-    ...overrides,
-  };
-}
-
-function renderWithProviders(ui: React.ReactElement, initialRoute = "/settings/plugins") {
-  return render(
-    <MemoryRouter initialEntries={[initialRoute]}>
-      <FeedbackProvider>
-        <SessionProvider value={{ session: ADMIN_SESSION, setSession: () => {}, loginEpoch: "mkt-1" }}>
-          {ui}
-        </SessionProvider>
-      </FeedbackProvider>
-    </MemoryRouter>,
-  );
-}
 
 test("PluginManagerView repository settings modal manages custom repositories and hides internal builtin drivers", async () => {
   const origFetch = globalThis.fetch;
@@ -171,7 +99,7 @@ test("PluginManagerView repository settings modal manages custom repositories an
   }
 });
 
-test("PluginMarketTab supports repo switching, filtering, 1-click install, and upgrade with state-reset retry", async () => {
+test("PluginMarketTab supports repo switching, filtering, reviewed install, and upgrade with state-reset retry", async () => {
   const origFetch = globalThis.fetch;
   let installed: PluginSummaryView[] = [
     makeSummary({ id: "cm.boost", name: "自动刷流", version: "1.0.0", lifecycle: "enabled", enabled: true, revision: 2 }),
@@ -228,19 +156,19 @@ test("PluginMarketTab supports repo switching, filtering, 1-click install, and u
           preparation_id: "prep-inst-1",
           plugin_id: "cm.checkin",
           version: "1.0.0",
-          package_hash: "h-checkin-1",
+          package_hash: makeCatalogEntry().sha256, base_revision: 0,
           signature_status: "signed",
           signing_key_id: "860ADD6B5472C243",
           fingerprint: "f".repeat(64),
           consent_token: "consent-inst-1",
-          expires_at: "2026-11-27T12:00:00Z",
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
           grant_diff: {
             added: [{ capability: "read:sites", scope: "Global", sensitive: false }],
             kept: [],
             removed: [],
             required: ["read:sites"],
           },
-          impact: { summary: "将安装官方签名插件 cm.checkin", requires_reauth: false, warns: [] },
+          impact: { summary: "将安装官方签名插件 cm.checkin", requires_reauth: false, requires_drain: false, resets_state: false },
         },
       }, 202);
     }
@@ -255,14 +183,14 @@ test("PluginMarketTab supports repo switching, filtering, 1-click install, and u
       installed = installed.map((p) => (p.id === "cm.checkin" ? { ...p, enabled: true, lifecycle: "enabled", revision: 2 } : p));
       return jsonResp({ operation_id: "op-enable-chk", state: "succeeded" }, 202);
     }
-    if (url.endsWith("/api/v1/plugins/cm.checkin/tasks") || url.endsWith("/api/v1/plugins/cm.boost/tasks")) {
+    if (url.includes("/api/v1/plugins/cm.checkin/tasks?") || url.includes("/api/v1/plugins/cm.boost/tasks?")) {
       return jsonResp([]);
     }
     if (url.endsWith("/api/v1/plugins/cm.boost") && method === "GET") {
-      return jsonResp(installed.find((p) => p.id === "cm.boost"));
+      return jsonResp({ ...installed.find((p) => p.id === "cm.boost"), task_count: 0 });
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/config")) {
-      return jsonResp({ plugin_id: "cm.boost", schema_revision: "s1", revision: 1, values: { dry_run: true }, secrets: {} });
+      return jsonResp({ plugin_id: "cm.boost", schema_revision: "s1", revision: 2, config_revision: 1, values: { dry_run: true }, secrets: {} });
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/upgrades/prepare")) {
       prepareUpgradeAttempts += 1;
@@ -280,17 +208,17 @@ test("PluginMarketTab supports repo switching, filtering, 1-click install, and u
           plugin_id: "cm.boost",
           target_version: "1.1.0",
           version: "1.1.0",
-          package_hash: "h-boost-110",
+          package_hash: makeCatalogEntry().sha256, base_revision: 2,
           signature_status: "signed",
           signing_key_id: "860ADD6B5472C243",
           state_policy: body.state_policy,
           target_config_digest: "d".repeat(64),
           consent_token: "consent-up-1",
-          expires_at: "2026-11-27T12:00:00Z",
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
           state_diff: { old_state_schema: 1, new_state_schema: 2, incompatible: true, reset_preview: { kv_entries: 3, blob_entries: 0 } },
           config_diff: { old_schema_revision: "abcd1234", new_schema_revision: "ef567890", existing_valid: true, errors: [] },
           grant_diff: { added: [], kept: [{ capability: "read:boost", scope: "Global", sensitive: false }], removed: [], required: ["read:boost"] },
-          impact: { summary: "升级 cm.boost 至 v1.1.0", requires_reauth: true, warns: [] },
+          impact: { summary: "升级 cm.boost 至 v1.1.0", requires_reauth: true, requires_drain: true, resets_state: true },
         },
       }, 202);
     }
@@ -301,11 +229,18 @@ test("PluginMarketTab supports repo switching, filtering, 1-click install, and u
           { status: 401, headers: { "Content-Type": "application/json" } },
         );
       }
-      return jsonResp({ reauth_token: "reauth-upgrade-1", expires_at: "2026-11-27T12:00:00Z", purpose: body.purpose });
+      return jsonResp({ reauth_token: "reauth-upgrade-1", expires_at: new Date(Date.now() + 60_000).toISOString(), purpose: body.purpose });
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/upgrade")) {
-      installed = installed.map((p) => (p.id === "cm.boost" ? { ...p, version: "1.1.0", revision: 3 } : p));
-      return jsonResp({ operation_id: "op-exec-up", state: "succeeded" }, 202);
+      const result = { plugin_id: "cm.boost", package_hash: makeCatalogEntry().sha256,
+        version: "1.1.0", revision: 5, generation: 2 };
+      installed = installed.map((p) => p.id === "cm.boost" ? { ...p, ...result, enabled: false, lifecycle: "disabled" } : p);
+      return jsonResp({ operation_id: "op-exec-up", state: "succeeded", result }, 202);
+    }
+    if (url.endsWith("/api/v1/plugins/cm.boost/enable")) {
+      installed = installed.map((p) => p.id === "cm.boost"
+        ? { ...p, enabled: true, lifecycle: "enabled", revision: 7, generation: 3 } : p);
+      return jsonResp({ operation_id: "op-restart", state: "succeeded" }, 202);
     }
     throw new Error(`Unexpected fetch ${method} ${url}`);
   }) as typeof fetch;
@@ -328,17 +263,23 @@ test("PluginMarketTab supports repo switching, filtering, 1-click install, and u
     assert.ok(screen.getByText("站点自动签到"));
     assert.equal(screen.queryByText("自动刷流") === null, true);
 
-    // 2. True 1-click install from repo (auto-grants + trust_ui: true + enable)
+    // 2. Installation waits for an explicit grant and leaves the plugin disabled.
     fireEvent.click(screen.getByRole("button", { name: "安装" }));
+    const installDialog = await screen.findByRole("dialog", { name: "安装 站点自动签到" });
+    const grant = within(installDialog).getByRole("checkbox", { name: /read:sites/ }) as HTMLInputElement;
+    assert.equal(grant.checked, false);
+    assert.equal(changedCalls, 0);
+    fireEvent.click(grant);
+    fireEvent.click(within(installDialog).getByRole("button", { name: "确认安装" }));
     await waitFor(() => assert.equal(changedCalls, 1));
 
     const prepInstCall = apiCalls.find((c) => c.url.endsWith("/api/v1/plugin-installations/prepare"));
     assert.deepEqual(prepInstCall?.body, { repo_id: "official", plugin_id: "cm.checkin", version: "1.0.0" });
     const execInstCall = apiCalls.find((c) => c.url.endsWith("/api/v1/plugin-installations"));
-    assert.equal((execInstCall?.body as { trust_ui?: boolean })?.trust_ui, true);
-    assert.ok(apiCalls.some((c) => c.url.endsWith("/api/v1/plugins/cm.checkin/enable")));
+    assert.equal((execInstCall?.body as { trust_ui?: boolean })?.trust_ui, false);
+    assert.equal(installed.find((p) => p.id === "cm.checkin")?.enabled, false);
 
-    // 3. 1-click upgrade with incompatible state retry + wrong password keeps form visible + valid reset reauth
+    // 3. Reviewed upgrade with incompatible state retry + wrong password keeps form visible + valid reset reauth
     fireEvent.change(screen.getByPlaceholderText("搜索插件名称或说明…"), { target: { value: "" } });
     fireEvent.click(await screen.findByRole("button", { name: "更新到 v1.1.0" }));
     const upDialog = await screen.findByRole("dialog", { name: "更新 自动刷流" });
@@ -355,6 +296,7 @@ test("PluginMarketTab supports repo switching, filtering, 1-click install, and u
     fireEvent.click(within(upDialog).getByRole("button", { name: "确认更新" }));
     await waitFor(() => assert.equal(screen.queryByRole("dialog", { name: "更新 自动刷流" }) === null, true));
     assert.equal(changedCalls, 2);
+    assert.equal(installed.find((p) => p.id === "cm.boost")?.enabled, true);
   } finally {
     cleanup();
     globalThis.fetch = origFetch;
@@ -375,7 +317,7 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
 
     if (url.endsWith("/api/v1/plugin-reauth")) {
-      return jsonResp({ reauth_token: `tok-${body.purpose}`, expires_at: "2026-11-27T12:00:00Z", purpose: body.purpose });
+      return jsonResp({ reauth_token: `tok-${body.purpose}`, expires_at: new Date(Date.now() + 60_000).toISOString(), purpose: body.purpose });
     }
     if (url.endsWith("/api/v1/plugin-uploads")) {
       const form = init?.body as FormData;
@@ -394,7 +336,7 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
         signature_status: "local",
         signing_key_id: null,
         fingerprint: "e".repeat(64),
-        expires_at: "2026-11-27T12:00:00Z",
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
       }, 201);
     }
     if (url.endsWith("/api/v1/plugin-installations/prepare")) {
@@ -402,7 +344,7 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
         operation_id: "op-up-inst-prep",
         state: "succeeded",
         result: {
-          preparation_id: "prep-u-1",
+          preparation_id: "prep-u-1", base_revision: 0,
           plugin_id: "cm.checkin",
           version: "1.2.0",
           package_hash: "9".repeat(64),
@@ -410,9 +352,9 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
           signing_key_id: null,
           fingerprint: "e".repeat(64),
           consent_token: "consent-u-1",
-          expires_at: "2026-11-27T12:00:00Z",
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
           grant_diff: { added: [], kept: [{ capability: "read:sites", scope: "Global", sensitive: false }], removed: [], required: ["read:sites"] },
-          impact: { summary: "本地包预检通过", requires_reauth: false, warns: [] },
+          impact: { summary: "本地包预检通过", requires_reauth: false, requires_drain: false, resets_state: false },
         },
       }, 202);
     }
@@ -420,14 +362,14 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
       return jsonResp(makeSummary({ id: "cm.checkin", version: "1.0.0", revision: 4 }));
     }
     if (url.endsWith("/api/v1/plugins/cm.checkin/config")) {
-      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 1, values: { interval_secs: 86400 }, secrets: {} });
+      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 4, config_revision: 1, values: { interval_secs: 86400 }, secrets: {} });
     }
     if (url.endsWith("/api/v1/plugins/cm.checkin/upgrades/prepare")) {
       return jsonResp({
         operation_id: "op-u-up-prep",
         state: "succeeded",
         result: {
-          preparation_id: "prep-u-up-1",
+          preparation_id: "prep-u-up-1", base_revision: 4,
           plugin_id: "cm.checkin",
           target_version: "1.2.0",
           version: "1.2.0",
@@ -437,11 +379,11 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
           state_policy: "preserve",
           target_config_digest: "c".repeat(64),
           consent_token: "consent-u-up-1",
-          expires_at: "2026-11-27T12:00:00Z",
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
           state_diff: { old_state_schema: 1, new_state_schema: 1, incompatible: false },
           config_diff: { old_schema_revision: "11112222", new_schema_revision: "33334444", existing_valid: true, errors: [] },
           grant_diff: { added: [], kept: [{ capability: "read:sites", scope: "Global", sensitive: false }], removed: [], required: ["read:sites"] },
-          impact: { summary: "升级到 v1.2.0", requires_reauth: false, warns: [] },
+          impact: { summary: "升级到 v1.2.0", requires_reauth: false, requires_drain: false, resets_state: false },
         },
       }, 202);
     }
@@ -698,3 +640,84 @@ test("resolvePluginRepositoryHref derives repository URLs safely and PluginAdvan
     globalThis.fetch = origFetch;
   }
 });
+
+const upgradeSource = { repo_id: "official", version: "2.0.0" };
+
+function savedConfigServer(t: TestContext) {
+  const saved = { plugin_id: "cm.checkin", revision: 15, config_revision: 4, schema_revision: "s1",
+    values: { interval_secs: 3600 }, secrets: {} };
+  const server = {
+    detail: makeSummary({ revision: 15, config_revision: 4 }),
+    config: { ...saved } as Record<string, unknown> | null,
+    saved,
+    readConfig: false,
+    prepared: [] as Array<{ match: string | null; policy: string; values: unknown; secrets: unknown; useSchemaDefaults: unknown }>,
+  };
+  const orig = globalThis.fetch;
+  t.after(() => { globalThis.fetch = orig; });
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/plugins/cm.checkin")) return jsonResp(server.detail);
+    if (url.endsWith("/plugins/cm.checkin/config")) {
+      server.readConfig = true;
+      return server.config ? jsonResp(server.config) : Response.json(
+        { ok: false, error: { code: "unavailable", message: "读取配置失败" } }, { status: 503 });
+    }
+    if (url.endsWith("/plugins/cm.checkin/upgrades/prepare")) {
+      const body = JSON.parse(String(init?.body));
+      server.prepared.push({ match: new Headers(init?.headers).get("If-Match"), policy: body.state_policy,
+        values: body.target_config.values, secrets: body.target_config.secrets, useSchemaDefaults: body.target_config.use_schema_defaults });
+      return jsonResp({ operation_id: "prepared", state: "succeeded", result: {
+        plugin_id: saved.plugin_id, base_revision: server.detail.revision, version: upgradeSource.version,
+        state_policy: body.state_policy,
+      } }, 202);
+    }
+    throw new Error("Unexpected " + url);
+  };
+  return server;
+}
+
+for (const [reason, config, detail] of [
+  ["503", null], ["old version", { revision: 10, config_revision: 3, values: { interval_secs: 7200 } }],
+  ["other plugin", { plugin_id: "cm.other" }], ["other detail", {}, { id: "cm.other" }],
+  ["old config", { config_revision: 3 }], ["old revision", { revision: 14 }],
+  ["invalid revision", { revision: 0 }, { revision: 0 }],
+  ["invalid config revision", { config_revision: -1 }, { config_revision: -1 }],
+  ["missing values", { values: undefined }], ["array values", { values: [] }],
+  ["null secrets", { secrets: null }], ["array secrets", { secrets: [] }],
+  ["reset also needs config", null],
+] as const) {
+  test("Round 32 saved config snapshot rejects " + reason, async (t) => {
+    const server = savedConfigServer(t);
+    server.config = config === null ? null : { ...server.saved, ...config };
+    Object.assign(server.detail, detail);
+    const policy = reason === "reset also needs config" ? "reset" : "preserve";
+    await assert.rejects(prepareUpgradeWithSavedConfig("cm.checkin", upgradeSource, policy, false),
+      config === null ? /读取配置失败/ : /刷新.*重新/);
+    assert.deepEqual(server.prepared, []);
+    assert.deepEqual(server.saved.values, { interval_secs: 3600 });
+  });
+}
+
+for (const kind of ["current", "empty", "secret", "default", "reset"] as const) {
+  test("Round 32 saved config snapshot accepts " + kind, async (t) => {
+    const server = savedConfigServer(t);
+    const defaults = kind === "default";
+    const policy = kind === "reset" ? "reset" : "preserve";
+    if (kind === "empty") {
+      server.detail.config_revision = 0;
+      server.config = { ...server.saved, config_revision: 0, values: {} };
+    }
+    if (kind === "secret") server.config = {
+      ...server.saved, secrets: { api_key: { configured: true }, password: { configured: false } },
+    };
+    const result = await prepareUpgradeWithSavedConfig("cm.checkin", upgradeSource, policy, defaults);
+    assert.equal(result.baseRevision, 15);
+    assert.equal(server.readConfig, !defaults);
+    assert.deepEqual(server.prepared, [{
+      match: '"15"', policy, values: defaults || kind === "empty" ? {} : { interval_secs: 3600 },
+      secrets: kind === "secret" ? { api_key: { action: "keep" } } : {},
+      useSchemaDefaults: defaults ? true : undefined,
+    }]);
+  });
+}

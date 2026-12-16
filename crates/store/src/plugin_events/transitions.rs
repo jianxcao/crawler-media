@@ -1,5 +1,6 @@
 use rusqlite::{params, params_from_iter, types::Value};
 
+use super::queries::due_delivery_filter;
 use super::sanitize::sanitize_delivery_error;
 use super::types::{
     ClaimDueDeliveriesInput, ClaimedOutboxDelivery, MarkDeadLetterInput, MarkDeliveredInput,
@@ -59,30 +60,7 @@ impl Store {
         self.with_writer(db.into(), |conn| {
             let tx = crate::write_tx(conn)?;
             let o_cols = prefixed_columns("o", OUTBOX_COLUMNS);
-            let mut conds = vec![
-                "((d.status = 'pending' AND d.next_attempt_at <= ?1) \
-                  OR (d.status = 'delivering' AND d.lease_until <= ?1))"
-                    .to_string(),
-                "NOT EXISTS ( \
-                    SELECT 1 FROM plugin_event_deliveries active \
-                    WHERE active.plugin_id = d.plugin_id \
-                      AND active.entity_type = d.entity_type \
-                      AND active.entity_id = d.entity_id \
-                      AND active.status IN ('pending', 'delivering') \
-                      AND active.status = 'delivering' \
-                      AND active.entity_sequence != d.entity_sequence \
-                 )"
-                .to_string(),
-                "(d.status = 'delivering' OR NOT EXISTS ( \
-                    SELECT 1 FROM plugin_event_deliveries prev \
-                    WHERE prev.plugin_id = d.plugin_id \
-                      AND prev.entity_type = d.entity_type \
-                      AND prev.entity_id = d.entity_id \
-                      AND prev.entity_sequence < d.entity_sequence \
-                      AND prev.status IN ('pending', 'delivering') \
-                 ))"
-                .to_string(),
-            ];
+            let mut conds = vec![due_delivery_filter()];
             let mut bind: Vec<Value> = vec![Value::Integer(input.now_ms)];
             if let Some(pid) = &input.plugin_id {
                 bind.push(Value::Text(pid.clone()));

@@ -49,6 +49,16 @@ impl Fixture {
     }
 
     fn captured_in(&self, episode: u32, library: &store::Library) -> ProbeAnalysisRequest {
+        self.captured_with_policy(episode, library, true, false)
+    }
+
+    fn captured_with_policy(
+        &self,
+        episode: u32,
+        library: &store::Library,
+        reuse_fingerprint_cache: bool,
+        overwrite_markers: bool,
+    ) -> ProbeAnalysisRequest {
         self.store
             .set_library_intro_settings(&library.id, true, true)
             .unwrap();
@@ -80,8 +90,8 @@ impl Fixture {
                         ledger_id: &ledger,
                         kind: "tv",
                         force_fingerprint: true,
-                        reuse_fingerprint_cache: true,
-                        overwrite_markers: false,
+                        reuse_fingerprint_cache,
+                        overwrite_markers,
                         reuse_media_info_cache: true,
                     }]
                 )

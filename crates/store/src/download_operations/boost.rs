@@ -82,6 +82,31 @@ fn fetch_res_by_op(
     .map_err(Into::into)
 }
 
+/// A pre-submit denial and the associated provisional release must either
+/// both commit or both remain recoverable. Never release a remote submission.
+pub(super) fn release_rejected_provisional_in_tx(
+    tx: &Connection,
+    operation_id: &str,
+    now_utc: i64,
+) -> Result<(), StoreError> {
+    let Some(res) = fetch_res_by_op(tx, operation_id)? else {
+        return Ok(());
+    };
+    if res.stage == BoostReservationStage::Released {
+        return Ok(());
+    }
+    let changed = tx.execute(
+        "UPDATE boost_reservations
+         SET stage = 'released', revision = revision + 1, updated_at = ?3
+         WHERE operation_id = ?1 AND revision = ?2 AND stage = 'provisional'",
+        params![operation_id, res.revision, now_utc],
+    )?;
+    if changed != 1 {
+        return Err(PluginError::Conflict.into());
+    }
+    Ok(())
+}
+
 pub(super) fn reconcile_reservation_in_tx(
     tx: &Connection,
     operation_id: &str,
@@ -329,6 +354,7 @@ impl Store {
             {
                 return Err(PluginError::Conflict.into());
             }
+            super::boost_disk::check_disk_headroom(&tx, &res, input)?;
             check_boost_budget_and_hourly(&tx, &res, input)?;
             if let Some(max_active) = input.max_active {
                 check_active_limit(&tx, &res, max_active)?;

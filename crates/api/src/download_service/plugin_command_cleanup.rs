@@ -19,8 +19,7 @@ use super::plugin_command_delete::has_pending_delete_intent;
 use super::plugin_command_ops::{
     AdminDeleteFilesPayload, AdminPrepareCleanupPayload, check_protection_eligible,
     collect_prepare_cleanup_items, extend_sibling_paths_from_live_downloaders,
-    find_task_for_plugin, is_active_boost_task_state, parse_opt_dl_scope_checked, sanitize_phase,
-    sibling_paths_for,
+    find_task_for_plugin, parse_opt_dl_scope_checked, sanitize_phase, sibling_paths_for,
 };
 use super::task_delete_boost::{
     HostAbsenceProof, build_delete_manifest, verify_host_files_absent, verify_storage_roots,
@@ -147,7 +146,7 @@ fn read_protection_context(
 > {
     let task_fact_id = tf.task_fact_id.as_str();
     let downloader_id = tf.downloader_id;
-    let (mut prot, (mut siblings, active), dl_row, all_dls) = state
+    let (mut prot, (mut siblings, mut active), dl_row, all_dls) = state
         .store
         .with_read_snapshot(
             &[Db::Library, Db::App, Db::Subscribe],
@@ -161,35 +160,14 @@ fn read_protection_context(
             },
         )
         .and_then(|r| r)?;
-    let mut dl_ids = vec![downloader_id];
-    for (sib_dl, _) in &active.hashes {
-        if !dl_ids.contains(sib_dl) {
-            dl_ids.push(*sib_dl);
-        }
-    }
-    for row in &all_dls {
-        if row.enabled && !dl_ids.contains(&row.id) {
-            dl_ids.push(row.id);
-        }
-    }
-    if !all_dls.iter().any(|r| r.enabled && r.is_default) {
-        let nil_id = domain::DownloaderId::from_uuid(uuid::Uuid::nil());
-        if !dl_ids.contains(&nil_id) {
-            dl_ids.push(nil_id);
-        }
-    }
-    let mut excluded_hashes = HashSet::new();
-    if is_active_boost_task_state(tf.state) {
-        let h = tf.info_hash.trim().to_ascii_lowercase();
-        if !h.is_empty() {
-            excluded_hashes.insert((downloader_id, h));
-        }
-    }
+    active.include_ordinary(&prot);
     let protected_roots = extend_sibling_paths_from_live_downloaders(
         state,
-        &dl_ids,
-        &excluded_hashes,
+        &all_dls,
+        std::slice::from_ref(tf),
         &active,
+        &prot,
+        None,
         &mut siblings,
     )
     .map_err(|e| store::StoreError::Protected(e.to_string()))?;

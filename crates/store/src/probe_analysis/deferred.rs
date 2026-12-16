@@ -18,6 +18,7 @@ struct Pending {
     plan: String,
     overwrite: bool,
     eligible: bool,
+    reuse_fingerprint_cache: bool,
 }
 
 /// Only an explicit JSON boolean opts a search into sibling capture. Preserve
@@ -56,7 +57,8 @@ fn current(conn: &Connection, file: &str) -> Result<Option<Pending>, StoreError>
             AND (u.overwrite_markers!=0 OR (l.detect_intros=1 AND l.enable_fingerprint=1))
             AND NOT EXISTS(SELECT 1 FROM library_removals lr WHERE lr.library_id=f.library_id)
             AND NOT EXISTS(SELECT 1 FROM probe_job_units act
-                WHERE act.file_id=f.file_id AND act.status IN ('queued','running'))
+                WHERE act.file_id=f.file_id AND act.status IN ('queued','running')),
+            u.reuse_fingerprint_cache
          FROM library_files f
          JOIN library_file_units lfu ON lfu.file_id=f.file_id AND lfu.media_id=f.media_id AND lfu.library_id=f.library_id
          JOIN libraries l ON l.library_id=f.library_id
@@ -102,7 +104,13 @@ fn current(conn: &Connection, file: &str) -> Result<Option<Pending>, StoreError>
         plan,
         overwrite: row.get(7)?,
         eligible: row.get(8)?,
+        reuse_fingerprint_cache: row.get(9)?,
     }))
+}
+
+/// The current plan, not a possibly unrecovered cursor, owns the next capture.
+pub(super) fn pending_owner(conn: &Connection, file: &str) -> Result<Option<String>, StoreError> {
+    Ok(current(conn, file)?.map(|pending| pending.job))
 }
 
 pub(crate) fn forget(tx: &Connection, file: &str) -> Result<(), StoreError> {
@@ -303,7 +311,7 @@ impl crate::LibraryConnection<'_> {
             ledger_id: file,
             kind: "tv",
             force_fingerprint: true,
-            reuse_fingerprint_cache: true,
+            reuse_fingerprint_cache: p.reuse_fingerprint_cache,
             overwrite_markers: p.overwrite,
             reuse_media_info_cache: true,
         };

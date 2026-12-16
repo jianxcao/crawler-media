@@ -40,6 +40,7 @@ import type {
   ConfirmResult,
   PromptOptions,
 } from "@/lib/confirm-types";
+import { takeUpgradeReloadNotice } from "@/lib/plugins/reload-notice";
 
 export type { ConfirmCheckbox, ConfirmOptions, ConfirmResult, PromptOptions } from "@/lib/confirm-types";
 
@@ -161,6 +162,15 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
       timers.clear();
     };
   }, []);
+
+  useEffect(() => {
+    // Wait past StrictMode's setup/cleanup replay before taking the one-use receipt.
+    const timer = window.setTimeout(() => {
+      const notice = takeUpgradeReloadNotice();
+      if (notice) push(notice.tone, notice.message);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [push]);
 
   // 当前在场弹窗的镜像 ref：打开新弹窗时需要同步拿到上一个请求去结算，
   // 走 state 闭包可能读到旧值，ref 始终是最新的

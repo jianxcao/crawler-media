@@ -268,11 +268,40 @@ pub(crate) fn is_active_boost_task_state(state: BoostTaskState) -> bool {
     )
 }
 
+mod live_siblings;
+pub(crate) use live_siblings::{
+    extend_sibling_paths_from_live_downloaders, normalize_task_file_path,
+};
+
 #[derive(Default)]
 pub(crate) struct ActiveSiblings {
+    ordinary: HashSet<DownloaderId>,
+    unresolved_ordinary: bool,
     pub(crate) hashes: Vec<(DownloaderId, String)>,
     // None for any task makes the whole disabled downloader unbounded.
     roots: std::collections::HashMap<DownloaderId, Option<Vec<ObservedStorageRoot>>>,
+}
+
+impl ActiveSiblings {
+    pub(crate) fn include_ordinary(&mut self, protections: &BoostProtectionSets) {
+        self.ordinary.extend(&protections.ordinary_downloaders);
+        self.unresolved_ordinary |=
+            protections.unresolved_pending_downloader || protections.unresolved_ordinary_submission;
+    }
+
+    pub(crate) fn downloader_ids(&self) -> impl Iterator<Item = DownloaderId> + '_ {
+        self.hashes
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(self.ordinary.iter().copied())
+    }
+
+    pub(crate) fn protected_roots(&self) -> ProtectedSiblingRoots {
+        ProtectedSiblingRoots {
+            unknown: self.unresolved_ordinary,
+            ..Default::default()
+        }
+    }
 }
 
 fn original_active_roots(task: &BoostTaskFactRecord) -> Option<Vec<ObservedStorageRoot>> {
@@ -317,14 +346,6 @@ pub(crate) fn collect_db_sibling_paths(
     (set, active)
 }
 
-pub(crate) fn normalize_task_file_path(
-    save_path: &str,
-    file: &std::path::Path,
-    path_maps: &[downloader::PathMap],
-) -> String {
-    super::task_file_paths::resolve_task_file_path_lossy(save_path, file, path_maps)
-}
-
 /// A disabled Downloader must not be contacted, but an active task on
 /// it can still use any file beneath its mapped roots. No roots is not
 /// evidence that the sibling has no files.
@@ -340,6 +361,12 @@ impl ProtectedSiblingRoots {
             self.unknown = true;
             return;
         };
+        // A manifest for a Boost task cannot vouch for an ordinary task on
+        // the same instance, even if all Boost roots are verified disjoint.
+        if active.ordinary.contains(&row.id) {
+            self.unknown = true;
+            return;
+        }
         // Stopping a downloader can also replace its maps. Only a complete
         // pre-detach observation proves the task's old roots. Current maps
         // may add protection, never narrow the original one. No RPC here.
@@ -396,97 +423,6 @@ impl ProtectedSiblingRoots {
                         .is_some_and(|parent| path_is_in_set(parent, &self.roots))
             })
     }
-}
-
-pub(crate) fn extend_sibling_paths_from_live_downloaders(
-    state: &ApiState,
-    downloader_ids: &[DownloaderId],
-    excluded_target_hashes: &HashSet<(DownloaderId, String)>,
-    active: &ActiveSiblings,
-    sibling_paths: &mut HashSet<String>,
-) -> Result<ProtectedSiblingRoots, downloader::DownloaderError> {
-    let mut protected = ProtectedSiblingRoots::default();
-    for &dl_id in downloader_ids {
-        let dl_row = state
-            .store
-            .get_downloader(dl_id)
-            .map_err(|e| downloader::DownloaderError::Message(e.to_string()))?;
-        let has_active = active.hashes.iter().any(|(id, hash)| {
-            *id == dl_id && !excluded_target_hashes.contains(&(dl_id, hash.clone()))
-        });
-        let is_nil_fallback = dl_id.as_uuid().is_nil() && dl_row.is_none();
-        if !is_nil_fallback && dl_row.as_ref().is_none_or(|row| !row.enabled) {
-            if has_active {
-                protected.protect(dl_row.as_ref(), active);
-            }
-            continue;
-        }
-        let client = match delivery::frozen_client_for_store_id(
-            &state.store,
-            &state.downloader,
-            Some(dl_id),
-        ) {
-            Ok(client) => client,
-            Err(err) if dl_row.as_ref().is_some_and(|r| r.enabled) => return Err(err),
-            Err(_) => {
-                if has_active {
-                    protected.protect(None, active);
-                }
-                continue;
-            }
-        };
-        let path_maps = client
-            .path_maps()
-            .or_else(|| dl_row.as_ref().map(|r| r.path_maps.as_slice()))
-            .unwrap_or(&[]);
-        let mut other_hashes: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let snaps = match client.task_snapshots() {
-            Ok(snaps) => snaps,
-            Err(err)
-                if is_nil_fallback && err.to_string().contains("missing default Downloader") =>
-            {
-                if has_active {
-                    protected.protect(None, active);
-                }
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-        for snap in snaps {
-            let h = snap.info_hash.trim().to_ascii_lowercase();
-            if !h.is_empty() && !excluded_target_hashes.contains(&(dl_id, h.clone())) {
-                other_hashes.insert(h, snap.name);
-            }
-        }
-        for (sib_dl, sib_h) in &active.hashes {
-            if *sib_dl == dl_id
-                && !sib_h.is_empty()
-                && !excluded_target_hashes.contains(&(dl_id, sib_h.clone()))
-            {
-                other_hashes.entry(sib_h.clone()).or_default();
-            }
-        }
-        for (hash, snap_name) in other_hashes {
-            let Some(fset) = client.task_files_by_hash(&hash)? else {
-                continue;
-            };
-            if !fset.files.is_empty() {
-                for file in &fset.files {
-                    sibling_paths.insert(normalize_task_file_path(
-                        &fset.save_path,
-                        &file.path,
-                        path_maps,
-                    ));
-                }
-            } else if !fset.save_path.trim().is_empty() && !snap_name.trim().is_empty() {
-                let joined = std::path::Path::new(&fset.save_path).join(snap_name.trim());
-                let mapped = downloader::apply_maps(&joined, path_maps);
-                sibling_paths.insert(mapped.to_string_lossy().into_owned());
-            }
-        }
-    }
-    Ok(protected)
 }
 
 pub(super) fn sibling_paths_for(

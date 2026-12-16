@@ -15,9 +15,9 @@ use uuid::Uuid;
 
 use super::config_ops::run_app_write_tx;
 use super::idempotency::load_app_operation_admin_view;
-use super::install_ops::manifest_required_capabilities;
+use super::install_ops::{grant_is_sensitive, manifest_required_capabilities};
 use super::lifecycle_ops::{check_management_replay, check_management_replay_after_write};
-use super::reauth::{ConsentPayload, now_unix};
+use super::reauth::{ConsentPayload, UpgradeGrantCeiling, now_unix};
 use super::service::{PluginService, run_app_read, run_blocking};
 use super::staging::{
     PackageTrustSource, build_package_policy_for_source, hex_lower,
@@ -39,7 +39,7 @@ fn validate_upgrade_config_and_digest(
     credential_bound: bool,
     site_obs: Option<&store::SiteObservation>,
     schema: &ValidatedConfigSchema,
-    input: &UpgradeTargetConfigInput,
+    mut input: UpgradeTargetConfigInput,
     summary_secrets: &[store::plugins::PluginSecretMetadata],
 ) -> Result<(PluginUpgradeConfig, String), PluginServiceError> {
     if !input.schema_revision.is_empty() && input.schema_revision != schema.schema_revision() {
@@ -48,9 +48,13 @@ fn validate_upgrade_config_and_digest(
             Vec::new(),
         ));
     }
-    let specific_site = credential_bound
-        .then(|| site_obs.map(|o| o.site().id))
-        .flatten();
+    let invalid = |fields| PluginServiceError::config_invalid("invalid target_config", fields);
+    if input.use_schema_defaults {
+        input.values = schema
+            .validate_values(&input.values, true)
+            .map_err(invalid)?;
+    }
+    let specific_site = site_obs.filter(|_| credential_bound).map(|o| o.site().id);
     let resolved = super::config_ops::resolve_config_write_for_scopes(
         store,
         schema,
@@ -60,7 +64,7 @@ fn validate_upgrade_config_and_digest(
         credential_bound,
         specific_site,
     )?
-    .map_err(|fields| PluginServiceError::config_invalid("invalid target_config", fields))?;
+    .map_err(invalid)?;
     super::config_ops::validate_config_object_grants(store, &resolved.public_values)?;
 
     let mut action_summary = BTreeMap::new();
@@ -214,6 +218,7 @@ impl PluginService {
                 actor_user_id: input.actor_user_id,
                 op_kind: StagedPluginOpKind::Upgrade,
                 expected_package_hash: None,
+                expected_tasks: input.expected_tasks,
                 preparation_id: input.preparation_id,
                 consent_token: input.consent_token,
                 grants: input.grants,
@@ -243,6 +248,7 @@ impl PluginService {
                 actor_user_id: input.actor_user_id,
                 op_kind: StagedPluginOpKind::Rollback,
                 expected_package_hash: Some(input.package_hash),
+                expected_tasks: None,
                 preparation_id: input.preparation_id,
                 consent_token: input.consent_token,
                 grants: input.grants,
@@ -316,6 +322,12 @@ async fn finish_prepare_upgrade(
 
 fn validate_prepare_upgrade_input(input: &PrepareUpgradeInput) -> Result<(), PluginServiceError> {
     let bad = |msg: &str| PluginServiceError::invalid("plugin.invalid_input", msg);
+    let target = &input.target_config;
+    if target.use_schema_defaults
+        && (target.values != serde_json::json!({}) || !target.secrets.is_empty())
+    {
+        return Err(bad("schema defaults forbid value and secret overrides"));
+    }
     if !matches!(input.state_policy.as_str(), "preserve" | "reset") {
         return Err(bad("state_policy must be `preserve` or `reset`"));
     }
@@ -466,7 +478,7 @@ fn evaluate_existing_config_for_upgrade(
     summary_secrets: &[store::plugins::PluginSecretMetadata],
     credential_bound: bool,
     specific_site: Option<domain::SiteId>,
-    state_policy: &str,
+    require_existing: bool,
 ) -> Result<(bool, Vec<plugin_package::SchemaFieldError>), PluginServiceError> {
     let materialized = match if no_saved_config {
         new_schema.validate_values(existing_values, true)
@@ -490,7 +502,7 @@ fn evaluate_existing_config_for_upgrade(
                 store,
                 &resolved_existing.public_values,
             );
-            if state_policy == "preserve" {
+            if require_existing {
                 grants_res?;
                 return Ok((true, Vec::new()));
             }
@@ -524,6 +536,7 @@ async fn analyze_upgrade_target(
     let reset_scopes_clone = input.reset_scopes.clone();
     let state_policy_str = input.state_policy.clone();
     let target_cfg_input = input.target_config.clone();
+    let require_existing = state_policy_str == "preserve" && !target_cfg_input.use_schema_defaults;
     let new_schema = validated.config_schema.clone();
     let plugin_for_read = plugin.clone();
     let ui_remote_name = validated
@@ -567,7 +580,7 @@ async fn analyze_upgrade_target(
             cred_bound,
             site_obs.as_ref(),
             &new_schema,
-            &target_cfg_input,
+            target_cfg_input,
             &summary_secrets,
         )?;
         let (existing_valid, val_errs) = evaluate_existing_config_for_upgrade(
@@ -578,7 +591,7 @@ async fn analyze_upgrade_target(
             &summary_secrets,
             cred_bound,
             specific_site,
-            &state_policy_str,
+            require_existing,
         )?;
         let reset_preview = if state_policy_str == "reset" {
             let p = store.preview_plugin_state_reset(&pid_check, reset_scopes_clone.as_deref())?;
@@ -606,7 +619,7 @@ async fn analyze_upgrade_target(
 fn compute_upgrade_grant_diff(
     validated: &ValidatedPackage,
     existing_grants: &[PluginGrant],
-) -> (Vec<String>, GrantDiffView) {
+) -> GrantDiffView {
     let required = manifest_required_capabilities(&validated.manifest);
     let req_set: BTreeSet<&str> = required.iter().map(String::as_str).collect();
     let existing_caps: BTreeSet<&str> = existing_grants
@@ -619,7 +632,7 @@ fn compute_upgrade_grant_diff(
         .map(|cap| PluginGrant {
             capability: cap.clone(),
             scope: store::plugins::PluginGrantScope::Global,
-            sensitive: false,
+            sensitive: grant_is_sensitive(cap),
         })
         .collect();
     let kept = existing_grants
@@ -632,13 +645,12 @@ fn compute_upgrade_grant_diff(
         .filter(|g| !req_set.contains(g.capability.as_str()))
         .cloned()
         .collect();
-    let diff = GrantDiffView {
+    GrantDiffView {
         added,
         kept,
         removed,
-        required: required.clone(),
-    };
-    (required, diff)
+        required,
+    }
 }
 
 fn build_upgrade_prep_view(
@@ -656,19 +668,20 @@ fn build_upgrade_prep_view(
     let new_state_schema = validated.state_schema;
     let schema_changed = old_state_schema != new_state_schema
         || current_version.credential_bound != validated.credential_bound;
-    let preserve_allowed = !schema_changed && analysis.existing_valid;
+    let preserve_allowed =
+        !schema_changed && (analysis.existing_valid || input.target_config.use_schema_defaults);
     if input.state_policy == "preserve" && schema_changed {
         return Err(PluginServiceError::Store(
             PluginError::StateSchemaMismatch.into(),
         ));
     }
-    if input.state_policy == "preserve" && !analysis.existing_valid {
+    if input.state_policy == "preserve" && !preserve_allowed {
         return Err(PluginServiceError::config_invalid(
             "existing configuration does not satisfy new schema; supply valid target_config",
             analysis.val_errs,
         ));
     }
-    let (required_caps, grant_diff) = compute_upgrade_grant_diff(validated, &ctx.existing_grants);
+    let grant_diff = compute_upgrade_grant_diff(validated, &ctx.existing_grants);
     let pkg_hash = validated.package_sha256_hex.clone();
     let ver_str = validated.manifest.version.clone();
     let (sig_status, signing_key_id) =
@@ -688,7 +701,7 @@ fn build_upgrade_prep_view(
             target_config_digest: analysis.target_config_digest.clone(),
             target_config: Some(analysis.upgrade_cfg),
             reset_scopes: input.reset_scopes.clone(),
-            allowed_capabilities: required_caps,
+            grant_ceiling: UpgradeGrantCeiling::from_diff(&grant_diff)?,
         },
     );
     let view = UpgradePreparationView {

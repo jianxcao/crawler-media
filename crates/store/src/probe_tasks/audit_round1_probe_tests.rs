@@ -354,7 +354,11 @@ fn round1_audit_requeue_deferred_season_analysis_unblocks_after_sibling_failure(
 #[path = "audit_round1_probe_tests/round31.rs"]
 mod round31;
 
-fn seed_blocked_deferred(dir: &std::path::Path, store: &Store) -> (MediaId, Vec<String>) {
+fn seed_blocked_deferred(
+    dir: &std::path::Path,
+    store: &Store,
+    reuse: bool,
+) -> (MediaId, Vec<String>) {
     let (media, files) = seed_tv_season(dir, store);
     let lib_id = store
         .file_coverage_by_id(files[0].parse().unwrap())
@@ -376,7 +380,7 @@ fn seed_blocked_deferred(dir: &std::path::Path, store: &Store) -> (MediaId, Vec<
                 &media.to_string(),
                 Some(1),
                 &format!("ledger:{}", files[0]),
-                &[fp_spec(&files[0], false)],
+                &[fp_spec(&files[0], reuse)],
             )
             .unwrap()
     );
@@ -407,10 +411,61 @@ fn seed_blocked_deferred(dir: &std::path::Path, store: &Store) -> (MediaId, Vec<
 }
 
 #[test]
+fn round32_deferred_capture_policy() {
+    for reuse in [false, true] {
+        for reopen in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            let mut store = Store::open(&data).unwrap();
+            let (media, files) = seed_blocked_deferred(dir.path(), &store, reuse);
+            if reopen {
+                drop(store);
+                store = Store::open(&data).unwrap();
+                assert!(
+                    store
+                        .requeue_all_ready_deferred_seasons()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            store
+                .cancel_fingerprint_probe_work(
+                    &FingerprintCancelScope {
+                        file_id: Some(files[1].clone()),
+                        ..Default::default()
+                    },
+                    "manual_cancel",
+                )
+                .unwrap();
+            assert_eq!(
+                store.requeue_all_ready_deferred_seasons().unwrap(),
+                [(media, 1)]
+            );
+            let active = store
+                .active_probe_unit_for_ledger(&files[0])
+                .unwrap()
+                .unwrap();
+            assert_ne!(active.job_id, "ep1-explicit-def");
+            assert_eq!(active.stage, ProbeDispatchStage::Analysis);
+            assert_eq!(active.reuse_fingerprint_cache, reuse, "reopen={reopen}");
+            assert!(active.is_explicit_marker_detection());
+            assert!(active.reuse_media_info_cache);
+            assert!(
+                store
+                    .requeue_all_ready_deferred_seasons()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(store.queued_analysis_unit_count().unwrap(), 1);
+        }
+    }
+}
+
+#[test]
 fn round2_deferred_requeue_preserves_explicit_overwrite_in_auto_off_library_and_sweeps() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("data")).unwrap();
-    let (media, files) = seed_blocked_deferred(dir.path(), &store);
+    let (media, files) = seed_blocked_deferred(dir.path(), &store, false);
 
     // Admin cancels Ep2 via cancel_fingerprint_probe_work -> sweep MUST requeue Ep1 even in auto-off lib!
     store

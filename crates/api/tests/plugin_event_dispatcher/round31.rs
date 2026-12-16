@@ -1,4 +1,4 @@
-//! Exercise a real unavailable App reader pool while Subscribe remains writable.
+//! Exercise unavailable readers and independent writer contention during dispatch.
 use super::*;
 use store::plugin_events::{OutboxDeliveryRecord, SeedSubscriberDeliveriesInput};
 
@@ -75,6 +75,64 @@ fn receipt(state: &api::ApiState) -> OutboxDeliveryRecord {
         .get_delivery_receipt(DB, EVENT_ID, NOTIFIER)
         .unwrap()
         .unwrap()
+}
+
+async fn drain_with_busy_writer(state: &api::ApiState, db: store::Db, now: i64) -> bool {
+    let store = state.store();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        store
+            .with_writer(db, |_| {
+                held_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    held_rx.await.unwrap();
+    let retry = api::drain_plugin_events_for_test(state, now).await;
+    release_tx.send(()).unwrap();
+    writer.join().unwrap();
+    retry
+}
+
+async fn check_subscribe_delivered_despite_busy_writer(db: store::Db) {
+    let (env, srv, now) = download_event(true, true).await;
+    assert!(drain_with_busy_writer(&env.state, db, now).await);
+    let delivered = receipt(&env.state);
+    assert_eq!(delivered.status, OutboxDeliveryStatus::Delivered);
+    assert_eq!(delivered.attempt_count, 1);
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+
+    assert!(!api::drain_plugin_events_for_test(&env.state, now + 10_000).await);
+    assert_eq!(receipt(&env.state), delivered);
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn round32_partial_claim_keeps_earlier_batch_when_library_is_busy() {
+    check_subscribe_delivered_despite_busy_writer(store::Db::Library).await;
+}
+
+#[tokio::test]
+async fn round32_partial_claim_still_visits_subscribe_when_app_is_busy() {
+    check_subscribe_delivered_despite_busy_writer(store::Db::App).await;
+}
+
+#[tokio::test]
+async fn round32_partial_claim_empty_batch_retries_without_spending_an_attempt() {
+    let (env, srv, now) = download_event(true, true).await;
+    let pending = receipt(&env.state);
+    assert!(drain_with_busy_writer(&env.state, store::Db::Subscribe, now).await);
+    assert_eq!(receipt(&env.state), pending);
+    assert_eq!(pending.attempt_count, 0);
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 0);
+
+    assert!(!api::drain_plugin_events_for_test(&env.state, now + 250).await);
+    assert_eq!(receipt(&env.state).status, OutboxDeliveryStatus::Delivered);
+    assert_eq!(receipt(&env.state).attempt_count, 1);
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
 }
 
 async fn restart_and_deliver_once(env: HttpEnv, srv: &WebhookStub, now: i64) {

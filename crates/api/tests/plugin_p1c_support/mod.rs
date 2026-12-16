@@ -293,6 +293,7 @@ pub async fn prepare_upgrade_ok(
                 package_hash,
                 repo_id: None,
                 target_config: UpgradeTargetConfigInput {
+                    use_schema_defaults: false,
                     schema_revision: schema.schema_revision,
                     values: serde_json::json!({"mode": mode}),
                     secrets: BTreeMap::new(),
@@ -408,6 +409,7 @@ pub async fn exec_upgrade_req(
             pid,
             ExecuteUpgradeInput {
                 actor_user_id: admin_id(),
+                expected_tasks: None,
                 preparation_id: prep.preparation_id,
                 consent_token: prep.consent_token,
                 grants,

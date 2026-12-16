@@ -144,16 +144,17 @@ export function TrustGrantModal({
   onConfirm: (e: React.FormEvent) => void;
 }) {
   return (
-    <Modal open onClose={onClose} label="授予插件 UI 信任" width="lg">
+    <Modal open onClose={trustBusy ? () => {} : onClose} label="授予插件 UI 信任" width="lg">
       <form onSubmit={onConfirm} className="space-y-4 p-6">
         <h2 className="text-title font-bold text-[var(--text)]">确认授予 UI 信任</h2>
         <p className="text-sub text-[var(--text-muted)]">
-          受信任后，该插件的前端联邦脚本将在当前工作台同源会话下执行。请核对包摘要、Bundle 摘要与声明能力：
+          受信任后，插件前端脚本将以当前管理员的权限运行。请核对插件包和前端资源的摘要：
         </p>
         <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.03] p-3 text-caption">
           <p>
             插件：{trustPrep.plugin_id} (remote: {trustPrep.remote_name})
           </p>
+          <p className="break-all font-mono text-[11px]">package_sha256: {trustPrep.package_sha256}</p>
           <p className="break-all font-mono text-[11px]">bundle_sha256: {trustPrep.bundle_sha256}</p>
           <p>能力：{trustPrep.capabilities.join(", ") || "无"}</p>
           <p>入口：{trustPrep.surfaces.map((s) => `${s.kind}:${s.id}`).join(", ")}</p>
@@ -183,7 +184,7 @@ export function TrustGrantModal({
             disabled={trustBusy || !reauthPassword}
             className="btn-accent rounded-full px-4 py-2 text-sub font-semibold disabled:opacity-50"
           >
-            {trustBusy ? "验证中…" : "确认信任并启用"}
+            {trustBusy ? "验证中…" : "确认信任此版本的界面"}
           </button>
         </div>
       </form>

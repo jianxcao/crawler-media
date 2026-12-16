@@ -528,6 +528,14 @@ pub struct ReserveBoostProvisionalInput {
     pub now_utc: i64,
 }
 
+/// Opaque host evidence captured immediately before Downloader free-space IO.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoostDiskObservation {
+    pub(super) downloader_id: DownloaderId,
+    pub(super) boundary: Option<(i64, String)>,
+    pub(super) active_json: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitBoostFinalInput {
     pub operation_id: String,
@@ -535,6 +543,9 @@ pub struct CommitBoostFinalInput {
     pub info_hash: String,
     pub bytes_digest: String,
     pub verified_bytes: i64,
+    /// Minimum reported free space minus the floor and this round's prior commits.
+    pub disk_headroom_bytes: u64,
+    pub disk_observation: BoostDiskObservation,
     pub budget_bytes: i64,
     pub max_add_per_hour: Option<i64>,
     pub max_active: Option<i64>,

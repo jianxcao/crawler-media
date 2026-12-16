@@ -4,7 +4,7 @@ mod plugin_http_support;
 use axum::http::StatusCode;
 use plugin_http_support::{
     ADMIN_PASS, HttpEnv, TOKEN, assert_err, assert_ok, assert_paged, build_21m_pkg, etag, location,
-    pkg::{TestSigningKey, build_task_package},
+    pkg::{TestSigningKey, build_task_package, build_task_package_custom},
     req_json, req_multipart,
 };
 use serde_json::json;
@@ -419,6 +419,55 @@ async fn multipart_upload_over_20mib_passes_and_over_64mib_returns_413() {
         StatusCode::PAYLOAD_TOO_LARGE,
         "plugin.package_too_large",
     );
+}
+
+#[tokio::test]
+async fn round32_sensitive_diff_install_marks_only_sensitive_additions() {
+    let env = HttpEnv::new().await;
+    let pkg = build_task_package_custom(
+        "org.example.installreview",
+        "1.0.0",
+        1,
+        false,
+        None,
+        true,
+        &[
+            "command:downloader.delete-files",
+            "hooks:download.after",
+            "http",
+            "http:site-auth",
+            "command:schedule.set",
+            "read:sites",
+        ],
+    );
+    let upload = env.upload_pkg(&pkg, None, "install-review-upload").await;
+    let (status, _, body) = env
+        .send(req_json(
+            "POST",
+            "/api/v1/plugin-installations/prepare",
+            Some(TOKEN),
+            &[("if-match", "\"0\""), ("idempotency-key", "install-review")],
+            Some(json!({ "upload_id": upload["upload_id"] })),
+        ))
+        .await;
+    let op = assert_ok(status, &body, StatusCode::ACCEPTED);
+    assert_eq!(op["state"], "succeeded");
+    let added = op["result"]["grant_diff"]["added"].as_array().unwrap();
+    assert_eq!(added.len(), 6);
+    for (capability, sensitive) in [
+        ("command:downloader.delete-files", true),
+        ("hooks:download.after", true),
+        ("http", true),
+        ("http:site-auth", true),
+        ("command:schedule.set", false),
+        ("read:sites", false),
+    ] {
+        let grant = added
+            .iter()
+            .find(|g| g["capability"] == capability)
+            .unwrap();
+        assert_eq!(grant["sensitive"], sensitive, "{capability}");
+    }
 }
 
 #[tokio::test]

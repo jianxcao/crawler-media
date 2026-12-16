@@ -167,7 +167,7 @@ function makeUiDescriptor(overrides: Partial<UiDescriptorView> = {}): UiDescript
 
 function makeUpgradePrepResult(requiresReauth: boolean) {
   return {
-    preparation_id: "prep-up-rem-1",
+    preparation_id: "prep-up-rem-1", base_revision: 2,
     plugin_id: "cm.checkin",
     target_version: "2.0.0",
     version: "2.0.0",
@@ -177,7 +177,7 @@ function makeUpgradePrepResult(requiresReauth: boolean) {
     state_policy: "preserve",
     target_config_digest: "d".repeat(64),
     consent_token: "consent-up-rem-1",
-    expires_at: "2026-12-31T00:00:00Z",
+    expires_at: new Date(Date.now() + 60_000).toISOString(),
     state_diff: { old_state_schema: 1, new_state_schema: 1, incompatible: false, reset_preview: null },
     config_diff: { old_schema_revision: "s1", new_schema_revision: "s1", existing_valid: true, errors: [] },
     grant_diff: {
@@ -186,7 +186,7 @@ function makeUpgradePrepResult(requiresReauth: boolean) {
       removed: [],
       required: ["read:sites"],
     },
-    impact: { summary: "升级 cm.checkin 至 v2.0.0", requires_reauth: requiresReauth, warns: [] },
+    impact: { summary: "升级 cm.checkin 至 v2.0.0", requires_reauth: requiresReauth, requires_drain: true, resets_state: false },
   };
 }
 
@@ -317,7 +317,7 @@ test("P2 #11a: PluginManagerView and PluginDetailView open password confirmation
     if (pathname === "/api/v1/plugins" && method === "GET") return jsonResp([makeSummary()]);
     if (pathname === "/api/v1/plugins/cm.checkin" && method === "GET") return jsonResp(makeDetail());
     if (pathname === "/api/v1/plugins/cm.checkin/config" && method === "GET") {
-      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 2, values: {}, secrets: {} });
+      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 2, config_revision: 1, values: {}, secrets: {} });
     }
     if (pathname === "/api/v1/plugins/cm.checkin/ui" && method === "GET") {
       return new Response(JSON.stringify({ ok: false, error: { code: "plugin.no_ui", message: "none" } }), {

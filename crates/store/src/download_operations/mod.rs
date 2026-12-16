@@ -2,6 +2,7 @@ pub mod types;
 pub use types::*;
 
 mod boost;
+mod boost_disk;
 mod boost_facts;
 mod boost_queries;
 mod defers;

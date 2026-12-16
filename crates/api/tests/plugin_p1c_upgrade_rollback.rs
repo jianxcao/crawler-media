@@ -75,6 +75,7 @@ async fn upgrade_preserve_rejects_state_schema_mismatch_and_reset_clears_kv() {
                 package_hash: None,
                 repo_id: None,
                 target_config: UpgradeTargetConfigInput {
+                    use_schema_defaults: false,
                     schema_revision: schema.schema_revision,
                     values: serde_json::json!({"mode": "v2"}),
                     secrets: BTreeMap::new(),
@@ -282,6 +283,7 @@ async fn failed_upgrade_at_lifecycle_validate_settles_failed_and_clears_active_o
                 package_hash: None,
                 repo_id: None,
                 target_config: UpgradeTargetConfigInput {
+                    use_schema_defaults: false,
                     schema_revision: schema_rev(false, Some("reject")),
                     values: serde_json::json!({"mode": "ok"}),
                     secrets: BTreeMap::new(),
@@ -352,12 +354,15 @@ async fn prepare_upgrade_preserve_defaults_credential_bound_site_and_grant_diff_
         &["kv", "blob"],
     );
     let u2 = upload_pkg(&state, pkg2, None).await.unwrap();
-    let target_rev = schema_rev(true, None);
-    let mut secrets = BTreeMap::new();
-    secrets.insert(
-        "api_secret".into(),
-        SecretWriteAction::Replace("secret-site-val".into()),
-    );
+    let target_config = UpgradeTargetConfigInput {
+        use_schema_defaults: false,
+        schema_revision: schema_rev(true, None),
+        values: serde_json::json!({"mode": "ok"}),
+        secrets: BTreeMap::from([(
+            "api_secret".into(),
+            SecretWriteAction::Replace("secret-site-val".into()),
+        )]),
+    };
 
     let (pk_bad, pr_bad) = req_ctx(
         "POST",
@@ -376,11 +381,7 @@ async fn prepare_upgrade_preserve_defaults_credential_bound_site_and_grant_diff_
                 upload_id: Some(u2.upload_id),
                 package_hash: None,
                 repo_id: None,
-                target_config: UpgradeTargetConfigInput {
-                    schema_revision: target_rev.clone(),
-                    values: serde_json::json!({"mode": "ok"}),
-                    secrets: secrets.clone(),
-                },
+                target_config: target_config.clone(),
                 site_id: Some(domain::SiteId::new()),
                 state_policy: "reset".into(),
                 reset_scopes: None,
@@ -410,11 +411,7 @@ async fn prepare_upgrade_preserve_defaults_credential_bound_site_and_grant_diff_
                 upload_id: Some(u2.upload_id),
                 package_hash: None,
                 repo_id: None,
-                target_config: UpgradeTargetConfigInput {
-                    schema_revision: target_rev,
-                    values: serde_json::json!({"mode": "ok"}),
-                    secrets,
-                },
+                target_config,
                 site_id: Some(site.id),
                 state_policy: "reset".into(),
                 reset_scopes: None,

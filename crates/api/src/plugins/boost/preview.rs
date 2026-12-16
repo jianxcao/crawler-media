@@ -11,7 +11,6 @@ use super::snapshot::{
 };
 use crate::download_service::plugin_command_ops::{
     ProtectedSiblingRoots, collect_db_sibling_paths, extend_sibling_paths_from_live_downloaders,
-    is_active_boost_task_state,
 };
 use crate::http::store_wait::store_read;
 use crate::job_loop::unix_now;
@@ -116,43 +115,18 @@ fn sibling_active_paths(
     selected_tasks: &[BoostTaskFactRecord],
     all_tasks: &[BoostTaskFactRecord],
     exclude_ids: &HashSet<String>,
+    protections: &store::download_operations::BoostProtectionSets,
 ) -> Result<(HashSet<String>, ProtectedSiblingRoots), PluginServiceError> {
-    let (mut set, active) = collect_db_sibling_paths(all_tasks, exclude_ids);
-    let mut dl_ids = Vec::new();
-    let mut excluded_hashes = HashSet::new();
-    for tf in selected_tasks {
-        if !dl_ids.contains(&tf.downloader_id) {
-            dl_ids.push(tf.downloader_id);
-        }
-        if is_active_boost_task_state(tf.state) {
-            let h = tf.info_hash.trim().to_ascii_lowercase();
-            if !h.is_empty() {
-                excluded_hashes.insert((tf.downloader_id, h));
-            }
-        }
-    }
-    for (sib_dl, _) in &active.hashes {
-        if !dl_ids.contains(sib_dl) {
-            dl_ids.push(*sib_dl);
-        }
-    }
-    let all_dls = state.store.list_downloaders()?;
-    for row in &all_dls {
-        if row.enabled && !dl_ids.contains(&row.id) {
-            dl_ids.push(row.id);
-        }
-    }
-    if !all_dls.iter().any(|r| r.enabled && r.is_default) {
-        let nil_id = domain::DownloaderId::from_uuid(uuid::Uuid::nil());
-        if !dl_ids.contains(&nil_id) {
-            dl_ids.push(nil_id);
-        }
-    }
+    let (mut set, mut active) = collect_db_sibling_paths(all_tasks, exclude_ids);
+    active.include_ordinary(protections);
+    let downloaders = state.store.list_downloaders()?;
     let protected_roots = extend_sibling_paths_from_live_downloaders(
         state,
-        &dl_ids,
-        &excluded_hashes,
+        &downloaders,
+        selected_tasks,
         &active,
+        protections,
+        None,
         &mut set,
     )
     .map_err(|e| PluginServiceError::Io(format!("live downloader sibling probe failed: {e}")))?;
@@ -242,7 +216,7 @@ fn build_preview_tasks(
         .map(|t| t.task_fact_id.clone())
         .collect();
     let (sibling_paths, protected_roots) =
-        sibling_active_paths(state, selected_tasks, all_tasks, &selected_ids)?;
+        sibling_active_paths(state, selected_tasks, all_tasks, &selected_ids, protections)?;
 
     let mut tasks_dto = Vec::with_capacity(selected_tasks.len());
     let mut total_retained_bytes = 0u64;

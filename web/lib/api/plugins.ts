@@ -268,6 +268,7 @@ export interface PluginTaskView {
   plugin_id: string;
   definition_revision: number;
   enabled: boolean;
+  projection_pending: boolean;
   schedule: { interval_secs: number | null };
   config: Record<string, unknown>;
   last_job: string | null;
@@ -419,13 +420,13 @@ export interface ExecuteInstallRequest {
 }
 export interface PrepareUpgradeRequest {
   version?: string; upload_id?: string; package_hash?: string; repo_id?: string;
-  target_config?: { schema_revision: string; values: Record<string, unknown>; secrets?: Record<string, SecretWriteAction> };
+  target_config?: { schema_revision: string; values: Record<string, unknown>; secrets?: Record<string, SecretWriteAction>; use_schema_defaults?: true };
   site_id?: string; state_policy: "preserve" | "reset";
 }
 export interface ExecuteUpgradeRequest {
   preparation_id: string; consent_token: string; grants: PluginGrantSpec[];
   state_policy: "preserve" | "reset"; target_config_digest: string; reauth_token?: string;
-  trust_ui?: boolean;
+  trust_ui?: boolean; expected_tasks?: PluginTaskRevision[];
 }
 export interface PluginSettingsView { developer_mode: boolean; revision: number; updated_at: string | null; updated_by: string | null }
 export interface TrustKeyView {
@@ -522,12 +523,11 @@ export function getPluginPermissions(pluginId: string): Promise<PluginPermission
   return unwrap(request<ApiEnvelope<PluginPermissionsView>>(`/plugins/${encodeURIComponent(pluginId)}/permissions`));
 }
 
-export function preparePermissions(
-  pluginId: string,
-  requestedGrants: PluginGrantSpec[],
-): Promise<{ preparation_id: string; consent_token: string; impact: { summary: string }; grant_diff: unknown }> {
+type PermissionPreparation = Pick<InstallationPreparationView,
+  "preparation_id" | "plugin_id" | "package_hash" | "base_revision" | "grant_diff" | "consent_token" | "expires_at">;
+export function preparePermissions(pluginId: string, requestedGrants: PluginGrantSpec[]): Promise<PermissionPreparation> {
   return unwrap(
-    request<ApiEnvelope<{ preparation_id: string; consent_token: string; impact: { summary: string }; grant_diff: unknown }>>(
+    request<ApiEnvelope<PermissionPreparation>>(
       `/plugins/${encodeURIComponent(pluginId)}/permissions/prepare`,
       { method: "POST", body: JSON.stringify({ requested_grants: requestedGrants }) },
     ),

@@ -480,6 +480,51 @@ fn assert_provisional_reserve_ok_and_release(
         .unwrap();
 }
 
+fn assert_duplicate_final_conflict(store: &Store, dl_id: DownloaderId, site_id: SiteId) {
+    // Provisional with None followed by commit with active hash must fail Conflict (before quota check).
+    store
+        .accept_download_operation(&accept_input("op-c1", "ik-c1", None, Some(dl_id)))
+        .unwrap();
+    let prov = store
+        .reserve_boost_provisional(&ReserveBoostProvisionalInput {
+            reservation_id: "res-c1".into(),
+            operation_id: "op-c1".into(),
+            quota_key: "pool:main".into(),
+            plugin_id: "builtin.boost".into(),
+            site_id: Some(site_id),
+            downloader_id: dl_id,
+            info_hash: None,
+            estimated_bytes: 0,
+            expires_at: Some(2000),
+            now_utc: 205,
+        })
+        .unwrap();
+    let commit_err = store
+        .commit_boost_final_reservation(&CommitBoostFinalInput {
+            operation_id: "op-c1".into(),
+            expected_reservation_revision: prov.revision,
+            info_hash: "HASH-SEED".into(),
+            bytes_digest: "dig-c1".into(),
+            verified_bytes: 999_999,
+            disk_headroom_bytes: u64::MAX,
+            disk_observation: store.observe_boost_disk(dl_id).unwrap(),
+            budget_bytes: 1,
+            max_add_per_hour: Some(1),
+            max_active: None,
+            endpoint_fingerprint: None,
+            submit_tags: None,
+            requested_paused: None,
+            mark_operation_submitting: true,
+            now_utc: 206,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(commit_err, StoreError::Plugin(PluginError::Conflict)),
+        "expected Conflict before QuotaExceeded, got {commit_err:?}"
+    );
+    assert_eq!(store.count_boost_adds_since("builtin.boost", 0).unwrap(), 0);
+}
+
 #[test]
 fn reserve_and_commit_reject_active_boost_task_fact_hash() {
     let dir = tempfile::tempdir().unwrap();
@@ -533,46 +578,7 @@ fn reserve_and_commit_reject_active_boost_task_fact_hash() {
         );
     }
 
-    // Provisional with None followed by commit with active hash must fail Conflict (before quota check).
-    store
-        .accept_download_operation(&accept_input("op-c1", "ik-c1", None, Some(dl_id)))
-        .unwrap();
-    let prov = store
-        .reserve_boost_provisional(&ReserveBoostProvisionalInput {
-            reservation_id: "res-c1".into(),
-            operation_id: "op-c1".into(),
-            quota_key: "pool:main".into(),
-            plugin_id: "builtin.boost".into(),
-            site_id: Some(site_id),
-            downloader_id: dl_id,
-            info_hash: None,
-            estimated_bytes: 0,
-            expires_at: Some(2000),
-            now_utc: 205,
-        })
-        .unwrap();
-    let commit_err = store
-        .commit_boost_final_reservation(&CommitBoostFinalInput {
-            operation_id: "op-c1".into(),
-            expected_reservation_revision: prov.revision,
-            info_hash: "HASH-SEED".into(),
-            bytes_digest: "dig-c1".into(),
-            verified_bytes: 999_999,
-            budget_bytes: 1,
-            max_add_per_hour: Some(1),
-            max_active: None,
-            endpoint_fingerprint: None,
-            submit_tags: None,
-            requested_paused: None,
-            mark_operation_submitting: true,
-            now_utc: 206,
-        })
-        .unwrap_err();
-    assert!(
-        matches!(commit_err, StoreError::Plugin(PluginError::Conflict)),
-        "expected Conflict before QuotaExceeded, got {commit_err:?}"
-    );
-    assert_eq!(store.count_boost_adds_since("builtin.boost", 0).unwrap(), 0);
+    assert_duplicate_final_conflict(&store, dl_id, site_id);
 
     // Distinct downloader_id or quota_key must succeed.
     for (idx, (dl, qk)) in [(dl_other, "pool:main"), (dl_id, "pool:other")]

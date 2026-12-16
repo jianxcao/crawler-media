@@ -1,20 +1,6 @@
 use super::*;
 
-#[test]
-fn round27_retained_boost_hash_blocks_final_reservation_and_upsert() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let store = Store::open(dir.path()).unwrap();
-    let dl_id = DownloaderId::new();
-    let other_dl = DownloaderId::new();
-    let site_id = SiteId::new();
-    let tf = seed_boost_task_for_cleanup(
-        &store, "op-r27-1", "tf-r27-1", dl_id, site_id, "hash-r27", 4096,
-    );
-    let plan_meta = r#"{"paths":["/a/x.mkv"],"allowed_roots":["/a"]}"#;
-    let ret = store
-        .mark_boost_task_retained_with_paths("tf-r27-1", tf.revision, 4096, Some(plan_meta), 220)
-        .unwrap();
-
+fn assert_retained_final_conflict(store: &Store, dl_id: DownloaderId, site_id: SiteId) {
     // 1) RetainedOnly: final reservation for uppercase same hash must return Conflict.
     let acc1 = store
         .accept_download_operation(&AcceptDownloadOperationInput {
@@ -58,6 +44,8 @@ fn round27_retained_boost_hash_blocks_final_reservation_and_upsert() {
             info_hash: "HASH-R27".into(),
             bytes_digest: "dig-r27".into(),
             verified_bytes: 4096,
+            disk_headroom_bytes: u64::MAX,
+            disk_observation: store.observe_boost_disk(dl_id).unwrap(),
             budget_bytes: 10_240,
             max_add_per_hour: Some(10),
             max_active: None,
@@ -75,6 +63,24 @@ fn round27_retained_boost_hash_blocks_final_reservation_and_upsert() {
     store
         .release_boost_reservation(&acc1.operation.operation_id, prov1.revision, 222)
         .unwrap();
+}
+
+#[test]
+fn round27_retained_boost_hash_blocks_final_reservation_and_upsert() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let dl_id = DownloaderId::new();
+    let other_dl = DownloaderId::new();
+    let site_id = SiteId::new();
+    let tf = seed_boost_task_for_cleanup(
+        &store, "op-r27-1", "tf-r27-1", dl_id, site_id, "hash-r27", 4096,
+    );
+    let plan_meta = r#"{"paths":["/a/x.mkv"],"allowed_roots":["/a"]}"#;
+    let ret = store
+        .mark_boost_task_retained_with_paths("tf-r27-1", tf.revision, 4096, Some(plan_meta), 220)
+        .unwrap();
+
+    assert_retained_final_conflict(&store, dl_id, site_id);
 
     // Direct upsert (settlement / recovery path) must also refuse overwriting RetainedOnly.
     let upsert_err = store

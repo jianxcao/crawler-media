@@ -96,6 +96,20 @@ async fn round31_auto_cleanup_checks_host_and_disabled_siblings_before_detaching
     store
         .mark_boost_task_retained_with_paths(&sibling, 1, 4096, None, now)
         .unwrap();
+    let mut ordinary =
+        super::support::base_support::seed_ordinary_owner(&store, env.site_search, other);
+    assert_untouched(env.run_cycle(json!({}), "r32-auto-ordinary").await);
+    ordinary.ownership_state = store::DownloadOwnershipState::Deleted;
+    store.record_download_ownership(&ordinary).unwrap();
+    let mut old = super::support::base_support::seed_ordinary_owner_at(
+        &store,
+        env.site_search,
+        env.dl_id,
+        Some("qbittorrent|http://127.0.0.1:1".into()),
+    );
+    assert_untouched(env.run_cycle(json!({}), "r32-auto-previous-endpoint").await);
+    old.ownership_state = store::DownloadOwnershipState::Deleted;
+    store.record_download_ownership(&old).unwrap();
     let result = env.run_cycle(json!({}), "r31-auto-eligible").await;
     assert_eq!(result["evicted_tasks"], 1, "{result}");
     assert_eq!(result["cleaned_files_tasks"], 1, "{result}");

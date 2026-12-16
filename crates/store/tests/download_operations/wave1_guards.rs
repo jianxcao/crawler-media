@@ -159,6 +159,8 @@ fn commit_boost_final_reservation_rejects_non_intent_or_reserved_operation_with_
                 info_hash: format!("hash-bad-{idx}"),
                 bytes_digest: format!("dig-bad-{idx}"),
                 verified_bytes: 1_500,
+                disk_headroom_bytes: u64::MAX,
+                disk_observation: store.observe_boost_disk(dl_id).unwrap(),
                 budget_bytes: 10_000,
                 max_add_per_hour: None,
                 max_active: None,

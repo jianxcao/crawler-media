@@ -114,6 +114,7 @@ fn store_status_and_code(err: &StoreError) -> (u16, &'static str) {
             PluginError::Denied => (403, "plugin.forbidden"),
             PluginError::Invalid(_) => (400, "plugin.invalid_input"),
             PluginError::QuotaExceeded => (409, "plugin.quota_exceeded"),
+            PluginError::InsufficientDiskSpace => (409, "plugin.insufficient_disk_space"),
             PluginError::UnknownEffect => (409, "plugin.unknown_effect"),
             PluginError::EffectDispositionRequired => (409, "plugin.effect_disposition_required"),
             PluginError::CauseLoop => (409, "plugin.cause_loop"),

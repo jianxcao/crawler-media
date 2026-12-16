@@ -20,8 +20,8 @@ use crate::download_service::plugin_command_cleanup::{
     auto_cleanup_retained_task, precheck_auto_cleanup_prerequisites,
 };
 use crate::download_service::plugin_command_ops::{
-    ProtectedSiblingRoots, collect_db_sibling_paths, execute_delete_task_with_hold_policy,
-    normalize_task_file_path,
+    collect_db_sibling_paths, execute_delete_task_with_hold_policy,
+    extend_sibling_paths_from_live_downloaders, normalize_task_file_path,
 };
 use crate::management::ApiState;
 use crate::plugins::ExternalEffectStep;
@@ -36,6 +36,7 @@ struct CachedLiveTask {
 pub(super) struct LiveDownloaderFilesCache {
     loaded: bool,
     load_failed: bool,
+    endpoint: Option<String>,
     tasks_by_hash: HashMap<String, CachedLiveTask>,
     path_maps: Vec<downloader::PathMap>,
 }
@@ -72,6 +73,7 @@ impl LiveDownloaderFilesCache {
             .path_maps()
             .or_else(|| dl_row.map(|r| r.path_maps.as_slice()))
             .unwrap_or(&[]);
+        self.endpoint = client.endpoint();
         self.path_maps = path_maps.to_vec();
         let snaps = match client.task_snapshots() {
             Ok(snaps) => snaps,
@@ -605,6 +607,7 @@ fn has_host_protection_conflict(
 
     let exclude_ids = HashSet::from([tf.task_fact_id.clone()]);
     let (mut sib_paths, mut active) = collect_db_sibling_paths(&all_active, &exclude_ids);
+    active.include_ordinary(&protections);
     let all_active_hashes = &mut active.hashes;
     let hash_norm = tf.info_hash.trim().to_ascii_lowercase();
     if !hash_norm.is_empty()
@@ -619,7 +622,6 @@ fn has_host_protection_conflict(
         return true;
     }
     live_cache.extend_sibling_paths(&hash_norm, &mut sib_paths);
-    expand_path_set_off_lock(&mut sib_paths);
 
     let Some(live_entry) = live_cache.tasks_by_hash.get(&hash_norm) else {
         return true;
@@ -628,24 +630,25 @@ fn has_host_protection_conflict(
         return true;
     }
     if cleanup_files {
-        let mut protected = ProtectedSiblingRoots::default();
-        for id in all_active_hashes
-            .iter()
-            .map(|(id, _)| *id)
-            .collect::<HashSet<_>>()
-        {
-            if id == dl_id {
-                continue;
-            }
-            let row = downloaders.iter().find(|row| row.id == id);
-            if row.is_none_or(|r| !r.enabled) {
-                protected.protect(row, &active);
-            }
+        if !protections.ordinary_endpoint_matches(dl_id, live_cache.endpoint.as_deref()) {
+            return true;
         }
+        let Ok(protected) = extend_sibling_paths_from_live_downloaders(
+            state,
+            &downloaders,
+            std::slice::from_ref(tf),
+            &active,
+            &protections,
+            Some(dl_id),
+            &mut sib_paths,
+        ) else {
+            return true;
+        };
         if protected.overlaps(&live_entry.file_paths) {
             return true;
         }
     }
+    expand_path_set_off_lock(&mut sib_paths);
     if cleanup_files
         && let Err(reason) = precheck_auto_cleanup_prerequisites(
             state,

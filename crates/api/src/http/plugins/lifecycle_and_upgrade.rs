@@ -121,6 +121,7 @@ pub(super) async fn prepare_upgrade(
                 package_hash: w.body.package_hash,
                 repo_id: w.body.repo_id,
                 target_config: UpgradeTargetConfigInput {
+                    use_schema_defaults: w.body.target_config.use_schema_defaults,
                     schema_revision: w.body.target_config.schema_revision,
                     values: w.body.target_config.values,
                     secrets: w.body.target_config.secrets,
@@ -153,6 +154,7 @@ pub(super) async fn execute_upgrade(
             &id,
             ExecuteUpgradeInput {
                 actor_user_id: user_id,
+                expected_tasks: w.body.expected_tasks,
                 preparation_id: w.body.preparation_id,
                 consent_token: w.body.consent_token,
                 grants: w.body.grants,

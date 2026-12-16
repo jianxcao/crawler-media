@@ -118,6 +118,34 @@ fn operation_ownership_is_deleted_in_tx(
     Ok(deleted)
 }
 
+fn validate_transition(
+    existing: &DownloadOperationRecord,
+    input: &TransitionDownloadOperationInput,
+) -> Result<Option<domain::DownloaderId>, StoreError> {
+    use DownloadOperationState::{
+        Deferred, Failed, Intent, Rejected, Reserved, Submitted, Submitting, Unknown,
+    };
+
+    if existing.state == Unknown {
+        return Err(PluginError::UnknownEffect.into());
+    }
+    let valid_transition = matches!(
+        (existing.state, input.next_state),
+        (Intent, Reserved)
+            | (Intent | Reserved, Submitting)
+            | (Intent | Reserved | Submitting, Rejected | Deferred | Failed)
+            | (Submitting, Submitted | Unknown)
+    );
+    if !valid_transition || existing.revision != input.expected_revision {
+        return Err(PluginError::Conflict.into());
+    }
+    let effective_dl = input.downloader_id.or(existing.downloader_id);
+    if matches!(input.next_state, Submitting | Submitted | Unknown) && effective_dl.is_none() {
+        return Err(PluginError::Invalid("downloader_id required before submit").into());
+    }
+    Ok(effective_dl)
+}
+
 fn validate_accept_input(input: &AcceptDownloadOperationInput) -> Result<(), StoreError> {
     validate_non_empty(&input.operation_id, "operation_id must not be empty")?;
     validate_non_empty(&input.idempotency_key, "idempotency_key must not be empty")?;
@@ -459,50 +487,11 @@ impl Store {
             let tx = crate::write_tx(conn)?;
             let existing =
                 fetch_operation_by_id(&tx, &input.operation_id)?.ok_or(PluginError::NotFound)?;
-            if existing.state == DownloadOperationState::Unknown {
-                return Err(PluginError::UnknownEffect.into());
-            }
-            let valid_transition = matches!(
-                (existing.state, input.next_state),
-                (
-                    DownloadOperationState::Intent,
-                    DownloadOperationState::Reserved
-                        | DownloadOperationState::Submitting
-                        | DownloadOperationState::Rejected
-                        | DownloadOperationState::Deferred
-                        | DownloadOperationState::Failed
-                ) | (
-                    DownloadOperationState::Reserved,
-                    DownloadOperationState::Submitting
-                        | DownloadOperationState::Rejected
-                        | DownloadOperationState::Deferred
-                        | DownloadOperationState::Failed
-                ) | (
-                    DownloadOperationState::Submitting,
-                    DownloadOperationState::Submitted
-                        | DownloadOperationState::Rejected
-                        | DownloadOperationState::Deferred
-                        | DownloadOperationState::Failed
-                        | DownloadOperationState::Unknown
-                )
-            );
-            if !valid_transition || existing.revision != input.expected_revision {
-                return Err(PluginError::Conflict.into());
-            }
-            let effective_dl = input.downloader_id.or(existing.downloader_id);
-            if matches!(
-                input.next_state,
-                DownloadOperationState::Submitting
-                    | DownloadOperationState::Submitted
-                    | DownloadOperationState::Unknown
-            ) && effective_dl.is_none()
-            {
-                return Err(PluginError::Invalid("downloader_id required before submit").into());
-            }
+            let effective_dl = validate_transition(&existing, input)?;
             let submit_tags_json = serialize_submit_tags(input.submit_tags.as_deref())?;
             let requested_paused = input.requested_paused.map(i64::from);
             let norm_hash = normalize_opt_hash_loose(input.info_hash.as_deref());
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE download_operations
                  SET state = ?3,
                      downloader_id = COALESCE(?4, downloader_id),
@@ -539,6 +528,21 @@ impl Store {
                     requested_paused,
                 ],
             )?;
+            if changed != 1 {
+                return Err(PluginError::Conflict.into());
+            }
+            if input.next_state == DownloadOperationState::Rejected
+                && matches!(
+                    existing.state,
+                    DownloadOperationState::Intent | DownloadOperationState::Reserved
+                )
+            {
+                super::boost::release_rejected_provisional_in_tx(
+                    &tx,
+                    &input.operation_id,
+                    input.now_utc,
+                )?;
+            }
             if input.next_state == DownloadOperationState::Submitting
                 && let Some(seed) = pending
             {

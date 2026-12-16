@@ -1,26 +1,17 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type React from "react";
 import { Link } from "react-router-dom";
 
 import { useConfirm, useToast } from "@/components/feedback";
 import { PluginAdvancedSettingsModal } from "@/components/plugins/PluginAdvancedSettingsModal";
 import { PluginMarketTab } from "@/components/plugins/PluginMarketTab";
-import {
-  type PendingUpgradeReauth,
-  PluginUpgradeReauthModal,
-} from "@/components/plugins/PluginUpgradeReauthModal";
-import {
-  PluginUploadModal,
-  prepareUpgradeWithSavedConfig,
-  runPreparedInstallOrUpgrade,
-} from "@/components/plugins/PluginUploadModal";
+import { useRepositoryReview } from "@/components/plugins/useRepositoryReview";
+import { PluginUploadModal } from "@/components/plugins/PluginUploadModal";
 import {
   disablePlugin,
   enablePluginAndTasks,
   ensureOperationSucceeded,
-  extractHttpErrorCode,
   listMarketUpdates,
   listPlugins,
   notifyPluginsChanged,
@@ -29,7 +20,7 @@ import {
   uninstallPlugin,
   waitOperationTerminal,
 } from "@/lib/api/plugins";
-import { evictPluginFederationCache } from "@/lib/plugins/federation-loader";
+import { resetPluginRuntime } from "@/lib/plugins/federation-loader";
 import { useTabParam } from "@/lib/use-tab-param";
 
 const TABS = [
@@ -48,12 +39,6 @@ const STATUS_BADGE: Record<string, { text: string; cls: string }> = {
   enabling: { text: "启动中", cls: "border-amber-400/30 bg-amber-400/15 text-amber-300" },
 };
 
-const UPGRADE_RECOVERY_CODES = new Set([
-  "plugin.state_schema_mismatch",
-  "plugin.state_schema_incompatible",
-  "plugin.config_invalid",
-]);
-
 export function PluginManagerView() {
   const toast = useToast();
   const confirm = useConfirm();
@@ -66,7 +51,6 @@ export function PluginManagerView() {
   const [error, setError] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [upgradeReauth, setUpgradeReauth] = useState<PendingUpgradeReauth | null>(null);
   const updatesAbortRef = useRef<AbortController | null>(null);
   const updatesSeqRef = useRef(0);
 
@@ -176,90 +160,7 @@ export function PluginManagerView() {
     }
   }
 
-  async function handleOneClickUpdate(plugin: PluginSummaryView, update: PluginMarketUpdateInfo) {
-    if (busyIds.has(plugin.id)) return;
-    markBusy(plugin.id);
-    let awaitingReauth = false;
-    try {
-      const { prep, baseRevision } = await prepareUpgradeWithSavedConfig(
-        plugin.id,
-        { repo_id: update.repoId, version: update.entry.version },
-        "preserve",
-        false,
-      );
-      if (prep.impact.requires_reauth) {
-        awaitingReauth = true;
-        setUpgradeReauth({
-          pluginId: plugin.id,
-          pluginName: plugin.name,
-          targetVersion: update.entry.version,
-          upgradePrep: prep,
-          baseRevision,
-          autoEnable: plugin.enabled,
-          password: "",
-          executing: false,
-          error: null,
-        });
-        return;
-      }
-      const res = await runPreparedInstallOrUpgrade({
-        installPrep: null,
-        upgradePrep: prep,
-        upgradeBaseRev: baseRevision,
-        selectedCaps: new Set(prep.grant_diff.required),
-        reauthPassword: "",
-        autoEnable: plugin.enabled,
-      });
-      if (res.enableWarning) {
-        toast.info(`已更新 ${plugin.name} 到 v${update.entry.version}，但自动启动失败：${res.enableWarning}`);
-      } else {
-        toast.success(`已更新 ${plugin.name} 到 v${update.entry.version}`);
-      }
-    } catch (err) {
-      const code = extractHttpErrorCode(err);
-      if (code && UPGRADE_RECOVERY_CODES.has(code)) {
-        toast.info("该版本需要重置状态或使用新版默认配置，请前往「插件市场」确认更新");
-        setTab("market");
-      } else {
-        toast.error((err as Error).message || "更新失败");
-      }
-    } finally {
-      if (!awaitingReauth) {
-        notifyPluginsChanged();
-        await loadInstalledAndUpdates();
-      }
-      unmarkBusy(plugin.id);
-    }
-  }
-
-  async function handleConfirmUpgradeReauth(e: React.FormEvent) {
-    e.preventDefault();
-    if (!upgradeReauth) return;
-    const current = upgradeReauth;
-    setUpgradeReauth((cur) => (cur ? { ...cur, executing: true, error: null } : null));
-    try {
-      const res = await runPreparedInstallOrUpgrade({
-        installPrep: null,
-        upgradePrep: current.upgradePrep,
-        upgradeBaseRev: current.baseRevision,
-        selectedCaps: new Set(current.upgradePrep.grant_diff.required),
-        reauthPassword: current.password,
-        autoEnable: current.autoEnable,
-      });
-      if (res.enableWarning) {
-        toast.info(`已更新 ${current.pluginName} 到 v${current.targetVersion}，但自动启动失败：${res.enableWarning}`);
-      } else {
-        toast.success(`已更新 ${current.pluginName} 到 v${current.targetVersion}`);
-      }
-      setUpgradeReauth(null);
-      notifyPluginsChanged();
-      await loadInstalledAndUpdates();
-    } catch (err) {
-      setUpgradeReauth((cur) =>
-        cur ? { ...cur, executing: false, error: (err as Error).message || "更新失败" } : null,
-      );
-    }
-  }
+  const review = useRepositoryReview(loadInstalledAndUpdates);
 
   async function handleUninstall(plugin: PluginSummaryView) {
     if (busyIds.has(plugin.id)) return;
@@ -272,17 +173,20 @@ export function PluginManagerView() {
     });
     if (!res.ok) return;
     markBusy(plugin.id);
+    let reloading = false;
     try {
       const op = await uninstallPlugin(plugin.id, res.checked, plugin.revision);
       ensureOperationSucceeded(await waitOperationTerminal(op, 30_000));
-      evictPluginFederationCache(plugin.id);
       toast.success(`已卸载 ${plugin.name}`);
+      reloading = resetPluginRuntime(plugin.id);
     } catch (err) {
       toast.error((err as Error).message || "卸载失败");
     } finally {
-      notifyPluginsChanged();
-      await loadInstalledAndUpdates();
-      unmarkBusy(plugin.id);
+      if (!reloading) {
+        notifyPluginsChanged();
+        await loadInstalledAndUpdates();
+        unmarkBusy(plugin.id);
+      }
     }
   }
 
@@ -330,7 +234,7 @@ export function PluginManagerView() {
             </div>
           ) : userPlugins.length === 0 ? (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] p-6 text-sub text-[var(--text-muted)]">
-              <span>暂未安装任何插件，前往「插件市场」即可一键安装。</span>
+              <span>暂未安装任何插件，前往「插件市场」选择插件并核对权限。</span>
               <button type="button" onClick={() => setTab("market")} className="btn-accent rounded-full px-4 py-1.5 text-sub font-semibold">
                 浏览插件市场
               </button>
@@ -339,7 +243,7 @@ export function PluginManagerView() {
             <div className="divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.03]">
               {userPlugins.map((plugin) => {
                 const status = STATUS_BADGE[plugin.lifecycle] ?? STATUS_BADGE.disabled;
-                const busy = busyIds.has(plugin.id);
+                const busy = busyIds.has(plugin.id) || review.busyPluginId !== null;
                 const update = marketUpdates.get(plugin.id);
                 return (
                   <div key={plugin.id} className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 transition-colors hover:bg-white/[0.03]">
@@ -386,7 +290,7 @@ export function PluginManagerView() {
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void handleOneClickUpdate(plugin, update)}
+                          onClick={() => void review.prepare({ ...update, mode: "upgrade" })}
                           className="btn-glass border-amber-400/35 bg-amber-400/15 px-3 py-1.5 text-caption font-medium text-amber-200 disabled:opacity-50"
                         >
                           更新
@@ -416,16 +320,7 @@ export function PluginManagerView() {
         />
       )}
 
-      {upgradeReauth && (
-        <PluginUpgradeReauthModal
-          pending={upgradeReauth}
-          onPasswordChange={(password) =>
-            setUpgradeReauth((cur) => (cur ? { ...cur, password } : null))
-          }
-          onClose={() => setUpgradeReauth(null)}
-          onConfirm={(e) => void handleConfirmUpgradeReauth(e)}
-        />
-      )}
+      {review.dialog}
 
       <PluginAdvancedSettingsModal
         open={advancedOpen}

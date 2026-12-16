@@ -9,7 +9,9 @@ use super::helpers::map_store_error;
 use super::source::PreparedSubmissionPayload;
 use crate::management::ApiState;
 use crate::plugins::boost::config::BoostConfig;
-use crate::plugins::boost::cycle_submit::check_boost_payload_guards;
+use crate::plugins::boost::cycle_submit::{
+    BOOST_DISK_DENIED, BOOST_RESERVATION_UNAVAILABLE, check_boost_payload_guards,
+};
 
 #[allow(clippy::too_many_arguments)]
 fn reject_boost_reservation_op(
@@ -21,8 +23,8 @@ fn reject_boost_reservation_op(
     outcome_code: &str,
     reason: &str,
     now: i64,
-) -> DownloadOutcome {
-    if let Err(err) = state
+) -> Result<DownloadOutcome, DownloadSubmitError> {
+    state
         .store
         .transition_download_operation(&TransitionDownloadOperationInput {
             operation_id: current_op.operation_id.clone(),
@@ -45,18 +47,12 @@ fn reject_boost_reservation_op(
             submitted_at: None,
             now_utc: now,
         })
-    {
-        tracing::warn!(
-            operation_id = %current_op.operation_id,
-            error = %err,
-            "failed to transition rejected boost download operation"
-        );
-    }
-    DownloadOutcome::Rejected {
+        .map_err(map_store_error)?;
+    Ok(DownloadOutcome::Rejected {
         operation_id: op.operation_id,
         reason: reason.to_string(),
         broken_task_hash: None,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -104,10 +100,17 @@ fn reserve_provisional_or_reject(
                 "duplicate_active_reservation",
                 "active boost reservation already exists for info_hash",
                 now,
-            )))
+            )?))
         }
         Err(err) => Err(map_store_error(err)),
     }
+}
+
+struct VerifiedBoostPayload {
+    verified_bytes: i64,
+    bytes_digest: String,
+    disk_headroom_bytes: u64,
+    disk_observation: store::BoostDiskObservation,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -115,14 +118,13 @@ fn validate_boost_payload_guards(
     state: &ApiState,
     client: &dyn downloader::Downloader,
     plan: &FrozenDownloadPlan,
-    current_op: &DownloadOperationRecord,
     plugin_id: &str,
     frozen_dl_id: DownloaderId,
     prepared: &PreparedSubmissionPayload,
     cfg: &BoostConfig,
     limits: &super::BoostLimits,
     final_view: &plugin_api::DownloadPlanView,
-) -> Result<(i64, String), (&'static str, &'static str)> {
+) -> Result<VerifiedBoostPayload, (&'static str, &'static str)> {
     // A normal Plugin submission can also carry a budget key. Do not
     // manufacture zero bytes or a digest from the info hash for a magnet.
     let (Some(verified_bytes), Some(bytes_digest)) = (
@@ -138,22 +140,29 @@ fn validate_boost_payload_guards(
         ));
     };
     let min_free = cfg.min_free_disk_bytes.max(limits.min_free_disk_bytes);
-    if let Some(rejection) = check_boost_payload_guards(
-        state,
+    let disk_observation = state
+        .store
+        .observe_boost_disk(frozen_dl_id)
+        .map_err(|error| {
+            tracing::warn!(%error, "cannot capture boost reservation snapshot");
+            BOOST_RESERVATION_UNAVAILABLE
+        })?;
+    let disk_headroom_bytes = check_boost_payload_guards(
         client,
         plan.torrent.size_bytes,
         plugin_id,
-        frozen_dl_id,
-        &current_op.operation_id,
         verified_bytes,
         min_free,
         limits.extra_reserved_bytes,
         final_view.relative_directory.as_deref(),
         final_view.category.as_deref(),
-    ) {
-        return Err(rejection);
-    }
-    Ok((verified_bytes, bytes_digest.clone()))
+    )?;
+    Ok(VerifiedBoostPayload {
+        verified_bytes,
+        bytes_digest: bytes_digest.clone(),
+        disk_headroom_bytes,
+        disk_observation,
+    })
 }
 
 fn load_boost_config(
@@ -283,13 +292,12 @@ pub(super) fn prepare_boost_reservation(
         return Ok(Err(reject(
             "missing_boost_plugin",
             "boost submission requires plugin_id",
-        )));
+        )?));
     };
-    let (verified_bytes, bytes_digest) = match validate_boost_payload_guards(
+    let proof = match validate_boost_payload_guards(
         state,
         client,
         plan,
-        current_op,
         &plugin_id,
         frozen_dl_id,
         prepared,
@@ -298,11 +306,11 @@ pub(super) fn prepare_boost_reservation(
         final_view,
     ) {
         Ok(proof) => proof,
-        Err((code, reason)) => return Ok(Err(reject(code, reason))),
+        Err((code, reason)) => return Ok(Err(reject(code, reason)?)),
     };
     let (budget_bytes, max_active) = effective_boost_quota(&cfg, &limits);
     if budget_bytes <= 0 {
-        return Ok(Err(reject("quota_exceeded", "boost quota exceeded")));
+        return Ok(Err(reject("quota_exceeded", "boost quota exceeded")?));
     }
 
     let (res, newly_reserved) = match reserve_provisional_or_reject(
@@ -314,7 +322,7 @@ pub(super) fn prepare_boost_reservation(
         frozen_dl_id,
         quota_key,
         plugin_id,
-        verified_bytes,
+        proof.verified_bytes,
         now,
     )? {
         Ok(pair) => pair,
@@ -327,8 +335,10 @@ pub(super) fn prepare_boost_reservation(
             operation_id: current_op.operation_id.clone(),
             expected_reservation_revision: res.revision,
             info_hash: prepared.info_hash.clone(),
-            bytes_digest,
-            verified_bytes,
+            bytes_digest: proof.bytes_digest,
+            verified_bytes: proof.verified_bytes,
+            disk_headroom_bytes: proof.disk_headroom_bytes,
+            disk_observation: proof.disk_observation,
             budget_bytes,
             max_add_per_hour: Some(effective_hourly_limit(&cfg, &limits)),
             max_active,
@@ -374,37 +384,28 @@ fn handle_commit_boost_error(
     now: i64,
     err: store::StoreError,
 ) -> Result<Result<DownloadOperationRecord, DownloadOutcome>, DownloadSubmitError> {
-    let release = || {
-        if let Err(err) =
-            state
-                .store
-                .release_boost_reservation(&current_op.operation_id, res_revision, now)
-        {
-            tracing::warn!(
-                operation_id = %current_op.operation_id,
-                error = %err,
-                "failed to release provisional boost reservation"
-            );
-        }
-    };
+    use store::plugins::PluginError::{InsufficientDiskSpace, QuotaExceeded};
     match err {
-        store::StoreError::Plugin(store::plugins::PluginError::QuotaExceeded) => {
-            release();
+        store::StoreError::Plugin(kind @ (QuotaExceeded | InsufficientDiskSpace)) => {
+            let (code, reason) = if matches!(kind, InsufficientDiskSpace) {
+                BOOST_DISK_DENIED
+            } else {
+                ("quota_exceeded", "boost quota exceeded")
+            };
             Ok(Err(reject_boost_reservation_op(
                 state,
                 op,
                 current_op,
                 prepared,
                 frozen_dl_id,
-                "quota_exceeded",
-                "boost quota exceeded",
+                code,
+                reason,
                 now,
-            )))
+            )?))
         }
         store::StoreError::Plugin(store::plugins::PluginError::Conflict)
             if newly_reserved && current_op.downloader_id.is_none_or(|d| d == frozen_dl_id) =>
         {
-            release();
             Ok(Err(reject_boost_reservation_op(
                 state,
                 op,
@@ -414,11 +415,21 @@ fn handle_commit_boost_error(
                 "duplicate_active_reservation",
                 "active boost reservation already exists for info_hash",
                 now,
-            )))
+            )?))
         }
         other => {
-            if newly_reserved {
-                release();
+            if newly_reserved
+                && let Err(err) = state.store.release_boost_reservation(
+                    &current_op.operation_id,
+                    res_revision,
+                    now,
+                )
+            {
+                tracing::warn!(
+                    operation_id = %current_op.operation_id,
+                    error = %err,
+                    "failed to release provisional boost reservation"
+                );
             }
             Err(map_store_error(other))
         }

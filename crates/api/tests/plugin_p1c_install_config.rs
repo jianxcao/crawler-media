@@ -127,6 +127,7 @@ async fn assert_mutated_same_semver_upgrade_conflicts(
                 package_hash: None,
                 repo_id: None,
                 target_config: UpgradeTargetConfigInput {
+                    use_schema_defaults: false,
                     schema_revision: schema_rev,
                     values: serde_json::json!({"mode": "ok"}),
                     secrets: BTreeMap::new(),

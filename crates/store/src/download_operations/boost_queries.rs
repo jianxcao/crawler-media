@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use domain::{DownloaderId, SiteId};
 use rusqlite::{OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 use super::boost::{RES_COLS, TF_COLS, map_reservation, map_task_fact};
 use super::boost_facts::fetch_tf_by_id;
@@ -15,6 +16,52 @@ pub struct BoostProtectionSets {
     pub library_paths: HashSet<String>,
     pub transfer_paths: HashSet<String>,
     pub active_subscribe_hashes: HashSet<String>,
+    /// Host-only evidence. A disabled instance may still be seeding ordinary downloads.
+    pub ordinary_downloaders: HashSet<DownloaderId>,
+    pub unresolved_pending_downloader: bool,
+    /// Empty live lists do not settle an ordinary submission still in flight.
+    pub unresolved_ordinary_submission: bool,
+    // Keep endpoint strings out of debug output and the plugin-facing snapshot.
+    ordinary_endpoints: HashMap<DownloaderId, Option<[u8; 32]>>,
+}
+
+fn endpoint_key(raw: Option<&str>) -> Option<[u8; 32]> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Sha256::digest(s.as_bytes()).into())
+}
+
+impl BoostProtectionSets {
+    fn add_ordinary(&mut self, id: DownloaderId, operation: Option<String>, owner: Option<String>) {
+        self.ordinary_downloaders.insert(id);
+        let binding = match (
+            endpoint_key(operation.as_deref()),
+            endpoint_key(owner.as_deref()),
+        ) {
+            (Some(a), Some(b)) if a != b => None,
+            (a, b) => a.or(b),
+        };
+        self.ordinary_endpoints
+            .entry(id)
+            .and_modify(|existing| {
+                // One unresolved task or conflicting historical endpoint means
+                // no single live client can rule out every ordinary sibling.
+                if *existing != binding {
+                    *existing = None;
+                }
+            })
+            .or_insert(binding);
+    }
+
+    pub fn ordinary_endpoint_matches(&self, id: DownloaderId, actual: Option<&str>) -> bool {
+        !self.ordinary_downloaders.contains(&id)
+            || self
+                .ordinary_endpoints
+                .get(&id)
+                .copied()
+                .flatten()
+                .is_some_and(|expected| endpoint_key(actual) == Some(expected))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,17 +373,7 @@ impl Store {
 
                 self.with_subscribe_read(|db| {
                     let tx = crate::read_tx(db.subscribe)?;
-                    let mut stmt = tx.prepare(
-                        "SELECT info_hash FROM pending_downloads WHERE info_hash IS NOT NULL",
-                    )?;
-                    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                        let hash = row?;
-                        let norm = hash.trim().to_ascii_lowercase();
-                        if !norm.is_empty() {
-                            sets.active_subscribe_hashes.insert(norm);
-                        }
-                    }
-                    drop(stmt);
+                    collect_download_protections(&tx, &mut sets)?;
                     tx.commit()?;
                     Ok(())
                 })?;
@@ -432,6 +469,98 @@ impl Store {
             Ok(rows)
         })
     }
+}
+
+fn collect_download_protections(
+    tx: &rusqlite::Connection,
+    sets: &mut BoostProtectionSets,
+) -> Result<(), StoreError> {
+    // Boost facts (including retained ones) have their own manifest and
+    // lifecycle. Counting their ownership rows here would block self-cleanup.
+    // A command can reach the remote client before ownership is persisted.
+    // The last branch matches submitted_without_ownership_for_hash: an
+    // active piggybacked delivery is distinct from a Deleted tombstone.
+    // A verified Boost reuse may keep the earlier owner's tag. Its own
+    // committed reservation and exact operation-bound fact are sufficient;
+    // another delivery with the same hash cannot borrow the fact.
+    let mut ordinary = tx.prepare(
+        "SELECT o.downloader_id, d.endpoint_fingerprint, o.endpoint_fingerprint,
+                d.state IN ('submitting','unknown')
+         FROM download_ownership o
+         JOIN download_operations d ON d.operation_id = o.operation_id
+         LEFT JOIN boost_task_facts f ON f.downloader_id = o.downloader_id
+              AND f.ownership_tag = o.ownership_tag
+         WHERE d.downloader_retired_at IS NULL AND f.task_fact_id IS NULL
+           AND (o.ownership_state = 'owned'
+                OR (o.ownership_state = 'unproven' AND d.state = 'submitted'))
+         UNION
+         SELECT d.downloader_id, d.endpoint_fingerprint, o.endpoint_fingerprint, 1
+         FROM download_operations d
+         LEFT JOIN download_ownership o ON o.downloader_id = d.downloader_id
+             AND o.ownership_tag = d.ownership_tag AND o.operation_id = d.operation_id
+         LEFT JOIN boost_task_facts f ON f.downloader_id = d.downloader_id
+             AND f.ownership_tag = d.ownership_tag AND f.info_hash = d.info_hash
+         WHERE d.state IN ('submitting','unknown') AND d.downloader_retired_at IS NULL
+           AND f.task_fact_id IS NULL
+           AND (o.ownership_state IS NULL OR o.ownership_state = 'unproven')
+         UNION
+         SELECT d.downloader_id, d.endpoint_fingerprint, NULL, 0
+         FROM download_operations d INDEXED BY download_operations_submitted_hash_idx
+         WHERE d.state = 'submitted' AND d.downloader_retired_at IS NULL
+           AND d.info_hash IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM download_ownership o
+                           WHERE o.downloader_id = d.downloader_id
+                             AND o.ownership_tag = d.ownership_tag)
+           AND NOT EXISTS (
+               SELECT 1 FROM boost_reservations r
+               JOIN boost_task_facts f ON f.task_fact_id = 'tf-' || r.operation_id
+                   AND f.downloader_id = r.downloader_id AND f.info_hash = r.info_hash
+                   AND f.quota_key = r.quota_key AND f.plugin_id = r.plugin_id
+               JOIN download_ownership prior ON prior.downloader_id = f.downloader_id
+                   AND prior.ownership_tag = f.ownership_tag AND prior.info_hash = f.info_hash
+                   AND prior.ownership_state IN ('owned','deleted')
+               WHERE r.operation_id = d.operation_id AND r.stage = 'committed'
+                 AND r.downloader_id = d.downloader_id AND r.info_hash = d.info_hash
+           )",
+    )?;
+    let mut rows = ordinary.query([])?;
+    while let Some(row) = rows.next()? {
+        sets.unresolved_ordinary_submission |= row.get::<_, bool>(3)?;
+        sets.add_ordinary(
+            crate::maps::parse_id(row.get(0)?, 0)?,
+            row.get(1)?,
+            row.get(2)?,
+        );
+    }
+
+    // A Subscribe delivery can be present without an ownership record or a
+    // published hash. Use the exact frozen delivery, never today's default.
+    let mut pending = tx.prepare(
+        "SELECT p.info_hash, d.downloader_id, p.state IN ('active','stalled'),
+                d.endpoint_fingerprint, o.endpoint_fingerprint
+         FROM pending_downloads p
+         LEFT JOIN download_operations d ON d.operation_id = p.operation_id
+             AND d.subscribe_id = p.subscribe_id AND d.enclosure = p.enclosure
+         LEFT JOIN download_ownership o ON o.downloader_id = d.downloader_id
+             AND o.ownership_tag = d.ownership_tag AND o.operation_id = d.operation_id
+         WHERE d.downloader_retired_at IS NULL AND o.ownership_state IS NOT 'deleted'
+           AND p.state <> 'orphan' AND d.outcome_code IS NOT 'downloader_deleted'",
+    )?;
+    let mut rows = pending.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(hash) =
+            super::normalize_opt_hash_loose(row.get::<_, Option<String>>(0)?.as_deref())
+        {
+            sets.active_subscribe_hashes.insert(hash);
+        }
+        if row.get::<_, bool>(2)? {
+            match super::parse_opt_id(row.get(1)?)? {
+                Some(dl) => sets.add_ordinary(dl, row.get(3)?, row.get(4)?),
+                None => sets.unresolved_pending_downloader = true,
+            }
+        }
+    }
+    Ok(())
 }
 
 fn insert_path_with_normalized(set: &mut HashSet<String>, raw: &str) {

@@ -188,7 +188,8 @@ pub(super) fn semantic_grant_scope_key(scope: &PluginGrantScope) -> Option<Strin
                     .map_or_else(|_| stripped.to_ascii_lowercase(), |u| u.to_string());
                 return Some(format!("obj:{k}:{norm}"));
             }
-            Some(format!("obj:{k}:{i}"))
+            // Both custom kinds and IDs may contain ':'. Keep their boundary unambiguous.
+            Some(format!("custom:{}:{k}:{i}", k.len()))
         }
     }
 }

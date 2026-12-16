@@ -7,12 +7,14 @@ import React from "react";
 import { MemoryRouter } from "react-router-dom";
 
 import { FeedbackProvider } from "../components/feedback";
+import { jsonResp, liveServer, task } from "./plugin-ui-live-server";
 import { PluginConfigHost } from "../components/plugins/PluginConfigHost";
+import { PluginDetailView } from "../components/plugins/PluginDetailView";
 import { Sidebar } from "../components/sidebar";
 import type { SessionView } from "../lib/api/auth";
 import {
+  enablePluginAndTasks,
   PluginConfigRestartError,
-  PLUGINS_CHANGED_EVENT,
   savePluginConfigLive,
 } from "../lib/api/plugin-workflows";
 import type { PluginSummaryView } from "../lib/api/plugins";
@@ -43,39 +45,6 @@ const MEMBER_SESSION: SessionView = {
   capabilities: { allow_subscribe: true, allow_search: true, allow_direct_download: false },
 };
 
-function jsonResp(data: unknown, status = 200): Response {
-  return new Response(JSON.stringify({ ok: true, data }), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function makeDetail(overrides: Record<string, unknown> = {}) {
-  return {
-    id: "cm.checkin",
-    name: "站点自动签到",
-    version: "1.0.0",
-    package_hash: "pkg-hash-1",
-    source: "external",
-    revision: 10,
-    config_revision: 3,
-    generation: 5,
-    enabled: true,
-    lifecycle: "enabled",
-    health: "ok",
-    required_grants: [],
-    effective_grants: [],
-    active_operation_id: null,
-    failure_reason: null,
-    signing_key_id: null,
-    state_schema: 1,
-    credential_bound: false,
-    task_count: 2,
-    version_count: 1,
-    ...overrides,
-  };
-}
-
 function makeSummary(overrides: Partial<PluginSummaryView> = {}): PluginSummaryView {
   return {
     id: "cm.checkin",
@@ -95,176 +64,6 @@ function makeSummary(overrides: Partial<PluginSummaryView> = {}): PluginSummaryV
     failure_reason: null,
     ...overrides,
   };
-}
-
-function task(id: string, enabled = true, interval: number | null = 3600) {
-  return {
-    id,
-    binding_id: "binding-" + id,
-    plugin_id: "cm.checkin",
-    definition_revision: 1,
-    enabled,
-    schedule: { interval_secs: interval },
-    config: { region: "before" },
-    last_job: null,
-    next_run_after: null,
-    ownership_summary: "",
-  };
-}
-
-function liveServer(t: TestContext) {
-  const server = {
-    detail: makeDetail(),
-    values: { name: "original" },
-    secretConfigured: false,
-    tasks: [task("check-in"), task("disabled", false)],
-    pageSize: 50,
-    truncateSnapshot: false,
-    taskReadFailure: "" as "" | "before" | "after",
-    failedTask: "",
-    failDisabledReads: 0,
-    failEnable: false,
-    validationError: "",
-    beforeDisable: () => {},
-    afterDisable: () => {},
-    beforePut: () => {},
-    beforeRestore: () => {},
-    afterEnable: () => {},
-    writes: [] as string[],
-    putHeaders: new Headers(),
-    enableRevision: null as string | null,
-    changedEvents: 0,
-  };
-  const { detail } = server;
-  const config = (task_revision_change?: {
-    task_id: string; binding_id: string; previous_definition_revision: number; definition_revision: number;
-  }) => jsonResp({
-    plugin_id: detail.id,
-    revision: detail.revision,
-    config_revision: detail.config_revision,
-    schema_revision: "schema-1",
-    values: server.values,
-    task_revision_change,
-    secrets: { api_key: { configured: server.secretConfigured } },
-  });
-  const error = (status: number, message: string) => Response.json(
-    { ok: false, error: { code: "plugin.error", message } }, { status },
-  );
-  const op = (id: string) => jsonResp({ operation_id: id, state: "succeeded" }, 202);
-  const origFetch = globalThis.fetch;
-  const onChanged = () => { server.changedEvents += 1; };
-  window.addEventListener(PLUGINS_CHANGED_EVENT, onChanged);
-  t.after(() => {
-    globalThis.fetch = origFetch;
-    window.removeEventListener(PLUGINS_CHANGED_EVENT, onChanged);
-  });
-  globalThis.fetch = (async (input, init) => {
-    const url = new URL(input instanceof Request ? input.url : input.toString(), "http://localhost");
-    const path = url.pathname.replace("/api/v1/plugins/cm.checkin", "");
-    const method = init?.method ?? "GET";
-    if (method === "GET") {
-      if (!path) {
-        if (!detail.enabled && server.failDisabledReads > 0) {
-          server.failDisabledReads -= 1;
-          return error(503, "读取插件状态超时");
-        }
-        return jsonResp({ ...detail, task_count: server.tasks.length });
-      }
-      if (path === "/config") return config();
-      if (path === "/config-schema") return jsonResp({
-        plugin_id: detail.id,
-        schema_revision: "schema-1",
-        schema: { type: "object", properties: {
-          name: { type: "string", title: "名称" },
-          api_key: { type: "string", title: "API 密钥", writeOnly: true },
-        } },
-      });
-      if (path === "/tasks") {
-        const phase = server.writes.includes("/enable") ? "after" : "before";
-        if (server.taskReadFailure === phase) return error(503, "任务列表暂不可用");
-        if (server.truncateSnapshot) return Response.json({ ok: true, data: [], next_cursor: null });
-        const cursor = url.searchParams.get("cursor");
-        const start = server.tasks.findIndex((item) => item.id === cursor) + 1;
-        const page = server.tasks.slice(start, start + server.pageSize);
-        return Response.json({ ok: true, data: page,
-          next_cursor: start + page.length < server.tasks.length ? page.at(-1)?.id : null });
-      }
-      if (path === "/ui") return error(404, "no ui");
-      if (path === "/api/v1/sites" || path === "/api/v1/downloaders") return jsonResp([]);
-      if (path === "/api/v1/ui/preferences") return jsonResp({});
-    }
-    const headers = new Headers(init?.headers);
-    const ifMatch = headers.get("If-Match");
-    const body = JSON.parse(String(init?.body ?? "{}"));
-    server.writes.push(path);
-    if (method === "POST" && path.startsWith("/tasks/")) {
-      const target = server.tasks.find((item) => path === "/tasks/" + item.id + "/update");
-      if (!target || !detail.enabled) return error(400, "任务不可用");
-      server.beforeRestore();
-      const fence = body.restore_precondition;
-      if (fence && (fence.binding_id !== target.binding_id || fence.generation !== detail.generation))
-        return error(409, "任务身份已变更");
-      if (ifMatch !== '"' + target.definition_revision + '"') return error(409, "任务已变更");
-      if (target.id === server.failedTask) return error(503, "恢复失败");
-      Object.assign(target, { enabled: body.enabled, config: body.config, schedule: body.schedule, definition_revision: target.definition_revision + 1 });
-      return op("restore-" + target.id);
-    }
-    if (path === "/config") server.beforePut();
-    if (ifMatch !== '"' + detail.revision + '"') return error(409, "插件状态已变更");
-    if (method === "PUT" && path === "/config") {
-      server.putHeaders = headers;
-      if (detail.enabled) return error(409, "插件未停用");
-      if (server.validationError) return error(400, server.validationError);
-      server.values = body.values;
-      if (body.secrets?.api_key?.action === "replace") server.secretConfigured = true;
-      detail.revision += 1;
-      detail.config_revision += 1;
-      const checkIn = server.tasks.find(({ id }) => id === "check-in");
-      if (checkIn && body.values.interval_secs && checkIn.schedule.interval_secs !== body.values.interval_secs) {
-        const previous = checkIn.definition_revision++;
-        checkIn.schedule.interval_secs = body.values.interval_secs;
-        return config({
-          task_id: checkIn.id, binding_id: checkIn.binding_id,
-          previous_definition_revision: previous, definition_revision: checkIn.definition_revision,
-        });
-      }
-      return config();
-    }
-    if (method === "POST" && (path === "/disable" || path === "/enable")) {
-      if (path === "/disable") {
-        server.beforeDisable();
-        const expected = body.expected_tasks;
-        const matches = !expected || expected.length === server.tasks.length && server.tasks.every(
-          (item) => expected.some((row: { task_id: string; binding_id: string; definition_revision: number }) =>
-            row.task_id === item.id && row.binding_id === item.binding_id && row.definition_revision === item.definition_revision),
-        );
-        if (!matches) return error(409, "插件任务已变更");
-      }
-      // Both begin and finalize advance the plugin revision. Only begin bumps generation.
-      detail.revision += 2;
-      detail.generation += 1;
-      if (path === "/disable") {
-        detail.enabled = false;
-        detail.lifecycle = "disabled";
-        for (const item of server.tasks) {
-          item.enabled = false;
-          item.definition_revision += 1;
-        }
-        server.afterDisable();
-      } else {
-        server.enableRevision = ifMatch;
-        if (server.failEnable) {
-          return jsonResp({ operation_id: "en-fail", state: "failed", error: "WASM boom" }, 202);
-        }
-        detail.enabled = true;
-        detail.lifecycle = "enabled";
-        server.afterEnable();
-      }
-      return op(path);
-    }
-    throw new Error("Unexpected fetch: " + method + " " + url.pathname);
-  }) as typeof fetch;
-  return server;
 }
 
 function saveDraft(expectedRevision: number | string = 10) {
@@ -797,4 +596,145 @@ test("Round 31 restore fences a replacement binding after the final task read", 
   assert.equal(server.tasks[0].binding_id, "replacement");
   assert.equal(server.tasks[0].enabled, false);
   assert.equal(server.detail.enabled, true);
+});
+
+function disabledWithTasks(t: TestContext) {
+  const server = liveServer(t);
+  Object.assign(server.detail, { revision: 15, enabled: false, lifecycle: "disabled" });
+  server.tasks = [task("check-in", false), task("verify", false, null)];
+  return server;
+}
+
+test("Round 32 partial task enable reports failure IDs but still enables independent tasks", async (t) => {
+  const server = disabledWithTasks(t);
+  server.failedTask = "check-in";
+  await assert.rejects(enablePluginAndTasks("cm.checkin", 15), (err: Error & {
+    stage: string; pendingTaskIds: string[];
+  }) => {
+    assert.equal(err.name, "PluginTaskEnableError");
+    assert.match(err.message, /插件已启用，任务未全部启动.*check-in/);
+    assert.equal(err.stage, "update");
+    assert.deepEqual(err.pendingTaskIds, ["check-in"]);
+    return true;
+  });
+  assert.equal(server.detail.enabled, true);
+  assert.deepEqual(server.tasks.map((item) => item.enabled), [false, true]);
+  assert.deepEqual(server.tasks[1].schedule, { interval_secs: null });
+  assert.deepEqual(server.tasks[1].config, { region: "before" });
+  assert.ok(server.changedEvents > 0);
+});
+
+test("Round 32 partial task enable reads every page and leaves enabled bindings untouched", async (t) => {
+  const server = disabledWithTasks(t);
+  server.pageSize = 1;
+  server.tasks.unshift(task("running", true, 120));
+  await enablePluginAndTasks("cm.checkin", '"15"');
+  assert.deepEqual(server.tasks.map((item) => item.enabled), [true, true, true]);
+  assert.deepEqual(server.tasks[0], task("running", true, 120));
+});
+
+for (const problem of ["next-page", "truncated", "replacement", "new generation"] as const) {
+  test("Round 32 partial task enable cannot confirm current task list: " + problem, async (t) => {
+    const server = disabledWithTasks(t);
+    server.pageSize = 1;
+    if (problem === "next-page") server.taskReadFailure = problem;
+    if (problem === "truncated") server.truncateSnapshot = true;
+    if (problem === "replacement") server.afterEnable = () => { server.detail.package_hash = "replacement"; };
+    if (problem === "new generation") server.afterEnable = () => {
+      server.detail.generation += 2;
+      server.detail.revision += 4;
+    };
+    await assert.rejects(enablePluginAndTasks("cm.checkin", 15), (err: Error & { stage: string }) => {
+      assert.equal(err.name, "PluginTaskEnableError");
+      assert.equal(err.stage, "list");
+      assert.match(err.message, /插件已启用，任务未全部启动.*列表/);
+      return true;
+    });
+    assert.deepEqual(server.tasks.map((item) => item.enabled), [false, false]);
+    assert.ok(server.changedEvents > 0);
+  });
+}
+
+test("Round 32 partial task enable never overwrites a replacement binding", async (t) => {
+  const server = disabledWithTasks(t);
+  server.beforeRestore = () => { server.tasks[0].binding_id = "other-binding"; };
+  await assert.rejects(enablePluginAndTasks("cm.checkin", 15), /check-in/);
+  assert.deepEqual(server.tasks.map((item) => item.enabled), [false, true]);
+});
+
+test("Round 32 partial task enable succeeds with an empty list", async (t) => {
+  const server = disabledWithTasks(t);
+  server.tasks = [];
+  await enablePluginAndTasks("cm.checkin", 15);
+  assert.equal(server.detail.enabled, true);
+  assert.ok(server.changedEvents > 0);
+});
+
+for (const reason of ["pending", "unreadable", "revision", "binding"] as const) {
+  test("Round 32 activation requires a confirmed task projection: " + reason, async (t) => {
+    const server = disabledWithTasks(t);
+    server.pageSize = 1;
+    if (reason === "pending") server.projectionPendingTask = "check-in";
+    if (reason === "unreadable") server.taskReadFailure = "projection";
+    server.afterRestore = (id) => {
+      if (id !== "check-in") return;
+      if (reason === "revision") server.tasks[0].definition_revision++;
+      if (reason === "binding") server.tasks[0].binding_id = "replacement";
+    };
+    await assert.rejects(enablePluginAndTasks("cm.checkin", 15), (err: Error & {
+      stage: string; pendingTaskIds: string[];
+    }) => {
+      assert.equal(err.name, "PluginTaskEnableError");
+      assert.equal(err.stage, "update");
+      assert.deepEqual(err.pendingTaskIds, reason === "unreadable" ? ["check-in", "verify"] : ["check-in"]);
+      return true;
+    });
+    assert.equal(server.detail.enabled, true);
+    assert.deepEqual(server.tasks.map((item) => item.enabled), [true, true]);
+    assert.equal(server.tasks[1].schedule.interval_secs, null);
+  });
+}
+
+test("Round 32 activation accepts acknowledged manual-only projection without a queued Job", async (t) => {
+  const server = disabledWithTasks(t);
+  server.tasks = [task("manual", false, null)];
+  await enablePluginAndTasks("cm.checkin", 15);
+  assert.equal(server.tasks[0].enabled, true);
+  assert.equal(server.tasks[0].last_job, null);
+  assert.equal(server.tasks[0].next_run_after, null);
+});
+
+test("Round 32 config save remains durable when its restored task projection is pending", async (t) => {
+  const server = liveServer(t);
+  server.projectionPendingTask = "check-in";
+  await assert.rejects(saveDraft(), (err) => {
+    assert.ok(err instanceof PluginConfigRestartError);
+    assert.ok(err.configSaved);
+    assert.deepEqual(err.pendingTaskIds, ["check-in"]);
+    return true;
+  });
+  assert.equal(server.detail.enabled, true);
+  assert.equal(server.tasks[0].enabled, true);
+  assert.equal(server.values.name, "draft");
+});
+
+test("Round 32 a single-task toggle confirms only that its setting was saved", async (t) => {
+  const server = liveServer(t);
+  server.tasks = [task("check-in", false)];
+  server.projectionPendingTask = "check-in";
+  t.after(() => cleanup());
+  render(
+    <MemoryRouter initialEntries={["/settings/plugins/cm.checkin?tab=tasks"]}>
+      <FeedbackProvider>
+        <SessionProvider value={{ session: ADMIN_SESSION, setSession: () => {}, loginEpoch: "task-toggle" }}>
+          <PluginDetailView pluginId="cm.checkin" />
+        </SessionProvider>
+      </FeedbackProvider>
+    </MemoryRouter>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "启用" }));
+  assert.ok(await screen.findByText("任务启用设置已保存：check-in"));
+  assert.ok(!screen.queryByText(/已启用任务 check-in/));
+  assert.equal(server.tasks[0].enabled, true);
+  assert.equal(server.tasks[0].projection_pending, true);
 });

@@ -707,3 +707,68 @@ pub fn seed_library_file_entry(store: &Store, path: &Path) {
         })
         .unwrap();
 }
+
+const SIB_HASH: &str = "de32000011111111111111111111111111111111";
+
+pub fn ordinary_operation(site: SiteId, dl: DownloaderId) -> AcceptDownloadOperationInput {
+    AcceptDownloadOperationInput {
+        operation_id: format!("op-ordinary-{dl}"),
+        idempotency_key: format!("ik-ordinary-{dl}"),
+        source_kind: "manual".into(),
+        subscribe_id: None,
+        plugin_id: None,
+        subject: "admin".into(),
+        cause_id: "ordinary".into(),
+        site_id: Some(site),
+        downloader_id: Some(dl),
+        endpoint_fingerprint: None,
+        enclosure: "https://pt.example/ordinary.torrent".into(),
+        ownership_tag: format!("cm-op:ordinary-{dl}"),
+        info_hash: Some(SIB_HASH.into()),
+        bytes_digest: Some("dig-ordinary".into()),
+        verified_bytes: Some(4096),
+        request_digest: "req-ordinary".into(),
+        now_utc: api::job_loop::unix_now(),
+    }
+}
+
+pub fn seed_ordinary_owner(
+    store: &Store,
+    site: SiteId,
+    dl: DownloaderId,
+) -> RecordDownloadOwnershipInput {
+    seed_ordinary_owner_at(store, site, dl, None)
+}
+
+pub fn seed_ordinary_owner_at(
+    store: &Store,
+    site: SiteId,
+    dl: DownloaderId,
+    endpoint: Option<String>,
+) -> RecordDownloadOwnershipInput {
+    let mut op = ordinary_operation(site, dl);
+    op.endpoint_fingerprint = endpoint;
+    store.accept_download_operation(&op).unwrap();
+    let owner = RecordDownloadOwnershipInput {
+        downloader_id: dl,
+        ownership_tag: op.ownership_tag,
+        info_hash: op.info_hash,
+        operation_id: op.operation_id,
+        subscribe_id: None,
+        plugin_id: None,
+        subject: op.subject,
+        site_id: op.site_id,
+        enclosure: op.enclosure,
+        ownership_state: DownloadOwnershipState::Owned,
+        provenance_kind: DownloadProvenanceKind::CreatedFresh,
+        verified_bytes: op.verified_bytes,
+        bytes_digest: op.bytes_digest,
+        endpoint_fingerprint: op.endpoint_fingerprint,
+        session_id: None,
+        task_instance_id: None,
+        fresh_creation_proof: None,
+        now_utc: op.now_utc,
+    };
+    store.record_download_ownership(&owner).unwrap();
+    owner
+}

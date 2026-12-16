@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { useToast } from "@/components/feedback";
 import { Modal } from "@/components/modal";
+import { captureUpgradeTasks, enableSnapshotAndTasks, PluginTaskEnableError } from "@/lib/api/plugin-workflows";
 import {
   buildKeepSecrets,
-  enablePluginAndTasks,
   ensureOperationSucceeded,
   executePluginInstall,
   executePluginUpgrade,
@@ -14,8 +14,11 @@ import {
   getPluginDetail,
   type InstallationPreparationView,
   notifyPluginsChanged,
-  type PluginGrantSpec,
+  type PluginConfigView,
+  type PluginDetailView,
+  extractHttpErrorCode,
   type PluginSummaryView,
+  type PrepareUpgradeRequest,
   preparePluginInstall,
   preparePluginUpgrade,
   reauthPluginAdmin,
@@ -24,147 +27,43 @@ import {
   type UpgradePreparationView,
   waitOperationTerminal,
 } from "@/lib/api/plugins";
-import { evictPluginFederationCache } from "@/lib/plugins/federation-loader";
+import { evictPluginFederationCache, resetPluginRuntime } from "@/lib/plugins/federation-loader";
+import { queueUpgradeReloadNotice } from "@/lib/plugins/reload-notice";
 
-export function SignatureStatusBadge({ status, keyId }: { status: string; keyId?: string | null }) {
-  if (status === "signed" || status === "trusted" || status === "minisign") {
-    return (
-      <span className="rounded-full border border-emerald-400/30 bg-emerald-400/15 px-2.5 py-0.5 text-micro font-medium text-emerald-300">
-        已签名{keyId ? ` · ${keyId}` : ""}
-      </span>
-    );
-  }
-  if (status === "repository") {
-    return (
-      <span className="rounded-full border border-emerald-400/30 bg-emerald-400/15 px-2.5 py-0.5 text-micro font-medium text-emerald-300">
-        可信仓库 (SHA-256)
-      </span>
-    );
-  }
-  if (status === "local") {
-    return (
-      <span className="rounded-full border border-sky-400/30 bg-sky-400/15 px-2.5 py-0.5 text-micro font-medium text-sky-200">
-        本地上传
-      </span>
-    );
-  }
-  if (status === "development") {
-    return (
-      <span className="rounded-full border border-amber-400/30 bg-amber-400/15 px-2.5 py-0.5 text-micro font-medium text-amber-200">
-        开发包
-      </span>
-    );
-  }
-  return (
-    <span className="rounded-full border border-white/15 bg-white/[0.06] px-2.5 py-0.5 text-micro text-[var(--text-muted)]">
-      {status}
-    </span>
-  );
+import { PluginGrantReview, SignatureStatusBadge, type PackagePreparation } from "./PluginGrantReview";
+import { selectedGrants } from "./plugin-grants";
+
+export function canResetUpgrade(err: unknown) {
+  const code = extractHttpErrorCode(err);
+  return code === "plugin.state_schema_mismatch" || code === "plugin.state_schema_incompatible" ||
+    code === "plugin.config_invalid";
 }
 
-export function PreparationDetailsBox({
-  installPrep,
-  upgradePrep,
-  fingerprint,
-  selectedCaps,
-  onToggleCap,
-}: {
-  installPrep: InstallationPreparationView | null;
-  upgradePrep: UpgradePreparationView | null;
-  fingerprint?: string | null;
-  selectedCaps: Set<string>;
-  onToggleCap: (capability: string) => void;
-}) {
-  const prep = installPrep ?? upgradePrep;
-  if (!prep) return null;
-  const isSensitive = (cap: string) =>
-    cap === "command:downloader.delete-files" || cap.startsWith("hooks:") || cap.startsWith("http");
-
-  return (
-    <div className="space-y-3">
-      <div className="space-y-1.5 rounded-xl border border-white/10 bg-white/[0.03] p-3.5 text-caption">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="font-semibold text-[var(--text)]">{prep.plugin_id} · v{prep.version}</span>
-          <SignatureStatusBadge status={prep.signature_status} keyId={prep.signing_key_id} />
-        </div>
-        <p className="break-all font-mono text-[11px] text-[var(--text-faint)]">SHA-256: {prep.package_hash}</p>
-        {fingerprint && (
-          <p className="break-all font-mono text-[11px] text-[var(--text-faint)]">密钥指纹：{fingerprint}</p>
-        )}
-        <p className="text-[var(--text-muted)]">{prep.impact.summary}</p>
-      </div>
-
-      {upgradePrep && (
-        <div className="space-y-1.5 rounded-xl border border-white/10 bg-white/[0.03] p-3.5 text-caption">
-          <div className="font-medium text-[var(--text)]">状态与配置迁移预览</div>
-          <p className="text-[var(--text-muted)]">
-            状态结构版本：v{upgradePrep.state_diff.old_state_schema} → v{upgradePrep.state_diff.new_state_schema}
-            （策略：{upgradePrep.state_policy === "reset" ? "重置状态" : "保留状态"}）
-          </p>
-          <p className="text-[var(--text-muted)]">
-            配置结构版本：{upgradePrep.config_diff.old_schema_revision ? `${upgradePrep.config_diff.old_schema_revision.slice(0, 8)} → ` : ""}
-            {upgradePrep.config_diff.new_schema_revision.slice(0, 8)}
-            {upgradePrep.config_diff.existing_valid ? " · 现有配置兼容" : " · 需要更新/默认配置"}
-          </p>
-          {upgradePrep.state_diff.reset_preview && (
-            <p className="text-amber-200">
-              将清空 KV {upgradePrep.state_diff.reset_preview.kv_entries} 项 / Blob {upgradePrep.state_diff.reset_preview.blob_entries} 项
-            </p>
-          )}
-        </div>
-      )}
-
-      <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.03] p-3.5">
-        <div className="flex items-center justify-between">
-          <span className="text-caption font-medium text-[var(--text)]">
-            权限授予确认（{selectedCaps.size}/{prep.grant_diff.required.length}）
-          </span>
-          {prep.grant_diff.removed.length > 0 && (
-            <span className="text-micro text-[var(--text-faint)]">将移除 {prep.grant_diff.removed.length} 项旧能力</span>
-          )}
-        </div>
-        {prep.grant_diff.required.length === 0 ? (
-          <p className="text-caption text-[var(--text-faint)]">该插件未声明额外宿主机能力。</p>
-        ) : (
-          <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1 scroll-thin">
-            {prep.grant_diff.required.map((cap) => {
-              const isNew = prep.grant_diff.added.some((g) => g.capability === cap);
-              return (
-                <label key={cap} className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 text-caption">
-                  <span className="flex min-w-0 items-center gap-2">
-                    <input type="checkbox" checked={selectedCaps.has(cap)} onChange={() => onToggleCap(cap)} className="size-3.5 accent-[var(--accent-2)]" />
-                    <span className="truncate font-mono text-[var(--text)]">{cap}</span>
-                  </span>
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    {isSensitive(cap) && <span className="rounded bg-amber-400/15 px-1.5 py-0.5 text-micro text-amber-200">敏感</span>}
-                    {upgradePrep && isNew && <span className="rounded bg-sky-400/15 px-1.5 py-0.5 text-micro text-sky-200">新增</span>}
-                  </span>
-                </label>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </div>
-  );
+export function assertPackageTarget(
+  prep: PackagePreparation,
+  target: { hash: string; pluginId?: string; version?: string; revision: number; policy?: "preserve" | "reset" },
+) {
+  if (!prep?.preparation_id || !prep.consent_token || !prep.plugin_id || !prep.version ||
+      !prep.package_hash || prep.package_hash !== target.hash ||
+      (target.pluginId !== undefined && prep.plugin_id !== target.pluginId) ||
+      (target.version !== undefined && prep.version !== target.version) ||
+      prep.base_revision !== target.revision ||
+      (target.policy ? !("state_policy" in prep) || prep.state_policy !== target.policy ||
+        !prep.target_config_digest || (target.policy === "reset" && !prep.impact.requires_reauth)
+        : "state_policy" in prep) ||
+      !(Date.parse(prep.expires_at) > Date.now())) {
+    throw new Error("预检已失效或目标包已变更，请刷新后重新预检");
+  }
 }
 
-export function buildSelectedGrants(
-  selectedCaps: Set<string>,
-  diff: InstallationPreparationView["grant_diff"] | UpgradePreparationView["grant_diff"],
-): PluginGrantSpec[] {
-  const byCap = new Map<string, PluginGrantSpec>();
-  for (const g of [...diff.kept, ...diff.added]) {
-    if (selectedCaps.has(g.capability) && !byCap.has(g.capability)) {
-      byCap.set(g.capability, { capability: g.capability, scope: g.scope, sensitive: g.sensitive });
-    }
+function assertUpgradeSnapshot(pluginId: string, detail: PluginDetailView, cfg: PluginConfigView): void {
+  const isRecord = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (detail?.id !== pluginId || cfg?.plugin_id !== pluginId ||
+      !Number.isSafeInteger(detail.revision) || detail.revision <= 0 || cfg.revision !== detail.revision ||
+      !Number.isSafeInteger(detail.config_revision) || detail.config_revision < 0 ||
+      cfg.config_revision !== detail.config_revision || !isRecord(cfg.values) || !isRecord(cfg.secrets)) {
+    throw new Error("插件配置不完整或版本已变更，请刷新后重新预检");
   }
-  for (const cap of selectedCaps) {
-    if (!byCap.has(cap)) {
-      byCap.set(cap, { capability: cap, scope: "Global", sensitive: cap === "command:downloader.delete-files" });
-    }
-  }
-  return Array.from(byCap.values());
 }
 
 export async function prepareUpgradeWithSavedConfig(
@@ -175,14 +74,29 @@ export async function prepareUpgradeWithSavedConfig(
 ): Promise<{ prep: UpgradePreparationView; baseRevision: number }> {
   const [detail, cfg] = await Promise.all([
     getPluginDetail(pluginId),
-    useDefaultCfg ? Promise.resolve(null) : getPluginConfig(pluginId).catch(() => null),
-  ]);
+    useDefaultCfg ? null : getPluginConfig(pluginId),
+  ]).catch((err: unknown) => {
+    // Only a rejected upgrade preflight can authorize showing reset actions.
+    if (canResetUpgrade(err)) throw new Error("读取当前插件配置失败，请刷新后重新预检");
+    throw err;
+  });
+  if (detail?.id !== pluginId || !Number.isSafeInteger(detail.revision) || detail.revision <= 0) {
+    throw new Error("无法确认插件版本，请刷新后重新预检");
+  }
+  let targetConfig: PrepareUpgradeRequest["target_config"] = {
+    schema_revision: "", values: {}, secrets: {}, use_schema_defaults: true,
+  };
+  if (!useDefaultCfg) {
+    if (!cfg) throw new Error("无法读取已保存的配置，请刷新后重新预检");
+    assertUpgradeSnapshot(pluginId, detail, cfg);
+    targetConfig = { schema_revision: "", values: cfg.values, secrets: buildKeepSecrets(cfg) };
+  }
   const op = await preparePluginUpgrade(
     pluginId,
     {
       ...source,
       state_policy: statePolicy,
-      target_config: { schema_revision: "", values: cfg?.values ?? {}, secrets: cfg ? buildKeepSecrets(cfg) : {} },
+      target_config: targetConfig,
     },
     detail.revision,
   );
@@ -194,125 +108,195 @@ export async function runPreparedInstallOrUpgrade(args: {
   installPrep: InstallationPreparationView | null;
   upgradePrep: UpgradePreparationView | null;
   upgradeBaseRev: number | null;
-  selectedCaps: Set<string>;
+  selectedGrantKeys: ReadonlySet<string>;
   reauthPassword: string;
   autoEnable: boolean;
-}): Promise<{ pluginId: string; upgraded: boolean; enableWarning: string | null }> {
-  let pluginId = "";
-  let upgraded = false;
-  if (args.installPrep) {
-    pluginId = args.installPrep.plugin_id;
-    const grants = buildSelectedGrants(args.selectedCaps, args.installPrep.grant_diff);
-    const op = await executePluginInstall({
-      preparation_id: args.installPrep.preparation_id,
-      consent_token: args.installPrep.consent_token,
-      grants,
-      trust_ui: true,
-    });
-    ensureOperationSucceeded(await waitOperationTerminal(op, 60_000));
-  } else if (args.upgradePrep && args.upgradeBaseRev !== null) {
-    upgraded = true;
-    pluginId = args.upgradePrep.plugin_id;
-    const reauthTok = args.upgradePrep.impact.requires_reauth
-      ? (await reauthPluginAdmin(args.reauthPassword, "plugin:upgrade")).reauth_token
-      : undefined;
-    const grants = buildSelectedGrants(args.selectedCaps, args.upgradePrep.grant_diff);
-    const op = await executePluginUpgrade(
-      pluginId,
-      {
-        preparation_id: args.upgradePrep.preparation_id,
-        consent_token: args.upgradePrep.consent_token,
-        grants,
-        state_policy: args.upgradePrep.state_policy as "preserve" | "reset",
-        target_config_digest: args.upgradePrep.target_config_digest,
-        reauth_token: reauthTok,
-        trust_ui: true,
-      },
-      args.upgradeBaseRev,
-    );
-    ensureOperationSucceeded(await waitOperationTerminal(op, 60_000));
+}): Promise<{ pluginId: string; upgraded: boolean; enableWarning: string | null; reloading: boolean }> {
+  const { installPrep, upgradePrep, upgradeBaseRev } = args;
+  const prep = installPrep ?? upgradePrep;
+  if (!prep || (installPrep && upgradePrep) || (upgradePrep && upgradeBaseRev === null)) {
+    throw new Error("缺少有效的安装或升级预检凭据");
+  }
+  const pluginId = prep.plugin_id;
+  const target = { hash: prep.package_hash, revision: upgradeBaseRev ?? 0,
+    policy: upgradePrep?.state_policy as "preserve" | "reset" | undefined };
+  assertPackageTarget(prep, target);
+  const request = {
+    preparation_id: prep.preparation_id,
+    consent_token: prep.consent_token,
+    grants: selectedGrants(prep.grant_diff, args.selectedGrantKeys),
+    trust_ui: false,
+  };
+  let receipt: unknown;
+  let upgradeTasks: Awaited<ReturnType<typeof captureUpgradeTasks>> | undefined;
+  if (upgradePrep && upgradeBaseRev !== null) {
+    const reauth = prep.impact.requires_reauth
+      ? await reauthPluginAdmin(args.reauthPassword, "plugin:upgrade") : null;
+    if (prep.impact.requires_drain) upgradeTasks = await captureUpgradeTasks(pluginId, upgradeBaseRev);
+    assertPackageTarget(prep, target);
+    const op = await executePluginUpgrade(pluginId, {
+      ...request,
+      state_policy: target.policy!,
+      target_config_digest: upgradePrep.target_config_digest,
+      reauth_token: reauth?.reauth_token,
+      expected_tasks: upgradeTasks?.expected,
+    }, upgradeBaseRev);
+    receipt = ensureOperationSucceeded(await waitOperationTerminal(op, 60_000)).result;
     evictPluginFederationCache(pluginId);
   } else {
-    throw new Error("缺少有效的安装或升级预检凭据");
+    const op = await executePluginInstall(request);
+    receipt = ensureOperationSucceeded(await waitOperationTerminal(op, 60_000)).result;
   }
 
   let enableWarning: string | null = null;
-  if (args.autoEnable && pluginId) {
+  let pendingTaskIds: string[] = [];
+  if (upgradePrep ? upgradePrep.impact.requires_drain : args.autoEnable) {
     try {
       const fresh = await getPluginDetail(pluginId);
-      if (!fresh.enabled) {
-        await enablePluginAndTasks(pluginId, fresh.revision);
+      const result = receipt as { plugin_id: string; package_hash: string; version: string;
+        revision?: number; generation?: number; lifecycle?: string } | null;
+      if (fresh.id !== pluginId || fresh.package_hash !== prep.package_hash || fresh.version !== prep.version ||
+          result?.plugin_id !== pluginId || result.package_hash !== fresh.package_hash || result.version !== fresh.version ||
+          (upgradePrep
+            ? result.revision !== fresh.revision || result.generation !== fresh.generation
+            : result.lifecycle !== "installed-disabled" || fresh.lifecycle !== result.lifecycle || fresh.revision !== 1)) {
+        throw new Error("插件版本已变更，请刷新后核对");
       }
+      if (!fresh.enabled) await enableSnapshotAndTasks(fresh, upgradeTasks?.enabled);
     } catch (enableErr) {
-      enableWarning = (enableErr as Error).message;
+      if (enableErr instanceof PluginTaskEnableError) {
+        enableWarning = enableErr.message;
+        pendingTaskIds = enableErr.pendingTaskIds;
+      } else {
+        enableWarning = "插件启动失败：" + (enableErr as Error).message;
+      }
     }
   }
-  notifyPluginsChanged();
-  return { pluginId, upgraded, enableWarning };
+  const reloading = Boolean(upgradePrep && resetPluginRuntime(pluginId, undefined, () => {
+    queueUpgradeReloadNotice(pluginId, prep.version, enableWarning !== null, pendingTaskIds);
+  }));
+  if (!reloading) notifyPluginsChanged();
+  return { pluginId, upgraded: Boolean(upgradePrep), enableWarning, reloading };
 }
 
-export function PluginUploadModal({
-  open,
-  onClose,
-  installedPlugins,
-  initialUpgradePlugin,
-  onCompleted,
+export function PreparedPluginReview({
+  prep, source, useDefaults, local, fingerprint, busy, setBusy, onCancel, onInvalid, onCompleted,
 }: {
+  prep: PackagePreparation;
+  source: string;
+  useDefaults: boolean;
+  local?: boolean;
+  fingerprint?: string | null;
+  busy: boolean;
+  setBusy: (v: boolean) => void;
+  onCancel: () => void;
+  onInvalid: (message: string) => void;
+  onCompleted: () => Promise<void> | void;
+}) {
+  const toast = useToast();
+  const [error, setError] = useState<string | null>(null);
+  async function confirm(keys: ReadonlySet<string>, reauthPassword: string) {
+    setBusy(true);
+    setError(null);
+    let reloading = false;
+    try {
+      const result = await runPreparedInstallOrUpgrade({
+        installPrep: "state_policy" in prep ? null : prep,
+        upgradePrep: "state_policy" in prep ? prep : null,
+        upgradeBaseRev: "state_policy" in prep ? prep.base_revision : null,
+        selectedGrantKeys: keys, reauthPassword, autoEnable: false,
+      });
+      reloading = result.reloading;
+      if (reloading) return;
+      const status = (result.upgraded ? "已升级 " : "已安装 ") + result.pluginId + " v" + prep.version;
+      if (result.enableWarning) toast.info(status + "。" + result.enableWarning);
+      else if (result.upgraded) toast.success(status);
+      else toast.success(status + "，请配置后启动");
+    } catch (err) {
+      const code = extractHttpErrorCode(err);
+      if (code === "auth.invalid" || code === "auth.invalid_credentials") setError((err as Error).message);
+      else onInvalid((err as Error).message + "。请刷新后重新预检");
+      return;
+    } finally {
+      if (!reloading) setBusy(false);
+    }
+    // Installation is durable. A failed refresh must not offer the same consent again.
+    try {
+      await onCompleted();
+    } catch {
+      toast.info("插件操作已完成，状态未刷新，请手动刷新");
+    }
+  }
+  return (
+    <PluginGrantReview prep={prep} source={source} local={local} fingerprint={fingerprint}
+      useDefaults={useDefaults} busy={busy} error={error} onConfirm={confirm} onCancel={onCancel} />
+  );
+}
+
+interface UploadProps {
   open: boolean;
   onClose: () => void;
   installedPlugins: PluginSummaryView[];
   initialUpgradePlugin?: PluginSummaryView | null;
   onCompleted: () => Promise<void> | void;
-}) {
-  const toast = useToast();
+}
+
+export function PluginUploadModal(props: UploadProps) {
+  return props.open ? <UploadForm key={props.initialUpgradePlugin?.id} {...props} /> : null;
+}
+
+function UploadForm({ open, onClose, installedPlugins, initialUpgradePlugin, onCompleted }: UploadProps) {
   const upgradablePlugins = installedPlugins.filter((p) => p.source !== "builtin");
-  const [mode, setMode] = useState<"install" | "upgrade">("install");
-  const [targetPluginId, setTargetPluginId] = useState("");
+  const [mode, setMode] = useState<"install" | "upgrade">(initialUpgradePlugin ? "upgrade" : "install");
+  const [targetPluginId, setTargetPluginId] = useState(initialUpgradePlugin?.id ?? upgradablePlugins[0]?.id ?? "");
   const [packageFile, setPackageFile] = useState<File | null>(null);
   const [expectedSha256, setExpectedSha256] = useState("");
   const [uploadPassword, setUploadPassword] = useState("");
   const [statePolicy, setStatePolicy] = useState<"preserve" | "reset">("preserve");
   const [resetConfigDefaults, setResetConfigDefaults] = useState(false);
-
-  const [step, setStep] = useState<"select" | "review">("select");
   const [staged, setStaged] = useState<StagedUploadView | null>(null);
-  const [installPrep, setInstallPrep] = useState<InstallationPreparationView | null>(null);
-  const [upgradePrep, setUpgradePrep] = useState<UpgradePreparationView | null>(null);
-  const [upgradeBaseRev, setUpgradeBaseRev] = useState<number | null>(null);
-  const [selectedCaps, setSelectedCaps] = useState<Set<string>>(new Set());
-  const [resetPassword, setResetPassword] = useState("");
-  const [autoEnable, setAutoEnable] = useState(true);
+  const [prep, setPrep] = useState<PackagePreparation | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    setMode(initialUpgradePlugin ? "upgrade" : "install");
-    setTargetPluginId(initialUpgradePlugin?.id ?? upgradablePlugins[0]?.id ?? "");
-    setPackageFile(null); setExpectedSha256(""); setUploadPassword("");
-    setStatePolicy("preserve"); setResetConfigDefaults(false); setStep("select");
-    setStaged(null); setInstallPrep(null); setUpgradePrep(null); setUpgradeBaseRev(null);
-    setSelectedCaps(new Set()); setResetPassword(""); setAutoEnable(true); setBusy(false); setError(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialUpgradePlugin?.id]);
+  const [canRetry, setCanRetry] = useState(false);
 
   function clearStagedPreparation() {
     setStaged(null);
-    setInstallPrep(null);
-    setUpgradePrep(null);
-    setUpgradeBaseRev(null);
+    setPrep(null);
+    setResetConfigDefaults(false);
+    setCanRetry(false);
   }
 
-  async function runPrepareUpgrade(pluginId: string, uploadId: string, policy: "preserve" | "reset", useDefaultCfg: boolean) {
-    const { prep, baseRevision } = await prepareUpgradeWithSavedConfig(pluginId, { upload_id: uploadId }, policy, useDefaultCfg);
-    setUpgradePrep(prep);
-    setUpgradeBaseRev(baseRevision);
-    setSelectedCaps(new Set(prep.grant_diff.required));
-    setStep("review");
+  function goBack(message: string | null) {
+    clearStagedPreparation();
+    setPackageFile(null);
+    setStatePolicy("preserve");
+    setError(message);
+  }
+
+  async function runPrepareUpgrade(up: StagedUploadView, pluginId: string, policy: "preserve" | "reset", defaults: boolean) {
+    setBusy(true);
+    setError(null);
+    setPrep(null);
+    setMode("upgrade");
+    setTargetPluginId(pluginId);
+    setStatePolicy(policy);
+    setResetConfigDefaults(defaults);
+    try {
+      const result = await prepareUpgradeWithSavedConfig(pluginId, { upload_id: up.upload_id }, policy, defaults);
+      assertPackageTarget(result.prep, { hash: up.hash, pluginId, revision: result.baseRevision, policy });
+      setPrep(result.prep);
+    } catch (err) {
+      setCanRetry(canResetUpgrade(err));
+      setError((err as Error).message || "升级预检失败");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleStageAndPrepare(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
     if (!packageFile) return setError("请选择 .cmplugin 插件包文件");
     if (mode === "upgrade" && !targetPluginId) return setError("请选择要升级的目标插件");
     setBusy(true);
@@ -328,15 +312,11 @@ export function PluginUploadModal({
       setStaged(up);
       if (mode === "install") {
         const op = await preparePluginInstall({ upload_id: up.upload_id });
-        const term = ensureOperationSucceeded(await waitOperationTerminal(op, 60_000));
-        const prep = term.result as InstallationPreparationView;
-        setInstallPrep(prep);
-        setUpgradePrep(null);
-        setSelectedCaps(new Set(prep.grant_diff.required));
-        setStep("review");
+        const result = ensureOperationSucceeded(await waitOperationTerminal(op, 60_000)).result as InstallationPreparationView;
+        assertPackageTarget(result, { hash: up.hash, revision: 0 });
+        setPrep(result);
       } else {
-        setInstallPrep(null);
-        await runPrepareUpgrade(targetPluginId, up.upload_id, statePolicy, resetConfigDefaults);
+        await runPrepareUpgrade(up, targetPluginId, statePolicy, false);
       }
     } catch (err) {
       setError((err as Error).message || "上传或预检失败");
@@ -345,57 +325,14 @@ export function PluginUploadModal({
     }
   }
 
-  async function handleRetryUpgrade(nextPolicy: "preserve" | "reset", nextDefaultCfg: boolean) {
-    if (!staged || !targetPluginId) return;
-    setBusy(true); setError(null); setStatePolicy(nextPolicy); setResetConfigDefaults(nextDefaultCfg);
-    try {
-      await runPrepareUpgrade(targetPluginId, staged.upload_id, nextPolicy, nextDefaultCfg);
-    } catch (err) {
-      setError((err as Error).message || "升级预检失败");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleSwitchToUpgrade() {
-    if (!staged || !installPrep) return;
-    setMode("upgrade"); setTargetPluginId(installPrep.plugin_id); setInstallPrep(null); setBusy(true); setError(null);
-    try {
-      await runPrepareUpgrade(installPrep.plugin_id, staged.upload_id, statePolicy, resetConfigDefaults);
-    } catch (err) {
-      setError((err as Error).message || "切换升级预检失败");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleExecute(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true); setError(null);
-    try {
-      const res = await runPreparedInstallOrUpgrade({
-        installPrep, upgradePrep, upgradeBaseRev, selectedCaps, reauthPassword: resetPassword, autoEnable,
-      });
-      if (res.enableWarning) toast.info(`已${res.upgraded ? "升级" : "安装"} ${res.pluginId}，但未能自动启用：${res.enableWarning}`);
-      else toast.success(`已${res.upgraded ? "升级" : "安装"}插件 ${res.pluginId}`);
-      await onCompleted();
-      onClose();
-    } catch (err) {
-      setError((err as Error).message || "执行安装/升级失败");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const alreadyInstalled = Boolean(installPrep && installedPlugins.some((p) => p.id === installPrep.plugin_id));
-  const hasPrepared = Boolean(installPrep || upgradePrep);
+  const alreadyInstalled = mode === "install" && installedPlugins.some((p) => p.id === prep?.plugin_id);
   const upgradeRetryActions =
-    staged && mode === "upgrade" ? (
+    canRetry && staged && mode === "upgrade" ? (
       <div className="flex flex-wrap gap-2">
-        <button type="button" disabled={busy} onClick={() => void handleRetryUpgrade("reset", resetConfigDefaults)} className="btn-glass px-3 py-1 text-micro font-medium text-[var(--text)]">
+        <button type="button" disabled={busy} onClick={() => void runPrepareUpgrade(staged, targetPluginId, "reset", resetConfigDefaults)} className="btn-glass px-3 py-1 text-micro font-medium text-[var(--text)]">
           改为重置状态重试
         </button>
-        <button type="button" disabled={busy} onClick={() => void handleRetryUpgrade(statePolicy, true)} className="btn-glass px-3 py-1 text-micro font-medium text-[var(--text)]">
+        <button type="button" disabled={busy} onClick={() => void runPrepareUpgrade(staged, targetPluginId, statePolicy, true)} className="btn-glass px-3 py-1 text-micro font-medium text-[var(--text)]">
           使用新版默认配置重试
         </button>
       </div>
@@ -403,158 +340,133 @@ export function PluginUploadModal({
 
   return (
     <Modal open={open} onClose={busy ? () => {} : onClose} label="本地上传安装或升级插件" width="lg">
-      {step === "select" ? (
-        <form onSubmit={(e) => void handleStageAndPrepare(e)} className="space-y-4 p-6">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-title font-bold text-[var(--text)]">
-              {mode === "upgrade" ? "本地上传升级 (.cmplugin)" : "本地上传安装 (.cmplugin)"}
-            </h2>
-            {upgradablePlugins.length > 0 && (
-              <div className="segmented-glass inline-flex rounded-full p-0.5 text-caption">
-                {(["install", "upgrade"] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => {
-                      if (m !== mode) {
-                        setMode(m);
-                        clearStagedPreparation();
-                      }
-                      setError(null);
-                    }}
-                    aria-pressed={mode === m}
-                    className="segmented-glass__item rounded-full px-3 py-1 font-medium"
-                  >
-                    {m === "install" ? "新装" : "升级"}
-                  </button>
-                ))}
+      {!prep || !staged ? (
+        <form onSubmit={(e) => void handleStageAndPrepare(e)} className="p-6">
+          <fieldset className="min-w-0 space-y-4" disabled={busy}>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-title font-bold text-[var(--text)]">
+                {mode === "upgrade" ? "本地上传升级 (.cmplugin)" : "本地上传安装 (.cmplugin)"}
+              </h2>
+              {upgradablePlugins.length > 0 && (
+                <div className="segmented-glass inline-flex rounded-full p-0.5 text-caption">
+                  {(["install", "upgrade"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => {
+                        if (m !== mode) {
+                          setMode(m);
+                          setStatePolicy("preserve");
+                          clearStagedPreparation();
+                        }
+                        setError(null);
+                      }}
+                      aria-pressed={mode === m}
+                      className="segmented-glass__item rounded-full px-3 py-1 font-medium"
+                    >
+                      {m === "install" ? "新装" : "升级"}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {error && (
+              <div role="alert" className="space-y-2 rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 px-3.5 py-2.5 text-caption text-[#ff6b6b]">
+                <p>{error}</p>
+                {upgradeRetryActions}
               </div>
             )}
-          </div>
 
-          {error && (
-            <div role="alert" className="space-y-2 rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 px-3.5 py-2.5 text-caption text-[#ff6b6b]">
-              <p>{error}</p>
-              {upgradeRetryActions}
-            </div>
-          )}
+            {mode === "upgrade" && (
+              <div>
+                <label className="mb-1 block text-caption font-medium text-[var(--text-muted)]">目标插件</label>
+                <select
+                  value={targetPluginId}
+                  onChange={(e) => {
+                    setTargetPluginId(e.target.value);
+                    setStatePolicy("preserve");
+                    clearStagedPreparation();
+                    setError(null);
+                  }}
+                  className="input-glass w-full rounded-lg px-3 py-2 text-ui"
+                >
+                  {upgradablePlugins.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name} ({p.id} · v{p.version})</option>
+                  ))}
+                </select>
+                <div className="mt-2 flex flex-wrap gap-4 text-caption text-[var(--text-muted)]">
+                  <label className="flex items-center gap-1.5">
+                    <input type="radio" name="upload-state-policy" checked={statePolicy === "preserve"} onChange={() => setStatePolicy("preserve")} />
+                    保留插件私有状态
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <input type="radio" name="upload-state-policy" checked={statePolicy === "reset"} onChange={() => setStatePolicy("reset")} />
+                    重置私有状态 (需二次密码验证)
+                  </label>
+                </div>
+              </div>
+            )}
 
-          {mode === "upgrade" && (
-            <div>
-              <label className="mb-1 block text-caption font-medium text-[var(--text-muted)]">目标插件</label>
-              <select
-                value={targetPluginId}
-                onChange={(e) => {
-                  setTargetPluginId(e.target.value);
-                  clearStagedPreparation();
-                  setError(null);
-                }}
-                className="input-glass w-full rounded-lg px-3 py-2 text-ui"
-              >
-                {upgradablePlugins.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name} ({p.id} · v{p.version})</option>
-                ))}
-              </select>
-              <div className="mt-2 flex flex-wrap gap-4 text-caption text-[var(--text-muted)]">
-                <label className="flex items-center gap-1.5">
-                  <input type="radio" name="upload-state-policy" checked={statePolicy === "preserve"} onChange={() => setStatePolicy("preserve")} />
-                  保留插件私有状态
-                </label>
-                <label className="flex items-center gap-1.5">
-                  <input type="radio" name="upload-state-policy" checked={statePolicy === "reset"} onChange={() => setStatePolicy("reset")} />
-                  重置私有状态 (需二次密码验证)
-                </label>
+            <div className="space-y-3">
+              <div>
+                <label className="mb-1 block text-caption font-medium text-[var(--text-muted)]">插件归档文件 (.cmplugin) *</label>
+                <input
+                  type="file"
+                  accept=".cmplugin"
+                  required
+                  onChange={(e) => {
+                    setPackageFile(e.target.files?.[0] ?? null);
+                    clearStagedPreparation();
+                    setError(null);
+                  }}
+                  className="input-glass w-full rounded-lg px-3 py-2 text-caption file:mr-3 file:rounded-full file:border-0 file:bg-white/10 file:px-3 file:py-1 file:text-caption file:text-[var(--text)]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-caption font-medium text-[var(--text-muted)]">预期 SHA-256（可选，64 位十六进制）</label>
+                <input type="text" value={expectedSha256} onChange={(e) => { setExpectedSha256(e.target.value); clearStagedPreparation(); }} placeholder="留空则跳过额外摘要比对" className="input-glass w-full rounded-lg px-3 py-2 font-mono text-caption" />
+              </div>
+              <div>
+                <label htmlFor="plugin-upload-reauth" className="mb-1 block text-caption font-medium text-[var(--text-muted)]">管理员密码二次验证 *</label>
+                <input id="plugin-upload-reauth" type="password" required value={uploadPassword} onChange={(e) => setUploadPassword(e.target.value)} placeholder="上传并暂存插件包需要管理员密码" className="input-glass w-full rounded-lg px-3 py-2 text-ui" />
               </div>
             </div>
-          )}
 
-          <div className="space-y-3">
-            <div>
-              <label className="mb-1 block text-caption font-medium text-[var(--text-muted)]">插件归档文件 (.cmplugin) *</label>
-              <input
-                type="file"
-                accept=".cmplugin"
-                required
-                onChange={(e) => {
-                  setPackageFile(e.target.files?.[0] ?? null);
-                  clearStagedPreparation();
-                  setError(null);
-                }}
-                className="input-glass w-full rounded-lg px-3 py-2 text-caption file:mr-3 file:rounded-full file:border-0 file:bg-white/10 file:px-3 file:py-1 file:text-caption file:text-[var(--text)]"
-              />
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" disabled={busy} onClick={onClose} className="btn-glass px-4 py-2 text-sub">取消</button>
+              <button type="submit" disabled={busy || !packageFile || !uploadPassword} className="btn-accent rounded-full px-4 py-2 text-sub font-semibold disabled:opacity-50">
+                {busy ? "上传并校验中…" : "上传并预检"}
+              </button>
             </div>
-            <div>
-              <label className="mb-1 block text-caption font-medium text-[var(--text-muted)]">预期 SHA-256（可选，64 位十六进制）</label>
-              <input type="text" value={expectedSha256} onChange={(e) => setExpectedSha256(e.target.value)} placeholder="留空则跳过额外摘要比对" className="input-glass w-full rounded-lg px-3 py-2 font-mono text-caption" />
-            </div>
-            <div>
-              <label htmlFor="plugin-upload-reauth" className="mb-1 block text-caption font-medium text-[var(--text-muted)]">管理员密码二次验证 *</label>
-              <input id="plugin-upload-reauth" type="password" required value={uploadPassword} onChange={(e) => setUploadPassword(e.target.value)} placeholder="上传并暂存插件包需要管理员密码" className="input-glass w-full rounded-lg px-3 py-2 text-ui" />
-            </div>
-          </div>
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button type="button" disabled={busy} onClick={onClose} className="btn-glass px-4 py-2 text-sub">取消</button>
-            <button type="submit" disabled={busy || !packageFile || !uploadPassword} className="btn-accent rounded-full px-4 py-2 text-sub font-semibold disabled:opacity-50">
-              {busy ? "上传并校验中…" : "上传并预检"}
-            </button>
-          </div>
+          </fieldset>
         </form>
       ) : (
-        <form onSubmit={(e) => void handleExecute(e)} className="space-y-4 p-6">
-          <h2 className="text-title font-bold text-[var(--text)]">{upgradePrep || mode === "upgrade" ? "确认升级插件" : "确认安装插件"}</h2>
-          {error && (
-            <div role="alert" className="space-y-2 rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 px-3.5 py-2.5 text-caption text-[#ff6b6b]">
-              <p>{error}</p>
-              {upgradeRetryActions}
+        <div className="space-y-4 p-6">
+          <h2 className="text-title font-bold text-[var(--text)]">{mode === "upgrade" ? "确认升级插件" : "确认安装插件"}</h2>
+          {alreadyInstalled ? (
+            <div className="space-y-3 text-caption">
+              <p>插件 {prep.plugin_id} 已存在，请切换为升级流程继续。</p>
+              <SignatureStatusBadge status={staged.signature_status} keyId={staged.signing_key_id} />
+              {staged.fingerprint && <p className="break-all font-mono">密钥指纹：{staged.fingerprint}</p>}
+              <div className="flex justify-end gap-2">
+                <button type="button" disabled={busy} onClick={() => goBack(null)} className="btn-glass px-4 py-2">返回</button>
+                <button type="button" disabled={busy} className="btn-accent rounded-full px-4 py-2 font-semibold"
+                  onClick={() => void runPrepareUpgrade(staged, prep.plugin_id, "preserve", false)}>
+                  转为升级预览
+                </button>
+              </div>
             </div>
-          )}
-          {alreadyInstalled && installPrep && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3.5 py-2.5 text-caption text-amber-200">
-              <span>插件 {installPrep.plugin_id} 已存在，请切换为升级流程继续。</span>
-              <button type="button" disabled={busy} onClick={() => void handleSwitchToUpgrade()} className="btn-accent rounded-full px-3 py-1 text-micro font-semibold">转为升级预览</button>
-            </div>
-          )}
-
-          <PreparationDetailsBox
-            installPrep={installPrep}
-            upgradePrep={upgradePrep}
-            fingerprint={staged?.fingerprint}
-            selectedCaps={selectedCaps}
-            onToggleCap={(cap) => setSelectedCaps((prev) => { const next = new Set(prev); if (next.has(cap)) next.delete(cap); else next.add(cap); return next; })}
-          />
-
-          {upgradePrep?.impact.requires_reauth && (
-            <div>
-              <label htmlFor="plugin-upgrade-reset-reauth" className="mb-1 block text-caption font-medium text-[var(--text-muted)]">管理员密码二次验证（重置状态需要） *</label>
-              <input id="plugin-upgrade-reset-reauth" type="password" required value={resetPassword} onChange={(e) => setResetPassword(e.target.value)} className="input-glass w-full rounded-lg px-3 py-2 text-ui" />
-            </div>
-          )}
-
-          <label className="flex cursor-pointer items-center gap-2 text-caption text-[var(--text-muted)]">
-            <input type="checkbox" checked={autoEnable} onChange={(e) => setAutoEnable(e.target.checked)} className="size-3.5 accent-[var(--accent-2)]" />
-            <span>完成后自动启用插件</span>
-          </label>
-
-          <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setStep("select");
-                setPackageFile(null);
+          ) : (
+            <PreparedPluginReview prep={prep} source={"本地上传 · " + packageFile?.name} local
+              fingerprint={staged.fingerprint} useDefaults={resetConfigDefaults} busy={busy} setBusy={setBusy}
+              onCancel={() => goBack(null)} onInvalid={goBack} onCompleted={() => {
                 clearStagedPreparation();
-                setError(null);
-              }}
-              className="btn-glass px-4 py-2 text-sub"
-            >
-              返回
-            </button>
-            <button type="submit" disabled={busy || alreadyInstalled || !hasPrepared || (Boolean(upgradePrep?.impact.requires_reauth) && !resetPassword)} className="btn-accent rounded-full px-4 py-2 text-sub font-semibold disabled:opacity-50">
-              {busy ? "执行中…" : upgradePrep || mode === "upgrade" ? "确认升级" : "确认安装"}
-            </button>
-          </div>
-        </form>
+                onClose();
+                return onCompleted();
+              }} />
+          )}
+        </div>
       )}
     </Modal>
   );

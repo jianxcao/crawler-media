@@ -248,20 +248,26 @@ enum SubmitFollowUp {
     Stop,
 }
 
+pub(crate) const BOOST_DISK_DENIED: (&str, &str) = (
+    "insufficient_disk_space",
+    "insufficient downloader free disk space for boost torrent",
+);
+pub(crate) const BOOST_RESERVATION_UNAVAILABLE: (&str, &str) = (
+    "reservation_unavailable",
+    "cannot verify existing boost disk reservations",
+);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_boost_payload_guards(
-    state: &ApiState,
     client: &dyn downloader::Downloader,
     advertised_size: Option<u64>,
     plugin_id: &str,
-    dl_id: DownloaderId,
-    current_op_id: &str,
     verified_bytes: i64,
     min_free_disk_bytes: i64,
     extra_reserved_bytes: u64,
     save_path: Option<&str>,
     category: Option<&str>,
-) -> Option<(&'static str, &'static str)> {
+) -> Result<u64, (&'static str, &'static str)> {
     if let Some(advertised) = advertised_size
         && advertised > 0
         && u64::try_from(verified_bytes.max(0)).unwrap_or(u64::MAX)
@@ -269,20 +275,20 @@ pub(crate) fn check_boost_payload_guards(
                 .saturating_mul(16)
                 .max(advertised.saturating_add(10 * 1024 * 1024))
     {
-        return Some((
+        return Err((
             "advertised_size_mismatch",
             "verified torrent payload size disagrees with advertised size",
         ));
     }
     let verified_u64 = u64::try_from(verified_bytes.max(0)).unwrap_or(u64::MAX);
     let min_free_u64 = u64::try_from(min_free_disk_bytes.max(0)).unwrap_or(u64::MAX);
-    if verified_u64 == 0 && min_free_u64 == 0 {
-        return None;
+    if plugin_id.trim().is_empty() {
+        return Err(BOOST_RESERVATION_UNAVAILABLE);
     }
     let readings = match client.disk_free_space_for_submit(save_path, category) {
         Ok(readings) if !readings.is_empty() => readings,
         _ => {
-            return Some((
+            return Err((
                 "insufficient_disk_space",
                 "downloader free disk space unavailable for boost torrent",
             ));
@@ -306,7 +312,7 @@ pub(crate) fn check_boost_payload_guards(
             _ => None,
         };
         let Some(reading_free) = reading_free else {
-            return Some((
+            return Err((
                 "insufficient_disk_space",
                 "downloader free disk space unavailable for boost torrent",
             ));
@@ -314,43 +320,18 @@ pub(crate) fn check_boost_payload_guards(
         min_available = Some(min_available.map_or(reading_free, |m| m.min(reading_free)));
     }
     let Some(free_bytes) = min_available else {
-        return Some((
+        return Err((
             "insufficient_disk_space",
             "downloader free disk space unavailable for boost torrent",
         ));
     };
-    let Ok(snap) = state
-        .store
-        .get_boost_snapshot_for_plugin(plugin_id, &[], &[dl_id])
-    else {
-        return Some((
-            "reservation_unavailable",
-            "cannot verify existing boost disk reservations",
-        ));
-    };
-    let db_reserved = snap
-        .reservations
-        .iter()
-        .filter(|r| {
-            r.operation_id != current_op_id
-                && matches!(
-                    r.stage,
-                    store::BoostReservationStage::Provisional
-                        | store::BoostReservationStage::Final
-                        | store::BoostReservationStage::UnknownHeld
-                )
-        })
-        .map(|r| u64::try_from(r.reserved_bytes.max(0)).unwrap_or(0))
-        .fold(0u64, u64::saturating_add);
-    let reserved = db_reserved.saturating_add(extra_reserved_bytes);
-    let needed = reserved.saturating_add(verified_u64);
-    if needed > free_bytes || free_bytes.saturating_sub(needed) < min_free_u64 {
-        return Some((
-            "insufficient_disk_space",
-            "insufficient downloader free disk space for boost torrent",
-        ));
-    }
-    None
+    // Reject a single oversized submission before reserving anything.
+    // Other operations are charged atomically in the final Store transaction.
+    free_bytes
+        .checked_sub(min_free_u64)
+        .and_then(|bytes| bytes.checked_sub(extra_reserved_bytes))
+        .filter(|headroom| *headroom >= verified_u64)
+        .ok_or(BOOST_DISK_DENIED)
 }
 
 fn handle_submit_outcome(

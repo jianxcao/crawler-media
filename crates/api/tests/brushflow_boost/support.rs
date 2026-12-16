@@ -32,7 +32,9 @@ pub const BRUSH_PLUGIN_ID: &str = "org.example.brush";
 pub struct BrushTestDownloader {
     pub inner: MemoryDownloader,
     disk: StdMutex<DiskSpaceInfo>,
+    pub during_disk_probe: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     pub unknown_on_submit: AtomicBool,
+    pub unverifiable_hash: StdMutex<Option<String>>,
     pub fail_snapshots: AtomicBool,
 }
 
@@ -40,12 +42,14 @@ impl BrushTestDownloader {
     pub fn new(stage: PathBuf) -> Self {
         Self {
             inner: MemoryDownloader::new(stage),
+            during_disk_probe: StdMutex::new(None),
             disk: StdMutex::new(DiskSpaceInfo {
                 status: DiskSpaceStatus::Available,
                 available_bytes: Some(100_000_000_000),
                 root_path: None,
             }),
             unknown_on_submit: AtomicBool::new(false),
+            unverifiable_hash: StdMutex::new(None),
             fail_snapshots: AtomicBool::new(false),
         }
     }
@@ -133,7 +137,12 @@ impl Downloader for BrushTestDownloader {
         _save_path: Option<&str>,
         _category: Option<&str>,
     ) -> Result<Vec<DiskSpaceInfo>, DownloaderError> {
-        self.disk_free_space().map(|r| vec![r])
+        let reading = self.disk_free_space()?;
+        let settlement = self.during_disk_probe.lock().unwrap().take();
+        if let Some(settle) = settlement {
+            settle();
+        }
+        Ok(vec![reading])
     }
     fn disk_free_space(&self) -> Result<DiskSpaceInfo, DownloaderError> {
         Ok(self.disk.lock().unwrap().clone())
@@ -143,6 +152,9 @@ impl Downloader for BrushTestDownloader {
         info_hash: &str,
         ownership_tag: &str,
     ) -> Result<ClientTaskQuery, DownloaderError> {
+        if self.unverifiable_hash.lock().unwrap().as_deref() == Some(info_hash) {
+            return Err(DownloaderError::Message("lookup unavailable".into()));
+        }
         self.inner.query_task_status(info_hash, ownership_tag)
     }
     fn endpoint(&self) -> Option<String> {
@@ -381,19 +393,35 @@ pub struct BrushEnv {
 }
 
 impl BrushEnv {
-    pub fn new(dynamic_size: usize) -> Self {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let srv = StubTorrentServer::start_dynamic(dynamic_size);
-        let dl = Arc::new(BrushTestDownloader::new(dir.path().join("stage")));
+    pub fn reopen(mut self) -> Self {
+        let HttpEnv {
+            _dir, app, state, ..
+        } = self.http;
+        drop((app, state));
+        let state = Self::open_state(
+            &_dir,
+            &self.dl,
+            &self.srv,
+            &self.search_provider,
+            &self.rss_provider,
+        );
+        self.http = HttpEnv {
+            _dir,
+            app: router(state.clone()),
+            state,
+            member_token: String::new(),
+        };
+        self
+    }
+
+    fn open_state(
+        dir: &tempfile::TempDir,
+        dl: &Arc<BrushTestDownloader>,
+        srv: &StubTorrentServer,
+        search_provider: &Arc<StubBrushProvider>,
+        rss_provider: &Arc<StubBrushProvider>,
+    ) -> ApiState {
         let store = Arc::new(Store::open(dir.path().join("data")).unwrap());
-        let search_provider = Arc::new(StubBrushProvider::new(
-            "brush_search_idx",
-            vec![ProviderCapability::Search, ProviderCapability::UserStats],
-        ));
-        let rss_provider = Arc::new(StubBrushProvider::new(
-            "brush_rss_idx",
-            vec![ProviderCapability::Rss, ProviderCapability::UserStats],
-        ));
         let reg = RegistryCandidate::from_builtin()
             .unwrap()
             .add_indexer_provider(search_provider.clone())
@@ -412,6 +440,22 @@ impl BrushEnv {
             net_guard::TargetPolicy::production().with_test_loopback_socket(srv.addr()),
         );
         state.indexer().publish(reg).unwrap();
+        state
+    }
+
+    pub fn new(dynamic_size: usize) -> Self {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let srv = StubTorrentServer::start_dynamic(dynamic_size);
+        let dl = Arc::new(BrushTestDownloader::new(dir.path().join("stage")));
+        let search_provider = Arc::new(StubBrushProvider::new(
+            "brush_search_idx",
+            vec![ProviderCapability::Search, ProviderCapability::UserStats],
+        ));
+        let rss_provider = Arc::new(StubBrushProvider::new(
+            "brush_rss_idx",
+            vec![ProviderCapability::Rss, ProviderCapability::UserStats],
+        ));
+        let state = Self::open_state(&dir, &dl, &srv, &search_provider, &rss_provider);
 
         let site_search = insert_site(&state, "BrushSearch", "brush_search_idx", "UTC");
         let site_rss = insert_site(&state, "BrushRss", "brush_rss_idx", "UTC");

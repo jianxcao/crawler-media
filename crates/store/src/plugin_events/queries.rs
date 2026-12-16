@@ -12,6 +12,51 @@ use super::{
 use crate::plugins::{PluginError, PluginPage, paging};
 use crate::{Store, StoreError};
 
+// Listing and claiming must agree before LIMIT, including events whose
+// subscriber rows do not exist yet. An expired lease still takes precedence
+// over a requeued delivery, but never over an unresolved earlier fanout.
+pub(super) fn due_delivery_filter() -> String {
+    // Probe at most 17 entries once per statement. With sparse fanout, scan
+    // only the tiny pending index, not a hot entity's entire seeded history.
+    // For larger backlogs seek by (entity_type, entity_id, entity_sequence)
+    // instead. Both paths inspect all potential predecessors, not a sample.
+    const PENDING_PREDECESSOR: &str = "earlier.fanout_state = 'pending'
+        AND earlier.entity_type = d.entity_type
+        AND earlier.entity_id = d.entity_id
+        AND earlier.entity_sequence < d.entity_sequence";
+    format!(
+        "((d.status = 'pending' AND d.next_attempt_at <= ?1)
+           OR (d.status = 'delivering' AND d.lease_until <= ?1))
+         AND NOT EXISTS (
+             SELECT 1 FROM plugin_event_deliveries active
+             WHERE active.plugin_id = d.plugin_id
+               AND active.entity_type = d.entity_type
+               AND active.entity_id = d.entity_id
+               AND active.status IN ('pending', 'delivering')
+               AND active.status = 'delivering'
+               AND active.entity_sequence != d.entity_sequence
+         )
+         AND (d.status = 'delivering' OR NOT EXISTS (
+             SELECT 1 FROM plugin_event_deliveries prev
+             WHERE prev.plugin_id = d.plugin_id
+               AND prev.entity_type = d.entity_type
+               AND prev.entity_id = d.entity_id
+               AND prev.entity_sequence < d.entity_sequence
+               AND prev.status IN ('pending', 'delivering')
+         ))
+         AND CASE WHEN EXISTS (
+             SELECT 1 FROM plugin_event_outbox INDEXED BY plugin_event_outbox_pending_fanout_idx
+             WHERE fanout_state = 'pending' LIMIT 1 OFFSET 16
+         ) THEN NOT EXISTS (
+             SELECT 1 FROM plugin_event_outbox earlier
+             WHERE {PENDING_PREDECESSOR}
+         ) ELSE NOT EXISTS (
+             SELECT 1 FROM plugin_event_outbox earlier INDEXED BY plugin_event_outbox_pending_fanout_idx
+             WHERE {PENDING_PREDECESSOR}
+         ) END"
+    )
+}
+
 fn encode_ts_id(ts: i64, id: &str) -> String {
     format!("{ts}:{id}")
 }
@@ -200,30 +245,7 @@ impl Store {
             return Err(PluginError::Invalid("now_ms must be >= 0").into());
         }
         let cap = paging::api_limit(limit);
-        let mut conds = vec![
-            "((d.status = 'pending' AND d.next_attempt_at <= ?1) \
-              OR (d.status = 'delivering' AND d.lease_until <= ?1))"
-                .to_string(),
-            "NOT EXISTS ( \
-                SELECT 1 FROM plugin_event_deliveries active \
-                WHERE active.plugin_id = d.plugin_id \
-                  AND active.entity_type = d.entity_type \
-                  AND active.entity_id = d.entity_id \
-                  AND active.status IN ('pending', 'delivering') \
-                  AND active.status = 'delivering' \
-                  AND active.entity_sequence != d.entity_sequence \
-             )"
-            .to_string(),
-            "(d.status = 'delivering' OR NOT EXISTS ( \
-                SELECT 1 FROM plugin_event_deliveries prev \
-                WHERE prev.plugin_id = d.plugin_id \
-                  AND prev.entity_type = d.entity_type \
-                  AND prev.entity_id = d.entity_id \
-                  AND prev.entity_sequence < d.entity_sequence \
-                  AND prev.status IN ('pending', 'delivering') \
-             ))"
-            .to_string(),
-        ];
+        let mut conds = vec![due_delivery_filter()];
         let mut bind: Vec<Value> = vec![Value::Integer(now_ms)];
         if let Some(pid) = plugin_id {
             bind.push(Value::Text(pid.to_string()));

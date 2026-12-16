@@ -108,7 +108,10 @@ fn create_reconciliation_successor(
          JOIN library_files f ON f.file_id=coverage.file_id
          JOIN libraries l ON l.library_id=f.library_id
          JOIN library_roots root ON root.root_id=f.root_id AND root.enabled=1
-         JOIN probe_job_units prior ON prior.file_id=f.file_id
+         JOIN probe_job_units prior ON prior.rowid=(
+             SELECT u.rowid FROM probe_job_units u
+             WHERE u.file_id=f.file_id AND u.file_revision=f.file_revision AND u.source_version=f.source_version
+             ORDER BY u.rowid DESC LIMIT 1)
          WHERE old.job_id=?1 AND old.file_id=?2 AND old.stage='analysis'
            AND json_extract(old.analysis_refresh_json,'$.reconcile_done')=0
            AND f.file_id<>?2 AND f.presence_state='present' AND f.publication_state='published'
@@ -134,16 +137,20 @@ fn create_reconciliation_successor(
     let Some((previous, file, state, new_job)) = candidate else {
         return Ok(None);
     };
+    // A cursor transfer may also take over an outstanding capture. Only that
+    // exact owner can pass on explicit intent, never an ordinary past result.
+    let owner = super::deferred::pending_owner(tx, &file)?;
     tx.execute("INSERT INTO probe_jobs(id,kind,media_id,season,scope_key,status,total,created_at_ms)
         SELECT ?1,'fingerprint_probe',media_id,season,'ledger:'||?2,'queued',1,?4 FROM probe_jobs WHERE id=?3",
         params![new_job,file,previous,crate::unix_now()*1000])?;
     tx.execute("INSERT INTO probe_job_units(job_id,file_id,kind,force_fingerprint,reuse_fingerprint_cache,
         overwrite_markers,status,reuse_media_info_cache,stage,sampling_plan_json,analysis_context_json,analysis_refresh_json,
         file_revision,source_version)
-        SELECT ?1,file_id,kind,1,1,0,'queued',1,'analysis',sampling_plan_json,analysis_context_json,?4,
-               COALESCE(file_revision,CAST(json_extract(analysis_context_json,'$.target.file.version.revision') AS INTEGER)),
-               COALESCE(source_version,json_extract(analysis_context_json,'$.target.file.version.source_version'))
-        FROM probe_job_units WHERE job_id=?2 AND file_id=?3",params![new_job,previous,file,state])?;
+        SELECT ?1,file_id,kind,1,
+               CASE WHEN job_id=?5 THEN reuse_fingerprint_cache ELSE 1 END,
+               CASE WHEN job_id=?5 THEN overwrite_markers ELSE 0 END,
+               'queued',1,'analysis',sampling_plan_json,analysis_context_json,?4,file_revision,source_version
+        FROM probe_job_units WHERE job_id=?2 AND file_id=?3",params![new_job,previous,file,state,owner])?;
     super::deferred::forget(tx, &file)?;
     Ok(Some((new_job, file, state)))
 }
@@ -330,6 +337,11 @@ impl crate::LibraryConnection<'_> {
             if reference_key.is_some()
                 && outcome["available_reference_key"].as_str() == reference_key
             {
+                continue;
+            }
+            // The deferred owner will use the latest references when its
+            // siblings finish. An ordinary reservation would erase its cursor.
+            if super::deferred::pending_owner(tx, id)?.is_some() {
                 continue;
             }
             let spec = crate::ProbeJobUnitSpec {

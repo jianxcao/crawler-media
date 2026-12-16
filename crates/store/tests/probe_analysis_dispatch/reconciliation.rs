@@ -84,6 +84,198 @@ fn intro_only_observation_cannot_claim_a_later_complete_target_handoff() {
 #[allow(dead_code)]
 mod model_bundle;
 
+fn prior_recapture_and_trigger(
+    f: &Fixture,
+    deferred: bool,
+) -> (
+    store::ProbeAnalysisParticipant,
+    store::ProbeAnalysisParticipant,
+) {
+    let library = f.store.default_library(MediaKind::Tv).unwrap().unwrap();
+    let mut request = f.captured_with_policy(1, &library, false, true);
+    request.sampling_mode = "adaptive".into();
+    let mut sample = model_bundle::capture(&f.store, &request.target.file, 1);
+    sample.captured_job_id = request.dispatch.job_id.clone();
+    model_bundle::save(&f.store, &request.target.file, &sample);
+    let previous = f.store.prepare_probe_analysis(&request).unwrap();
+    let plan = serde_json::json!({
+        "sampling_mode":"adaptive", "policy":marker::SamplingPolicy::default(),
+        "selected_samples":[sample.sample_id],
+        "searches":[{"kind":"intro","windows":[{"start_ms":0,"end_ms":180000}],
+                     "deferred_for_siblings":deferred}]
+    });
+    let id = previous.dispatch();
+    assert!(f.store.advance_probe_unit_to_analysis(&previous).unwrap());
+    assert!(
+        f.store
+            .put_probe_sampling_plan(&id.job_id, &id.ledger_id, &plan.to_string())
+            .unwrap()
+    );
+    assert!(
+        f.store
+            .put_probe_detection_outcome(
+                &id.job_id,
+                &id.ledger_id,
+                r#"{"status":"uncertain","available_reference_key":"old"}"#,
+            )
+            .unwrap()
+    );
+    assert!(
+        f.store
+            .finish_probe_unit(&id.job_id, &id.ledger_id, true, None)
+            .unwrap()
+            .1
+    );
+
+    let mut second = f.captured(2);
+    second.sampling_mode = "adaptive".into();
+    model_bundle::capture(&f.store, &second.target.file, 2);
+    let trigger = f.store.prepare_probe_analysis(&second).unwrap();
+    assert!(f.store.advance_probe_unit_to_analysis(&trigger).unwrap());
+    (previous, trigger)
+}
+
+#[test]
+fn round32_deferred_owner_survives_sibling_reconciliation_while_waiting() {
+    for deferred in [false, true] {
+        let f = Fixture::new();
+        let (previous, trigger) = prior_recapture_and_trigger(&f, deferred);
+        let blocker = f.captured(3).dispatch;
+        let file = &previous.dispatch().ledger_id;
+        assert!(
+            f.store
+                .has_pending_initial_season_captures(f.media, 1)
+                .unwrap()
+        );
+        assert!(
+            f.store
+                .refresh_probe_analysis_targets(&store::ProbeAnalysisReconcile {
+                    trigger,
+                    expected_cursor: None,
+                    reference_key: "new".into(),
+                    candidates: vec![previous.clone()],
+                    next_cursor: None,
+                })
+                .unwrap()
+        );
+        if deferred {
+            assert!(
+                f.store
+                    .active_probe_unit_for_ledger(file)
+                    .unwrap()
+                    .is_none(),
+                "ordinary reconciliation consumed the pending plan ahead of E03"
+            );
+            f.store
+                .cancel_probe_unit(&blocker.job_id, &blocker.ledger_id, "cancelled")
+                .unwrap();
+            assert_eq!(
+                f.store.requeue_all_ready_deferred_seasons().unwrap(),
+                [(f.media, 1)]
+            );
+        }
+        let next = f.store.active_probe_unit_for_ledger(file).unwrap().unwrap();
+        assert_eq!(next.stage, ProbeDispatchStage::Analysis);
+        assert_eq!(next.reuse_fingerprint_cache, !deferred);
+        assert_eq!(next.is_explicit_marker_detection(), deferred);
+    }
+}
+
+fn cancel_while_reconciling(f: &Fixture, trigger: &store::ProbeAnalysisParticipant) -> String {
+    let cursor =
+        serde_json::to_string(&store::ProbeAnalysisCursor(16, "lib".into(), "f".into())).unwrap();
+    assert!(
+        f.store
+            .refresh_probe_analysis_targets(&store::ProbeAnalysisReconcile {
+                trigger: trigger.clone(),
+                expected_cursor: None,
+                reference_key: "new".into(),
+                candidates: vec![],
+                next_cursor: Some(cursor.clone()),
+            })
+            .unwrap()
+    );
+    let id = trigger.dispatch();
+    f.store
+        .cancel_probe_unit(&id.job_id, &id.ledger_id, "cancelled")
+        .unwrap();
+    cursor
+}
+
+#[test]
+fn round32_deferred_owner_superseded_before_cancelled_cursor_cannot_revive() {
+    let f = Fixture::new();
+    let (previous, trigger) = prior_recapture_and_trigger(&f, true);
+    let file = &previous.dispatch().ledger_id;
+    let replacement = ProbeJobUnitSpec {
+        ledger_id: file,
+        kind: "tv",
+        force_fingerprint: true,
+        reuse_fingerprint_cache: true,
+        overwrite_markers: false,
+        reuse_media_info_cache: true,
+    };
+    assert!(
+        f.store
+            .create_probe_job(
+                "replacement",
+                "fingerprint_probe",
+                &f.media.to_string(),
+                Some(1),
+                &format!("ledger:{file}"),
+                &[replacement]
+            )
+            .unwrap()
+    );
+    f.store
+        .cancel_probe_unit("replacement", file, "cancelled")
+        .unwrap();
+    cancel_while_reconciling(&f, &trigger);
+    assert!(
+        f.store
+            .active_probe_unit_for_ledger(file)
+            .unwrap()
+            .is_none(),
+        "cancelled cursor resurrected an older superseded plan"
+    );
+    assert!(
+        f.store
+            .requeue_all_ready_deferred_seasons()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn round32_deferred_owner_keeps_policy_when_inheriting_cancelled_cursor() {
+    for deferred in [false, true] {
+        let f = Fixture::new();
+        let (previous, trigger) = prior_recapture_and_trigger(&f, deferred);
+        let cursor = cancel_while_reconciling(&f, &trigger);
+        let file = &previous.dispatch().ledger_id;
+        let next = f.store.active_probe_unit_for_ledger(file).unwrap().unwrap();
+        assert_eq!(next.reuse_fingerprint_cache, !deferred);
+        assert_eq!(next.is_explicit_marker_detection(), deferred);
+        let state = f
+            .store
+            .probe_analysis_refresh_state(&store::ProbeDispatchId {
+                job_id: next.job_id,
+                ledger_id: next.ledger_id,
+                stage: next.stage,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.reconcile_after, Some(cursor));
+        assert!(!state.reconcile_done);
+        assert!(
+            f.store
+                .requeue_all_ready_deferred_seasons()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 fn change_coverage_and_return(store: &Store, file: &domain::LibraryFile) {
     // Change the target and change it back, retaining bytes and the sample.
     let scope = store::library_write::WriteScope {
