@@ -41,8 +41,15 @@ impl ProbeManager {
         self.fingerprint_paused.load(Ordering::Acquire)
     }
 
+    pub fn pause_fingerprint(&self) {
+        let mut settings = *self.fingerprint_settings.lock();
+        settings.paused = true;
+        self.publish_fingerprint_settings(settings);
+        self.reconcile_fingerprint_dispatch_after_settings();
+    }
+
     pub(crate) fn fingerprint_dispatch_paused(&self) -> bool {
-        self.background_is_paused() || self.fingerprint_is_paused()
+        self.fingerprint_is_paused()
     }
 
     pub(crate) fn fingerprint_worker_limit(&self) -> usize {
@@ -57,9 +64,37 @@ impl ProbeManager {
         &self,
         settings: crate::probe_settings::FingerprintProbeSettings,
     ) {
-        let _publish = self.settings_publish_lock.lock();
-        self.publish_fingerprint_settings_locked(settings);
-        self.settings_revision.fetch_add(1, Ordering::Release);
+        self.publish_fingerprint_settings_inner(settings, false);
+    }
+
+    pub(crate) fn publish_fingerprint_pause_request(
+        &self,
+        settings: crate::probe_settings::FingerprintProbeSettings,
+    ) {
+        self.publish_fingerprint_settings_inner(settings, true);
+    }
+
+    fn publish_fingerprint_settings_inner(
+        &self,
+        settings: crate::probe_settings::FingerprintProbeSettings,
+        explicit_pause: bool,
+    ) {
+        let should_revoke = {
+            let _publish = self.settings_publish_lock.lock();
+            let was_paused = self.fingerprint_paused.load(Ordering::Acquire);
+            self.publish_fingerprint_settings_locked(settings);
+            self.settings_revision.fetch_add(1, Ordering::Release);
+            let newly_paused = settings.paused && !was_paused;
+            if settings.paused && explicit_pause && !newly_paused {
+                let _guard = self.pause_state_lock.lock();
+                self.pause_epoch.fetch_add(1, Ordering::AcqRel);
+                self.analysis_schedule.lock().clear_unstarted();
+            }
+            settings.paused && (newly_paused || explicit_pause)
+        };
+        if should_revoke {
+            self.retain_metadata_exemptions_on_fingerprint_pause();
+        }
     }
 
     pub(super) fn publish_fingerprint_settings_locked(
@@ -73,6 +108,8 @@ impl ProbeManager {
         self.fingerprint_admission.lock().limit = settings.workers;
         self.fingerprint_capacity.notify_waiters();
         if settings.paused && !was_paused {
+            let _guard = self.pause_state_lock.lock();
+            self.pause_epoch.fetch_add(1, Ordering::AcqRel);
             self.analysis_schedule.lock().clear_unstarted();
         }
         self.wake.notify_waiters();
@@ -85,19 +122,17 @@ impl ProbeManager {
         if self.fingerprint_is_paused() {
             self.drain_fingerprint_dispatch();
             if !self.fingerprint_is_paused() {
-                if !self.background_is_paused() {
-                    self.fill_fingerprint_window_now();
-                    self.wake_ready_deferred_seasons();
-                }
+                self.fill_fingerprint_window_now();
+                self.fill_marker_metadata_window_now();
+                self.wake_ready_deferred_seasons();
                 self.wake.notify_waiters();
             } else if self.has_paused_exempt_work() {
                 self.wake.notify_waiters();
             }
         } else {
-            if !self.background_is_paused() {
-                self.fill_fingerprint_window_now();
-                self.wake_ready_deferred_seasons();
-            }
+            self.fill_fingerprint_window_now();
+            self.fill_marker_metadata_window_now();
+            self.wake_ready_deferred_seasons();
             self.wake.notify_waiters();
             if self.settings_revision.load(Ordering::Acquire) != rev && self.fingerprint_is_paused()
             {
@@ -306,8 +341,9 @@ impl ProbeManager {
         reuse_cache: bool,
         pause_epoch: u64,
     ) -> Result<BatchPersistSuccess, BatchPersistErr> {
-        let paused = self.fingerprint_dispatch_paused();
+        let include_fingerprint = self.fingerprint_dispatch_paused();
         let include_metadata = self.background_is_paused();
+        let paused = include_metadata || include_fingerprint;
         let ledger_ids: Vec<String> = prepared.iter().map(|t| t.ledger_id.clone()).collect();
         let exempt_jobs = if paused {
             self.paused_exempt_jobs_for_ledgers(&ledger_ids)
@@ -325,8 +361,8 @@ impl ProbeManager {
                         store,
                         target,
                         reuse_cache,
-                        paused,
                         include_metadata,
+                        include_fingerprint,
                         &exempt_jobs,
                         &mut cancelled_dormant,
                     )? {
@@ -422,8 +458,8 @@ fn persist_episode_marker_unit_in_tx(
     store: &store::LibraryConnection<'_>,
     target: &PreparedEpisodeMarkerTarget,
     reuse_cache: bool,
-    paused: bool,
     include_metadata: bool,
+    include_fingerprint: bool,
     exempt_jobs: &HashSet<String>,
     cancelled_dormant: &mut Vec<(String, String)>,
 ) -> Result<EpisodeUnitPersist, BatchPersistErr> {
@@ -431,12 +467,13 @@ fn persist_episode_marker_unit_in_tx(
         return Err(BatchPersistErr::Conflict);
     }
     let first_cancelled = cancelled_dormant.len();
-    if paused {
+    if include_metadata || include_fingerprint {
         let cancelled = store
-            .cancel_dormant_queued_units_for_ledgers_scoped(
+            .cancel_dormant_queued_units_for_ledgers_by_pause(
                 std::slice::from_ref(&target.ledger_id),
                 exempt_jobs,
                 include_metadata,
+                include_fingerprint,
                 "superseded_by_manual_probe",
             )
             .map_err(BatchPersistErr::Store)?;

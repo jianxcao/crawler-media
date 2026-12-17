@@ -31,7 +31,8 @@ import {
   jobTimelineTone,
   TaskHistorySection,
 } from "./task-center/job-feed-items";
-import { ProbeQueueCard } from "./task-center/probe-queue-card";
+import { fingerprintQueueCounts } from "./task-center/fingerprint-queue-card";
+import { ProbeQueueCards } from "./task-center/probe-queue-cards";
 import {
   DeleteDownloadTaskDialog,
   EmptyView,
@@ -73,6 +74,7 @@ export function TaskCenterView({
   const { loading, error, refreshedAt, refresh } = useDownloadTasks();
   const activity = useTaskActivity();
   const probeQueue = activity.probeQueue;
+  const fingerprintQueue = activity.fingerprintQueue ?? probeQueue?.fingerprint;
   const retainFastPolling = probeQueue?.retainFastPolling;
 
   useEffect(() => {
@@ -181,38 +183,6 @@ export function TaskCenterView({
     }
   }
 
-  async function handlePauseProbe() {
-    if (!probeQueue) return;
-    try {
-      await probeQueue.pause();
-      toast.success("后台批量媒体探测已暂停");
-    } catch (caught) {
-      toast.error((caught as Error).message || "暂停探测队列失败");
-    }
-  }
-
-  async function handleResumeProbe() {
-    if (!probeQueue) return;
-    try {
-      await probeQueue.resume();
-      toast.success("已恢复后台媒体探测队列");
-    } catch (caught) {
-      toast.error((caught as Error).message || "继续执行探测失败");
-    }
-  }
-
-  async function handleCancelProbe(libraryId?: string) {
-    if (!probeQueue) return;
-    try {
-      const receipt = await probeQueue.cancel(libraryId);
-      toast.success(
-        `已清空待探测队列（取消 ${receipt.cancelled_units} 项，清理 ${receipt.cleared_obligations} 条待办）`,
-      );
-    } catch (caught) {
-      toast.error((caught as Error).message || "清空探测队列失败");
-    }
-  }
-
   const {
     ingestJobsByHash,
     attentionDownloadGroups,
@@ -226,26 +196,30 @@ export function TaskCenterView({
   } = activity;
   const probeStatus = activity.probeStatus ?? probeQueue?.status ?? null;
   const hasProbeCard =
-    probeStatus != null &&
-    (probeStatus.total_pending > 0 ||
-      probeStatus.running_metadata + probeStatus.running_fingerprint > 0);
+    probeStatus != null && (probeStatus.total_pending > 0 || probeStatus.running_metadata > 0);
   const probeIsActive = hasProbeCard && !probeStatus.paused;
+  const fingerprintStatus = activity.fingerprintStatus ?? fingerprintQueue?.status ?? null;
+  const hasFingerprintCard =
+    fingerprintStatus != null && fingerprintQueueCounts(fingerprintStatus).totalPending > 0;
+  const fingerprintIsActive = hasFingerprintCard && !fingerprintStatus.paused;
   const timelineActiveCount =
     activeDownloadGroups.length + standaloneActiveJobs.length;
+  const queueCardsCount = (hasProbeCard ? 1 : 0) + (hasFingerprintCard ? 1 : 0);
+  const activeQueueCardsCount = (probeIsActive ? 1 : 0) + (fingerprintIsActive ? 1 : 0);
   const showAttention = view === "all" || view === "attention";
   const showActive = view === "all" || view === "active";
   const showHistory = view === "all" || view === "history";
   const hasContentBeforeHistory =
     (showAttention && attentionTotal > 0) ||
-    (showActive && (timelineActiveCount > 0 || hasProbeCard));
+    (showActive && (timelineActiveCount > 0 || queueCardsCount > 0));
   const visibleCount =
     (showAttention ? attentionTotal : 0) +
-    (showActive ? timelineActiveCount + (hasProbeCard ? 1 : 0) : 0) +
+    (showActive ? timelineActiveCount + queueCardsCount : 0) +
     (showActive && boostTasks.length > 0 ? 1 : 0) +
     (showHistory ? standaloneHistoricalJobs.length : 0);
   const viewCounts: Partial<Record<TaskCenterViewName, number>> = {
     attention: attentionTotal,
-    active: timelineActiveCount + (probeIsActive ? 1 : 0),
+    active: timelineActiveCount + activeQueueCardsCount,
     history: standaloneHistoricalJobs.length,
   };
 
@@ -316,13 +290,12 @@ export function TaskCenterView({
             </TaskAttentionSection>
           )}
 
-          {showActive && probeStatus && hasProbeCard && (
-            <ProbeQueueCard
-              status={probeStatus}
-              busyAction={probeQueue?.busyAction ?? null}
-              onPause={() => void handlePauseProbe()}
-              onResume={() => void handleResumeProbe()}
-              onCancel={(libraryId) => void handleCancelProbe(libraryId)}
+          {showActive && (
+            <ProbeQueueCards
+              probeStatus={probeStatus}
+              probeQueue={probeQueue}
+              fingerprintStatus={fingerprintStatus}
+              fingerprintQueue={fingerprintQueue}
             />
           )}
 

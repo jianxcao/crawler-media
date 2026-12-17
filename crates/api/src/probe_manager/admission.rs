@@ -24,11 +24,40 @@ impl ProbeManager {
                 | policy::ProbeRequestOrigin::ManualRetry
                 | policy::ProbeRequestOrigin::ManualRefresh
         );
+        // Playback (Web & Jellyfin/Emby) strictly probes media stream info only —
+        // never triggers or promotes intro/outro fingerprint capture.
+        if origin == policy::ProbeRequestOrigin::Playback {
+            if matches!(need.retry, policy::ProbeRequestResult::AlreadyRunning)
+                && self.background_is_paused()
+            {
+                return self.promote_paused_queued_unit(row, true);
+            }
+            if !matches!(need.retry, policy::ProbeRequestResult::Complete) {
+                return Ok(need.retry);
+            }
+            if need.metadata_valid {
+                return Ok(policy::ProbeRequestResult::Complete);
+            }
+            let unit = ProbeUnit {
+                row: row.clone(),
+                kind: need.kind,
+                force_fingerprint: false,
+                reuse_fingerprint_cache: true,
+                overwrite_markers: false,
+                reuse_media_info_cache: true,
+                marker_refresh_id: None,
+                job_id: None,
+            };
+            return Ok(match self.try_enqueue_inner(unit, true, "media_probe")? {
+                Some(job_id) => policy::ProbeRequestResult::Queued { job_id },
+                None => policy::ProbeRequestResult::AlreadyRunning,
+            });
+        }
         if allow_when_paused
             && matches!(need.retry, policy::ProbeRequestResult::AlreadyRunning)
-            && self.fingerprint_dispatch_paused()
+            && (self.background_is_paused() || self.fingerprint_dispatch_paused())
         {
-            return self.promote_paused_queued_unit(row);
+            return self.promote_paused_queued_unit(row, false);
         }
         if !matches!(need.retry, policy::ProbeRequestResult::Complete) {
             return Ok(need.retry);
@@ -71,10 +100,12 @@ impl ProbeManager {
         {
             return Ok(policy::ProbeRequestResult::Waiting { next_retry_at_ms });
         }
-        Ok(match self.try_enqueue_inner(unit, allow_when_paused)? {
-            Some(job_id) => policy::ProbeRequestResult::Queued { job_id },
-            None => policy::ProbeRequestResult::AlreadyRunning,
-        })
+        Ok(
+            match self.try_enqueue_inner(unit, allow_when_paused, "media_probe")? {
+                Some(job_id) => policy::ProbeRequestResult::Queued { job_id },
+                None => policy::ProbeRequestResult::AlreadyRunning,
+            },
+        )
     }
 
     pub fn enqueue_direct_fingerprint(
@@ -97,6 +128,81 @@ impl ProbeManager {
                 None
             }
         }
+    }
+
+    /// Independently enqueue a single-unit TV file into the fingerprint queue when
+    /// its library has automatic intro/outro fingerprinting enabled and fingerprints
+    /// are still missing.
+    pub fn enqueue_auto_fingerprint_for_file(&self, row: &domain::FileCoverage) -> bool {
+        let now_ms = self.clock.lock().now_ms();
+        let source_version = crate::fingerprint_job::current_source_version(&row.file.path);
+        let need = {
+            let store = self.store.as_ref();
+            policy::assess_probe_need(
+                &store,
+                row,
+                policy::ProbeRequestOrigin::Detail,
+                now_ms,
+                source_version,
+            )
+        };
+        if !need.fingerprint_enabled || (!need.intro_missing && !need.outro_missing) {
+            return false;
+        }
+        if !matches!(need.retry, policy::ProbeRequestResult::Complete) {
+            return false;
+        }
+        let unit = ProbeUnit {
+            row: row.clone(),
+            kind: need.kind,
+            force_fingerprint: true,
+            reuse_fingerprint_cache: true,
+            overwrite_markers: false,
+            reuse_media_info_cache: true,
+            marker_refresh_id: None,
+            job_id: None,
+        };
+        if need.metadata_valid {
+            return matches!(
+                self.try_enqueue_direct_fingerprint_inner(
+                    unit,
+                    need.media_duration_ms,
+                    need.source_version,
+                    need.sample_duration_secs,
+                    false,
+                ),
+                Ok(Some(_))
+            );
+        }
+        // Duration not yet cached: create a `marker_refresh` job at `stage = 'metadata'`
+        // with `overwrite_markers = false` so it belongs to the independent fingerprint
+        // queue and obtains duration first without overwriting existing markers.
+        self.enqueue_fingerprint_probe_with_metadata(unit)
+    }
+
+    fn enqueue_fingerprint_probe_with_metadata(&self, mut unit: ProbeUnit) -> bool {
+        let ledger_id = unit.row.file.file_id.to_string();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        if !self.try_insert_seen(ledger_id.clone(), job_id.clone()) {
+            return false;
+        }
+        match self.persist_single_unit_with_id(&unit, &job_id, "marker_refresh", false) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                self.remove_seen_if_job(&ledger_id, &job_id);
+                return false;
+            }
+        }
+        unit.job_id = Some(job_id.clone());
+        if self.fingerprint_dispatch_paused()
+            || self.should_defer_remote_dispatch(&unit.row.file.path)
+        {
+            self.remove_seen_if_job(&ledger_id, &job_id);
+        } else if self.queue_metadata(unit).is_err() {
+            self.remove_seen_if_job(&ledger_id, &job_id);
+            self.wake.notify_waiters();
+        }
+        true
     }
 
     fn try_enqueue_direct_fingerprint_inner(
@@ -166,7 +272,7 @@ impl ProbeManager {
     /// 窗口满只限制内存派发：单元已经持久化，保持数据库排队，等窗口空出后由
     /// [`Self::fill_dispatch_windows`] 重新投递。取消单元会把 durable 积压变成永久丢失。
     pub fn enqueue(&self, unit: ProbeUnit) -> bool {
-        match self.try_enqueue_inner(unit, false) {
+        match self.try_enqueue_inner(unit, false, "media_probe") {
             Ok(job) => job.is_some(),
             Err(error) => {
                 tracing::warn!(%error, "媒体信息请求暂不可入队，保留探测义务等待重试");
@@ -179,6 +285,7 @@ impl ProbeManager {
         &self,
         mut unit: ProbeUnit,
         allow_when_paused: bool,
+        job_kind: &str,
     ) -> Result<Option<String>, store::StoreError> {
         unit.reuse_fingerprint_cache = true;
         unit.reuse_media_info_cache = true;
@@ -197,7 +304,7 @@ impl ProbeManager {
         }
         self.last_failure.lock().remove(&ledger_id);
         let job_id = uuid::Uuid::new_v4().to_string();
-        if !self.persist_single_unit_with_id(&unit, &job_id, "media_probe", false)? {
+        if !self.persist_single_unit_with_id(&unit, &job_id, job_kind, false)? {
             return Ok(None);
         }
         if allow_when_paused {
@@ -207,15 +314,22 @@ impl ProbeManager {
         tracing::info!(
             path = %unit.row.file.path.display(),
             job_id,
-            "【媒体信息】已进入高优先级探测队列；声纹将在媒体信息写入后另行排队"
+            job_kind,
+            "【媒体信息】已进入探测队列"
         );
-        if (!allow_when_paused && self.background_is_paused())
+        let queue_paused = if job_kind == "fingerprint_probe" {
+            self.fingerprint_dispatch_paused()
+        } else {
+            self.background_is_paused()
+        };
+        if (!allow_when_paused && queue_paused)
             || self.should_defer_remote_dispatch(&unit.row.file.path)
         {
             tracing::info!(
                 ledger_id,
                 job_id,
-                "后台探测或远程读取已暂停，媒体信息任务保持数据库排队"
+                job_kind,
+                "对应后台探测队列或远程读取已暂停，任务保持数据库排队"
             );
         } else if self.try_insert_seen(ledger_id.clone(), job_id.clone())
             && self.queue_metadata(unit).is_err()
@@ -234,7 +348,12 @@ impl ProbeManager {
         let ledger_id = unit.row.file.file_id.to_string();
         let job_id = uuid::Uuid::new_v4().to_string();
         self.last_failure.lock().remove(&ledger_id);
-        let paused = self.fingerprint_dispatch_paused();
+        let job_kind = if unit.force_fingerprint {
+            "marker_refresh"
+        } else {
+            "media_probe"
+        };
+        let paused = self.background_is_paused() || self.fingerprint_dispatch_paused();
         // Same hot-path rule as `enqueue`: never hold `seen` across the Store write.
         if !paused {
             if !self.try_insert_seen(ledger_id.clone(), job_id.clone()) {
@@ -251,7 +370,7 @@ impl ProbeManager {
                 return false;
             }
         }
-        match self.persist_single_unit_with_id(&unit, &job_id, "media_probe", true) {
+        match self.persist_single_unit_with_id(&unit, &job_id, job_kind, true) {
             Ok(true) => {}
             Ok(false) => {
                 self.remove_seen_if_job(&ledger_id, &job_id);
@@ -287,12 +406,30 @@ impl ProbeManager {
     fn promote_paused_queued_unit(
         &self,
         row: &domain::FileCoverage,
+        metadata_only: bool,
     ) -> Result<policy::ProbeRequestResult, store::StoreError> {
         let ledger_id = row.file.file_id.to_string();
         let Some(active) = self.store.active_probe_unit_for_ledger(&ledger_id)? else {
             return Ok(policy::ProbeRequestResult::AlreadyRunning);
         };
         if active.status != "queued" && active.status != "running" {
+            return Ok(policy::ProbeRequestResult::AlreadyRunning);
+        }
+        let is_metadata_unit = active.stage == store::ProbeDispatchStage::Metadata
+            && self
+                .store
+                .get_probe_job(&active.job_id)?
+                .is_some_and(|job| job.kind == "media_probe")
+            && !(active.force_fingerprint && active.overwrite_markers);
+        if metadata_only && !is_metadata_unit {
+            return Ok(policy::ProbeRequestResult::AlreadyRunning);
+        }
+        let own_queue_paused = if is_metadata_unit {
+            self.background_is_paused()
+        } else {
+            self.fingerprint_dispatch_paused()
+        };
+        if !own_queue_paused {
             return Ok(policy::ProbeRequestResult::AlreadyRunning);
         }
         let mut already_exempt = self.is_dispatch_paused_exempt(&active.job_id, &ledger_id);
@@ -407,7 +544,9 @@ impl ProbeManager {
                 tracing::info!(ledger_id, "源文件已标记缺失，拒绝创建探测任务");
                 return Ok((false, Vec::new()));
             }
-            let paused = supersede_when_paused && self.fingerprint_dispatch_paused();
+            let include_metadata = self.background_is_paused();
+            let include_fingerprint = self.fingerprint_dispatch_paused();
+            let paused = supersede_when_paused && (include_metadata || include_fingerprint);
             if !paused {
                 let created = store.create_probe_job(
                     job_id,
@@ -419,7 +558,6 @@ impl ProbeManager {
                 )?;
                 return Ok((created, Vec::new()));
             }
-            let include_metadata = self.background_is_paused();
             let exempt_jobs = self.paused_exempt_jobs_for_ledgers(std::slice::from_ref(&ledger_id));
             enum SingleTxErr {
                 Conflict,
@@ -427,10 +565,11 @@ impl ProbeManager {
             }
             match store.with_write_tx(SingleTxErr::Store, |store| {
                 let cancelled = store
-                    .cancel_dormant_queued_units_for_ledgers_scoped(
+                    .cancel_dormant_queued_units_for_ledgers_by_pause(
                         std::slice::from_ref(&ledger_id),
                         &exempt_jobs,
                         include_metadata,
+                        include_fingerprint,
                         "superseded_by_manual_probe",
                     )
                     .map_err(SingleTxErr::Store)?;
@@ -557,8 +696,11 @@ mod tests {
             "direct fingerprint admission must set fingerprint_overflowed and prevent line-jumping"
         );
 
-        // Simulate pause racing with seen still holding a dormant non-exempt job_id on rows[1].
-        manager.set_background_paused_flag(true);
+        // Simulate fingerprint queue pause racing with seen still holding a dormant non-exempt job_id on rows[1].
+        manager.publish_fingerprint_settings(crate::probe_settings::FingerprintProbeSettings {
+            workers: 1,
+            paused: true,
+        });
         assert!(manager.holds_dispatch_id(&rows[1].file.file_id.to_string()));
         assert!(
             manager.enqueue_force(ProbeUnit {

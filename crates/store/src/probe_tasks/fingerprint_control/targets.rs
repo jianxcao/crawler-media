@@ -14,13 +14,13 @@ pub(super) fn select_fingerprint_targets(
                (u.stage IN ('fingerprint', 'analysis')
                    AND (u.status = 'queued' OR (?1 != 0 AND u.status = 'running')))
                OR (u.stage = 'metadata' AND u.status = 'queued'
-                   AND (j.kind = 'marker_refresh'
+                   AND (j.kind IN ('marker_refresh', 'fingerprint_probe')
                         OR (j.kind = 'media_probe'
                             AND u.force_fingerprint <> 0
                             AND u.overwrite_markers <> 0)))
                OR (u.stage = 'metadata' AND u.status = 'running'
                    AND (u.error IS NULL OR u.error NOT LIKE 'fingerprint_handoff_cancelled:%')
-                   AND (j.kind = 'marker_refresh'
+                   AND (j.kind IN ('marker_refresh', 'fingerprint_probe')
                         OR (j.kind = 'media_probe'
                             AND u.force_fingerprint <> 0
                             AND u.overwrite_markers <> 0)))

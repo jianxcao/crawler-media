@@ -1,6 +1,9 @@
 #[path = "worker/fingerprint.rs"]
 mod fingerprint;
+#[path = "worker/retry.rs"]
+mod retry;
 use fingerprint::run_fingerprint_worker;
+use retry::retry_dispatch;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -40,6 +43,7 @@ async fn next_metadata_work(
         *manager.metadata_rx.lock() = Some(rx);
         let pending = MetadataStageGuard(manager.clone());
         if manager.background_is_paused()
+            && manager.fingerprint_dispatch_paused()
             && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id)
         {
             manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
@@ -47,6 +51,7 @@ async fn next_metadata_work(
         }
         let permit = metadata_permit(manager).await?;
         if manager.background_is_paused()
+            && manager.fingerprint_dispatch_paused()
             && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id)
         {
             manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
@@ -259,6 +264,7 @@ async fn run_metadata_worker(manager: Arc<ProbeManager>) {
             continue;
         }
         if manager.background_is_paused()
+            && manager.fingerprint_dispatch_paused()
             && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id)
         {
             manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
@@ -359,9 +365,23 @@ async fn process_metadata(
         let unit = unit.clone();
         let id = id.clone();
         move |manager| {
-            if manager.background_is_paused()
-                && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id)
-            {
+            let is_marker_unit = unit.is_explicit_marker_detection()
+                || unit.job_id.as_deref().is_some_and(|job_id| {
+                    manager
+                        .store
+                        .get_probe_job(job_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|job| {
+                            matches!(job.kind.as_str(), "marker_refresh" | "fingerprint_probe")
+                        })
+                });
+            let unit_paused = if is_marker_unit {
+                manager.fingerprint_dispatch_paused()
+            } else {
+                manager.background_is_paused()
+            };
+            if unit_paused && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id) {
                 manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
                 return Err(());
             }
@@ -426,80 +446,6 @@ fn is_temporary_busy(error: &BoundedLeaseError) -> bool {
     )
 }
 
-async fn retry_dispatch(
-    manager: &Arc<ProbeManager>,
-    id: &store::ProbeDispatchId,
-    owns_running: bool,
-) {
-    loop {
-        let result = step(manager, {
-            let id = id.clone();
-            move |manager| {
-                manager.store.library_write(|store| {
-                    // Acquire the SQL scope first; never wait for seen while holding it.
-                    let Some(mut seen) = manager.seen.try_lock() else {
-                        return Err(store::StoreError::WriteBusy);
-                    };
-                    let active = store.active_probe_unit_for_ledger(&id.ledger_id).map_err(
-                        |error| {
-                            tracing::error!(%error, job_id = %id.job_id, "读取待重试探测单元失败");
-                            error
-                        },
-                    )?;
-                    if active
-                        .as_ref()
-                        .is_none_or(|unit| unit.job_id != id.job_id || unit.stage != id.stage)
-                    {
-                        if active.as_ref().is_none_or(|unit| unit.job_id != id.job_id) {
-                            super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
-                        }
-                        return Ok(false);
-                    }
-                    if active.as_ref().is_some_and(|unit| unit.status == "running") && !owns_running
-                    {
-                        return Ok(false);
-                    }
-                    store
-                        .retry_probe_unit(&id.job_id, &id.ledger_id)
-                        .map_err(|error| {
-                            tracing::error!(%error, job_id = %id.job_id, "重排探测单元失败");
-                            error
-                        })?;
-                    let is_paused_strm = manager.remote_reads_are_paused()
-                        && super::ledger_id(&id.ledger_id)
-                            .and_then(|file_id| store.file_coverage_by_id(file_id).ok().flatten())
-                            .is_some_and(|row| super::dispatch::is_strm_path(&row.file.path));
-                    if is_paused_strm {
-                        super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
-                    }
-                    Ok(!is_paused_strm)
-                })
-            }
-        })
-        .await;
-        if let Ok(Ok(should_backoff)) = result {
-            if should_backoff {
-                tokio::select! {
-                    _ = wait_for_shutdown(manager) => {
-                        manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
-                        return;
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-                }
-                manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
-            }
-            manager.wake.notify_one();
-            return;
-        }
-        if manager.shutting_down.load(Ordering::SeqCst) {
-            return;
-        }
-        tokio::select! {
-            _ = wait_for_shutdown(manager) => return,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-        }
-    }
-}
 pub(super) fn cancel_deleted_dispatch(manager: &ProbeManager, id: &store::ProbeDispatchId) {
     enum DeletedDispatchOutcome {
         StillPresent,
@@ -602,7 +548,10 @@ async fn run_window_dispatcher(manager: Arc<ProbeManager>) {
             if recover_completed {
                 manager.recover_completed_jobs();
             }
-            if !manager.background_is_paused() || manager.has_paused_exempt_work() {
+            if !manager.background_is_paused()
+                || !manager.fingerprint_dispatch_paused()
+                || manager.has_paused_exempt_work()
+            {
                 manager.refill_drained_windows();
             }
         })

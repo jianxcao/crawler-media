@@ -148,13 +148,14 @@ async fn cancel_endpoint_succeeds_even_when_write_gate_closes_after_sql_cancel_c
     };
 
     let state = production_state(dir.path(), CountingTracks::new(false));
-    assert!(state.probe.try_start_workers());
     let app = api::router(state.clone());
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
+    assert!(state.probe.try_start_workers());
 
     let row_a = state.store().file_coverage_by_id(ep_a).unwrap().unwrap();
     state
         .probe
-        .request_probe(&row_a, ProbeRequestOrigin::Playback)
+        .request_probe(&row_a, ProbeRequestOrigin::ManualRetry)
         .unwrap();
     poll_until(|| in_analysis(&state, ep_a)).await;
 
@@ -165,7 +166,7 @@ async fn cancel_endpoint_succeeds_even_when_write_gate_closes_after_sql_cancel_c
         cancel_app
             .oneshot(common::request(
                 "POST",
-                "/api/v1/probe/cancel",
+                "/api/v1/probe/fingerprint/cancel",
                 Some("management-secret"),
                 json!({ "library_id": lib_b_id }),
             ))
@@ -506,8 +507,9 @@ async fn paused_manual_supersede_protects_promoted_analysis_and_reconciles_retir
     let state = production_state(dir.path(), CountingTracks::new(false));
     let clock = Arc::new(api::probe_manager::clock::FakeClock::new(1_000));
     state.probe.set_clock(clock.clone());
-    assert!(state.probe.try_start_workers());
     let app = api::router(state.clone());
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
+    assert!(state.probe.try_start_workers());
 
     let row1 = state
         .store()
@@ -516,7 +518,7 @@ async fn paused_manual_supersede_protects_promoted_analysis_and_reconciles_retir
         .unwrap();
     state
         .probe
-        .request_probe(&row1, ProbeRequestOrigin::Playback)
+        .request_probe(&row1, ProbeRequestOrigin::ManualRetry)
         .unwrap();
     poll_until(|| in_analysis(&state, ep_ids[0])).await;
     assert!(!state.probe.has_paused_exempt_work());

@@ -161,7 +161,7 @@ async fn round30_season_reuse_after_pause_completes_only_requested_library() {
     let (status, other_job) = post_json(&app, &url_b, body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{other_job}");
     assert_ne!(job_id(&first), job_id(&other_job));
-    pause(&app).await;
+    pause_fingerprint(&app).await;
 
     let (status, retry) = post_json(&app, &url_a, body).await;
     env.release.store(true, Ordering::Release);
@@ -180,7 +180,7 @@ async fn round30_season_reuse_after_pause_completes_only_requested_library() {
     );
     assert!(env.fp.captured_paths.lock().contains(&path));
 
-    assert!(state.probe.background_is_paused());
+    assert!(state.probe.fingerprint_is_paused());
     let other_unit = store
         .active_probe_unit_for_ledger(&other.to_string())
         .unwrap()
@@ -223,7 +223,7 @@ async fn round30_season_reuse_after_pause_keeps_the_dormant_job_identity() {
             .status,
         "queued"
     );
-    pause(&app).await;
+    pause_fingerprint(&app).await;
 
     let (status, retry) = post_json(&app, &url, body).await;
     assert_eq!(status, StatusCode::OK, "{retry}");
@@ -238,7 +238,7 @@ async fn round30_season_reuse_after_pause_keeps_the_dormant_job_identity() {
         wait_job_terminal(&store, job_id(&first)).await.status,
         "succeeded"
     );
-    assert!(state.probe.background_is_paused());
+    assert!(state.probe.fingerprint_is_paused());
     state.probe.shutdown_workers().await.unwrap();
 }
 
@@ -285,7 +285,7 @@ async fn round30_season_pause_during_reservation_wins_over_the_old_request() {
     })
     .await
     .expect("season request must reach persistence behind the held writer");
-    pause(&app).await;
+    pause_fingerprint(&app).await;
     release_tx.send(()).unwrap();
     writer.join().unwrap();
 
@@ -301,7 +301,7 @@ async fn round30_season_pause_during_reservation_wins_over_the_old_request() {
             .job_id,
         job.id
     );
-    assert!(env.state.probe.background_is_paused());
+    assert!(env.state.probe.fingerprint_is_paused());
     assert!(
         !env.state.probe.has_paused_exempt_work(),
         "a request waiting on storage restored the exemption revoked by a later pause"
@@ -355,6 +355,12 @@ fn acknowledge_ordinary_scan(
 
 async fn pause(app: &axum::Router) {
     let (status, result) = post_json(app, "/api/v1/probe/pause", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["paused"], true, "{result}");
+}
+
+async fn pause_fingerprint(app: &axum::Router) {
+    let (status, result) = post_json(app, "/api/v1/probe/fingerprint/pause", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["paused"], true, "{result}");
 }

@@ -406,7 +406,7 @@ async fn paused_manual_and_playback_probes_supersede_dormant_units_and_refill_24
                 .unwrap()
                 .is_some();
             let tv_job = store
-                .latest_probe_job_for_scope(&format!("marker-refresh:{}:all", seed.tv_media))
+                .latest_probe_job_for_scope(&format!("manual-probe:{}", seed.tv_media))
                 .unwrap();
             if manual_ok && play_ok && tv_job.as_ref().is_some_and(|job| job.status == "succeeded")
             {
@@ -612,21 +612,25 @@ async fn cancel_leaves_zero_queued_fingerprint_and_status_excludes_removing_libr
         before["queued_metadata"], 0,
         "removing library must be hidden"
     );
-    assert_eq!(before["queued_fingerprint"], 1);
-    assert_eq!(before["total_pending"], 1);
-    assert_eq!(before["libraries"].as_array().unwrap().len(), 1);
+    assert_eq!(before["queued_fingerprint"], 0);
+    assert_eq!(before["total_pending"], 0);
+
+    let fp_before = admin_json(&app, "GET", "/api/v1/probe/fingerprint/status", Value::Null).await;
+    assert_eq!(fp_before["queued_analysis"], 1);
+    assert_eq!(fp_before["total_pending"], 1);
+    assert_eq!(fp_before["libraries"].as_array().unwrap().len(), 1);
 
     let receipt = admin_json(
         &app,
         "POST",
-        "/api/v1/probe/cancel",
+        "/api/v1/probe/fingerprint/cancel",
         json!({ "library_id": tv_lib_id }),
     )
     .await;
     assert_eq!(receipt["cancelled_units"], 1);
 
-    let after = admin_json(&app, "GET", "/api/v1/probe/status", Value::Null).await;
-    assert_eq!(after["queued_fingerprint"], 0);
-    assert_eq!(after["total_pending"], 0);
-    assert!(after["libraries"].as_array().unwrap().is_empty());
+    let fp_after = admin_json(&app, "GET", "/api/v1/probe/fingerprint/status", Value::Null).await;
+    assert_eq!(fp_after["queued_analysis"], 0);
+    assert_eq!(fp_after["total_pending"], 0);
+    assert!(fp_after["libraries"].as_array().unwrap().is_empty());
 }

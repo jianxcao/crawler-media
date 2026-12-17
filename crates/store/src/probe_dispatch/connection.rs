@@ -37,6 +37,55 @@ impl crate::LibraryConnection<'_> {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    pub fn pending_metadata_dispatch_ids_by_queue(
+        &self,
+        include_media: bool,
+        include_marker: bool,
+        local_only: bool,
+        limit: usize,
+    ) -> Result<Vec<ProbeDispatchId>, StoreError> {
+        if limit == 0 || (!include_media && !include_marker) {
+            return Ok(Vec::new());
+        }
+        if include_media && include_marker {
+            return if local_only {
+                self.pending_local_probe_dispatch_ids(ProbeDispatchStage::Metadata, limit)
+            } else {
+                self.pending_probe_dispatch_ids(ProbeDispatchStage::Metadata, limit)
+            };
+        }
+        let kind_predicate = if include_marker {
+            "(j.kind IN ('marker_refresh', 'fingerprint_probe') OR (j.kind = 'media_probe' AND u.force_fingerprint <> 0 AND u.overwrite_markers <> 0))"
+        } else {
+            "(j.kind = 'media_probe' AND NOT (u.force_fingerprint <> 0 AND u.overwrite_markers <> 0))"
+        };
+        let local_predicate = if local_only {
+            "AND lower(f.display_path) NOT LIKE '%.strm'"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT u.job_id, u.file_id
+             FROM probe_job_units u
+             JOIN probe_jobs j ON j.id = u.job_id
+             JOIN library_files f ON f.file_id = u.file_id
+             WHERE u.stage = 'metadata' AND u.status = 'queued'
+               AND j.status IN ('queued', 'running')
+               AND {kind_predicate}
+               {local_predicate}
+             ORDER BY u.job_id LIMIT ?1"
+        );
+        let mut statement = self.library.prepare(&sql)?;
+        let rows = statement.query_map([limit as i64], |row| {
+            Ok(ProbeDispatchId {
+                job_id: row.get(0)?,
+                ledger_id: row.get(1)?,
+                stage: ProbeDispatchStage::Metadata,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn pending_probe_dispatch_ids_for_jobs(
         &self,
         stage: ProbeDispatchStage,

@@ -132,6 +132,26 @@ impl Store {
         self.with_library_read(|db| db.pending_local_probe_dispatch_ids(stage, limit))
     }
 
+    /// Pending `stage = 'metadata'` dispatch IDs filtered by queue ownership
+    /// (`include_media` for pure metadata jobs, `include_marker` for marker/fingerprint
+    /// jobs needing initial duration), so metadata pause and fingerprint pause never block each other.
+    pub fn pending_metadata_dispatch_ids_by_queue(
+        &self,
+        include_media: bool,
+        include_marker: bool,
+        local_only: bool,
+        limit: usize,
+    ) -> Result<Vec<ProbeDispatchId>, StoreError> {
+        self.with_library_read(|db| {
+            db.pending_metadata_dispatch_ids_by_queue(
+                include_media,
+                include_marker,
+                local_only,
+                limit,
+            )
+        })
+    }
+
     /// Pending dispatch IDs restricted to explicit exempt jobs while background
     /// probe execution is paused, plus the subset of `job_ids` that are still active.
     pub fn pending_probe_dispatch_ids_for_jobs(

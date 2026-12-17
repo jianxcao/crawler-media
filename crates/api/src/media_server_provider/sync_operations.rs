@@ -308,7 +308,7 @@ impl ApiServerProvider {
 
         // 播放域时间走注入时钟；`issue_play_session` 的 `issued_at` 是**秒**。
         let now = self.state.playback_clock.now_ms() / 1000;
-        self.bounded_write_store(|store| {
+        let session_id = self.bounded_write_store(|store| {
             store
                 .issue_play_session(
                     user_id,
@@ -320,7 +320,13 @@ impl ApiServerProvider {
                     now,
                 )
                 .map_err(|e| e.to_string())
-        })
+        })?;
+        super::playback::enqueue_playback_metadata_probe(
+            &self.state,
+            &snapshot.file,
+            snapshot.unit,
+        );
+        Ok(session_id)
     }
     pub(super) fn report_playback_event_sync(
         &self,

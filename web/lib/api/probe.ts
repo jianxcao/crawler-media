@@ -41,6 +41,8 @@ export interface FingerprintQueueStatus {
   running_fingerprint: number;
   queued_analysis: number;
   running_analysis?: number;
+  total_pending?: number;
+  libraries?: ProbeLibraryQueueSummary[];
 }
 
 export interface FingerprintCancelOptions {

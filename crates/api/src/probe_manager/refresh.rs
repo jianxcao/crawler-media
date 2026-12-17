@@ -114,7 +114,9 @@ impl ProbeManager {
                 return MarkerDetectEnqueue::Failed(error);
             }
         }
-        if !self.mark_explicit_if_current(&job_id, pause_epoch) && self.background_is_paused() {
+        if !self.mark_explicit_if_current(&job_id, pause_epoch)
+            && self.fingerprint_dispatch_paused()
+        {
             return MarkerDetectEnqueue::Queued {
                 job_id,
                 dispatched: 0,
@@ -187,8 +189,9 @@ impl ProbeManager {
                 reuse_media_info_cache: true,
             })
             .collect::<Vec<_>>();
-        let paused = self.fingerprint_dispatch_paused();
+        let include_fingerprint = self.fingerprint_dispatch_paused();
         let include_metadata = self.background_is_paused();
+        let paused = include_metadata || include_fingerprint;
         let exempt_jobs = if paused {
             self.paused_exempt_jobs_for_ledgers(&ledger_ids)
         } else {
@@ -214,10 +217,11 @@ impl ProbeManager {
                     }
                     let cancelled = if paused {
                         store
-                            .cancel_dormant_queued_units_for_ledgers_scoped(
+                            .cancel_dormant_queued_units_for_ledgers_by_pause(
                                 &ledger_ids,
                                 &exempt_jobs,
                                 include_metadata,
+                                include_fingerprint,
                                 "superseded_by_manual_probe",
                             )
                             .map_err(RefreshPersistErr::Store)?
@@ -259,6 +263,15 @@ impl ProbeManager {
         units: Vec<ProbeUnit>,
     ) -> Result<usize, ProbeEnqueueError> {
         self.enqueue_forced_item_refresh_checked(units, || Ok(()))
+    }
+
+    #[doc(hidden)]
+    pub fn enqueue_forced_item_refresh_for_test(
+        &self,
+        units: Vec<ProbeUnit>,
+    ) -> Result<usize, String> {
+        self.enqueue_forced_item_refresh_checked(units, || Ok(()))
+            .map_err(|err| format!("{err:?}"))
     }
 
     pub(crate) fn enqueue_forced_item_refresh_admitted(
@@ -325,7 +338,7 @@ impl ProbeManager {
                     seasons.insert(season);
                 }
                 unit.force_fingerprint = batch.is_marker;
-                unit.reuse_fingerprint_cache = false;
+                unit.reuse_fingerprint_cache = !batch.is_marker;
                 unit.reuse_media_info_cache = false;
                 unit.overwrite_markers = batch.is_marker;
                 unit.marker_refresh_id = refresh_id;
@@ -365,8 +378,9 @@ impl ProbeManager {
         batches: &[ItemRefreshBatch],
         admitted: impl FnOnce() -> Result<(), ProbeEnqueueError>,
     ) -> Result<(), ProbeEnqueueError> {
-        let paused = self.fingerprint_dispatch_paused();
+        let include_fingerprint = self.fingerprint_dispatch_paused();
         let include_metadata = self.background_is_paused();
+        let paused = include_metadata || include_fingerprint;
         let target_ids: Vec<String> = batches
             .iter()
             .flat_map(|batch| {
@@ -396,10 +410,11 @@ impl ProbeManager {
                 store.with_write_tx(map_store_err, |store| {
                     let cancelled = if paused {
                         store
-                            .cancel_dormant_queued_units_for_ledgers_scoped(
+                            .cancel_dormant_queued_units_for_ledgers_by_pause(
                                 &target_ids,
                                 &exempt_jobs,
                                 include_metadata,
+                                include_fingerprint,
                                 "superseded_by_manual_probe",
                             )
                             .map_err(map_store_err)?
@@ -506,17 +521,15 @@ fn build_item_refresh_batches(
     is_tv: bool,
     units: Vec<ProbeUnit>,
 ) -> Vec<ItemRefreshBatch> {
-    if !is_tv {
-        return vec![make_item_refresh_batch(
-            "media_probe",
-            format!("manual-probe:{media_id}"),
-            false,
-            units,
-        )];
-    }
-    let (marker_units, media_only_units): (Vec<_>, Vec<_>) = units
-        .into_iter()
-        .partition(|unit| super::require_single_unit(&unit.row).is_ok());
+    // Only callers that explicitly set `force_fingerprint && overwrite_markers`
+    // create `marker_refresh` batches. Manual item "重新探测媒体信息" (`POST /items/{id}/probe`)
+    // passes `force_fingerprint: false, overwrite_markers: false` and creates pure `media_probe`.
+    let (marker_units, media_only_units): (Vec<_>, Vec<_>) = units.into_iter().partition(|unit| {
+        is_tv
+            && unit.force_fingerprint
+            && unit.overwrite_markers
+            && super::require_single_unit(&unit.row).is_ok()
+    });
     let mut batches = Vec::new();
     if !marker_units.is_empty() {
         batches.push(make_item_refresh_batch(

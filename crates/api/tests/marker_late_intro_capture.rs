@@ -406,7 +406,7 @@ async fn pending_sibling_initial_captures_defer_premature_late_intro_expansion()
 
     for row in &s.ledgers {
         let mut u = unit(row);
-        u.force_fingerprint = false;
+        u.overwrite_markers = false;
         assert!(s.manager.enqueue(u), "enqueue episode probe");
     }
 

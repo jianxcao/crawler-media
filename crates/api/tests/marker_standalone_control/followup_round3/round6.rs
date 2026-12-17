@@ -199,12 +199,25 @@ async fn cross_season_item_probe_marker_refresh_is_visible_in_each_participating
         .unwrap();
 
     state.probe.try_start_workers();
-    let probe_url = format!("/api/v1/libraries/{lib_a}/items/{shared}/probe");
+    let refresh_units: Vec<_> = [fid_a1, fid_a2]
+        .into_iter()
+        .map(|fid| api::probe_manager::ProbeUnit {
+            row: state.store().file_coverage_by_id(fid).unwrap().unwrap(),
+            kind: domain::MediaKind::Tv,
+            force_fingerprint: true,
+            reuse_fingerprint_cache: false,
+            overwrite_markers: true,
+            reuse_media_info_cache: false,
+            marker_refresh_id: None,
+            job_id: None,
+        })
+        .collect();
     assert_eq!(
-        post_json(&app, &probe_url, json!({ "force_fingerprint": true }))
-            .await
-            .0,
-        StatusCode::OK
+        state
+            .probe
+            .enqueue_forced_item_refresh_for_test(refresh_units)
+            .unwrap(),
+        2
     );
 
     // Seed Library B file after enqueuing J as cross-library control.

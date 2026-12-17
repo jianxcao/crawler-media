@@ -106,6 +106,21 @@ async fn probe_metadata_inner(
         );
         return MetadataOutcome::Complete;
     }
+    let should_fingerprint = unit.force_fingerprint
+        || unit.job_id.as_deref().is_some_and(|job_id| {
+            mgr.store
+                .get_probe_job(job_id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| {
+                    matches!(job.kind.as_str(), "marker_refresh" | "fingerprint_probe")
+                })
+        });
+    if !should_fingerprint {
+        // Pure metadata jobs (`force_fingerprint: false`, e.g. Playback and manual
+        // media-info refresh) always complete at the metadata stage.
+        return MetadataOutcome::Complete;
+    }
     let library_id = unit.row.file.library_id.to_string();
     let explicit_refresh = unit.is_explicit_marker_detection();
     let duration = mgr

@@ -348,7 +348,7 @@ async fn promoting_running_unit_while_paused_continues_into_fingerprint_and_anal
             store
                 .create_probe_job(
                     "queued-tv-meta",
-                    "media_probe",
+                    "marker_refresh",
                     &show.to_string(),
                     Some(1),
                     &format!("ledger:{lid}"),
@@ -369,13 +369,14 @@ async fn promoting_running_unit_while_paused_continues_into_fingerprint_and_anal
     let state = production_state(dir.path(), tracks);
     let clock = Arc::new(api::probe_manager::clock::FakeClock::new(1_000));
     state.probe.set_clock(clock.clone());
-    assert!(state.probe.try_start_workers());
     let app = api::router(state.clone());
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
+    assert!(state.probe.try_start_workers());
 
-    admin_json(&app, "POST", "/api/v1/probe/resume", json!({})).await;
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/resume", json!({})).await;
     entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    admin_json(&app, "POST", "/api/v1/probe/pause", json!({})).await;
-    assert!(state.probe.background_is_paused());
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
+    assert!(state.probe.fingerprint_is_paused());
 
     let active = state
         .store()
@@ -387,7 +388,7 @@ async fn promoting_running_unit_while_paused_continues_into_fingerprint_and_anal
     let ep1_row = state.store().file_coverage_by_id(ep1).unwrap().unwrap();
     let promoted = state
         .probe
-        .request_probe(&ep1_row, ProbeRequestOrigin::Playback)
+        .request_probe(&ep1_row, ProbeRequestOrigin::ManualRetry)
         .unwrap();
     assert_eq!(promoted, ProbeRequestResult::AlreadyRunning);
     assert!(state.probe.has_paused_exempt_work());
@@ -649,11 +650,8 @@ fn overflowed_fingerprint_window_blocks_live_line_jumping_on_direct_admission() 
     ));
     assert!(!manager.holds_dispatch_id(&ep17.to_string()));
 
-    // Free 1 slot in the channel via pause+resume? No: start 1 worker or test via enqueue_force:
-    // Actually enqueue_force while paused also needs testing! Let's check ep18 while overflowed:
-    // Even if we drain 1 item? Wait: fingerprint_rx is private, so let's verify via worker or
-    // check unit test in admission/dispatch for 1-slot drain! Here we also test enqueue_force:
-    manager.pause_background();
+    // Pause the independent fingerprint queue and supersede one dormant fingerprint unit.
+    manager.pause_fingerprint();
     let bg_ep = ep_ids[0];
     assert!(
         store

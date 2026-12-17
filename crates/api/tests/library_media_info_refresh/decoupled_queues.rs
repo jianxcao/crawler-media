@@ -1,0 +1,277 @@
+use super::*;
+
+#[test]
+fn library_markers_refresh_works_when_auto_switches_off_and_rejects_movies() {
+    let fixture = Fixture::new();
+    let _ep1 = fixture.file(1);
+    let _ep2 = fixture.file(2);
+
+    // Ensure auto switches are OFF on the TV library.
+    let store = fixture.state.store();
+    store
+        .set_library_intro_settings(&fixture.library, false, false)
+        .unwrap();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let app = router(fixture.state.clone());
+    let res = runtime
+        .block_on(app.clone().oneshot(request(
+            "POST",
+            &format!("/api/v1/libraries/{}/markers/refresh", fixture.library),
+            Some("management-secret"),
+            json!({ "mode": "missing" }),
+        )))
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = runtime.block_on(json_body(res));
+    assert_eq!(body["data"]["seasons_total"], 1);
+    assert_eq!(body["data"]["seasons_queued"], 1);
+    assert_eq!(body["data"]["files_queued"], 2);
+
+    // Queue counts must be strictly isolated: 0 in metadata queue, 2 in fingerprint queue.
+    let meta_status = runtime.block_on(async {
+        let res = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/probe/status",
+                Some("management-secret"),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        json_body(res).await
+    });
+    assert_eq!(meta_status["data"]["total_pending"], 0);
+
+    let fp_status = runtime.block_on(async {
+        let res = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/probe/fingerprint/status",
+                Some("management-secret"),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        json_body(res).await
+    });
+    assert_eq!(fp_status["data"]["total_pending"], 2);
+    assert_eq!(fp_status["data"]["libraries"].as_array().unwrap().len(), 1);
+
+    // Clearing metadata queue must NOT cancel the marker_refresh jobs.
+    let cancel_meta = runtime
+        .block_on(app.clone().oneshot(request(
+            "POST",
+            "/api/v1/probe/cancel",
+            Some("management-secret"),
+            json!({}),
+        )))
+        .unwrap();
+    assert_eq!(cancel_meta.status(), StatusCode::OK);
+    let cancel_body = runtime.block_on(json_body(cancel_meta));
+    assert_eq!(cancel_body["data"]["cancelled_units"], 0);
+    assert_eq!(store.fingerprint_queue_counts().unwrap().total_pending, 2);
+
+    // Movie library must be rejected.
+    let movie_lib = store.default_library(MediaKind::Movie).unwrap().unwrap();
+    let movie_res = runtime
+        .block_on(app.oneshot(request(
+            "POST",
+            &format!("/api/v1/libraries/{}/markers/refresh", movie_lib.id),
+            Some("management-secret"),
+            json!({ "mode": "missing" }),
+        )))
+        .unwrap();
+    assert_eq!(movie_res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn playback_probe_never_triggers_fingerprint_even_when_library_auto_enabled() {
+    let fixture = Fixture::new();
+    let ep1 = fixture.file(1);
+    let store = fixture.state.store();
+    store
+        .set_library_intro_settings(&fixture.library, true, true)
+        .unwrap();
+
+    // Seed valid media info (duration_ms > 0) so metadata is already valid, while fingerprint is missing.
+    let tracks = library::Tracks {
+        video: Some(library::VideoTrack {
+            codec: Some("h264".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    store
+        .put_file_meta_versioned(
+            &ep1.file_id.to_string(),
+            &tracks,
+            Some(&ep1.version.source_version),
+            Some(2_400_000),
+        )
+        .unwrap();
+
+    let coverage = store.file_coverage_by_id(ep1.file_id).unwrap().unwrap();
+    let result = fixture
+        .state
+        .probe
+        .request_probe(
+            &coverage,
+            api::probe_manager::policy::ProbeRequestOrigin::Playback,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        api::probe_manager::policy::ProbeRequestResult::Complete,
+        "Playback must not enqueue fingerprint work when metadata is already valid"
+    );
+    assert_eq!(store.fingerprint_queue_counts().unwrap().total_pending, 0);
+}
+
+#[test]
+fn metadata_pause_does_not_pause_fingerprint_queue() {
+    let fixture = Fixture::new();
+    fixture.state.probe.pause_background();
+    assert!(fixture.state.probe.background_is_paused());
+    assert!(
+        !fixture.state.probe.fingerprint_is_paused(),
+        "pausing metadata queue must not pause the independent fingerprint queue"
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let app = router(fixture.state.clone());
+    let fp_status = runtime.block_on(async {
+        let res = app
+            .oneshot(request(
+                "GET",
+                "/api/v1/probe/fingerprint/status",
+                Some("management-secret"),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        json_body(res).await
+    });
+    assert_eq!(fp_status["data"]["paused"], false);
+}
+
+#[test]
+fn enabling_library_intro_and_fingerprint_auto_enqueues_existing_episodes() {
+    let fixture = Fixture::new();
+    let ep1 = fixture.file(1);
+    let _ep2 = fixture.file(2);
+    let store = fixture.state.store();
+    store
+        .set_library_intro_settings(&fixture.library, false, false)
+        .unwrap();
+
+    // Seed valid metadata on ep1; leave ep2 without metadata. Both must enter fingerprint queue.
+    let tracks = library::Tracks {
+        video: Some(library::VideoTrack::default()),
+        ..Default::default()
+    };
+    store
+        .put_file_meta_versioned(
+            &ep1.file_id.to_string(),
+            &tracks,
+            Some(&ep1.version.source_version),
+            Some(2_400_000),
+        )
+        .unwrap();
+
+    // Pause both queues so jobs stay durable for deterministic inspection.
+    fixture.state.probe.pause_background();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let app = router(fixture.state.clone());
+    let _ = runtime
+        .block_on(app.clone().oneshot(request(
+            "POST",
+            "/api/v1/probe/fingerprint/pause",
+            Some("management-secret"),
+            json!({}),
+        )))
+        .unwrap();
+
+    let patch_res = runtime
+        .block_on(app.oneshot(request(
+            "PATCH",
+            &format!("/api/v1/libraries/{}", fixture.library),
+            Some("management-secret"),
+            json!({ "detect_intros": true, "enable_fingerprint": true }),
+        )))
+        .unwrap();
+    assert_eq!(patch_res.status(), StatusCode::OK);
+
+    // Wait briefly for the spawned background enqueue task to register both files.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if store.fingerprint_queue_counts().unwrap().total_pending >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let counts = store.fingerprint_queue_counts().unwrap();
+    assert_eq!(
+        counts.total_pending, 2,
+        "enabling detect_intros + enable_fingerprint must enqueue existing TV episodes into the independent fingerprint queue"
+    );
+    assert_eq!(
+        store.probe_queue_summary().unwrap().total_pending,
+        0,
+        "auto-enqueued fingerprint jobs must not inflate metadata queue"
+    );
+}
+
+#[test]
+fn jellyfin_playback_info_enqueues_metadata_probe_even_when_paused() {
+    let fixture = Fixture::new();
+    let ep1 = fixture.file(1);
+    let store = fixture.state.store();
+    // Turn ON auto-fingerprint to prove Jellyfin playback ONLY queues metadata, never fingerprint.
+    store
+        .set_library_intro_settings(&fixture.library, true, true)
+        .unwrap();
+    // Pause metadata queue to prove Jellyfin playback gets pause-exempt metadata probing.
+    fixture.state.probe.pause_background();
+
+    let admin_id = store.admin_user_id().unwrap();
+    let token = "jellyfin-playback-probe-token";
+    store.set_user_token(admin_id, token).unwrap();
+
+    let item_id = domain::TypedItemId::Unit {
+        media: fixture.media,
+        key: domain::UnitKey::new(1, 1),
+    }
+    .to_wire_string();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let app = router(fixture.state.clone());
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/Items/{item_id}/PlaybackInfo"))
+        .header("X-Emby-Token", token)
+        .header(
+            "X-Emby-Authorization",
+            r#"MediaBrowser Client="Infuse", Device="AppleTV", DeviceId="dev-1", Version="8.0""#,
+        )
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = runtime.block_on(app.oneshot(req)).unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let job = store
+        .active_probe_job_for_scope(&format!("ledger:{}", ep1.file_id))
+        .unwrap()
+        .expect("Jellyfin PlaybackInfo must enqueue a metadata probe job");
+    assert_eq!(job.kind, "media_probe");
+    assert_eq!(
+        store.fingerprint_queue_counts().unwrap().total_pending,
+        0,
+        "Jellyfin playback must never enqueue fingerprint work"
+    );
+    assert!(
+        fixture.state.probe.has_paused_exempt_work(),
+        "Jellyfin playback metadata probe must be exempt from background metadata pause"
+    );
+}

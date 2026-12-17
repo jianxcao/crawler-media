@@ -177,7 +177,7 @@ fn bulk_cancel_releases_recovered_capture_stage() {
     check_capture_retirement(|store, _| {
         assert_eq!(
             store
-                .cancel_queued_probe_work(None, "cancelled")
+                .cancel_fingerprint_probe_work(&Default::default(), "cancelled")
                 .unwrap()
                 .cancelled_units,
             1

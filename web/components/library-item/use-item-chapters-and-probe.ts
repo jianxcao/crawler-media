@@ -134,7 +134,7 @@ export function useItemChaptersAndProbe({
       onError,
       onResult: (result) => {
         if (result.already_running) toast.info("该条目已有媒体探测任务正在运行");
-        else toast.success(`已提交 ${result.queued} 个文件的媒体信息与声纹探测`);
+        else toast.success(`已提交 ${result.queued} 个文件的媒体信息探测`);
       },
     });
     itemProbe.current = operation;

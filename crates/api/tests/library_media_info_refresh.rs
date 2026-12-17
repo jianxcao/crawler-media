@@ -542,5 +542,8 @@ fn p2_14_admin_can_refresh_hidden_library_while_member_stays_forbidden() {
     assert_eq!(member_res.status(), StatusCode::FORBIDDEN);
 }
 
+#[path = "library_media_info_refresh/decoupled_queues.rs"]
+mod decoupled_queues;
+
 #[path = "library_media_info_refresh/worker.rs"]
 mod worker;

@@ -2,8 +2,10 @@
 //! summaries. Entity CRUD lives in `library_config`, scans/refresh in `library_scan`,
 //! artwork in `library_artwork`, admin views in `library_admin`.
 
+mod markers;
 mod media_info;
 mod probe;
+pub(crate) use markers::refresh_library_markers;
 pub(crate) use media_info::refresh_library_media_info;
 pub(crate) use probe::{
     enqueue_probes_for_files, enqueue_probes_for_paths, ensure_probe_enqueued,

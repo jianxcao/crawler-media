@@ -34,6 +34,7 @@ export interface LibraryRowActions {
   onOpenPending: (library: MediaLibrary) => void;
   onToggleRefresh: (library: MediaLibrary) => void;
   onMediaInfo: (library: MediaLibrary) => void;
+  onMarkers?: (library: MediaLibrary) => void;
   onOrganize: (library: MediaLibrary) => void;
   onReconcile: (library: MediaLibrary) => void;
   onConsolidate: (library: MediaLibrary) => void;
@@ -297,8 +298,13 @@ function RowMenu({
             刷新元数据
           </DropdownMenu.Item>
           <DropdownMenu.Item onSelect={() => actions.onMediaInfo(library)} className={itemClass}>
-            媒体信息抓取
+            探测媒体信息
           </DropdownMenu.Item>
+          {actions.onMarkers && library.kind === "tv" && (
+            <DropdownMenu.Item onSelect={() => actions.onMarkers!(library)} className={itemClass}>
+              探测片头片尾
+            </DropdownMenu.Item>
+          )}
           <DropdownMenu.Item onSelect={() => actions.onOrganize(library)} className={itemClass}>
             整理文件名
           </DropdownMenu.Item>

@@ -130,6 +130,30 @@ export async function refreshLibraryMediaInfo(
   return receipt;
 }
 
+export type MarkersRefreshMode = "missing" | "force";
+
+export interface MarkersRefreshReceipt {
+  mode: MarkersRefreshMode;
+  seasons_total: number;
+  seasons_queued: number;
+  seasons_skipped: number;
+  files_queued: number;
+  remote_reads_paused: boolean;
+}
+
+/** 整库提交片头片尾探测到独立片头片尾队列（仅电视剧库；库自动开关关闭时也会强制执行）。 */
+export async function refreshLibraryMarkers(
+  id: string,
+  mode: MarkersRefreshMode,
+): Promise<MarkersRefreshReceipt> {
+  return unwrap(
+    request<ApiEnvelope<MarkersRefreshReceipt>>(`/libraries/${id}/markers/refresh`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+  );
+}
+
 /** 上传或替换媒体库的自定义封面（横图）。 */
 export async function uploadLibraryCover(
   libraryId: string,

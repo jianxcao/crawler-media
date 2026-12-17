@@ -23,14 +23,26 @@ async fn library_scoped_cancel_preserves_other_library_unit_in_shared_marker_ref
     let (lib_a, _lib_b, shared, fid_a, fid_b) =
         seed_two_libraries_shared_tv(&state.store(), dir.path(), true);
 
-    let (st_probe, probe_resp) = post_json(
-        &app,
-        &format!("/api/v1/libraries/{lib_a}/items/{shared}/probe"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(st_probe, StatusCode::OK, "{probe_resp}");
-    assert_eq!(probe_resp["queued"], 2);
+    let units: Vec<_> = [fid_a, fid_b]
+        .into_iter()
+        .map(|fid| api::probe_manager::ProbeUnit {
+            row: state.store().file_coverage_by_id(fid).unwrap().unwrap(),
+            kind: domain::MediaKind::Tv,
+            force_fingerprint: true,
+            reuse_fingerprint_cache: false,
+            overwrite_markers: true,
+            reuse_media_info_cache: false,
+            marker_refresh_id: None,
+            job_id: None,
+        })
+        .collect();
+    assert_eq!(
+        state
+            .probe
+            .enqueue_forced_item_refresh_for_test(units)
+            .unwrap(),
+        2
+    );
 
     let unit_a = state
         .store()
@@ -190,13 +202,26 @@ async fn library_scoped_cancel_supports_same_library_file_scope_and_explicit_who
     );
 
     // 1) File-scoped cancel in same-library batch preserves sibling f2.
-    let (st_p1, _) = post_json(
-        &app,
-        &format!("/api/v1/libraries/{lib_id}/items/{media_id}/probe"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(st_p1, StatusCode::OK);
+    let units: Vec<_> = [f1, f2]
+        .into_iter()
+        .map(|fid| api::probe_manager::ProbeUnit {
+            row: state.store().file_coverage_by_id(fid).unwrap().unwrap(),
+            kind: domain::MediaKind::Tv,
+            force_fingerprint: true,
+            reuse_fingerprint_cache: false,
+            overwrite_markers: true,
+            reuse_media_info_cache: false,
+            marker_refresh_id: None,
+            job_id: None,
+        })
+        .collect();
+    assert_eq!(
+        state
+            .probe
+            .enqueue_forced_item_refresh_for_test(units)
+            .unwrap(),
+        2
+    );
     let job1 = state
         .store()
         .latest_probe_unit_for_ledger(&f1.to_string())
@@ -538,14 +563,26 @@ async fn mixed_job_tracks_only_visible_active_units() {
     );
 
     // Enqueue mixed-library marker_refresh batch containing both A and B.
-    let (st_probe, probe_resp) = post_json(
-        &app,
-        &format!("/api/v1/libraries/{lib_a}/items/{shared}/probe"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(st_probe, StatusCode::OK, "{probe_resp}");
-    assert_eq!(probe_resp["queued"], 2, "{probe_resp}");
+    let units: Vec<_> = [fid_a, fid_b]
+        .into_iter()
+        .map(|fid| api::probe_manager::ProbeUnit {
+            row: state.store().file_coverage_by_id(fid).unwrap().unwrap(),
+            kind: domain::MediaKind::Tv,
+            force_fingerprint: true,
+            reuse_fingerprint_cache: false,
+            overwrite_markers: true,
+            reuse_media_info_cache: false,
+            marker_refresh_id: None,
+            job_id: None,
+        })
+        .collect();
+    assert_eq!(
+        state
+            .probe
+            .enqueue_forced_item_refresh_for_test(units)
+            .unwrap(),
+        2
+    );
 
     // 1) Normal member GET Library A -> active=true, job=null, episodes has only A's file.
     let (st_a1, body_a1) = get_markers_json(&app, &url_a, &member_token).await;

@@ -7,6 +7,8 @@ use super::{ProbeJob, ProbeJobUnit, Store, StoreError, counters, map_probe_job, 
 
 #[path = "fingerprint_control/deferred.rs"]
 mod deferred;
+#[path = "fingerprint_control/queue_counts.rs"]
+mod queue_counts;
 #[path = "fingerprint_control/targets.rs"]
 mod targets;
 
@@ -45,12 +47,14 @@ pub struct FingerprintCancelSummary {
     pub cancelled_unit_keys: Vec<(String, String)>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct FingerprintQueueCounts {
     pub queued_fingerprint: usize,
     pub running_fingerprint: usize,
     pub queued_analysis: usize,
     pub running_analysis: usize,
+    pub total_pending: usize,
+    pub libraries: Vec<super::ProbeLibraryQueueSummary>,
 }
 
 impl Store {
@@ -132,46 +136,7 @@ impl crate::LibraryConnection<'_> {
     }
 
     pub fn fingerprint_queue_counts(&self) -> Result<FingerprintQueueCounts, StoreError> {
-        let mut stmt = self.library.prepare(
-            "SELECT u.stage, u.status, COUNT(*)
-             FROM probe_job_units u
-             JOIN probe_jobs j ON j.id = u.job_id
-             JOIN library_files f ON f.file_id = u.file_id
-             JOIN libraries l ON l.library_id = f.library_id
-             WHERE u.stage IN ('fingerprint', 'analysis')
-               AND u.status IN ('queued', 'running')
-               AND j.status IN ('queued', 'running')
-               AND f.missing_at IS NULL
-               AND l.lifecycle_state = 'ready'
-               AND NOT EXISTS (SELECT 1 FROM library_removals r WHERE r.library_id = l.library_id)
-             GROUP BY u.stage, u.status",
-        )?;
-        let mut counts = FingerprintQueueCounts::default();
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?.max(0) as usize,
-            ))
-        })?;
-        for row in rows {
-            match row? {
-                (stage, status, n) if stage == "fingerprint" && status == "queued" => {
-                    counts.queued_fingerprint = n;
-                }
-                (stage, status, n) if stage == "fingerprint" && status == "running" => {
-                    counts.running_fingerprint = n;
-                }
-                (stage, status, n) if stage == "analysis" && status == "queued" => {
-                    counts.queued_analysis = n;
-                }
-                (stage, status, n) if stage == "analysis" && status == "running" => {
-                    counts.running_analysis = n;
-                }
-                _ => {}
-            }
-        }
-        Ok(counts)
+        queue_counts::query_fingerprint_queue_counts(self.library)
     }
 
     pub fn active_or_latest_marker_job_for_season(

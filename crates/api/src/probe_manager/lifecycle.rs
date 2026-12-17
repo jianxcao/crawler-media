@@ -45,13 +45,17 @@ impl ProbeManager {
 
     pub(super) fn purge_cancelled_seen_inner(&self, file_ids: &[String], global_cancel: bool) {
         if global_cancel {
-            self.analysis_schedule.lock().clear_unstarted();
-            self.drain_buffered_dispatch();
+            // Clearing the metadata queue must never clear analysis or drain the
+            // independent fingerprint dispatch channel.
+            self.drain_metadata_dispatch();
         }
         self.prune_exemptions_and_reconcile_promoted_from_store();
         self.reconcile_terminal_active_timings();
         self.evict_inactive_seen_for_files(file_ids);
-        if !self.background_is_paused() || self.has_paused_exempt_work() {
+        if !self.background_is_paused()
+            || !self.fingerprint_dispatch_paused()
+            || self.has_paused_exempt_work()
+        {
             self.wake.notify_waiters();
         }
     }

@@ -541,10 +541,11 @@ impl ProbeManager {
             let _guard = self.pause_state_lock.lock();
             self.pause_epoch.fetch_add(1, Ordering::AcqRel);
             self.background_paused.store(true, Ordering::Release);
-            self.clear_paused_exempt_jobs();
         }
-        self.analysis_schedule.lock().clear_unstarted();
-        self.drain_buffered_dispatch();
+        // Keep active fingerprint exemptions intact: pausing the metadata queue
+        // must never pause or strip exemptions from the independent fingerprint queue.
+        self.retain_fingerprint_exemptions_on_background_resume();
+        self.drain_metadata_dispatch();
     }
 
     pub(crate) fn pause_epoch(&self) -> u64 {
@@ -568,11 +569,6 @@ impl ProbeManager {
             self.retain_fingerprint_exemptions_on_background_resume();
         }
         self.finish_resume_after_epoch(epoch)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_background_paused_flag(&self, paused: bool) {
-        self.background_paused.store(paused, Ordering::Release);
     }
 
     pub fn resume_background(&self) {

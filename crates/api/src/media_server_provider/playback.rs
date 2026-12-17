@@ -102,13 +102,13 @@ pub(super) fn report_event(
         return Ok(());
     };
     let now_ms = provider.state.playback_clock.now_ms();
-    provider.bounded_write_store(|store| {
+    let committed = provider.bounded_write_store(|store| {
     if store
         .is_device_revoked(user_id, &client.device_id)
         .map_err(|error| error.to_string())?
     {
         tracing::warn!(%user_id, device_id = %client.device_id, "Revoked device Jellyfin playback event ignored");
-        return Ok(());
+        return Ok(false);
     }
     let request = ProtocolEvent {
         user_id,
@@ -119,10 +119,10 @@ pub(super) fn report_event(
         now: now_ms / 1000,
     };
     let Some((sid, binding)) = request.bound_session(store)? else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(bound) = request.bound_event(sid, binding, position_ms, paused) else {
-        return Ok(());
+        return Ok(false);
     };
     match store.commit_playback_event(&bound, now_ms) {
         Ok(store::playback::EventOutcome::Applied) => {
@@ -139,8 +139,43 @@ pub(super) fn report_event(
             return Err(error.to_string());
         }
     }
+    Ok(true)
+    })?;
+    if committed && matches!(event, PlaybackEvent::Playing) {
+        let unit = (target.season != UNIT_WHOLE)
+            .then(|| domain::UnitKey::new(target.season, target.episode));
+        enqueue_playback_metadata_probe(&provider.state, &target.file, unit);
+    }
     Ok(())
-    })
+}
+
+/// Enqueue pure media-info probing on Jellyfin/Emby playback (matching Web playback:
+/// exempt from background metadata queue pause, never triggers intro/outro fingerprinting).
+pub(super) fn enqueue_playback_metadata_probe(
+    state: &crate::management::ApiState,
+    file: &domain::LibraryFile,
+    unit: Option<domain::UnitKey>,
+) {
+    let coverage = state
+        .store
+        .file_coverage_by_id(file.file_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| domain::FileCoverage {
+            path_key: String::new(),
+            file: file.clone(),
+            units: unit.into_iter().collect(),
+        });
+    if let Err(error) = state.probe.request_probe(
+        &coverage,
+        crate::probe_manager::policy::ProbeRequestOrigin::Playback,
+    ) {
+        tracing::warn!(
+            %error,
+            file_id = %file.file_id,
+            "Jellyfin 播放触发媒体信息探测入队失败，保留后续重试"
+        );
+    }
 }
 
 struct ProtocolEvent<'a> {

@@ -94,7 +94,7 @@ export function ItemChaptersSection({
               type="button"
               disabled={probing}
               onClick={onProbeMedia}
-              title="清空该条目全部文件的流信息/章节/片头片尾缓存并重新后台探测（视频流、音轨、字幕、声纹）"
+              title="重新读取该条目文件的视频流、音轨、字幕与时长信息（不改动片头片尾与声纹）"
               className="rounded-md border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-white/60 transition hover:bg-white/[0.08] hover:text-white/90 disabled:opacity-40"
             >
               {probing ? "探测中…" : "重新探测媒体信息"}

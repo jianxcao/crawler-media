@@ -9,6 +9,9 @@ use std::sync::atomic::Ordering;
 use store::{ProbeDispatchId, ProbeDispatchStage};
 use tokio::sync::mpsc;
 
+#[path = "dispatch/pending.rs"]
+mod pending;
+
 use super::{ProbeManager, ProbeUnit, probe};
 use crate::scrape_store::ScrapeStoreExt;
 
@@ -289,12 +292,18 @@ impl ProbeManager {
                 self.wake_ready_deferred_seasons();
                 return false;
             }
-            self.inherit_metadata_pause_hints(
-                current_job_id,
-                &fingerprint_job_id,
-                ledger_id,
-                parent,
-            );
+            if work.unit.is_explicit_marker_detection() {
+                self.inherit_metadata_pause_hints(
+                    current_job_id,
+                    &fingerprint_job_id,
+                    ledger_id,
+                    parent,
+                );
+            } else {
+                self.unmark_unit_paused_exempt(current_job_id, ledger_id);
+                self.unmark_unit_promoted(current_job_id, ledger_id);
+                self.unmark_job_paused_exempt(current_job_id);
+            }
             work.unit.job_id = Some(fingerprint_job_id);
             work.start_job = true;
             true
@@ -438,9 +447,9 @@ impl ProbeManager {
         }
     }
 
-    /// Drain unstarted queued items buffered in the in-memory channels without
-    /// touching SQLite or interrupting any active read.
-    pub(super) fn drain_buffered_dispatch(&self) {
+    /// Drain unstarted metadata items buffered in the in-memory channel without
+    /// touching SQLite, active reads, or the independent fingerprint channel.
+    pub(super) fn drain_metadata_dispatch(&self) {
         let metadata_drained = {
             let mut guard = self.metadata_rx.lock();
             let mut ids = Vec::new();
@@ -451,6 +460,22 @@ impl ProbeManager {
             }
             ids
         };
+        if !metadata_drained.is_empty() {
+            let mut seen = self.seen.lock();
+            for id in &metadata_drained {
+                super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
+            }
+        }
+        for _ in &metadata_drained {
+            self.metadata_stage_finished();
+        }
+        self.metadata_overflowed.store(false, Ordering::Release);
+    }
+
+    /// Drain unstarted queued items buffered in the in-memory channels without
+    /// touching SQLite or interrupting any active read.
+    pub(super) fn drain_buffered_dispatch(&self) {
+        self.drain_metadata_dispatch();
         let fingerprint_drained = {
             let mut guard = self.fingerprint_rx.lock();
             let mut ids = Vec::new();
@@ -461,19 +486,12 @@ impl ProbeManager {
             }
             ids
         };
-        if !metadata_drained.is_empty() || !fingerprint_drained.is_empty() {
+        if !fingerprint_drained.is_empty() {
             let mut seen = self.seen.lock();
-            for id in &metadata_drained {
-                super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
-            }
             for id in &fingerprint_drained {
                 super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
             }
         }
-        for _ in &metadata_drained {
-            self.metadata_stage_finished();
-        }
-        self.metadata_overflowed.store(false, Ordering::Release);
         self.fingerprint_overflowed.store(false, Ordering::Release);
     }
 
@@ -482,7 +500,7 @@ impl ProbeManager {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        if !self.background_is_paused() {
+        if !self.background_is_paused() || !self.fingerprint_dispatch_paused() {
             self.fill_metadata();
         }
         if !self.fingerprint_dispatch_paused() {
@@ -496,6 +514,12 @@ impl ProbeManager {
         }
     }
 
+    pub(super) fn fill_marker_metadata_window_now(&self) {
+        if !self.shutting_down.load(Ordering::SeqCst) && !self.fingerprint_dispatch_paused() {
+            self.fill_metadata();
+        }
+    }
+
     /// Top up a window once emptied or at half-drain when durable backlog overflowed.
     /// While paused, only explicit exempt jobs and units are refilled.
     pub(super) fn refill_drained_windows(&self) {
@@ -504,17 +528,17 @@ impl ProbeManager {
         }
         let has_exempt = self.has_paused_exempt_work();
         let meta_paused = self.background_is_paused();
-        if !meta_paused || has_exempt {
+        let fp_paused = self.fingerprint_dispatch_paused();
+        if !meta_paused || !fp_paused || has_exempt {
             let metadata_free = self.metadata_tx.capacity();
             if metadata_free == METADATA_WINDOW
-                || (meta_paused && metadata_free > 0)
+                || ((meta_paused || fp_paused) && metadata_free > 0)
                 || (self.metadata_overflowed.load(Ordering::Acquire)
                     && metadata_free >= METADATA_WINDOW / 2)
             {
                 self.fill_metadata();
             }
         }
-        let fp_paused = self.fingerprint_dispatch_paused();
         if !fp_paused || has_exempt {
             let fingerprint_free = self.fingerprint_tx.capacity();
             if fingerprint_free == FINGERPRINT_WINDOW
@@ -523,59 +547,6 @@ impl ProbeManager {
                     && fingerprint_free >= FINGERPRINT_WINDOW / 2)
             {
                 self.fill_fingerprint();
-            }
-        }
-    }
-
-    fn pending_stage_ids(
-        &self,
-        stage: ProbeDispatchStage,
-        window: usize,
-    ) -> Option<Vec<ProbeDispatchId>> {
-        let store = self.store.as_ref();
-        let remote_paused = self.remote_reads_are_paused();
-        let stage_paused = match stage {
-            ProbeDispatchStage::Metadata => self.background_is_paused(),
-            ProbeDispatchStage::Fingerprint | ProbeDispatchStage::Analysis => {
-                self.fingerprint_dispatch_paused()
-            }
-        };
-        if stage_paused {
-            let exempt_jobs = self.paused_exempt_job_ids();
-            let exempt_units = self.paused_exempt_unit_pairs();
-            if exempt_jobs.is_empty() && exempt_units.is_empty() {
-                return None;
-            }
-            match store.library_read_snapshot(|conn| {
-                conn.pending_probe_dispatch_ids_for_exemptions(
-                    stage,
-                    &exempt_jobs,
-                    &exempt_units,
-                    remote_paused,
-                    window + 1,
-                )
-            }) {
-                Ok(Ok((ids, active_jobs, active_units))) => {
-                    self.prune_inactive_exempt_jobs(&exempt_jobs, &active_jobs);
-                    self.prune_inactive_exempt_units(&exempt_units, &active_units);
-                    return Some(ids);
-                }
-                Ok(Err(error)) | Err(error) => {
-                    tracing::error!(%error, ?stage, "读取暂停豁免派发窗口失败");
-                    return None;
-                }
-            }
-        }
-        let result = if remote_paused {
-            store.pending_local_probe_dispatch_ids(stage, window + 1)
-        } else {
-            store.pending_probe_dispatch_ids(stage, window + 1)
-        };
-        match result {
-            Ok(ids) => Some(ids),
-            Err(error) => {
-                tracing::error!(%error, ?stage, "读取派发窗口失败");
-                None
             }
         }
     }

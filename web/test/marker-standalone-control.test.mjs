@@ -234,8 +234,8 @@ test("FingerprintSettingsCard controls standalone workers, shows honest pause ba
   });
 
   const textAfterRetry = collectText(renderer.toJSON());
-  assert.match(textAfterRetry, /受全局探测暂停限制/);
-  assert.doesNotMatch(textAfterRetry, /声纹队列已启用/);
+  assert.match(textAfterRetry, /声纹队列已启用/);
+  assert.doesNotMatch(textAfterRetry, /受全局探测暂停限制/);
 
   await act(async () => {
     t.mock.timers.tick(3000);

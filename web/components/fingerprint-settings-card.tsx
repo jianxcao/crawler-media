@@ -17,12 +17,6 @@ function queueBadge(queue: FingerprintQueueStatus): { label: string; restricted:
   if (queue.paused) {
     return { label: "声纹队列已暂停", restricted: true };
   }
-  if (queue.background_paused && queue.remote_reads_paused) {
-    return { label: "受全局探测暂停限制 · 远程读取已暂停", restricted: true };
-  }
-  if (queue.background_paused) {
-    return { label: "受全局探测暂停限制", restricted: true };
-  }
   if (queue.remote_reads_paused) {
     return { label: "远程读取已暂停", restricted: true };
   }

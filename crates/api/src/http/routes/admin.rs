@@ -182,6 +182,10 @@ pub(super) fn admin_metadata_routes() -> Router<ApiState> {
             post(library::refresh_library_media_info),
         )
         .route(
+            "/libraries/{id}/markers/refresh",
+            post(library::refresh_library_markers),
+        )
+        .route(
             "/libraries/{id}/metadata/refresh",
             post(library_scan::refresh_metadata),
         )

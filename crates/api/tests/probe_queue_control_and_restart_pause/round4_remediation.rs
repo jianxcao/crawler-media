@@ -158,14 +158,15 @@ async fn retiring_last_exempt_unit_via_delete_files_fails_paused_marker_refresh_
     let (eps, other_lib_id) = seed_round4_delete_fixture(dir.path());
     let state = production_state(dir.path(), CountingTracks::new(false));
     let app = api::router(state.clone());
-    assert!(state.probe.background_is_paused());
+    super::admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
+    assert!(state.probe.fingerprint_is_paused());
     assert!(state.probe.try_start_workers());
 
-    // Promote ep1 via playback so it completes capture and enters stage = 'analysis'.
+    // Promote ep1 via manual retry so it completes capture and enters stage = 'analysis'.
     let row1 = state.store().file_coverage_by_id(eps[0]).unwrap().unwrap();
     state
         .probe
-        .request_probe(&row1, ProbeRequestOrigin::Playback)
+        .request_probe(&row1, ProbeRequestOrigin::ManualRetry)
         .unwrap();
     poll_until(|| in_analysis(&state, eps[0])).await;
 
@@ -193,13 +194,14 @@ async fn retiring_last_exempt_unit_via_delete_files_fails_paused_marker_refresh_
         .unwrap();
 
     // Stop workers before promoting ep3 so `(job_id, ep3)` stays queued in `paused_exempt_units`,
-    // then delete ep3 (and ep1's promotion is reset via pause_background + re-promote ep3).
+    // then delete ep3 (and ep1's promotion is reset via fingerprint pause + re-promote ep3).
     state.probe.shutdown_workers().await.unwrap();
-    state.probe.pause_background();
+    super::admin_json(&app, "POST", "/api/v1/probe/fingerprint/resume", json!({})).await;
+    super::admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
     let row3 = state.store().file_coverage_by_id(eps[2]).unwrap().unwrap();
     state
         .probe
-        .request_probe(&row3, ProbeRequestOrigin::Playback)
+        .request_probe(&row3, ProbeRequestOrigin::ManualRetry)
         .unwrap();
     assert!(state.probe.has_paused_exempt_work());
 
@@ -210,7 +212,7 @@ async fn retiring_last_exempt_unit_via_delete_files_fails_paused_marker_refresh_
     super::admin_json(
         &app,
         "POST",
-        "/api/v1/probe/cancel",
+        "/api/v1/probe/fingerprint/cancel",
         json!({ "library_id": other_lib_id }),
     )
     .await;

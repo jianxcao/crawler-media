@@ -63,7 +63,7 @@ pub(crate) async fn patch(State(state): State<ApiState>, Json(body): Json<Value>
         return err(StatusCode::BAD_REQUEST, "probe.invalid", &message);
     }
     let workers = req.workers;
-    match persist_and_publish_settings(&state, move |app| {
+    match persist_and_publish_settings(&state, false, move |app| {
         let current = load_settings_in_app(app)?;
         Ok(FingerprintProbeSettings {
             workers,
@@ -95,6 +95,7 @@ fn load_settings_in_app(
 
 async fn persist_and_publish_settings<F>(
     state: &ApiState,
+    explicit_pause: bool,
     compute_next: F,
 ) -> Result<FingerprintProbeSettings, Response>
 where
@@ -112,7 +113,11 @@ where
                 app.put_setting(crate::settings_keys::PROBE_FINGERPRINT, &raw)?;
                 // Keep publication ordered with concurrent saves. Pure in-memory admission
                 // update; performs no DB/file IO and never interrupts active reads.
-                probe.publish_fingerprint_settings(next);
+                if explicit_pause {
+                    probe.publish_fingerprint_pause_request(next);
+                } else {
+                    probe.publish_fingerprint_settings(next);
+                }
                 Ok(next)
             })
             .map_err(store_error)
@@ -137,13 +142,13 @@ async fn save_and_apply(
     state: &ApiState,
     settings: FingerprintProbeSettings,
 ) -> Result<Response, Response> {
-    let saved = persist_and_publish_settings(state, move |_| Ok(settings)).await?;
+    let saved = persist_and_publish_settings(state, false, move |_| Ok(settings)).await?;
     tracing::info!(?saved, "片头片尾声纹队列设置已保存并生效");
     Ok(ok(json!(saved)).into_response())
 }
 
 async fn update_paused(state: &ApiState, paused: bool) -> Result<(), Response> {
-    let _ = persist_and_publish_settings(state, move |app| {
+    let _ = persist_and_publish_settings(state, paused, move |app| {
         let current = load_settings_in_app(app)?;
         Ok(FingerprintProbeSettings {
             workers: current.workers,
@@ -175,6 +180,8 @@ async fn build_status_response(state: &ApiState) -> Response {
             "running_fingerprint": counts.running_fingerprint,
             "queued_analysis": counts.queued_analysis,
             "running_analysis": counts.running_analysis,
+            "total_pending": counts.total_pending,
+            "libraries": counts.libraries,
         }))
         .into_response()
     })

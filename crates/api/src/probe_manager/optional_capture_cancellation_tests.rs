@@ -322,9 +322,15 @@ fn renew_paused_episode_after_reopen(pause_again: bool) {
     };
     assert_eq!(reused, job_id);
     if pause_again {
-        restart.pause_background();
-        // Resume metadata only after explicitly clearing every previous exemption.
-        restart.resume_background();
+        // Pausing the fingerprint queue again revokes the previously renewed fingerprint exemption.
+        restart.publish_fingerprint_settings(crate::probe_settings::FingerprintProbeSettings {
+            workers: 1,
+            paused: false,
+        });
+        restart.publish_fingerprint_settings(crate::probe_settings::FingerprintProbeSettings {
+            workers: 1,
+            paused: true,
+        });
         assert!(!restart.has_paused_exempt_work());
     }
 
@@ -336,23 +342,38 @@ fn renew_paused_episode_after_reopen(pause_again: bool) {
         .unwrap()
         .block_on(async {
             assert!(restart.try_start_workers());
-            let metadata = wait_for_terminal(&reopened, &job_id).await;
-            let captured = tokio::time::timeout(std::time::Duration::from_secs(2), captured).await;
-            drop(release);
-            restart.shutdown_workers().await.unwrap();
-            assert_eq!(metadata.status, "succeeded");
-            assert_eq!(
-                reopened.get_probe_job("automatic-after-restart").unwrap().unwrap().status, "queued",
-                "the renewed explicit intent must not resume automatic fingerprint work"
-            );
             if pause_again {
+                let captured =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), captured).await;
+                drop(release);
+                restart.shutdown_workers().await.unwrap();
                 assert!(captured.is_err(), "a later pause must revoke the renewed request");
+                assert_eq!(
+                    reopened.get_probe_job(&job_id).unwrap().unwrap().status,
+                    "queued",
+                    "pausing the fingerprint queue again must keep the unstarted marker job queued"
+                );
             } else {
+                let metadata = wait_for_terminal(&reopened, &job_id).await;
+                let captured =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), captured).await;
+                drop(release);
+                restart.shutdown_workers().await.unwrap();
+                assert_eq!(metadata.status, "succeeded");
                 assert!(
                     matches!(captured, Ok(Ok(_))),
                     "the renewed explicit episode still stalled after its metadata-to-fingerprint handoff"
                 );
             }
+            assert_eq!(
+                reopened
+                    .get_probe_job("automatic-after-restart")
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "queued",
+                "the renewed explicit intent must not resume automatic fingerprint work"
+            );
         });
 }
 

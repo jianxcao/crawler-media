@@ -178,7 +178,7 @@ fn probe_item_blocking(
             row,
             kind: media_kind,
             force_fingerprint: false,
-            reuse_fingerprint_cache: false,
+            reuse_fingerprint_cache: true,
             overwrite_markers: false,
             reuse_media_info_cache: false,
             marker_refresh_id: None,
@@ -190,7 +190,7 @@ fn probe_item_blocking(
         .enqueue_forced_item_refresh_admitted(units, &state)
     {
         Ok(queued) => {
-            tracing::info!(media_id = %media_id, queued, total, "手动触发探测：已持久化整条目媒体信息与声纹任务");
+            tracing::info!(media_id = %media_id, queued, total, "手动触发探测：已持久化整条目媒体信息任务");
             ok(json!({ "queued": queued, "already_running": false })).into_response()
         }
         Err(crate::probe_manager::ProbeEnqueueError::AlreadyRunning) => {

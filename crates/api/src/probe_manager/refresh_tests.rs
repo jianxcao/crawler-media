@@ -93,9 +93,9 @@ fn round1_audit_forced_item_refresh_transfers_scan_ack_and_respects_pause_epoch(
     let unit = ProbeUnit {
         row: cov,
         kind: MediaKind::Tv,
-        force_fingerprint: false,
+        force_fingerprint: true,
         reuse_fingerprint_cache: false,
-        overwrite_markers: false,
+        overwrite_markers: true,
         reuse_media_info_cache: false,
         marker_refresh_id: None,
         job_id: None,
