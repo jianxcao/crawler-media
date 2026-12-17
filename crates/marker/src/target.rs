@@ -274,9 +274,31 @@ pub fn read_strm_url(path: &Path) -> Option<String> {
     let content = String::from_utf8(buf).ok()?;
     content
         .lines()
-        .map(|line| line.trim())
+        .map(|line| line.trim().trim_start_matches('\u{feff}').trim())
         .find(|line| {
-            !line.is_empty() && (line.starts_with("http://") || line.starts_with("https://"))
+            !line.is_empty()
+                && (line
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                    || line
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
         })
         .map(|s| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_strm_url_handles_utf8_bom_and_uppercase_scheme() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let strm = dir.path().join("ep1.strm");
+        std::fs::write(&strm, "\u{feff}HTTPS://nas.example/video.mkv\n").unwrap();
+        assert_eq!(
+            read_strm_url(&strm).as_deref(),
+            Some("HTTPS://nas.example/video.mkv")
+        );
+    }
 }

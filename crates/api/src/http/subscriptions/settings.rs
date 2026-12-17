@@ -91,8 +91,16 @@ fn cleanup_completed_blocking(state: &ApiState, user_id: UserId) -> Response {
         match crate::completion::delete_completed_subscription_only(state, subscribe.id, None) {
             Ok(true) => deleted_ids.push(subscribe.id.to_string()),
             Ok(false) => {}
+            Err(store::StoreError::WriteBusy) => {
+                return crate::http::store_wait::busy_response();
+            }
             Err(error) => {
-                tracing::warn!(subscribe_id = %subscribe.id, %error, "批量清理已完成订阅失败");
+                tracing::error!(subscribe_id = %subscribe.id, %error, "批量清理已完成订阅失败");
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store.error",
+                    &error.to_string(),
+                );
             }
         }
     }

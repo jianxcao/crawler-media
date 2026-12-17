@@ -43,7 +43,6 @@ export const JOB_TYPE_LABELS: Record<string, string> = {
   subscribe_rss: "RSS 抓取",
   transfer: "文件转移",
   scrape: "元数据刮削",
-  check_in: "站点签到",
   catalog_refresh: "刷新目录元数据",
   watch_intake: "目录监控入库",
 };

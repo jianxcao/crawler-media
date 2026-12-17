@@ -247,12 +247,13 @@ fn catalog_names(media: &Media) -> impl Iterator<Item = &str> {
         .chain(media.aliases.iter().map(String::as_str))
 }
 
-/// 当 Media 本身没有年份时，从上层目录名（如 `新生 (2024)`）补提取参考年份。
+/// 当 Media 本身没有年份时，仅从作品自身所在目录（跳过纯季目录后的第一个非季父目录，
+/// 如 `新生 (2024)`）补提取参考年份，绝不向上爬入分类目录或媒体库根路径误取容器年份。
 pub(super) fn extract_year_from_path(sample_path: &Path) -> Option<u16> {
     let mut current = sample_path.parent();
     let mut depth = 0;
     while let Some(dir) = current {
-        if depth >= 4 {
+        if depth >= 3 {
             break;
         }
         depth += 1;
@@ -260,11 +261,9 @@ pub(super) fn extract_year_from_path(sample_path: &Path) -> Option<u16> {
             && !is_season_dir_name(name)
         {
             let parsed = release::parse(name);
-            if parsed.confidence != domain::Confidence::Low
-                && let Some(year) = parsed.year
-            {
-                return Some(year);
-            }
+            return (parsed.confidence != domain::Confidence::Low)
+                .then_some(parsed.year)
+                .flatten();
         }
         current = dir.parent();
     }
@@ -361,4 +360,28 @@ fn normalize_title(t: &str) -> String {
         })
         .collect::<String>()
         .to_lowercase()
+}
+
+#[cfg(test)]
+mod path_year_tests {
+    use super::extract_year_from_path;
+    use std::path::Path;
+
+    #[test]
+    fn extract_year_from_path_stops_at_work_dir_and_ignores_ancestor_category_year() {
+        assert_eq!(
+            extract_year_from_path(Path::new("/media/tv/2024新剧/某剧/Season 1/S01E01.mkv")),
+            None
+        );
+        assert_eq!(
+            extract_year_from_path(Path::new(
+                "/media/tv/2024新剧/某剧 (2025)/Season 1/S01E01.mkv"
+            )),
+            Some(2025)
+        );
+        assert_eq!(
+            extract_year_from_path(Path::new("/media/movies/2023合集/某片/movie.mkv")),
+            None
+        );
+    }
 }

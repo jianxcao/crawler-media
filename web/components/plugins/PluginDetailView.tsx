@@ -403,7 +403,7 @@ export function PluginDetailView({
                 onClick={() => selectTab("main")}
                 className={`rounded-full px-4 py-1.5 text-sub font-medium transition ${
                   effectiveTab === "main" || effectiveTab === "page"
-                    ? "bg-[var(--accent)] text-white"
+                    ? "bg-[var(--accent)] text-[var(--accent-ink)]"
                     : "bg-white/[0.05] text-[var(--text-muted)] hover:bg-white/[0.09] hover:text-[var(--text)]"
                 }`}
               >
@@ -415,7 +415,7 @@ export function PluginDetailView({
               onClick={() => selectTab("config")}
               className={`rounded-full px-4 py-1.5 text-sub font-medium transition ${
                 effectiveTab === "config"
-                  ? "bg-[var(--accent)] text-white"
+                  ? "bg-[var(--accent)] text-[var(--accent-ink)]"
                   : "bg-white/[0.05] text-[var(--text-muted)] hover:bg-white/[0.09] hover:text-[var(--text)]"
               }`}
             >
@@ -474,7 +474,7 @@ export function PluginDetailView({
                   onClick={() => setAdvancedTab(item.id)}
                   className={`rounded-full px-3.5 py-1 text-caption font-medium transition ${
                     advancedTab === item.id
-                      ? "bg-[var(--accent)] text-white"
+                      ? "bg-[var(--accent)] text-[var(--accent-ink)]"
                       : "bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text)]"
                   }`}
                 >

@@ -68,6 +68,7 @@ fn reconcile(
     let id = library_id.parse().map_err(store::StoreError::from)?;
     let mut cursor = None;
     let mut total = LedgerPresenceResult::default();
+    let mut affected_media = Vec::new();
     loop {
         let mut observations = publish_presence(lease, || {
             let store = state.store.as_ref();
@@ -97,18 +98,22 @@ fn reconcile(
         // Never cancel from the observed input: it may have been skipped as stale.
         state.probe.presence_committed(&result.applied);
         if result.missing > 0 || result.deleted > 0 {
-            let affected_media: Vec<_> = observations
-                .iter()
-                .filter(|obs| obs.presence == FilePresence::Missing)
-                .map(|obs| obs.file.file.media_id)
-                .collect();
-            crate::completion::reactivate_completed_for_media(state, &affected_media);
+            affected_media.extend(
+                observations
+                    .iter()
+                    .filter(|obs| obs.presence == FilePresence::Missing)
+                    .map(|obs| obs.file.file.media_id),
+            );
         }
         prune_deleted_sidecars(state, lease, &scope, &observations, &result)?;
         total.missing += result.missing;
         total.restored += result.restored;
         total.deleted += result.deleted;
         total.skipped += result.skipped;
+    }
+    if !affected_media.is_empty() {
+        // Run outside `_pending_claims` and `_claims` mutexes (and cached-only, zero HTTP IO).
+        crate::completion::reactivate_completed_for_media(state, &affected_media);
     }
     tracing::info!(
         library_id,

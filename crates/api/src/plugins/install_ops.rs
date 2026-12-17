@@ -110,11 +110,7 @@ pub(super) fn grant_signed_ui_trust_in_app(
     now: i64,
     action_path: &str,
 ) -> Result<(), PluginServiceError> {
-    if !matches!(
-        version_meta.signature_status.as_str(),
-        "signed" | "repository" | "local"
-    ) || validated.manifest.ui.is_none()
-    {
+    if version_meta.signature_status != "signed" || validated.manifest.ui.is_none() {
         return Ok(());
     }
     let Some(ui_bundle) = validated.ui.as_ref() else {

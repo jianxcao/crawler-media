@@ -124,22 +124,25 @@ pub(super) fn report_event(
     let Some(bound) = request.bound_event(sid, binding, position_ms, paused) else {
         return Ok(false);
     };
-    match store.commit_playback_event(&bound, now_ms) {
+    let applied = match store.commit_playback_event(&bound, now_ms) {
         Ok(store::playback::EventOutcome::Applied) => {
             tracing::debug!(session_id=%bound.session_id,"Jellyfin Playback event committed");
+            true
         }
         Ok(store::playback::EventOutcome::IgnoredStale) => {
             tracing::warn!(session_id=%bound.session_id,"Stale Jellyfin Playback event ignored");
+            false
         }
         Err(store::StoreError::Protected(error) | store::StoreError::Missing(error)) => {
             tracing::warn!(session_id=%bound.session_id, %error, "Jellyfin Playback event ignored due to protected/missing target");
+            false
         }
         Err(error) => {
             tracing::error!(session_id=%bound.session_id,%error,"Jellyfin Playback event failed");
             return Err(error.to_string());
         }
-    }
-    Ok(true)
+    };
+    Ok(applied)
     })?;
     if committed && matches!(event, PlaybackEvent::Playing) {
         let unit = (target.season != UNIT_WHOLE)
@@ -154,18 +157,23 @@ pub(super) fn report_event(
 pub(super) fn enqueue_playback_metadata_probe(
     state: &crate::management::ApiState,
     file: &domain::LibraryFile,
-    unit: Option<domain::UnitKey>,
+    _unit: Option<domain::UnitKey>,
 ) {
-    let coverage = state
-        .store
-        .file_coverage_by_id(file.file_id)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| domain::FileCoverage {
-            path_key: String::new(),
-            file: file.clone(),
-            units: unit.into_iter().collect(),
-        });
+    if !state.instance_writable() || state.require_write_admitted().is_err() {
+        return;
+    }
+    let Some(coverage) = state.store.file_coverage_by_id(file.file_id).ok().flatten() else {
+        return;
+    };
+    if coverage.file.publication != domain::FilePublication::Published
+        || coverage.file.presence != domain::FilePresence::Present
+        || !state
+            .store
+            .library_accepts_work(&coverage.file.library_id.to_string())
+            .unwrap_or(false)
+    {
+        return;
+    }
     if let Err(error) = state.probe.request_probe(
         &coverage,
         crate::probe_manager::policy::ProbeRequestOrigin::Playback,

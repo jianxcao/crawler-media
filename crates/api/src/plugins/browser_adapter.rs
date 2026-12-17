@@ -244,6 +244,64 @@ fn blocked_browser_addr(msg: impl Into<String>) -> ApiError {
     }
 }
 
+pub(super) fn block_cdp_endpoints_in_policy(
+    mut policy: net_guard::TargetPolicy,
+    browser: &indexer::Browser,
+    site_cdp: Option<&str>,
+) -> net_guard::TargetPolicy {
+    let mut raw_endpoints: Vec<String> = Vec::new();
+    if let Ok(cfg) = browser.effective_config() {
+        if let Some(ep) = cfg.endpoint.as_deref()
+            && !ep.trim().is_empty()
+        {
+            raw_endpoints.push(ep.to_string());
+        }
+        if let Some(ep) = cfg.managed_endpoint.as_deref()
+            && !ep.trim().is_empty()
+        {
+            raw_endpoints.push(ep.to_string());
+        }
+    }
+    if let Some(ep) = site_cdp
+        && !ep.trim().is_empty()
+    {
+        raw_endpoints.push(ep.to_string());
+    }
+    for raw in raw_endpoints {
+        let Some(cdp_norm) = normalize_cdp_endpoint(&raw) else {
+            continue;
+        };
+        let cdp_host_lc = cdp_norm
+            .origin
+            .host
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if let Some(cdp_ip) = cdp_norm.host_is_ip {
+            policy = policy.with_blocked_self(SocketAddr::new(cdp_ip, cdp_norm.port));
+            if cdp_ip.is_loopback() {
+                policy = policy.with_blocked_self(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    cdp_norm.port,
+                ));
+                policy = policy.with_blocked_self(SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    cdp_norm.port,
+                ));
+            }
+        } else if cdp_host_lc == "localhost" || cdp_host_lc.ends_with(".localhost") {
+            policy = policy.with_blocked_self(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                cdp_norm.port,
+            ));
+            policy = policy.with_blocked_self(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                cdp_norm.port,
+            ));
+        }
+    }
+    policy
+}
+
 fn normalize_cdp_endpoint(raw: &str) -> Option<net_guard::NormalizedTarget> {
     let trimmed = raw.trim();
     let http_equiv = if let Some(rest) = trimmed.strip_prefix("ws://") {
@@ -296,6 +354,8 @@ fn validate_browser_site_target_with_resolver(
     if let Some(self_addr) = ctx.deps.self_listen {
         policy = policy.with_blocked_self(self_addr);
     }
+    policy =
+        block_cdp_endpoints_in_policy(policy, &ctx.deps.browser, obs.site().cdp_url.as_deref());
     if let Ok(cfg) = ctx.deps.browser.effective_config()
         && let Ok(Some((cdp_raw, _))) = cfg.resolve(obs.site().cdp_url.as_deref())
         && let Some(cdp_norm) = normalize_cdp_endpoint(&cdp_raw)
@@ -307,28 +367,6 @@ fn validate_browser_site_target_with_resolver(
             .to_ascii_lowercase();
         if cdp_norm.port == site_norm.port && cdp_host_lc == host_lc {
             return Err(blocked_browser_addr("browser target matches CDP endpoint"));
-        }
-        if let Some(cdp_ip) = cdp_norm.host_is_ip {
-            policy = policy.with_blocked_self(SocketAddr::new(cdp_ip, cdp_norm.port));
-            if cdp_ip.is_loopback() {
-                policy = policy.with_blocked_self(SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    cdp_norm.port,
-                ));
-                policy = policy.with_blocked_self(SocketAddr::new(
-                    IpAddr::V6(Ipv6Addr::LOCALHOST),
-                    cdp_norm.port,
-                ));
-            }
-        } else if cdp_host_lc == "localhost" || cdp_host_lc.ends_with(".localhost") {
-            policy = policy.with_blocked_self(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                cdp_norm.port,
-            ));
-            policy = policy.with_blocked_self(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-                cdp_norm.port,
-            ));
         }
     }
 

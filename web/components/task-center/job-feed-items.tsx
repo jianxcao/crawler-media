@@ -32,7 +32,6 @@ const ACTIVE_JOB_ACTIONS: Record<string, string> = {
   subscribe_rss: "正在抓取 RSS",
   transfer: "正在转移文件",
   scrape: "正在刮削元数据",
-  check_in: "正在打卡签到",
   catalog_refresh: "正在刷新元数据",
   watch_intake: "正在导入监控目录",
 };
@@ -50,7 +49,6 @@ const COMPLETED_JOB_ACTIONS: Record<string, string> = {
   subscribe_rss: "RSS 抓取",
   transfer: "文件转移",
   scrape: "元数据刮削",
-  check_in: "打卡签到",
   catalog_refresh: "元数据刷新",
   watch_intake: "目录导入",
 };

@@ -1121,6 +1121,7 @@ test("Item 8: MaintenanceJobSettings preserves operations_days and uses toast.er
       useToast: () => ({ success() {}, error() {}, info() {} }),
     },
     "@/components/maintenance-job-settings": { MaintenanceJobSettings: () => null },
+    "@/lib/permissions": { usePermissions: () => ({ isAdmin: true }) },
     "@/lib/use-visible-polling": { useVisiblePolling: () => {} },
     "@/lib/api/jobs": {
       isMaintenanceJob: (j) => j.kind === "jobs_retention",

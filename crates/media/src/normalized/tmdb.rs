@@ -318,14 +318,17 @@ fn check_translations(
 
             if lang_matches && country_matches {
                 let data = tr.get("data");
-                if let Some(ov) = data.and_then(|d| d.get("overview")).and_then(Value::as_str)
-                    && !ov.is_empty()
+                if let Some(ov) = data
+                    .and_then(|d| d.get("overview"))
+                    .and_then(Value::as_str)
+                    .map(crate::parse::strip_zero_width)
+                    .filter(|s| !s.is_empty())
                 {
                     let actual_locale = match iso_country {
                         Some(c) if !c.is_empty() => Some(format!("{iso_lang}-{c}")),
                         _ => Some(iso_lang.to_string()),
                     };
-                    fields.overview = FieldValue::Value(ov.to_string());
+                    fields.overview = FieldValue::Value(ov);
                     origins.insert(
                         "overview".into(),
                         SourceFieldOrigin {
@@ -338,7 +341,11 @@ fn check_translations(
                         },
                     );
                 }
-                if let Some(tag) = data.and_then(|d| d.get("tagline")).and_then(Value::as_str) {
+                if let Some(tag) = data
+                    .and_then(|d| d.get("tagline"))
+                    .and_then(Value::as_str)
+                    .map(crate::parse::strip_zero_width)
+                {
                     let actual_locale = match iso_country {
                         Some(c) if !c.is_empty() => Some(format!("{iso_lang}-{c}")),
                         _ => Some(iso_lang.to_string()),
@@ -357,7 +364,7 @@ fn check_translations(
                             },
                         );
                     } else {
-                        fields.tagline = FieldValue::Value(tag.to_string());
+                        fields.tagline = FieldValue::Value(tag);
                         origins.insert(
                             "tagline".into(),
                             SourceFieldOrigin {

@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 
+import { Modal } from "@/components/modal";
 import { cleanupCompletedSubscriptions } from "@/lib/api/subscription-settings";
 
 export function CleanupCompletedSubscriptionsAction({
@@ -40,60 +41,51 @@ export function CleanupCompletedSubscriptionsAction({
           setError(null);
           setConfirmOpen(true);
         }}
-        className="btn-glass inline-flex items-center gap-1.5 px-3 py-1.5 text-sub font-medium text-white/85 transition hover:text-white"
+        className="btn-glass inline-flex items-center gap-1.5 px-3 py-1.5 text-sub font-medium text-[var(--text)] transition"
       >
         清理已完成订阅 ({completedCount})
       </button>
 
-      {confirmOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="cleanup-completed-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-sm"
-          onClick={() => {
-            if (!busy) setConfirmOpen(false);
-          }}
-        >
-          <div
-            className="w-full max-w-md rounded-2xl border border-white/12 bg-[var(--surface-elevated,#141720)] p-6 shadow-2xl"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <h3
-              id="cleanup-completed-title"
-              className="text-body font-semibold text-white"
+      <Modal
+        open={confirmOpen}
+        onClose={() => {
+          if (!busy) setConfirmOpen(false);
+        }}
+        label={`清理 ${completedCount} 条已完成订阅`}
+        width="md"
+      >
+        <div className="p-6">
+          <h3 className="text-body font-semibold text-[var(--text)]">
+            清理 {completedCount} 条已完成订阅？
+          </h3>
+          <p className="mt-2.5 text-sub leading-6 text-[var(--text-muted)]">
+            仅删除已处于「已完成」状态的订阅记录及其定时搜索任务，
+            <strong className="font-medium text-[var(--text)]">
+              不会删除媒体库中的视频文件，也不会删除下载器里的种子
+            </strong>
+            。进行中和已暂停的订阅不受影响。
+          </p>
+          {error && <p className="mt-3 text-xs text-[var(--danger)]">{error}</p>}
+          <div className="mt-5 flex items-center justify-end gap-2.5">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmOpen(false)}
+              className="btn-glass px-3.5 py-1.5 text-sub font-medium disabled:opacity-50"
             >
-              清理 {completedCount} 条已完成订阅？
-            </h3>
-            <p className="mt-2.5 text-sub leading-6 text-[var(--text-muted)]">
-              仅删除已处于「已完成」状态的订阅记录及其定时搜索任务，
-              <strong className="font-medium text-white/85">
-                不会删除媒体库中的视频文件，也不会删除下载器里的种子
-              </strong>
-              。进行中和已暂停的订阅不受影响。
-            </p>
-            {error && <p className="mt-3 text-xs text-[var(--danger)]">{error}</p>}
-            <div className="mt-5 flex items-center justify-end gap-2.5">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setConfirmOpen(false)}
-                className="btn-glass px-3.5 py-1.5 text-sub font-medium text-white/80 disabled:opacity-50"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleConfirm()}
-                className="rounded-lg bg-white/90 px-4 py-1.5 text-sub font-semibold text-black transition hover:bg-white disabled:opacity-50"
-              >
-                {busy ? "清理中…" : "确认清理"}
-              </button>
-            </div>
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleConfirm()}
+              className="btn-accent px-4 py-1.5 text-sub font-semibold disabled:opacity-50"
+            >
+              {busy ? "清理中…" : "确认清理"}
+            </button>
           </div>
         </div>
-      )}
+      </Modal>
     </>
   );
 }

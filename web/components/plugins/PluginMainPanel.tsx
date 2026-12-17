@@ -151,7 +151,7 @@ export function PluginMainPanel({
                     }}
                     className={`rounded-full px-3.5 py-1.5 text-sub font-medium transition ${
                       selected
-                        ? "bg-[var(--accent)] text-white"
+                        ? "bg-[var(--accent)] text-[var(--accent-ink)]"
                         : "bg-white/[0.05] text-[var(--text-muted)] hover:bg-white/[0.09] hover:text-[var(--text)]"
                     }`}
                   >

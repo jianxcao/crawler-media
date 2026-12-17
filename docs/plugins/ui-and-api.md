@@ -275,7 +275,7 @@ GET operation 纯读不推进工作；轮询页面可见时进行，按服务端
 | POST `/plugin-reauth` | `password,purpose` | 200 短期且绑定主体/purpose的reauth_token | A；认证不修改资源revision |
 | POST `/settings/plugins/developer/enable` | `reauth_token` | 200 设置 | A+R / Settings |
 | POST `/settings/plugins/developer/disable` | `{}` | 202 Op | A / Settings |
-| POST `/plugin-uploads` | multipart `upload_id,file:.cmplugin,signature:.minisig?`，摘要头 | 201 `upload_id,hash,signature_status,expires_at` | A+R / 新建0；正常模式只收已信任签名包，未签名仅开发模式 |
+| POST `/plugin-uploads` | multipart `upload_id,file:.cmplugin,signature:.minisig?`，摘要头 | 201 `upload_id,hash,signature_status,expires_at` | A / 新建0；允许本地上传未签名 `.cmplugin`（标记 `local`，UI 须经 `plugin-ui-trust` 重新鉴权显式信任）；提供签名时必须通过已信任公钥校验 |
 | GET `/plugins/:id/browser-availability` | `site_id,purpose:search/maintenance` | 200 BrowserAvailability | A |
 | POST `/plugins/:id/browser-checks` | `site_id,purpose` | 202 Op；不导航Site | A / Plugin |
 | GET `/plugins/:id/endpoint-keys` | 无 | 200 key元数据；不回显secret | A |

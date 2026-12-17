@@ -58,7 +58,7 @@ impl ProbeManager {
                 }
             }
         }
-        (!combined.is_empty()).then_some(combined)
+        Some(combined)
     }
 
     fn pending_exempt_stage_ids(

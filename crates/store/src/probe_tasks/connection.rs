@@ -31,6 +31,28 @@ impl crate::LibraryConnection<'_> {
         scope_key: &str,
         units: &[ProbeJobUnitSpec<'_>],
     ) -> Result<bool, StoreError> {
+        self.create_probe_job_at_stage(
+            id,
+            kind,
+            media_id,
+            season,
+            scope_key,
+            units,
+            super::super::ProbeDispatchStage::for_job_kind(kind),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_probe_job_at_stage(
+        &self,
+        id: &str,
+        kind: &str,
+        media_id: &str,
+        season: Option<u32>,
+        scope_key: &str,
+        units: &[ProbeJobUnitSpec<'_>],
+        initial_stage: super::super::ProbeDispatchStage,
+    ) -> Result<bool, StoreError> {
         if units.is_empty() {
             return Ok(false);
         }
@@ -96,7 +118,7 @@ impl crate::LibraryConnection<'_> {
                         unit.reuse_fingerprint_cache,
                         unit.overwrite_markers,
                         unit.reuse_media_info_cache,
-                        super::super::ProbeDispatchStage::for_job_kind(kind).as_str(),
+                        initial_stage.as_str(),
                         file_revision,
                         source_version,
                     ],

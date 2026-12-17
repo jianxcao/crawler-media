@@ -216,8 +216,16 @@ fn request_participant_followup(
         && !manager.is_job_paused_exempt(job_id)
         && (claim_unit_exempt || manager.job_has_unit_exemption_or_promotion(job_id))
     {
-        manager.mark_unit_paused_exempt(job_id.clone(), id.clone());
-        manager.mark_unit_promoted(job_id.clone(), id.clone());
+        manager.mark_unit_paused_exempt(
+            job_id.clone(),
+            id.clone(),
+            crate::probe_manager::PauseQueueKind::Fingerprint,
+        );
+        manager.mark_unit_promoted(
+            job_id.clone(),
+            id.clone(),
+            crate::probe_manager::PauseQueueKind::Fingerprint,
+        );
         if !manager.should_defer_remote_dispatch(&participant.context().target.file.path) {
             manager.dispatch_promoted_unit(job_id, id, store::ProbeDispatchStage::Fingerprint);
         }

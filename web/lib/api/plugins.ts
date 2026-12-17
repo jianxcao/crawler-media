@@ -429,15 +429,6 @@ export interface ExecuteUpgradeRequest {
   trust_ui?: boolean; expected_tasks?: PluginTaskRevision[];
 }
 export interface PluginSettingsView { developer_mode: boolean; revision: number; updated_at: string | null; updated_by: string | null }
-export interface TrustKeyView {
-  key_id: string; label: string; public_key: string; fingerprint: string; status: string;
-  revision: number; associated_package_count: number; created_at: string; created_by: string;
-  revoked_at: string | null; revoked_by: string | null; revoked_reason: string | null;
-}
-export interface TrustKeyPreparationView {
-  preparation_id: string; key_id: string; label: string; public_key: string;
-  fingerprint: string; consent_token: string; expires_at: string;
-}
 
 /**
  * Cookie-only preflight check BEFORE loading remote federation assets.
@@ -717,32 +708,6 @@ export function enableDeveloperMode(reauthToken: string, expectedRevision: numbe
 
 export function disableDeveloperMode(expectedRevision: number | string): Promise<OperationAdminView> {
   return writeJson("POST", "/settings/plugins/developer/disable", {}, { expectedRevision });
-}
-
-export function listTrustKeys(init?: RequestInit): Promise<{ items: TrustKeyView[]; next_cursor: string | null }> {
-  return unwrapPaged(request<ApiEnvelope<TrustKeyView[]>>("/plugin-trust-keys?limit=100", init));
-}
-
-export function prepareTrustKey(publicKey: string, label: string): Promise<TrustKeyPreparationView> {
-  return unwrap(request<ApiEnvelope<TrustKeyPreparationView>>("/plugin-trust-keys/prepare", { method: "POST", body: JSON.stringify({ public_key: publicKey, label }) }));
-}
-
-export function createTrustKey(body: {
-  label?: string;
-  public_key: string;
-  fingerprint: string;
-  consent_token: string;
-  reauth_token: string;
-}): Promise<TrustKeyView> {
-  return writeJson("POST", "/plugin-trust-keys", body, { expectedRevision: "0" });
-}
-
-export function revokeTrustKey(
-  keyId: string,
-  body: { reason: string; reauth_token: string },
-  expectedRevision: number | string,
-): Promise<OperationAdminView> {
-  return writeJson("POST", `/plugin-trust-keys/${encodeURIComponent(keyId)}/revoke`, body, { expectedRevision });
 }
 
 const TERMINAL_OPERATION_STATES = ["succeeded", "failed", "rejected", "cancelled"];

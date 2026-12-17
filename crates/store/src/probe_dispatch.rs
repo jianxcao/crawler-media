@@ -53,7 +53,7 @@ impl ProbeDispatchStage {
     }
 
     /// The stage a newly created unit starts in, derived from the job kind.
-    pub(crate) fn for_job_kind(kind: &str) -> Self {
+    pub fn for_job_kind(kind: &str) -> Self {
         if kind == "fingerprint_probe" {
             Self::Fingerprint
         } else {

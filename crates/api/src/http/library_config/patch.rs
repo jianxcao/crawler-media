@@ -70,9 +70,26 @@ pub(super) fn apply(
     })
 }
 
+static AUTO_FINGERPRINT_ENQUEUE_ACTIVE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<domain::LibraryId>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
+
+struct AutoFingerprintEnqueueGuard(domain::LibraryId);
+
+impl Drop for AutoFingerprintEnqueueGuard {
+    fn drop(&mut self) {
+        AUTO_FINGERPRINT_ENQUEUE_ACTIVE.lock().remove(&self.0);
+    }
+}
+
 fn spawn_library_auto_fingerprint_enqueue(state: ApiState, library_id: domain::LibraryId) {
+    if !AUTO_FINGERPRINT_ENQUEUE_ACTIVE.lock().insert(library_id) {
+        return;
+    }
+    let guard = AutoFingerprintEnqueueGuard(library_id);
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         enqueue_library_auto_fingerprints_blocking(&state, library_id);
+        drop(guard);
         return;
     };
     handle.spawn(async move {
@@ -80,6 +97,7 @@ fn spawn_library_auto_fingerprint_enqueue(state: ApiState, library_id: domain::L
         let _ = state
             .fs_work
             .run_to_completion(move || {
+                let _guard = guard;
                 enqueue_library_auto_fingerprints_blocking(&worker, library_id);
             })
             .await;
@@ -87,9 +105,36 @@ fn spawn_library_auto_fingerprint_enqueue(state: ApiState, library_id: domain::L
 }
 
 fn enqueue_library_auto_fingerprints_blocking(state: &ApiState, library_id: domain::LibraryId) {
+    let lib_str = library_id.to_string();
+    let lease = match state.library_work.acquire_optional(
+        &state.store,
+        &lib_str,
+        crate::library_lifecycle::LibraryWorkKind::AutomaticDetection,
+    ) {
+        Ok(lease) => lease,
+        Err(error) => {
+            tracing::debug!(%library_id, ?error, "媒体库当前不接受自动片头片尾补入队，跳过");
+            return;
+        }
+    };
     let mut cursor = None;
     let mut queued = 0usize;
     loop {
+        if lease.control().is_cancelled()
+            || !state.instance_writable()
+            || !state.store.library_accepts_work(&lib_str).unwrap_or(false)
+        {
+            break;
+        }
+        let still_enabled = state
+            .store
+            .get_library(&lib_str)
+            .ok()
+            .flatten()
+            .is_some_and(|lib| lib.detect_intros && lib.enable_fingerprint);
+        if !still_enabled {
+            break;
+        }
         let page = match state.store.list_file_coverage_page(library_id, cursor, 100) {
             Ok(page) => page,
             Err(error) => {
@@ -103,6 +148,9 @@ fn enqueue_library_auto_fingerprints_blocking(state: &ApiState, library_id: doma
         cursor = page.last().map(|row| row.file.file_id);
         let has_more = page.len() == 100;
         for row in page {
+            if lease.control().is_cancelled() || !state.instance_writable() {
+                break;
+            }
             if row.file.publication != domain::FilePublication::Published
                 || row.file.presence != domain::FilePresence::Present
                 || row.units.len() != 1

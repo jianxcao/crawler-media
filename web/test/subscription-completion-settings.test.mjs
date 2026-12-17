@@ -30,6 +30,10 @@ test("subscription settings section mounts auto-delete toggle and subscriptions 
   assert.match(card, /不会删除媒体库文件或下载器中的种子/);
   assert.match(cleanup, /清理已完成订阅/);
   assert.match(cleanup, /不会删除媒体库中的视频文件/);
+  assert.match(cleanup, /<Modal\b/);
+  assert.doesNotMatch(cleanup, /#141720/);
+  assert.match(card, /setLoaded\(false\)/);
+  assert.match(card, /重试/);
   assert.match(glassView, /<CleanupCompletedSubscriptionsAction/);
   assert.match(nfView, /<CleanupCompletedSubscriptionsAction/);
 });

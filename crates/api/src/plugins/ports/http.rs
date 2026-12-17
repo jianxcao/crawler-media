@@ -274,7 +274,7 @@ fn base_policy(ctx: &ActiveInvocation) -> TargetPolicy {
     if let Some(self_addr) = ctx.deps.self_listen {
         policy = policy.with_blocked_self(self_addr);
     }
-    policy
+    super::super::browser_adapter::block_cdp_endpoints_in_policy(policy, &ctx.deps.browser, None)
 }
 
 fn prepare_public_url(
@@ -620,7 +620,11 @@ fn prepare_site_relative(
     )?;
     let url = build_site_target_url(&site_norm, &site_origin, target);
 
-    let mut policy = base_policy(ctx).with_allowed_origin(site_origin.clone(), vec!["/".into()]);
+    let mut policy = super::super::browser_adapter::block_cdp_endpoints_in_policy(
+        base_policy(ctx).with_allowed_origin(site_origin.clone(), vec!["/".into()]),
+        &ctx.deps.browser,
+        obs.site().cdp_url.as_deref(),
+    );
     if let Some(ip) = site_norm.host_is_ip
         && !is_cloud_metadata_ip(ip)
         && ctx.deps.plugin_http_policy_override.is_none()
@@ -708,5 +712,66 @@ fn map_net_guard_error(err: NetGuardError) -> ApiError {
             retry_after_ms: None,
             operation_id: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn cdp_endpoints_are_blocked_in_plugin_http_policy() {
+        let cfg = indexer::BrowserConfig {
+            enabled: true,
+            endpoint: Some("http://127.0.0.1:9222".into()),
+            managed_endpoint: Some("http://localhost:9333".into()),
+        };
+        let browser = indexer::Browser::new(cfg);
+        let policy = super::super::super::browser_adapter::block_cdp_endpoints_in_policy(
+            TargetPolicy::production(),
+            &browser,
+            Some("http://192.168.10.20:9444"),
+        );
+        assert!(policy.is_self_blocked(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9222)));
+        assert!(policy.is_self_blocked(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9222)));
+        assert!(policy.is_self_blocked(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9333)));
+        assert!(policy.is_self_blocked(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9333)));
+        assert!(policy.is_self_blocked(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 10, 20)),
+            9444
+        )));
+    }
+
+    #[test]
+    fn manifest_http_cannot_get_private_exception_for_blocked_cdp_endpoints() {
+        let cfg = indexer::BrowserConfig {
+            enabled: true,
+            endpoint: Some("http://127.0.0.1:9222".into()),
+            managed_endpoint: Some("http://localhost:9333".into()),
+        };
+        let browser = indexer::Browser::new(cfg);
+        let policy = super::super::super::browser_adapter::block_cdp_endpoints_in_policy(
+            TargetPolicy::production().with_benchmark_fake_ip_domains(true),
+            &browser,
+            Some("http://192.168.10.20:9444"),
+        );
+        for raw in [
+            "http://127.0.0.1:9222",
+            "http://127.0.0.1:9333",
+            "http://[::1]:9333",
+            "http://192.168.10.20:9444",
+        ] {
+            let dest_norm = normalize_url(raw, true).unwrap();
+            assert!(
+                crate::http_fetcher::private_endpoint_exception_for_norm(
+                    &dest_norm,
+                    &policy,
+                    vec!["/".into()],
+                )
+                .is_none(),
+                "CDP endpoint `{raw}` must never receive a PrivateEndpointException"
+            );
+        }
     }
 }

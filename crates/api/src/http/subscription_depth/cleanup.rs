@@ -67,6 +67,15 @@ pub(crate) async fn season_cleanup(
     } else {
         (0, 0)
     };
+    let media_id = snapshot.media.id;
+    drop(_reservation);
+    if binned > 0 {
+        let reactivate_state = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::completion::reactivate_completed_for_media(&reactivate_state, &[media_id]);
+        })
+        .await;
+    }
     ok(json!({
         "queued": true,
         "binned": binned,
@@ -303,8 +312,7 @@ async fn cleanup_library_files(
     seasons: &[u32],
     kept_seasons: &HashSet<u32>,
 ) -> Result<usize, Response> {
-    let report =
-        crate::http::file_delete::delete_coverages(state, rows, "subscription_deleted").await?;
+    let report = crate::http::file_delete::delete_coverages(state, rows, "season_cleanup").await?;
     let clean_seasons: Vec<u32> = if report.errors.is_empty() {
         seasons
             .iter()

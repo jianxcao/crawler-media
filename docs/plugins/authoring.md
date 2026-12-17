@@ -485,9 +485,9 @@ crawler-media plugin dev ./traffic-policy --instance http://127.0.0.1:18765
 
 ### 8.3 安装、签名、升级和数据
 
-发布物先计算整个 `.cmplugin` 的 SHA-256，再用已钉扎 Ed25519/minisign 发布者密钥签名；仓库索引提供 id/version/hash/download URL/key_id，宿主独立验包。首次信任由 Admin 明确导入/核验公钥，不把远程索引自报的新公钥自动当可信。密钥轮换需旧钥签署或 Admin 重新确认；撤销的包不再激活。
+发布物先计算整个 `.cmplugin` 的 SHA-256；可选使用已钉扎 Ed25519/minisign 发布者密钥签名。仓库索引提供 id/version/hash/download URL（以及可选 signature_url），宿主独立校验包体与 SHA-256；若提供签名，则必须通过已信任公钥验签。若需启用签名校验，首次信任由 Admin 明确导入/核验公钥，不把远程索引自报的新公钥自动当可信；撤销的密钥不再激活对应包。
 
-解包拒绝绝对路径、`..`、符号链接、重复路径、大小写碰撞与未声明可执行文件；限制条目数、单文件/总解压大小和压缩比。UI所有chunks/CSS/资产与包共同签名，不借业务endpoint返回脚本。签名正确只证明发布者和完整性，不证明代码安全；后端权限/world/出站策略仍强制执行，前端另外由 Admin 经重新鉴权按包 digest 确认同页面执行信任。未签名包只能在Admin开启的开发模式侧载，关闭开发模式立即停用。
+解包拒绝绝对路径、`..`、符号链接、重复路径、大小写碰撞与未声明可执行文件；限制条目数、单文件/总解压大小和压缩比。UI 所有 chunks/CSS/资产随包共同校验，不借业务 endpoint 返回脚本。即使签名正确也只证明发布者和完整性，不证明代码安全；后端权限/world/出站策略仍强制执行。已签名包可在安装/升级时按确认自动信任 UI，未签名仓库包与本地上传包必须在安装后由 Admin 经密码重新鉴权（`plugin-ui-trust`）按包 digest 显式授予 UI 执行信任。
 
 升级先并排校验新包、精确 API/world、权限差异、配置 schema 与 `state_schema`（即主设计 state-version），再进行明确激活。权限增加必须重新授予。state schema 相同且新配置验证通过可复用已有数据；state schema 不同则拒绝保留 KV 激活，必须由 Admin 导出后明确清空重置或取消升级。没有 `lifecycle.migrate`、自动 DB migration、旧字段 fallback 或静默清空 KV；不通过外置迁移工具形成另一套自动兼容流程。
 

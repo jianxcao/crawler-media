@@ -11,6 +11,20 @@ use crate::ApiState;
 
 pub(crate) const COMPLETED: &str = "completed";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompletionCheck {
+    Complete,
+    Incomplete,
+    /// Transient catalog/storage/snapshot failure: never treat as a confirmed missing file.
+    Indeterminate,
+}
+
+enum CompletionUnits {
+    Units(Vec<(Option<u32>, Option<u32>)>),
+    NotComplete,
+    Indeterminate,
+}
+
 pub(crate) fn auto_delete_completed_enabled(store: &store::Store) -> bool {
     store
         .get_setting(crate::settings_keys::SUBSCRIBE_AUTO_DELETE_COMPLETED)
@@ -33,10 +47,9 @@ fn is_ended_show_status(status: &str) -> bool {
 /// - Open TV windows (`episode_to: None`) resolve to the season's episode list
 ///   only when the catalog explicitly marks the show as `Ended` / `Canceled`
 ///   and none of the listed episodes have a future air date.
-fn completion_units(
-    state: &ApiState,
-    subscribe: &Subscribe,
-) -> Option<Vec<(Option<u32>, Option<u32>)>> {
+/// - When `cached_only` is true, only durable local catalog cache is consulted
+///   (never external HTTP IO), returning `Indeterminate` on cache miss.
+fn completion_units(state: &ApiState, subscribe: &Subscribe, cached_only: bool) -> CompletionUnits {
     match subscribe.coverage {
         Coverage::Movie
         | Coverage::Tv {
@@ -44,28 +57,60 @@ fn completion_units(
             ..
         } => {
             let units = subscribe.coverage.units();
-            (!units.is_empty()).then_some(units)
+            if units.is_empty() {
+                CompletionUnits::NotComplete
+            } else {
+                CompletionUnits::Units(units)
+            }
         }
         Coverage::Tv {
             season,
             episode_from,
             episode_to: None,
         } => {
-            let media = state.store.get_media(subscribe.media_id).ok().flatten()?;
+            let media = match state.store.get_media(subscribe.media_id) {
+                Ok(Some(media)) => media,
+                Ok(None) => return CompletionUnits::NotComplete,
+                Err(_) => return CompletionUnits::Indeterminate,
+            };
             if media.kind != MediaKind::Tv {
-                return None;
+                return CompletionUnits::NotComplete;
             }
-            let tmdb_id = media.tmdb_id.as_deref()?;
+            let Some(tmdb_id) = media.tmdb_id.as_deref() else {
+                return CompletionUnits::NotComplete;
+            };
             // Catalog calls must run without holding any Store lock.
-            let meta = state
-                .catalog
-                .metadata(MediaKind::Tv, tmdb_id)
-                .ok()
-                .flatten()?;
+            let meta = if cached_only {
+                match state.catalog.cached_metadata_with_preferences(
+                    MediaKind::Tv,
+                    tmdb_id,
+                    &[],
+                    &[],
+                ) {
+                    Ok(Some(meta)) => meta,
+                    Ok(None) | Err(_) => return CompletionUnits::Indeterminate,
+                }
+            } else {
+                match state.catalog.metadata(MediaKind::Tv, tmdb_id) {
+                    Ok(Some(meta)) => meta,
+                    Ok(None) => return CompletionUnits::NotComplete,
+                    Err(_) => return CompletionUnits::Indeterminate,
+                }
+            };
             if !meta.status.as_deref().is_some_and(is_ended_show_status) {
-                return None;
+                return CompletionUnits::NotComplete;
             }
-            let episodes = state.catalog.season_episodes(tmdb_id, season).ok()?;
+            let episodes = if cached_only {
+                match state.catalog.cached_season_episodes(tmdb_id, season) {
+                    Ok(Some(episodes)) => episodes,
+                    Ok(None) | Err(_) => return CompletionUnits::Indeterminate,
+                }
+            } else {
+                match state.catalog.season_episodes(tmdb_id, season) {
+                    Ok(episodes) => episodes,
+                    Err(_) => return CompletionUnits::Indeterminate,
+                }
+            };
             let today = crate::compact_time::local_date(crate::job_loop::unix_now());
             let mut units = Vec::new();
             for ep in episodes {
@@ -78,11 +123,15 @@ fn completion_units(
                     .and_then(|date| date.get(..10))
                     .is_some_and(|date| date > today.as_str())
                 {
-                    return None;
+                    return CompletionUnits::NotComplete;
                 }
                 units.push((Some(season), Some(ep.episode_number)));
             }
-            (!units.is_empty()).then_some(units)
+            if units.is_empty() {
+                CompletionUnits::NotComplete
+            } else {
+                CompletionUnits::Units(units)
+            }
         }
     }
 }
@@ -90,18 +139,36 @@ fn completion_units(
 /// Every unit of a bounded (or TMDB-ended open-window), non-wash coverage owns
 /// a file that still exists.
 pub(crate) fn library_complete(state: &ApiState, subscribe: &Subscribe) -> bool {
+    library_complete_state(state, subscribe, false) == CompletionCheck::Complete
+}
+
+fn library_complete_state(
+    state: &ApiState,
+    subscribe: &Subscribe,
+    cached_only: bool,
+) -> CompletionCheck {
     if subscribe.wash_cut {
-        return false;
+        return CompletionCheck::Incomplete;
     }
-    units_on_disk(state, subscribe)
+    units_on_disk_state(state, subscribe, cached_only)
 }
 
 /// Every unit of the coverage has a fact whose file exists.
 /// Unlike `library_complete`, wash-cut subscriptions are not excluded.
 pub(crate) fn units_on_disk(state: &ApiState, subscribe: &Subscribe) -> bool {
+    units_on_disk_state(state, subscribe, false) == CompletionCheck::Complete
+}
+
+fn units_on_disk_state(
+    state: &ApiState,
+    subscribe: &Subscribe,
+    cached_only: bool,
+) -> CompletionCheck {
     // G-L1: only facts inside the subscription's target library count.
-    let Some(units) = completion_units(state, subscribe) else {
-        return false;
+    let units = match completion_units(state, subscribe, cached_only) {
+        CompletionUnits::Units(units) => units,
+        CompletionUnits::NotComplete => return CompletionCheck::Incomplete,
+        CompletionUnits::Indeterminate => return CompletionCheck::Indeterminate,
     };
     let kind = match subscribe.coverage {
         Coverage::Movie => domain::MediaKind::Movie,
@@ -110,14 +177,19 @@ pub(crate) fn units_on_disk(state: &ApiState, subscribe: &Subscribe) -> bool {
     let Ok(facts) =
         crate::subscribe_library_read::read_subscribe_library_facts(state, subscribe, kind)
     else {
-        return false;
+        return CompletionCheck::Indeterminate;
     };
-    units.iter().all(|(season, episode)| {
+    let all_present = units.iter().all(|(season, episode)| {
         facts
             .get(*season, *episode)
             .and_then(|fact| fact.path.as_deref())
             .is_some_and(|path| std::path::Path::new(path).exists())
-    })
+    });
+    if all_present {
+        CompletionCheck::Complete
+    } else {
+        CompletionCheck::Incomplete
+    }
 }
 
 /// Caller holds this Subscribe's guard; no observation or notification runs here.
@@ -300,9 +372,16 @@ pub(crate) fn skip_search(state: &ApiState, subscribe: &mut Subscribe) -> bool {
     if subscribe.tracking_state != COMPLETED {
         return false;
     }
-    if library_complete(state, subscribe) {
-        crate::subscribe_job_sync::sync_now_best_effort(state, subscribe.id);
-        return true;
+    match library_complete_state(state, subscribe, false) {
+        CompletionCheck::Complete => {
+            crate::subscribe_job_sync::sync_now_best_effort(state, subscribe.id);
+            return true;
+        }
+        CompletionCheck::Indeterminate => {
+            tracing::warn!(subscribe_id = %subscribe.id, "目录或台账快照暂不可用，保持 completed 跳过搜索");
+            return true;
+        }
+        CompletionCheck::Incomplete => {}
     }
     let revived = reactivate_completed_subscribe(state, subscribe);
     match revived {
@@ -365,7 +444,9 @@ pub(crate) fn reactivate_completed_for_media(state: &ApiState, media_ids: &[Medi
         }
     };
     for subscribe in candidates {
-        if !library_complete(state, &subscribe) {
+        // Use cached catalog only so file-delete/presence paths never perform
+        // external HTTP IO; indeterminate cache/snapshot misses stay completed.
+        if library_complete_state(state, &subscribe, true) == CompletionCheck::Incomplete {
             let _ = reactivate_completed_subscribe(state, &subscribe);
         }
     }
@@ -398,6 +479,11 @@ pub(crate) fn delete_completed_subscription_only(
     let guard = state.subscribe_guard(id);
     let _guard = guard.lock();
     if state.subscribe_is_deleting(id) {
+        return Ok(false);
+    }
+    // External cleanup (`expected == None`) must never delete a subscription while
+    // a Transfer round is actively placing files for it.
+    if expected.is_none() && state.active_transfers.lock().contains(&id) {
         return Ok(false);
     }
     let store = state.store.as_ref();

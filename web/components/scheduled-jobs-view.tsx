@@ -16,6 +16,7 @@ import {
   type JobView,
 } from "@/lib/api/jobs";
 import { maintenanceReportSummary } from "@/lib/maintenance-preview";
+import { usePermissions } from "@/lib/permissions";
 import { useVisiblePolling } from "@/lib/use-visible-polling";
 
 function formatInterval(secs: number): string {
@@ -64,6 +65,7 @@ function clampScheduleSecs(raw: string, job: JobView): number {
 
 export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } = {}) {
   const toast = useToast();
+  const { isAdmin } = usePermissions();
   const [jobs, setJobs] = useState<JobView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -108,7 +110,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
 
   const handleUpdateSchedule = async (jobId: string, secs: number) => {
     const targetJob = jobs.find((j) => j.id === jobId);
-    if (!targetJob || targetJob.kind === "plugin_task") return;
+    if (!isAdmin || !targetJob || targetJob.kind === "plugin_task") return;
     try {
       setUpdatingSchedule(true);
       if (isMaintenanceJob(targetJob)) {
@@ -129,7 +131,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
   };
 
   const handleToggle = async (job: JobView) => {
-    if (job.kind === "plugin_task") return;
+    if (!isAdmin || job.kind === "plugin_task") return;
     try {
       setTogglingId(job.id);
       await toggleJob(job.id, !job.enabled);
@@ -143,7 +145,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
   };
 
   const handleRunNow = async (job: JobView) => {
-    if (job.kind === "plugin_task" || runningJobId === job.id || job.last_status === "running") {
+    if (!isAdmin || job.kind === "plugin_task" || runningJobId === job.id || job.last_status === "running") {
       return;
     }
     try {
@@ -236,7 +238,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                             {intervalLabel}
                           </span>
                         </>
-                      ) : (
+                      ) : isAdmin ? (
                         <button
                           type="button"
                           onClick={() => {
@@ -249,6 +251,10 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                           <span>{intervalLabel}</span>
                           <span className="text-[10px] text-white/50">✏️</span>
                         </button>
+                      ) : (
+                        <span className="rounded bg-white/10 px-2 py-0.5 text-xs text-white/90">
+                          {intervalLabel}
+                        </span>
                       )}
                       {job.last_status && (
                         <span
@@ -268,7 +274,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                               : "运行中"}
                         </span>
                       )}
-                      {isMaintenanceJob(job) && (
+                      {isAdmin && isMaintenanceJob(job) && (
                         <button
                           type="button"
                           onClick={() => {
@@ -285,7 +291,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                     </div>
                   </div>
 
-                  {pluginManaged ? (
+                  {pluginManaged || !isAdmin ? (
                     <span className="shrink-0 rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-xs text-white/70">
                       {job.enabled ? "已启用" : "已暂停"}
                     </span>
@@ -328,7 +334,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                   </p>
                 )}
 
-                {!pluginManaged && editingScheduleId === job.id && (
+                {isAdmin && !pluginManaged && editingScheduleId === job.id && (
                   <div className="mt-3 rounded-lg border border-white/10 bg-white/[0.05] p-3 text-xs">
                     <div className="mb-2 font-semibold text-white/90">修改执行周期:</div>
                     <div className="mb-2 flex flex-wrap gap-2">
@@ -401,7 +407,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                   </div>
                 )}
 
-                {isMaintenanceJob(job) && settingsJobId === job.id && (
+                {isAdmin && isMaintenanceJob(job) && settingsJobId === job.id && (
                   <>
                     <MaintenanceJobSettings
                       job={job}
@@ -457,7 +463,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                 </div>
               </div>
 
-              {!pluginManaged && (
+              {isAdmin && !pluginManaged && (
                 <div className="mt-4 flex items-center justify-end gap-3 border-t border-white/5 pt-4">
                   <button
                     type="button"

@@ -161,7 +161,7 @@ fn commit_transfer_outcome(
     });
     let exhausted = crate::probe_wait::exhausted_probe_waits(state, subscribe.id, awaiting);
     crate::probe_wait::notify_exhausted_probe_waits(state, &exhausted);
-    crate::http::file_delete::retry_queued_deletions(&state.store).map_err(|e| e.to_string())?;
+    crate::http::file_delete::retry_queued_deletions_for_state(state).map_err(|e| e.to_string())?;
     Ok(published)
 }
 
@@ -471,7 +471,7 @@ fn transfer_after_idle(
         tracing::info!(subscribe_id = %subscribe_id, "订阅正在删除中，跳过 Transfer");
         return Ok(Attempt::Done);
     }
-    crate::http::file_delete::retry_queued_deletions(&state.store).map_err(|e| e.to_string())?;
+    crate::http::file_delete::retry_queued_deletions_for_state(state).map_err(|e| e.to_string())?;
 
     let Some((subscribe, pending)) = load_pending_transfer(state, subscribe_id)? else {
         return Ok(Attempt::Done);

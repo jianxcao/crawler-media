@@ -96,9 +96,13 @@ fn hash_strm_reader(mut reader: impl Read) -> Result<(String, Option<String>), L
     let digest = if prefix.len() <= MAX_STRM_PARSE_BYTES
         && let Some(target) = extract_normalized_strm_target(&prefix)
     {
+        // `url::Url::path()` for `http`/`https` always begins with `/`, so it is
+        // disjoint from the `raw\0`-prefixed fallback domain below while keeping
+        // existing HTTP STRM digests stable.
         format!("{:x}", Sha256::digest(target.as_bytes()))
     } else {
         let mut hasher = Sha256::new();
+        hasher.update(b"raw\0");
         hasher.update(&prefix);
         if prefix.len() > MAX_STRM_PARSE_BYTES {
             std::io::copy(&mut reader, &mut hasher)?;
@@ -186,5 +190,21 @@ fn build_observation(
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .and_then(|duration| i64::try_from(duration.as_nanos()).ok()),
         content_digest,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strm_hash_separates_http_target_domain_from_raw_path() {
+        let http_hash =
+            hash_strm_reader(std::io::Cursor::new(b"https://nas.example/media/movie.mkv")).unwrap();
+        let raw_hash = hash_strm_reader(std::io::Cursor::new(b"/media/movie.mkv")).unwrap();
+        assert_ne!(
+            http_hash, raw_hash,
+            "HTTP STRM target and raw non-HTTP path must not collide"
+        );
     }
 }

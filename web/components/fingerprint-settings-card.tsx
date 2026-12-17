@@ -127,15 +127,17 @@ export function FingerprintSettingsCard() {
   const isActive = pendingTotal > 0 || (queue?.active_workers ?? 0) > 0;
   const pollIntervalMs = isActive ? 3000 : 10000;
 
+  const hasQueue = queue != null;
+  const pollInFlightRef = useRef(false);
+
   useEffect(() => {
-    if (!queue) return;
-    let inFlight = false;
+    if (!hasQueue) return;
     const refresh = () => {
-      if (inFlight || mutatingRef.current || !activeRef.current) return;
+      if (pollInFlightRef.current || mutatingRef.current || !activeRef.current) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
         return;
       }
-      inFlight = true;
+      pollInFlightRef.current = true;
       const reqSeq = ++statusSeqRef.current;
       void getFingerprintQueueStatus()
         .then((status) => {
@@ -145,7 +147,7 @@ export function FingerprintSettingsCard() {
         })
         .catch(() => undefined)
         .finally(() => {
-          inFlight = false;
+          pollInFlightRef.current = false;
         });
     };
     const timer = setInterval(refresh, pollIntervalMs);
@@ -163,7 +165,7 @@ export function FingerprintSettingsCard() {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
     };
-  }, [applyQueueStatus, pollIntervalMs, queue]);
+  }, [applyQueueStatus, hasQueue, pollIntervalMs]);
 
   const invalidWorkers =
     !Number.isInteger(draftWorkers) || draftWorkers < 1 || draftWorkers > 8;

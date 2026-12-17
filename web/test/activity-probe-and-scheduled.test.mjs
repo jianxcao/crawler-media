@@ -354,6 +354,7 @@ test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast inst
       }),
     },
     "@/components/maintenance-job-settings": { MaintenanceJobSettings: () => null },
+    "@/lib/permissions": { usePermissions: () => ({ isAdmin: true }) },
     "@/lib/api/jobs": {
       isMaintenanceJob: () => false,
       parseMaintenanceReport: () => null,
@@ -578,6 +579,7 @@ test("ScheduledJobsView uses useVisiblePolling and silent refresh without flashi
       useToast: () => ({ success() {}, error() {} }),
     },
     "@/components/maintenance-job-settings": { MaintenanceJobSettings: () => null },
+    "@/lib/permissions": { usePermissions: () => ({ isAdmin: true }) },
     "@/lib/use-visible-polling": {
       useVisiblePolling: (cb, ms) => {
         pollCallback = cb;
@@ -641,6 +643,71 @@ test("ScheduledJobsView uses useVisiblePolling and silent refresh without flashi
       resolveSecondFetch();
     });
     assert.match(collectText(renderer.toJSON()), /RSS 巡检 v2/);
+  } finally {
+    await act(async () => {
+      renderer.unmount();
+    });
+  }
+});
+
+test("ScheduledJobsView hides admin mutation controls for non-admin members", async () => {
+  const { ScheduledJobsView } = loadTsModule("../components/scheduled-jobs-view.tsx", {
+    "react-router-dom": {
+      Link: ({ to, children }) => React.createElement("a", { href: to }, children),
+    },
+    "@/components/feedback": {
+      useToast: () => ({ success() {}, error() {} }),
+    },
+    "@/components/maintenance-job-settings": { MaintenanceJobSettings: () => null },
+    "@/lib/permissions": { usePermissions: () => ({ isAdmin: false }) },
+    "@/lib/use-visible-polling": { useVisiblePolling: () => {} },
+    "@/lib/api/jobs": {
+      isMaintenanceJob: () => true,
+      parseMaintenanceReport: () => null,
+      listJobs: async () => [
+        {
+          id: "job-maint",
+          kind: "jobs_retention",
+          name: "数据库维护",
+          friendly_name: "数据库维护",
+          enabled: true,
+          schedule: { interval_secs: 86400 },
+          next_run_after: Math.floor(Date.now() / 1000) + 120,
+          last_status: "succeeded",
+          last_finished_at: null,
+          last_error: null,
+          last_report: null,
+          payload: {},
+          payload_token: null,
+          concurrency_key: null,
+        },
+      ],
+      runJob: async () => {
+        throw new Error("member must not invoke runJob");
+      },
+      toggleJob: async () => {
+        throw new Error("member must not invoke toggleJob");
+      },
+      updateJobSchedule: async () => {
+        throw new Error("member must not invoke updateJobSchedule");
+      },
+      updateMaintenanceConfig: async () => {
+        throw new Error("member must not invoke updateMaintenanceConfig");
+      },
+    },
+  });
+
+  let renderer;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(ScheduledJobsView, { embedded: true }));
+    });
+    const text = collectText(renderer.toJSON());
+    assert.match(text, /数据库维护/);
+    assert.doesNotMatch(text, /立即执行/);
+    assert.doesNotMatch(text, /维护参数/);
+    const buttons = renderer.root.findAllByType("button").map((b) => collectText(b));
+    assert.deepEqual(buttons, ["刷新"]);
   } finally {
     await act(async () => {
       renderer.unmount();

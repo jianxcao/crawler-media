@@ -247,7 +247,7 @@ fn run_rss_for_subscriptions(state: &ApiState, job: &Job) -> Result<(), String> 
     let subscriptions: Vec<_> = subscriptions
         .into_iter()
         .filter(|subscribe| {
-            subscribe.tracking_state != "paused"
+            subscribe.tracking_state == "active"
                 && matches!(subscribe.fetch_mode, FetchMode::Rss | FetchMode::Both)
         })
         .collect();

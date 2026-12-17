@@ -746,7 +746,7 @@ fn persist(
         )
     };
     crate::probe_wait::notify_exhausted_probe_waits(state, &exhausted);
-    crate::http::file_delete::retry_queued_deletions(&state.store)?;
+    crate::http::file_delete::retry_queued_deletions_for_state(state)?;
     crate::http::library::enqueue_probes_for_files(state, &published);
     Ok(())
 }

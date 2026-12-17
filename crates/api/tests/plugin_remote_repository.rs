@@ -385,7 +385,8 @@ async fn signed_install_and_upgrade_with_trust_ui_auto_trust_only_signed_package
     assert_eq!(ui2["version"], "1.1.0");
     assert_eq!(ui2["ui_trusted"], true);
 
-    // 3. Local unsigned upload (without dev mode): trust_ui=false stays untrusted, trust_ui=true auto-trusts
+    // 3. Local unsigned upload (without dev mode): even with trust_ui=true, unsigned packages
+    //    must stay untrusted until explicitly approved via password-reauthenticated /ui-trust/grant.
     let local_no = build_signed_ui_fixture("org.example.localno", "1.0.0", "cm_localno_v1");
     let up_no = env.upload_pkg(&local_no, None, "tui-local-no-up").await;
     assert_eq!(up_no["signature_status"], "local");
@@ -414,7 +415,7 @@ async fn signed_install_and_upgrade_with_trust_ui_auto_trust_only_signed_package
     assert_eq!(op_yes["state"], "succeeded");
     assert_eq!(
         get_ui_descriptor(&env, "org.example.localyes").await["ui_trusted"],
-        true
+        false
     );
 }
 
@@ -625,6 +626,11 @@ async fn unsigned_trusted_repo_install_upgrade_rollback_and_manifest_tamper() {
     assert_eq!(op1["state"], "succeeded");
     assert_eq!(
         get_ui_descriptor(&env, "org.example.commui").await["ui_trusted"],
+        false
+    );
+    plugin_http_support::plugins_fixture::grant_ui_trust(&env, "org.example.commui").await;
+    assert_eq!(
+        get_ui_descriptor(&env, "org.example.commui").await["ui_trusted"],
         true
     );
     let rev1 = env.get_plugin_rev("org.example.commui").await;
@@ -670,6 +676,12 @@ async fn unsigned_trusted_repo_install_upgrade_rollback_and_manifest_tamper() {
     let rev3 = env.get_plugin_rev("org.example.commui").await;
     env.enable_plugin("org.example.commui", rev3, "comm-en2")
         .await;
+    let ui2_before = get_ui_descriptor(&env, "org.example.commui").await;
+    assert_eq!(
+        (&ui2_before["version"], &ui2_before["ui_trusted"]),
+        (&json!("1.1.0"), &json!(false))
+    );
+    plugin_http_support::plugins_fixture::grant_ui_trust(&env, "org.example.commui").await;
     let ui2 = get_ui_descriptor(&env, "org.example.commui").await;
     assert_eq!(
         (&ui2["version"], &ui2["ui_trusted"]),

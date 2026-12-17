@@ -80,6 +80,7 @@ fn publish_event_observations(
     observations_by_lib: HashMap<String, Vec<LedgerPresenceObservation>>,
 ) -> LedgerPresenceResult {
     let mut total_result = LedgerPresenceResult::default();
+    let mut affected_media = Vec::new();
     let now = crate::job_loop::unix_now();
 
     for (lib_id, observations) in observations_by_lib {
@@ -109,6 +110,14 @@ fn publish_event_observations(
         match sub_res {
             Ok(res) => {
                 state.probe.presence_committed(&res.applied);
+                if res.missing > 0 || res.deleted > 0 {
+                    affected_media.extend(
+                        observations
+                            .iter()
+                            .filter(|obs| obs.presence == domain::FilePresence::Missing)
+                            .map(|obs| obs.file.file.media_id),
+                    );
+                }
                 total_result.missing += res.missing;
                 total_result.restored += res.restored;
                 total_result.deleted += res.deleted;
@@ -124,6 +133,9 @@ fn publish_event_observations(
                 }
             }
         }
+    }
+    if !affected_media.is_empty() {
+        crate::completion::reactivate_completed_for_media(state, &affected_media);
     }
 
     total_result

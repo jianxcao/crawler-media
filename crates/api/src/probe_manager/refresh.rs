@@ -98,7 +98,11 @@ impl ProbeManager {
                 self.finish_superseding_cancelled_units(&cancelled);
             }
             RefreshPersistResult::AlreadyRunning(existing_id) => {
-                self.mark_explicit_if_current(&existing_id, pause_epoch);
+                self.mark_explicit_if_current(
+                    &existing_id,
+                    pause_epoch,
+                    super::pause_exemptions::PauseQueueKind::Fingerprint,
+                );
                 self.wake.notify_waiters();
                 tracing::info!(%media_id, season, existing_job_id = %existing_id, "该季已有同作用域片头片尾刷新任务，复用活动任务");
                 return MarkerDetectEnqueue::AlreadyRunning {
@@ -114,8 +118,11 @@ impl ProbeManager {
                 return MarkerDetectEnqueue::Failed(error);
             }
         }
-        if !self.mark_explicit_if_current(&job_id, pause_epoch)
-            && self.fingerprint_dispatch_paused()
+        if !self.mark_explicit_if_current(
+            &job_id,
+            pause_epoch,
+            super::pause_exemptions::PauseQueueKind::Fingerprint,
+        ) && self.fingerprint_dispatch_paused()
         {
             return MarkerDetectEnqueue::Queued {
                 job_id,
@@ -313,7 +320,12 @@ impl ProbeManager {
         let mut batch_exempt = Vec::with_capacity(batches.len());
         let mut any_exempt = false;
         for batch in &batches {
-            let exempt = self.mark_explicit_if_current(&batch.job_id, pause_epoch);
+            let queue = if batch.is_marker {
+                super::pause_exemptions::PauseQueueKind::Fingerprint
+            } else {
+                super::pause_exemptions::PauseQueueKind::Metadata
+            };
+            let exempt = self.mark_explicit_if_current(&batch.job_id, pause_epoch, queue);
             any_exempt |= exempt;
             batch_exempt.push(exempt);
         }

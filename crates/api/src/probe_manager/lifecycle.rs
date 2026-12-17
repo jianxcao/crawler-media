@@ -35,7 +35,11 @@ impl ProbeManager {
                 let Some(lid) = promoted_survivor else {
                     return Ok(());
                 };
-                self.mark_unit_paused_exempt(job_id.to_string(), lid);
+                self.mark_unit_paused_exempt(
+                    job_id.to_string(),
+                    lid,
+                    super::pause_exemptions::PauseQueueKind::Fingerprint,
+                );
             }
         }
         super::analysis::observe_dirty_participants(self, &participants)?;

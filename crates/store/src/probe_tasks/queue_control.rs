@@ -379,6 +379,9 @@ fn accumulate_pending_obligations(
                WHERE u.file_id = o.file_id
                  AND u.status IN ('queued', 'running')
                  AND j.status IN ('queued', 'running')
+                 AND u.stage = 'metadata'
+                 AND j.kind = 'media_probe'
+                 AND NOT (u.force_fingerprint <> 0 AND u.overwrite_markers <> 0)
            )
          GROUP BY l.library_id, l.name, l.sort_order",
     )?;
@@ -508,11 +511,34 @@ fn select_non_exempt_queued_for_ledgers(
     let mut stmt = tx.prepare(
         "SELECT u.job_id, u.file_id, u.stage
          FROM probe_job_units u
+         JOIN probe_jobs j ON j.id = u.job_id
          WHERE u.file_id IN (SELECT value FROM json_each(?1))
            AND u.status = 'queued'
+           AND j.status IN ('queued', 'running')
            AND (
-               (?2 != 0 AND u.stage = 'metadata')
-               OR (?3 != 0 AND u.stage IN ('fingerprint', 'analysis'))
+               (
+                   ?2 != 0
+                   AND u.stage = 'metadata'
+                   AND j.kind = 'media_probe'
+                   AND NOT (u.force_fingerprint <> 0 AND u.overwrite_markers <> 0)
+               )
+               OR (
+                   ?3 != 0
+                   AND (
+                       u.stage IN ('fingerprint', 'analysis')
+                       OR (
+                           u.stage = 'metadata'
+                           AND (
+                               j.kind IN ('marker_refresh', 'fingerprint_probe')
+                               OR (
+                                   j.kind = 'media_probe'
+                                   AND u.force_fingerprint <> 0
+                                   AND u.overwrite_markers <> 0
+                               )
+                           )
+                       )
+                   )
+               )
            )",
     )?;
     let rows = stmt.query_map(

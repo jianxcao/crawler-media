@@ -80,7 +80,10 @@ fn strm_observation_streams_exact_sha256_for_large_and_open_files() {
     );
     std::fs::write(&strm, payload.as_bytes()).unwrap();
 
-    let expected_digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    let mut hasher = Sha256::new();
+    hasher.update(b"raw\0");
+    hasher.update(payload.as_bytes());
+    let expected_digest = format!("{:x}", hasher.finalize());
     let expected_version = format!("strm:{expected_digest}");
 
     let observed = library::observe_source(&strm).unwrap();

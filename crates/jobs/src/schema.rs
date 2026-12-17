@@ -117,7 +117,19 @@ pub(crate) fn initialize_or_validate(conn: &Connection) -> Result<(), JobError> 
         tx.pragma_update(None, "user_version", JOBS_USER_VERSION)?;
     }
     validate_layout(&tx)?;
+    purge_retired_job_kinds(&tx)?;
     tx.commit()?;
+    Ok(())
+}
+
+fn purge_retired_job_kinds(tx: &Transaction<'_>) -> Result<(), JobError> {
+    tx.execute(
+        "DELETE FROM retention_cursors
+         WHERE def_id IN (SELECT id FROM job_defs WHERE kind = 'check_in')",
+        [],
+    )?;
+    tx.execute("DELETE FROM jobs WHERE kind = 'check_in'", [])?;
+    tx.execute("DELETE FROM job_defs WHERE kind = 'check_in'", [])?;
     Ok(())
 }
 
@@ -125,6 +137,53 @@ pub(crate) fn initialize_or_validate(conn: &Connection) -> Result<(), JobError> 
 mod tests {
     use super::*;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[test]
+    fn open_purges_retired_check_in_rows_without_failing_deserialization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("jobs.db");
+        {
+            let queue = crate::Queue::open(&path).unwrap();
+            drop(queue);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO job_defs (id, kind, scope_key, name, enabled, schedule, payload)
+                 VALUES ('legacy-checkin-def', 'check_in', 'global', '站点每日自动签到', 1, '{\"interval_secs\":86400}', '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO retention_cursors (def_id, cutoff, finished_at, last_rowid, cycle_started_at)
+                 VALUES ('legacy-checkin-def', 0, 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (id, def_id, kind, scope_key, payload, status, run_after, finished_at)
+                 VALUES ('legacy-checkin-job', 'legacy-checkin-def', 'check_in', 'global', '{}', 'succeeded', 1, 2)",
+                [],
+            )
+            .unwrap();
+        }
+        let reopened = crate::Queue::open(&path).unwrap();
+        assert!(reopened.list_defs().unwrap().is_empty());
+        assert_eq!(
+            reopened.with_connection(|c| {
+                c.query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))
+                    .unwrap()
+            }),
+            0
+        );
+        assert_eq!(
+            reopened.with_connection(|c| {
+                c.query_row("SELECT count(*) FROM retention_cursors", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+            }),
+            0
+        );
+    }
 
     #[test]
     fn initialization_failure_rolls_back_objects_singleton_and_both_headers() {

@@ -174,15 +174,35 @@ pub(crate) fn close_library_deletions(
 ///
 /// Queue read failures and queue write failures are returned to the caller so a
 /// broken storage layer cannot look like "nothing to delete".
+#[cfg(test)]
 pub(crate) fn retry_queued_deletions(store: &Store) -> Result<(), store::StoreError> {
+    retry_queued_deletions_collecting(store).map(|_| ())
+}
+
+pub(crate) fn retry_queued_deletions_for_state(
+    state: &crate::management::ApiState,
+) -> Result<(), store::StoreError> {
+    let removed_media = retry_queued_deletions_collecting(&state.store)?;
+    if !removed_media.is_empty() {
+        crate::completion::reactivate_completed_for_media(state, &removed_media);
+    }
+    Ok(())
+}
+
+fn retry_queued_deletions_collecting(
+    store: &Store,
+) -> Result<Vec<domain::MediaId>, store::StoreError> {
     let now = crate::job_loop::unix_now();
     // Review M-3: only rows whose backoff expired. The Store lock is released
     // at the end of this statement, before any filesystem work below.
     let queued = { store.list_due_file_deletions(now)? };
+    let mut removed_media = Vec::new();
     for entry in queued {
-        process_queued_deletion(store, &entry, now)?;
+        if let Some(media_id) = process_queued_deletion(store, &entry, now)? {
+            removed_media.push(media_id);
+        }
     }
-    Ok(())
+    Ok(removed_media)
 }
 
 /// Execute one just-queued deletion intent now (off the Store lock). The
@@ -209,37 +229,43 @@ fn process_queued_deletion(
     store: &Store,
     entry: &store::QueuedFileDeletion,
     now: i64,
-) -> Result<(), store::StoreError> {
+) -> Result<Option<domain::MediaId>, store::StoreError> {
     let claim = claims::path_claim(&entry.path_key);
     let _guard = claim.lock();
     let path = entry.path.as_str();
     if store.due_file_deletion_intent(entry, now)?.as_ref() != Some(entry) {
-        return Ok(());
+        return Ok(None);
     }
     match queued_path_was_reused(store, entry) {
         Ok(DeletionReuseCheck::Reused) => {
             abandon_queued_deletion(store, entry)?;
-            return Ok(());
+            return Ok(None);
         }
         Ok(DeletionReuseCheck::RequiredTargetVanished) => {
             tracing::warn!(path = %path, "去重附属文件的目标副本已消失，放弃删除并恢复引用");
             store.abandon_file_deletion_restoring_sidecar(entry)?;
-            return Ok(());
+            return Ok(None);
         }
         Ok(DeletionReuseCheck::StillValid) => {}
         Err(error) => {
             tracing::error!(path = %path, %error, "读取待删除文件身份失败，保留删除意图并退避");
             store.record_file_deletion_failure(entry, now, &error.to_string())?;
-            return Ok(());
+            return Ok(None);
         }
     }
+    let media_id = entry
+        .file_id
+        .as_deref()
+        .and_then(|raw| raw.parse::<domain::LedgerId>().ok())
+        .and_then(|file_id| store.file_coverage_by_id(file_id).ok().flatten())
+        .map(|row| row.file.media_id);
     let result = remove_physical_file(path);
     let mut completed = false;
     {
         // A replacement may publish while filesystem work is outside the lock. Never
         // clear its file row after the accepted intent was cancelled or replaced.
         if store.due_file_deletion_intent(entry, now)?.as_ref() != Some(entry) {
-            return Ok(());
+            return Ok(None);
         }
         match &result {
             Ok(()) => {
@@ -263,7 +289,7 @@ fn process_queued_deletion(
     if completed && entry.scope == store::FileDeletionScope::MediaWithLeftovers {
         prune_disk_leftovers(store, std::path::Path::new(path));
     }
-    Ok(())
+    Ok(completed.then_some(media_id).flatten())
 }
 
 /// Removes the deleted source's sidecars (nfo/artwork/subtitles) and the

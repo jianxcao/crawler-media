@@ -400,8 +400,11 @@ fn to_media(
     year: Option<u16>,
     original_title: Option<String>,
 ) -> Result<Media, TmdbError> {
-    let title = clean_opt_text(title).ok_or_else(|| TmdbError::Parse("missing title".into()))?;
-    let orig = clean_opt_text(original_title).filter(|t| t != &title);
+    let orig_cleaned = clean_opt_text(original_title);
+    let title = clean_opt_text(title)
+        .or_else(|| orig_cleaned.clone())
+        .ok_or_else(|| TmdbError::Parse("missing title".into()))?;
+    let orig = orig_cleaned.filter(|t| t != &title);
     Ok(Media {
         id: MediaId::new(),
         kind,
@@ -415,4 +418,23 @@ fn to_media(
         bangumi_id: None,
         anilist_id: None,
     })
+}
+
+#[cfg(test)]
+mod zero_width_tests {
+    use super::*;
+
+    #[test]
+    fn to_media_falls_back_to_original_title_when_title_is_zero_width_only() {
+        let media = to_media(
+            MediaKind::Tv,
+            12345,
+            Some("\u{200B}\u{FEFF} ".into()),
+            Some(2025),
+            Some("白日\u{200B}提灯".into()),
+        )
+        .unwrap();
+        assert_eq!(media.title, "白日提灯");
+        assert_eq!(media.original_title, None);
+    }
 }

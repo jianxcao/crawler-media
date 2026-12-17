@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import {
   getSubscriptionSettings,
@@ -12,30 +12,51 @@ export function SubscriptionCompletionSettingsCard() {
   const { isAdmin } = usePermissions();
   const [enabled, setEnabled] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const loadSettings = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await getSubscriptionSettings();
+      setEnabled(Boolean(data.auto_delete_completed));
+      setLoaded(true);
+    } catch {
+      setLoaded(false);
+      setError("读取订阅完成清理设置失败");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    let cancelled = false;
+    let active = true;
+    setLoading(true);
+    setError(null);
     void getSubscriptionSettings()
       .then((data) => {
-        if (cancelled) return;
+        if (!active) return;
         setEnabled(Boolean(data.auto_delete_completed));
         setLoaded(true);
       })
       .catch(() => {
-        if (cancelled) return;
-        setLoaded(true);
+        if (!active) return;
+        setLoaded(false);
         setError("读取订阅完成清理设置失败");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      active = false;
     };
   }, []);
 
   async function toggle() {
-    if (!isAdmin || saving) return;
+    if (!loaded || !isAdmin || saving) return;
     const next = !enabled;
     setSaving(true);
     setError(null);
@@ -59,10 +80,10 @@ export function SubscriptionCompletionSettingsCard() {
     <section className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-5">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 flex-1">
-          <h3 className="text-body font-semibold text-white/90">订阅完成后自动删除</h3>
+          <h3 className="text-body font-semibold text-[var(--text)]">订阅完成后自动删除</h3>
           <p className="mt-1.5 text-sub leading-6 text-[var(--text-muted)]">
             开启后，订阅目标全部入库完成（含 TMDB 已完结剧集）时会自动删除订阅记录与定时搜索任务，
-            <strong className="font-medium text-white/80">不会删除媒体库文件或下载器中的种子</strong>。
+            <strong className="font-medium text-[var(--text)]">不会删除媒体库文件或下载器中的种子</strong>。
             若开启了自动追下一季，会先创建下一季订阅再移除当前记录；开启洗版的订阅不会自动完结。
           </p>
         </div>
@@ -87,7 +108,21 @@ export function SubscriptionCompletionSettingsCard() {
         </button>
       </div>
       {notice && <p className="mt-3 text-xs text-emerald-300">{notice}</p>}
-      {error && <p className="mt-3 text-xs text-[var(--danger)]">{error}</p>}
+      {error && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[var(--danger)]">
+          <span>{error}</span>
+          {!loaded && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void loadSettings()}
+              className="btn-glass px-2.5 py-0.5 text-xs font-medium text-[var(--text)] disabled:opacity-50"
+            >
+              {loading ? "重试中…" : "重试"}
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }

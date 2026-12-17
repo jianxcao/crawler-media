@@ -6,7 +6,7 @@
 
 use domain::{FileCoverage, MediaId, MediaKind};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -34,6 +34,7 @@ mod markers;
 mod media_info;
 pub(crate) use media_info::MediaInfoRefreshError;
 mod pause_exemptions;
+use pause_exemptions::PauseQueueKind;
 pub mod policy;
 mod presence;
 mod probe;
@@ -139,9 +140,9 @@ pub struct ProbeManager {
     fingerprint_paused: AtomicBool,
     pause_epoch: AtomicU64,
     pause_state_lock: Mutex<()>,
-    paused_exempt_jobs: std::sync::Mutex<HashSet<String>>,
-    paused_exempt_units: Mutex<HashSet<(String, String)>>,
-    promoted_units: Mutex<HashSet<(String, String)>>,
+    paused_exempt_jobs: std::sync::Mutex<HashMap<String, pause_exemptions::PauseQueueKind>>,
+    paused_exempt_units: Mutex<HashMap<(String, String), pause_exemptions::PauseQueueKind>>,
+    promoted_units: Mutex<HashMap<(String, String), pause_exemptions::PauseQueueKind>>,
     obligation_wake: Arc<Notify>,
     probe_settings: Mutex<crate::probe_settings::ProbeSettings>,
     fingerprint_settings: Mutex<crate::probe_settings::FingerprintProbeSettings>,
@@ -315,9 +316,9 @@ impl ProbeManager {
             fingerprint_paused: AtomicBool::new(fingerprint_settings.paused),
             pause_epoch: AtomicU64::new(0),
             pause_state_lock: Mutex::new(()),
-            paused_exempt_jobs: std::sync::Mutex::new(HashSet::new()),
-            paused_exempt_units: Mutex::new(HashSet::new()),
-            promoted_units: Mutex::new(HashSet::new()),
+            paused_exempt_jobs: std::sync::Mutex::new(HashMap::new()),
+            paused_exempt_units: Mutex::new(HashMap::new()),
+            promoted_units: Mutex::new(HashMap::new()),
             obligation_wake: Arc::new(Notify::new()),
             probe_settings: Mutex::new(settings),
             fingerprint_settings: Mutex::new(fingerprint_settings),
@@ -541,10 +542,10 @@ impl ProbeManager {
             let _guard = self.pause_state_lock.lock();
             self.pause_epoch.fetch_add(1, Ordering::AcqRel);
             self.background_paused.store(true, Ordering::Release);
+            // Pure in-memory update under `pause_state_lock`: keeps active fingerprint
+            // exemptions intact with zero SQLite IO and no TOCTOU window.
+            self.clear_queue_exemptions(pause_exemptions::PauseQueueKind::Metadata);
         }
-        // Keep active fingerprint exemptions intact: pausing the metadata queue
-        // must never pause or strip exemptions from the independent fingerprint queue.
-        self.retain_fingerprint_exemptions_on_background_resume();
         self.drain_metadata_dispatch();
     }
 
@@ -553,37 +554,24 @@ impl ProbeManager {
     }
 
     pub(crate) fn resume_background_if_epoch(&self, epoch: u64) -> bool {
-        let keep_fp_exemptions = {
+        {
             let _guard = self.pause_state_lock.lock();
             if self.pause_epoch.load(Ordering::Acquire) != epoch {
                 return false;
             }
             self.background_paused.store(false, Ordering::Release);
-            let fp_paused = self.fingerprint_is_paused();
-            if !fp_paused {
-                self.clear_paused_exempt_jobs();
-            }
-            fp_paused
-        };
-        if keep_fp_exemptions {
-            self.retain_fingerprint_exemptions_on_background_resume();
+            self.clear_queue_exemptions(pause_exemptions::PauseQueueKind::Metadata);
         }
         self.finish_resume_after_epoch(epoch)
     }
 
     pub fn resume_background(&self) {
-        let (epoch, keep_fp_exemptions) = {
+        let epoch = {
             let _guard = self.pause_state_lock.lock();
             self.background_paused.store(false, Ordering::Release);
-            let fp_paused = self.fingerprint_is_paused();
-            if !fp_paused {
-                self.clear_paused_exempt_jobs();
-            }
-            (self.pause_epoch.load(Ordering::Acquire), fp_paused)
+            self.clear_queue_exemptions(pause_exemptions::PauseQueueKind::Metadata);
+            self.pause_epoch.load(Ordering::Acquire)
         };
-        if keep_fp_exemptions {
-            self.retain_fingerprint_exemptions_on_background_resume();
-        }
         let _ = self.finish_resume_after_epoch(epoch);
     }
 

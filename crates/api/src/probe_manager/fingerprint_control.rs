@@ -79,21 +79,16 @@ impl ProbeManager {
         settings: crate::probe_settings::FingerprintProbeSettings,
         explicit_pause: bool,
     ) {
-        let should_revoke = {
-            let _publish = self.settings_publish_lock.lock();
-            let was_paused = self.fingerprint_paused.load(Ordering::Acquire);
-            self.publish_fingerprint_settings_locked(settings);
-            self.settings_revision.fetch_add(1, Ordering::Release);
-            let newly_paused = settings.paused && !was_paused;
-            if settings.paused && explicit_pause && !newly_paused {
-                let _guard = self.pause_state_lock.lock();
-                self.pause_epoch.fetch_add(1, Ordering::AcqRel);
-                self.analysis_schedule.lock().clear_unstarted();
-            }
-            settings.paused && (newly_paused || explicit_pause)
-        };
-        if should_revoke {
-            self.retain_metadata_exemptions_on_fingerprint_pause();
+        let _publish = self.settings_publish_lock.lock();
+        let was_paused = self.fingerprint_paused.load(Ordering::Acquire);
+        self.publish_fingerprint_settings_locked(settings);
+        self.settings_revision.fetch_add(1, Ordering::Release);
+        let newly_paused = settings.paused && !was_paused;
+        if settings.paused && explicit_pause && !newly_paused {
+            let _guard = self.pause_state_lock.lock();
+            self.pause_epoch.fetch_add(1, Ordering::AcqRel);
+            self.analysis_schedule.lock().clear_unstarted();
+            self.clear_queue_exemptions(super::pause_exemptions::PauseQueueKind::Fingerprint);
         }
     }
 
@@ -111,6 +106,10 @@ impl ProbeManager {
             let _guard = self.pause_state_lock.lock();
             self.pause_epoch.fetch_add(1, Ordering::AcqRel);
             self.analysis_schedule.lock().clear_unstarted();
+            self.clear_queue_exemptions(super::pause_exemptions::PauseQueueKind::Fingerprint);
+        } else if !settings.paused && was_paused {
+            let _guard = self.pause_state_lock.lock();
+            self.clear_queue_exemptions(super::pause_exemptions::PauseQueueKind::Fingerprint);
         }
         self.wake.notify_waiters();
     }
@@ -378,10 +377,18 @@ impl ProbeManager {
             },
             |committed| {
                 for job_id in &committed.reused_ids {
-                    self.mark_explicit_if_current(job_id, pause_epoch);
+                    self.mark_explicit_if_current(
+                        job_id,
+                        pause_epoch,
+                        super::pause_exemptions::PauseQueueKind::Fingerprint,
+                    );
                 }
                 for &idx in &committed.created_indices {
-                    self.mark_explicit_if_current(&prepared[idx].job_id, pause_epoch);
+                    self.mark_explicit_if_current(
+                        &prepared[idx].job_id,
+                        pause_epoch,
+                        super::pause_exemptions::PauseQueueKind::Fingerprint,
+                    );
                 }
             },
         )
@@ -466,6 +473,14 @@ fn persist_episode_marker_unit_in_tx(
     if !marker_target_is_current(store, &target.unit).map_err(BatchPersistErr::Store)? {
         return Err(BatchPersistErr::Conflict);
     }
+    let scope = format!("ledger:{}", target.ledger_id);
+    // A still-valid existing explicit episode job is not dormant background work.
+    // Check for reuse before paused supersession can cancel and replace its ID.
+    if let Some(existing_id) =
+        find_reusable_explicit_episode(store, target, &scope).map_err(BatchPersistErr::Store)?
+    {
+        return Ok(EpisodeUnitPersist::Reused(existing_id));
+    }
     let first_cancelled = cancelled_dormant.len();
     if include_metadata || include_fingerprint {
         let cancelled = store
@@ -479,7 +494,6 @@ fn persist_episode_marker_unit_in_tx(
             .map_err(BatchPersistErr::Store)?;
         cancelled_dormant.extend(cancelled);
     }
-    let scope = format!("ledger:{}", target.ledger_id);
     let spec = store::ProbeJobUnitSpec {
         ledger_id: &target.ledger_id,
         kind: target.unit.kind.as_str(),
@@ -506,41 +520,35 @@ fn persist_episode_marker_unit_in_tx(
         }
         return Ok(EpisodeUnitPersist::Created);
     }
-    reuse_current_explicit_episode(store, target, &scope)
+    match find_reusable_explicit_episode(store, target, &scope).map_err(BatchPersistErr::Store)? {
+        Some(existing_id) => Ok(EpisodeUnitPersist::Reused(existing_id)),
+        None => Err(BatchPersistErr::Conflict),
+    }
 }
 
-fn reuse_current_explicit_episode(
+fn find_reusable_explicit_episode(
     store: &store::LibraryConnection<'_>,
     target: &PreparedEpisodeMarkerTarget,
     scope: &str,
-) -> Result<EpisodeUnitPersist, BatchPersistErr> {
+) -> Result<Option<String>, store::StoreError> {
     let file = &target.unit.row.file;
     let version = &file.version;
     if target.actual_version != version.source_version
         || target.actual_version == library::MISSING_SOURCE_VERSION
     {
-        return Err(BatchPersistErr::Conflict);
+        return Ok(None);
     }
-    let Some(existing) = store
-        .active_probe_job_for_scope(scope)
-        .map_err(BatchPersistErr::Store)?
-        .filter(|job| {
-            job.total == 1
-                && job.media_id == file.media_id.to_string()
-                && matches!(job.kind.as_str(), "media_probe" | "fingerprint_probe")
-        })
-    else {
-        return Err(BatchPersistErr::Conflict);
+    let Some(existing) = store.active_probe_job_for_scope(scope)?.filter(|job| {
+        job.total == 1
+            && job.media_id == file.media_id.to_string()
+            && matches!(job.kind.as_str(), "media_probe" | "fingerprint_probe")
+    }) else {
+        return Ok(None);
     };
     // The unique active-unit index makes this the sole possible active unit
     // for the ledger. Explicit flags alone do not prove this source generation.
     let can_reuse = store
-        .latest_probe_unit_for_ledger_version(&target.ledger_id, version)
-        .map_err(BatchPersistErr::Store)?
+        .latest_probe_unit_for_ledger_version(&target.ledger_id, version)?
         .is_some_and(|u| u.job_id == existing.id && u.can_satisfy_explicit_marker_request());
-    if can_reuse {
-        Ok(EpisodeUnitPersist::Reused(existing.id))
-    } else {
-        Err(BatchPersistErr::Conflict)
-    }
+    Ok(can_reuse.then_some(existing.id))
 }

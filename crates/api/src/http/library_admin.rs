@@ -213,6 +213,7 @@ pub(crate) async fn delete_ledger_row(
         Err(error) => return error.response(),
     };
     let path = target.file.path.to_string_lossy().into_owned();
+    let target_media_id = target.file.media_id;
     if delete_file {
         match super::file_delete::delete_coverages(&state, vec![target], "admin_delete").await {
             Ok(report) => {
@@ -252,7 +253,16 @@ pub(crate) async fn delete_ledger_row(
         })
         .await;
         match result {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                let reactivate_state = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::completion::reactivate_completed_for_media(
+                        &reactivate_state,
+                        &[target_media_id],
+                    );
+                })
+                .await;
+            }
             Ok(Err(response)) | Err(response) => return response,
         }
     }

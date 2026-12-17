@@ -353,10 +353,21 @@ impl ProbeManager {
             return;
         }
         if parent.job_exempt {
-            self.mark_job_paused_exempt(new_id.to_owned());
+            self.mark_job_paused_exempt(
+                new_id.to_owned(),
+                super::pause_exemptions::PauseQueueKind::Fingerprint,
+            );
         } else if parent.unit_exempt || parent.promoted {
-            self.mark_unit_paused_exempt(new_id.to_owned(), ledger_id.to_owned());
-            self.mark_unit_promoted(new_id.to_owned(), ledger_id.to_owned());
+            self.mark_unit_paused_exempt(
+                new_id.to_owned(),
+                ledger_id.to_owned(),
+                super::pause_exemptions::PauseQueueKind::Fingerprint,
+            );
+            self.mark_unit_promoted(
+                new_id.to_owned(),
+                ledger_id.to_owned(),
+                super::pause_exemptions::PauseQueueKind::Fingerprint,
+            );
         }
     }
 
