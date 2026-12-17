@@ -96,6 +96,14 @@ fn reconcile(
         // Durable cancellation/rearming committed with these exact file generations.
         // Never cancel from the observed input: it may have been skipped as stale.
         state.probe.presence_committed(&result.applied);
+        if result.missing > 0 || result.deleted > 0 {
+            let affected_media: Vec<_> = observations
+                .iter()
+                .filter(|obs| obs.presence == FilePresence::Missing)
+                .map(|obs| obs.file.file.media_id)
+                .collect();
+            crate::completion::reactivate_completed_for_media(state, &affected_media);
+        }
         prune_deleted_sidecars(state, lease, &scope, &observations, &result)?;
         total.missing += result.missing;
         total.restored += result.restored;

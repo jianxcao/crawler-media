@@ -160,6 +160,9 @@ test("describeSubscriptionHealthBanner distinguishes missing sites/downloaders f
       Link: ({ to, children, ...rest }) => React.createElement("a", { href: to, ...rest }, children),
     },
     "@/components/brand-loader": { BrandLoader: () => null },
+    "@/components/cleanup-completed-subscriptions-action": {
+      CleanupCompletedSubscriptionsAction: () => null,
+    },
     "@/components/content-empty-state": { ContentEmptyState: () => null },
     "@/components/h-scroller": { HScroller: ({ children }) => React.createElement("div", null, children) },
     "@/components/poster-image": { PosterImage: () => null },
@@ -308,6 +311,9 @@ test("NetworkProxyHealthPanel and PipelineHealthPanel deduplicate StrictMode/foc
     },
     "@/components/brand-loader": { BrandLoader: () => React.createElement("span", null, "loading") },
     "@/components/rule-sets-panel": { RuleSetsPanel: () => null },
+    "@/components/subscription-completion-settings-card": {
+      SubscriptionCompletionSettingsCard: () => null,
+    },
     "@/lib/api/search": { searchTitles: async () => ({ items: [] }) },
     "@/lib/api/metadata": {
       diagnoseProxySettings: () =>

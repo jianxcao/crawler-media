@@ -448,6 +448,7 @@ fn delete_coverages_blocking(
         .collect::<Result<Vec<_>, _>>()?;
     queue_observed_deletions(state, &observed, reason)?;
     let mut report = FileDeletionReport::default();
+    let mut removed_media = Vec::new();
     for row in observed {
         let path = row.coverage.file.path.to_string_lossy().into_owned();
         if let Err(error) = retry_queued_deletions_for(&state.store, &path) {
@@ -460,10 +461,14 @@ fn delete_coverages_blocking(
                 report.paths.push(path);
                 report.removed += 1;
                 report.freed_bytes += row.size;
+                removed_media.push(row.coverage.file.media_id);
             }
             Ok(Some(_)) => report.errors.push(format!("文件已变化，未删除 {path}")),
             Err(error) => report.errors.push(error.to_string()),
         }
+    }
+    if reason != "subscription_deleted" && !removed_media.is_empty() {
+        crate::completion::reactivate_completed_for_media(state, &removed_media);
     }
     Ok(report)
 }

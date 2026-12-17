@@ -1,34 +1,108 @@
-//! M4a: `completed` tracking state for bounded, non-wash subscriptions.
-//! A completed subscription keeps its search JobDef, but the search worker
-//! re-validates the library first and skips the indexers while it stays
-//! complete; a lost file or widened range makes it `active` again.
+//! M4a: `completed` tracking state for bounded or TMDB-ended open-window,
+//! non-wash subscriptions. Entering `completed` disables the scheduled
+//! `SubscribeSearch` JobDef so finished shows stop firing empty search rounds;
+//! editing/resuming or losing a library file reactivates it.
 
-use domain::{Coverage, Subscribe};
+use std::collections::HashSet;
+
+use domain::{Coverage, MediaId, MediaKind, Subscribe, SubscribeId};
 
 use crate::ApiState;
 
 pub(crate) const COMPLETED: &str = "completed";
 
-/// Every unit of a bounded, non-wash coverage owns a file that still exists.
-pub(crate) fn library_complete(state: &ApiState, subscribe: &Subscribe) -> bool {
-    if subscribe.wash_cut
-        || matches!(
-            subscribe.coverage,
-            Coverage::Tv {
-                episode_to: None,
-                ..
+pub(crate) fn auto_delete_completed_enabled(store: &store::Store) -> bool {
+    store
+        .get_setting(crate::settings_keys::SUBSCRIBE_AUTO_DELETE_COMPLETED)
+        .ok()
+        .flatten()
+        .is_some_and(|raw| matches!(raw.trim(), "1" | "true" | "on"))
+}
+
+fn is_ended_show_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "ended" | "canceled" | "cancelled"
+    )
+}
+
+/// Resolve the concrete `(season, episode)` slots that must exist on disk for
+/// `subscribe` to be considered complete.
+///
+/// - Movies and bounded TV windows (`episode_to: Some(_)`) use `coverage.units()`.
+/// - Open TV windows (`episode_to: None`) resolve to the season's episode list
+///   only when the catalog explicitly marks the show as `Ended` / `Canceled`
+///   and none of the listed episodes have a future air date.
+fn completion_units(
+    state: &ApiState,
+    subscribe: &Subscribe,
+) -> Option<Vec<(Option<u32>, Option<u32>)>> {
+    match subscribe.coverage {
+        Coverage::Movie
+        | Coverage::Tv {
+            episode_to: Some(_),
+            ..
+        } => {
+            let units = subscribe.coverage.units();
+            (!units.is_empty()).then_some(units)
+        }
+        Coverage::Tv {
+            season,
+            episode_from,
+            episode_to: None,
+        } => {
+            let media = state.store.get_media(subscribe.media_id).ok().flatten()?;
+            if media.kind != MediaKind::Tv {
+                return None;
             }
-        )
-    {
+            let tmdb_id = media.tmdb_id.as_deref()?;
+            // Catalog calls must run without holding any Store lock.
+            let meta = state
+                .catalog
+                .metadata(MediaKind::Tv, tmdb_id)
+                .ok()
+                .flatten()?;
+            if !meta.status.as_deref().is_some_and(is_ended_show_status) {
+                return None;
+            }
+            let episodes = state.catalog.season_episodes(tmdb_id, season).ok()?;
+            let today = crate::compact_time::local_date(crate::job_loop::unix_now());
+            let mut units = Vec::new();
+            for ep in episodes {
+                if ep.episode_number < episode_from {
+                    continue;
+                }
+                if ep
+                    .air_date
+                    .as_deref()
+                    .and_then(|date| date.get(..10))
+                    .is_some_and(|date| date > today.as_str())
+                {
+                    return None;
+                }
+                units.push((Some(season), Some(ep.episode_number)));
+            }
+            (!units.is_empty()).then_some(units)
+        }
+    }
+}
+
+/// Every unit of a bounded (or TMDB-ended open-window), non-wash coverage owns
+/// a file that still exists.
+pub(crate) fn library_complete(state: &ApiState, subscribe: &Subscribe) -> bool {
+    if subscribe.wash_cut {
         return false;
     }
     units_on_disk(state, subscribe)
 }
 
-/// Every unit of the (bounded) coverage has a fact whose file exists.
+/// Every unit of the coverage has a fact whose file exists.
 /// Unlike `library_complete`, wash-cut subscriptions are not excluded.
 pub(crate) fn units_on_disk(state: &ApiState, subscribe: &Subscribe) -> bool {
     // G-L1: only facts inside the subscription's target library count.
+    let Some(units) = completion_units(state, subscribe) else {
+        return false;
+    };
     let kind = match subscribe.coverage {
         Coverage::Movie => domain::MediaKind::Movie,
         Coverage::Tv { .. } => domain::MediaKind::Tv,
@@ -38,14 +112,12 @@ pub(crate) fn units_on_disk(state: &ApiState, subscribe: &Subscribe) -> bool {
     else {
         return false;
     };
-    let units = subscribe.coverage.units();
-    !units.is_empty()
-        && units.iter().all(|(season, episode)| {
-            facts
-                .get(*season, *episode)
-                .and_then(|fact| fact.path.as_deref())
-                .is_some_and(|path| std::path::Path::new(path).exists())
-        })
+    units.iter().all(|(season, episode)| {
+        facts
+            .get(*season, *episode)
+            .and_then(|fact| fact.path.as_deref())
+            .is_some_and(|path| std::path::Path::new(path).exists())
+    })
 }
 
 /// Caller holds this Subscribe's guard; no observation or notification runs here.
@@ -77,6 +149,7 @@ pub(crate) fn mark_if_complete(state: &ApiState, subscribe: &Subscribe) -> Optio
         }
     };
     if complete {
+        crate::subscribe_job_sync::sync_now_best_effort(state, accepted.id);
         create_next_season(state, &accepted);
     }
     Some(accepted)
@@ -228,32 +301,138 @@ pub(crate) fn skip_search(state: &ApiState, subscribe: &mut Subscribe) -> bool {
         return false;
     }
     if library_complete(state, subscribe) {
+        crate::subscribe_job_sync::sync_now_best_effort(state, subscribe.id);
         return true;
     }
-    let guard = state.subscribe_guard(subscribe.id);
-    let _guard = guard.lock();
-    match current_is_unchanged(state, subscribe) {
-        Ok(true) => {}
-        Ok(false) => return true,
+    let revived = reactivate_completed_subscribe(state, subscribe);
+    match revived {
+        Some(active) => {
+            *subscribe = active;
+            false
+        }
+        None => true,
+    }
+}
+
+fn reactivate_completed_subscribe(state: &ApiState, subscribe: &Subscribe) -> Option<Subscribe> {
+    let active = {
+        let guard = state.subscribe_guard(subscribe.id);
+        let _guard = guard.lock();
+        match current_is_unchanged(state, subscribe) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => {
+                tracing::warn!(subscribe_id = %subscribe.id, %error, "检查订阅恢复条件失败");
+                return None;
+            }
+        }
+        let mut active = subscribe.clone();
+        active.tracking_state = "active".into();
+        if let Err(error) = state.store.update_subscribe(&active) {
+            tracing::warn!(subscribe_id = %subscribe.id, %error, "恢复订阅追踪状态失败");
+            return None;
+        }
+        // L4: the completion notice may fire again after the next completion.
+        if let Err(error) = state
+            .store
+            .delete_setting(&format!("subscribe.completed:{}", subscribe.id))
+        {
+            tracing::warn!(subscribe_id = %subscribe.id, %error, "清除订阅完成通知标记失败");
+        }
+        tracing::info!(subscribe_id = %subscribe.id, "已完成订阅缺失文件或范围变化，恢复 active 并重新启用搜索任务");
+        active
+    };
+    crate::subscribe_job_sync::sync_now_best_effort(state, active.id);
+    Some(active)
+}
+
+/// Re-evaluate `completed` subscriptions for `media_ids` after library files are
+/// deleted or marked missing. Any subscription that is no longer complete returns
+/// to `active` and re-enables its scheduled `SubscribeSearch` JobDef.
+pub(crate) fn reactivate_completed_for_media(state: &ApiState, media_ids: &[MediaId]) {
+    let targets: HashSet<MediaId> = media_ids.iter().copied().collect();
+    if targets.is_empty() {
+        return;
+    }
+    let candidates: Vec<Subscribe> = match state.store.list_all_subscribes() {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|sub| sub.tracking_state == COMPLETED && targets.contains(&sub.media_id))
+            .collect(),
         Err(error) => {
-            tracing::warn!(subscribe_id = %subscribe.id, %error, "检查订阅恢复条件失败");
-            return true;
+            tracing::warn!(%error, "文件删除后检查已完成订阅失败");
+            return;
+        }
+    };
+    for subscribe in candidates {
+        if !library_complete(state, &subscribe) {
+            let _ = reactivate_completed_subscribe(state, &subscribe);
         }
     }
-    let mut active = subscribe.clone();
-    active.tracking_state = "active".into();
-    if let Err(error) = state.store.update_subscribe(&active) {
-        tracing::warn!(subscribe_id = %subscribe.id, %error, "恢复订阅追踪状态失败");
-        return true;
-    }
-    // L4: the completion notice may fire again after the next completion.
-    if let Err(error) = state
-        .store
-        .delete_setting(&format!("subscribe.completed:{}", subscribe.id))
+}
+
+/// When `subscribe.auto_delete_completed` is enabled, remove ONLY the completed
+/// subscription's records and its scheduled `SubscribeSearch` JobDef, leaving
+/// library files and downloader torrents untouched.
+pub(crate) fn auto_delete_completed_if_enabled(state: &ApiState, subscribe: &Subscribe) -> bool {
+    if subscribe.tracking_state != COMPLETED || !auto_delete_completed_enabled(state.store.as_ref())
     {
-        tracing::warn!(subscribe_id = %subscribe.id, %error, "清除订阅完成通知标记失败");
+        return false;
     }
-    tracing::info!(subscribe_id = %subscribe.id, "已完成订阅缺失文件或范围变化，恢复 active 并重新搜索");
-    *subscribe = active;
-    false
+    match delete_completed_subscription_only(state, subscribe.id, Some(subscribe)) {
+        Ok(deleted) => deleted,
+        Err(error) => {
+            tracing::warn!(subscribe_id = %subscribe.id, %error, "自动清理已完成订阅失败");
+            false
+        }
+    }
+}
+
+/// Delete a single `completed` subscription's records and `SubscribeSearch` JobDef
+/// without touching any library files or downloader torrents.
+pub(crate) fn delete_completed_subscription_only(
+    state: &ApiState,
+    id: SubscribeId,
+    expected: Option<&Subscribe>,
+) -> Result<bool, store::StoreError> {
+    let guard = state.subscribe_guard(id);
+    let _guard = guard.lock();
+    if state.subscribe_is_deleting(id) {
+        return Ok(false);
+    }
+    let store = state.store.as_ref();
+    let Some(current) = store.get_subscribe(id)? else {
+        return Ok(false);
+    };
+    if current.tracking_state != COMPLETED {
+        return Ok(false);
+    }
+    if let Some(expected) = expected
+        && current != *expected
+    {
+        return Ok(false);
+    }
+    if !store.delete_subscribe(id)? {
+        return Ok(false);
+    }
+    match store.subscribe_jobs_cleanup(id) {
+        Ok(Some(generation)) => {
+            if let Err(error) = crate::subscribe_job_sync::cleanup_deleted(state, id, &generation) {
+                tracing::warn!(subscribe_id = %id, %error, "已完成订阅已删除，定时搜索任务清理等待后台重协调");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(subscribe_id = %id, %error, "已完成订阅删除后读取任务清理意图失败");
+        }
+    }
+    for key in [
+        format!("subscribe.completed:{id}"),
+        auto_next_key(id),
+        next_created_key(id),
+    ] {
+        let _ = store.delete_setting(&key);
+    }
+    tracing::info!(subscribe_id = %id, "已移除已完成订阅记录与搜索任务（保留媒体库文件与下载任务）");
+    Ok(true)
 }

@@ -1,9 +1,12 @@
 //! M4a: a bounded, non-wash subscription whose every unit is in the library
 //! becomes `completed` and stops hitting indexers; losing a file revives it.
 
+use axum::http::StatusCode;
 use serde_json::json;
+use tower::ServiceExt;
 
-use super::fake_catalog::tv_subscribe;
+use super::common::{json_data, request};
+use super::fake_catalog::{FakeCatalog, date_in, tv_subscribe};
 use super::harness::*;
 
 const E01: &str = "The.Long.Watch.S01E01.1080p.WEB-DL.x264-GRP";
@@ -16,6 +19,16 @@ fn state_of(h: &Harness, id: domain::SubscribeId) -> String {
         .unwrap()
         .unwrap()
         .tracking_state
+}
+
+fn search_def_enabled(h: &Harness, id: domain::SubscribeId) -> Option<bool> {
+    h.state
+        .jobs
+        .acquire()
+        .unwrap()
+        .def_for_identity(jobs::JobIdentity::subscribe_search(id))
+        .unwrap()
+        .map(|def| def.enabled)
 }
 
 #[tokio::test]
@@ -31,6 +44,11 @@ async fn completed_subscription_stops_searching_and_revives_on_loss() {
     h.qb.complete(1, E02, &[(&format!("{E02}.mkv"), &video)]);
     h.transfer(id).await.unwrap();
     assert_eq!(state_of(&h, id), "completed");
+    assert_eq!(
+        search_def_enabled(&h, id),
+        Some(false),
+        "completed subscription must disable its scheduled SubscribeSearch JobDef"
+    );
 
     let before = h.search_requests();
     for _ in 0..3 {
@@ -51,5 +69,176 @@ async fn completed_subscription_stops_searching_and_revives_on_loss() {
     h.qb.remove_all();
     h.scheduled_search(id).await.unwrap();
     assert_eq!(state_of(&h, id), "active", "revived after losing E02");
+    assert_eq!(
+        search_def_enabled(&h, id),
+        Some(true),
+        "revived subscription must re-enable its SubscribeSearch JobDef"
+    );
     assert!(h.search_requests() > before, "searches again");
+}
+
+#[tokio::test]
+async fn open_window_tv_auto_completes_when_tmdb_ended_and_disables_search_job() {
+    let yesterday = date_in(-1);
+    let catalog =
+        FakeCatalog::with_episodes(&[(1, 1, Some(yesterday.clone())), (1, 2, Some(yesterday))]);
+    catalog.set_status(Some("Returning Series"));
+    let h = Harness::with_catalog(catalog.clone());
+    h.create_site().await;
+    let window = json!({ "kind": "tv", "season": 1, "episode_from": 1, "episode_to": null });
+    let id = tv_subscribe(&h, window, json!({ "follow_future": false })).await;
+    let video = probed_video(1080, "h264", false);
+    h.set_search_rows(&[(E01, 1), (E02, 2)]);
+    h.scheduled_search(id).await.unwrap();
+    h.qb.complete(0, E01, &[(&format!("{E01}.mkv"), &video)]);
+    h.qb.complete(1, E02, &[(&format!("{E02}.mkv"), &video)]);
+    h.transfer(id).await.unwrap();
+    assert_eq!(
+        state_of(&h, id),
+        "active",
+        "returning series with open window must stay active"
+    );
+    assert_eq!(search_def_enabled(&h, id), Some(true));
+
+    // Once TMDB marks the show Ended, the next search round must converge to completed
+    // (even when air_gate skips site search) and disable its scheduled search JobDef.
+    catalog.set_status(Some("Ended"));
+    let before = h.search_requests();
+    h.scheduled_search(id).await.unwrap();
+    assert_eq!(h.search_requests(), before);
+    assert_eq!(state_of(&h, id), "completed");
+    assert_eq!(search_def_enabled(&h, id), Some(false));
+
+    // Editing a completed subscription to widen coverage reactivates it and re-enables search.
+    let patch_resp = h
+        .app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/api/v1/subscriptions/{id}"),
+            Some(TOKEN),
+            json!({
+                "coverage": { "kind": "tv", "season": 1, "episode_from": 1, "episode_to": 3 }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    assert_eq!(state_of(&h, id), "active");
+    assert_eq!(search_def_enabled(&h, id), Some(true));
+}
+
+#[tokio::test]
+async fn auto_delete_completed_setting_removes_only_subscription_records() {
+    let h = Harness::new();
+    h.create_site().await;
+
+    let get_resp = h
+        .app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/subscriptions/settings",
+            Some(TOKEN),
+            json!(null),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(json_data(get_resp).await["auto_delete_completed"], false);
+
+    let put_resp = h
+        .app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/api/v1/subscriptions/settings",
+            Some(TOKEN),
+            json!({ "auto_delete_completed": true }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    assert_eq!(json_data(put_resp).await["auto_delete_completed"], true);
+
+    let window = json!({ "kind": "tv", "season": 1, "episode_from": 1, "episode_to": 2 });
+    let id = tv_subscribe(&h, window, json!({})).await;
+    let video = probed_video(1080, "h264", false);
+    h.set_search_rows(&[(E01, 1), (E02, 2)]);
+    h.scheduled_search(id).await.unwrap();
+    h.qb.complete(0, E01, &[(&format!("{E01}.mkv"), &video)]);
+    h.qb.complete(1, E02, &[(&format!("{E02}.mkv"), &video)]);
+    h.transfer(id).await.unwrap();
+
+    assert!(
+        h.state.store().get_subscribe(id).unwrap().is_none(),
+        "completed subscription must be auto-deleted when setting is enabled"
+    );
+    assert_eq!(
+        search_def_enabled(&h, id),
+        None,
+        "auto-deleted subscription must clean up its SubscribeSearch JobDef"
+    );
+    let videos: Vec<_> = h
+        .library_files()
+        .into_iter()
+        .filter(|p| super::is_video(p))
+        .collect();
+    assert_eq!(videos.len(), 2, "library video files must remain untouched");
+}
+
+#[tokio::test]
+async fn cleanup_completed_endpoint_deletes_only_completed_subscriptions_and_keeps_files() {
+    let h = Harness::new();
+    h.create_site().await;
+    let completed_id = tv_subscribe(
+        &h,
+        json!({ "kind": "tv", "season": 1, "episode_from": 1, "episode_to": 2 }),
+        json!({}),
+    )
+    .await;
+    let active_id = tv_subscribe(
+        &h,
+        json!({ "kind": "tv", "season": 2, "episode_from": 1, "episode_to": 2 }),
+        json!({}),
+    )
+    .await;
+    let video = probed_video(1080, "h264", false);
+    h.set_search_rows(&[(E01, 1), (E02, 2)]);
+    h.scheduled_search(completed_id).await.unwrap();
+    h.qb.complete(0, E01, &[(&format!("{E01}.mkv"), &video)]);
+    h.qb.complete(1, E02, &[(&format!("{E02}.mkv"), &video)]);
+    h.transfer(completed_id).await.unwrap();
+    assert_eq!(state_of(&h, completed_id), "completed");
+    assert_eq!(state_of(&h, active_id), "active");
+
+    let resp = h
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/subscriptions/cleanup-completed",
+            Some(TOKEN),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let data = json_data(resp).await;
+    assert_eq!(data["deleted"], 1);
+    assert!(
+        h.state
+            .store()
+            .get_subscribe(completed_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(h.state.store().get_subscribe(active_id).unwrap().is_some());
+    assert_eq!(search_def_enabled(&h, completed_id), None);
+    let videos: Vec<_> = h
+        .library_files()
+        .into_iter()
+        .filter(|p| super::is_video(p))
+        .collect();
+    assert_eq!(videos.len(), 2, "cleanup must never touch library files");
 }

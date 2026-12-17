@@ -164,6 +164,10 @@ fn search(
         && subscribe.fetch_mode != FetchMode::Rss
         && crate::air_gate::all_wanted_unaired(state, &subscribe, &media)
     {
+        // Even when air-date gate skips site search, check whether an ended show's
+        // open-window subscription is already complete so it converges to `completed`
+        // (and disables its scheduled search job or auto-deletes if enabled).
+        notify_subscription_complete(state, &subscribe, &media)?;
         return Ok(());
     }
     let (mut torrents, search_keywords, succeeded, failures) =
@@ -289,17 +293,9 @@ pub(crate) fn notify_subscription_complete(
     let Some(subscribe) = crate::completion::mark_if_complete(state, subscribe) else {
         return Ok(());
     };
-    if matches!(
-        subscribe.coverage,
-        domain::Coverage::Tv {
-            episode_to: None,
-            ..
-        }
-    ) {
-        return Ok(());
-    }
     // L4: observe disk without holding the Subscribe decision guard.
     let done = crate::completion::units_on_disk(state, &subscribe);
+    let mut should_notify = false;
     {
         let guard = state.subscribe_guard(subscribe.id);
         let _guard = guard.lock();
@@ -319,19 +315,24 @@ pub(crate) fn notify_subscription_complete(
         if store
             .get_setting(&key)
             .map_err(|error| error.to_string())?
-            .is_some()
+            .is_none()
         {
-            return Ok(());
+            store
+                .put_setting(&key, "1")
+                .map_err(|error| error.to_string())?;
+            should_notify = true;
         }
-        store
-            .put_setting(&key, "1")
-            .map_err(|error| error.to_string())?;
     }
-    notify(
-        state,
-        "订阅已完成",
-        &format!("「{}」已全部入库，订阅目标达成", media.title),
-    );
+    if should_notify {
+        notify(
+            state,
+            "订阅已完成",
+            &format!("「{}」已全部入库，订阅目标达成", media.title),
+        );
+    }
+    if subscribe.tracking_state == crate::completion::COMPLETED {
+        crate::completion::auto_delete_completed_if_enabled(state, &subscribe);
+    }
     Ok(())
 }
 

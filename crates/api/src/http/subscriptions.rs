@@ -25,6 +25,10 @@ mod patch_fields;
 mod readiness;
 pub(crate) use readiness::automation_readiness;
 mod removal;
+mod settings;
+pub(crate) use settings::{
+    cleanup_completed_subscriptions, get_subscription_settings, put_subscription_settings,
+};
 mod task_removal;
 pub(crate) use task_removal::{
     TaskDeletionSnapshot, capture_absent_boost_intents, capture_task_deletion_snapshot,

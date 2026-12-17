@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { BrandLoader } from "@/components/brand-loader";
+import { CleanupCompletedSubscriptionsAction } from "@/components/cleanup-completed-subscriptions-action";
 import { ContentEmptyState } from "@/components/content-empty-state";
 import { HScroller } from "@/components/h-scroller";
 import { PosterImage } from "@/components/poster-image";
@@ -203,6 +204,10 @@ export function NetflixSubscriptionsPage() {
     ];
   }, [mediaType, subs]);
 
+  const completedCount = useMemo(
+    () => subs.filter((sub) => sub.tracking_state === "completed").length,
+    [subs],
+  );
   const visibleCount =
     mediaType === "all" ? subs.length : (mediaType === "tv" ? tvCount : movieCount);
   const hasTvInView =
@@ -221,11 +226,17 @@ export function NetflixSubscriptionsPage() {
         <h2 className="text-on-image text-[26px] font-bold leading-tight tracking-[-0.02em] text-white max-md:text-[21px]">
           我的订阅
         </h2>
-        <p className="text-on-image mt-1.5 text-ui text-[var(--text-muted)] max-md:mt-1 max-md:text-sub">
-          {mediaType === "all"
-            ? `共 ${subs.length} 部 · ${tvCount} 部剧集 · ${movieCount} 部电影`
-            : `共 ${visibleCount} 部${mediaType === "movie" ? "电影" : "剧集"}`}
-        </p>
+        <div className="mt-1.5 flex flex-wrap items-center gap-3 max-md:mt-1">
+          <p className="text-on-image text-ui text-[var(--text-muted)] max-md:text-sub">
+            {mediaType === "all"
+              ? `共 ${subs.length} 部 · ${tvCount} 部剧集 · ${movieCount} 部电影`
+              : `共 ${visibleCount} 部${mediaType === "movie" ? "电影" : "剧集"}`}
+          </p>
+          <CleanupCompletedSubscriptionsAction
+            completedCount={completedCount}
+            onCleaned={reload}
+          />
+        </div>
       </div>
 
       {/* 桌面类型胶囊：fixed 悬浮视口右上（顶栏下方），发现页同款安放方式，

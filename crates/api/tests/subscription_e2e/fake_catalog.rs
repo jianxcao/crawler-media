@@ -13,13 +13,20 @@ use super::harness::{Harness, TOKEN};
 pub struct FakeCatalog {
     /// season -> [(episode, air_date YYYY-MM-DD)]
     pub episodes: Mutex<Vec<(u32, u32, Option<String>)>>,
+    /// Optional TMDB series status (e.g. "Ended", "Returning Series").
+    pub show_status: Mutex<Option<String>>,
 }
 
 impl FakeCatalog {
     pub fn with_episodes(rows: &[(u32, u32, Option<String>)]) -> Arc<Self> {
         Arc::new(Self {
             episodes: Mutex::new(rows.to_vec()),
+            show_status: Mutex::new(None),
         })
+    }
+
+    pub fn set_status(&self, status: Option<&str>) {
+        *self.show_status.lock() = status.map(str::to_string);
     }
 }
 
@@ -38,6 +45,13 @@ impl Catalog for FakeCatalog {
     }
     fn details(&self, _: domain::MediaKind, _: &str) -> Result<Option<domain::Media>, String> {
         Ok(None)
+    }
+    fn metadata(&self, _: domain::MediaKind, _: &str) -> Result<Option<media::ItemMeta>, String> {
+        let status = self.show_status.lock().clone();
+        Ok(status.map(|status| media::ItemMeta {
+            status: Some(status),
+            ..Default::default()
+        }))
     }
     fn season_episodes(&self, _: &str, season: u32) -> Result<Vec<media::SeasonEpisode>, String> {
         Ok(self

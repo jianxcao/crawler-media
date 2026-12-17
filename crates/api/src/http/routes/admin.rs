@@ -10,7 +10,7 @@ use crate::http::{
     library_deletion, library_duplicates, library_housekeeping, library_operations,
     library_organize, library_presence, library_scan, marker_control, media, media_operations,
     metadata_language, notify, playback, probe_settings, reidentify, rule_sets, scrape_settings,
-    settings, sites, system_logs, transfer_settings, users,
+    settings, sites, subscriptions, system_logs, transfer_settings, users,
 };
 use crate::management::ApiState;
 
@@ -43,6 +43,10 @@ pub(super) fn admin_core_routes() -> Router<ApiState> {
             patch(rule_sets::patch_rule_set).delete(rule_sets::delete_rule_set),
         )
         .route("/rule-sets/default", put(rule_sets::put_default_rule_set))
+        .route(
+            "/subscriptions/settings",
+            put(subscriptions::put_subscription_settings),
+        )
         // downloaders
         .route("/downloaders", post(downloaders::create_downloader))
         .route(

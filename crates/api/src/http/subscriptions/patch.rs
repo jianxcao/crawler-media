@@ -54,6 +54,13 @@ fn patch_blocking(
     if let Err(response) = persist_subscription(&state, user_id, &previous, &subscribe) {
         return response;
     }
+    if previous.tracking_state == crate::completion::COMPLETED
+        && subscribe.tracking_state == "active"
+    {
+        let _ = state
+            .store
+            .delete_setting(&format!("subscribe.completed:{}", subscribe.id));
+    }
     if let Some(days) = pack_fallback_after_days {
         crate::pack_fallback::set_after_days(&state, subscribe.id, (days > 0).then_some(days));
     }

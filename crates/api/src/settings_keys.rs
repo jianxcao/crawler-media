@@ -55,5 +55,8 @@ pub const LIBRARY_HARDLINK_FALLBACK: &str = "library.hardlink_fallback";
 pub const INSTANCE_ALLOW_MULTI: &str = "instance.allow_multi";
 /// H3: days without download progress before a pending is marked stalled (default 7).
 pub const SUBSCRIBE_STALLED_TIMEOUT_DAYS: &str = "subscribe.stalled_timeout_days";
+/// Automatically delete subscription records (leaving library files and downloader
+/// torrents untouched) once a subscription reaches `completed` ("1" | "0", default off).
+pub const SUBSCRIBE_AUTO_DELETE_COMPLETED: &str = "subscribe.auto_delete_completed";
 /// Instance-wide default search presets configured by admins.
 pub const SEARCH_PRESETS: &str = "search.presets";

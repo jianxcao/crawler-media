@@ -64,6 +64,14 @@ pub(super) fn member_subscriptions_routes() -> Router<ApiState> {
             get(subscriptions::list_subscriptions).post(subscriptions::create_subscription),
         )
         .route(
+            "/subscriptions/settings",
+            get(subscriptions::get_subscription_settings),
+        )
+        .route(
+            "/subscriptions/cleanup-completed",
+            post(subscriptions::cleanup_completed_subscriptions),
+        )
+        .route(
             "/subscriptions/{id}",
             get(subscriptions::get_subscription)
                 .patch(subscriptions::patch_subscription)
