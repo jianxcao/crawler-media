@@ -15,44 +15,76 @@ pub(crate) async fn run_missing_search(
     axum::Extension(user_id): axum::Extension<domain::UserId>,
     Path(id): Path<String>,
 ) -> Response {
+    // Compute `aired_cap` (which may perform external TMDB HTTP IO) OUTSIDE
+    // `with_write_admission` so catalog latency cannot exhaust the 1s write deadline.
+    let pre_state = state.clone();
+    let pre_id = id.clone();
+    let cap = match state
+        .http_work
+        .run_to_completion(move || {
+            let (subscribe, media) =
+                super::subscriptions::resolve_subscribe(&pre_state, &pre_id, user_id)?;
+            if pre_state.subscribe_is_deleting(subscribe.id) {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "subscription.deleting",
+                    "订阅正在删除，无法搜索缺失资源",
+                ));
+            }
+            if subscribe.tracking_state == "paused" {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "subscription.paused",
+                    "订阅已暂停，无法搜索缺失资源",
+                ));
+            }
+            Ok(crate::air_gate::aired_cap(&pre_state, &subscribe, &media))
+        })
+        .await
+    {
+        Ok(Ok(cap)) => cap,
+        Ok(Err(response)) => return response,
+        Err(crate::blocking_budget::BlockingError::Busy) => {
+            return super::store_wait::busy_response();
+        }
+        Err(error) => {
+            tracing::error!(%error, "订阅缺失资源搜索前校验失败");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "runtime.worker_failed",
+                &error.to_string(),
+            );
+        }
+    };
+    let reactivated_id = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let reactivated_slot = reactivated_id.clone();
     let blocking = state.clone();
-    super::subscriptions::guarded_blocking(&blocking, move || {
-        missing_search_blocking(state, user_id, id)
+    let worker_state = state.clone();
+    let response = super::subscriptions::guarded_blocking(&blocking, move || {
+        missing_search_blocking(worker_state, user_id, id, cap, &reactivated_slot)
     })
-    .await
+    .await;
+    let reactivated = *reactivated_id.lock();
+    if let Some(sub_id) = reactivated {
+        super::subscriptions::finish_reactivated_subscribe(&state, sub_id).await;
+    }
+    response
 }
 
-fn missing_search_blocking(state: ApiState, user_id: domain::UserId, id: String) -> Response {
+fn missing_search_blocking(
+    state: ApiState,
+    user_id: domain::UserId,
+    id: String,
+    cap: Option<u32>,
+    reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
+) -> Response {
     let (initial, _) = match super::subscriptions::resolve_subscribe(&state, &id, user_id) {
         Ok(pair) => pair,
         Err(response) => return response,
     };
     let guard = state.subscribe_guard(initial.id);
-    let (subscribe, media) = {
-        let _guard = guard.lock();
-        if state.subscribe_is_deleting(initial.id) {
-            return err(
-                StatusCode::CONFLICT,
-                "subscription.deleting",
-                "订阅正在删除，无法搜索缺失资源",
-            );
-        }
-        let pair = match super::subscriptions::resolve_subscribe(&state, &id, user_id) {
-            Ok(pair) => pair,
-            Err(response) => return response,
-        };
-        if pair.0.tracking_state == "paused" {
-            return err(
-                StatusCode::CONFLICT,
-                "subscription.paused",
-                "订阅已暂停，无法搜索缺失资源",
-            );
-        }
-        pair
-    };
-    let cap = crate::air_gate::aired_cap(&state, &subscribe, &media);
     let _guard = guard.lock();
-    if state.subscribe_is_deleting(subscribe.id) {
+    if state.subscribe_is_deleting(initial.id) {
         return err(
             StatusCode::CONFLICT,
             "subscription.deleting",
@@ -70,7 +102,7 @@ fn missing_search_blocking(state: ApiState, user_id: domain::UserId, id: String)
             "订阅已暂停，无法搜索缺失资源",
         );
     }
-    queue_missing_search(&state, &subscribe, &media, cap)
+    queue_missing_search(&state, &subscribe, &media, cap, reactivated_slot)
 }
 
 fn queue_missing_search(
@@ -78,6 +110,7 @@ fn queue_missing_search(
     subscribe: &domain::Subscribe,
     media: &domain::Media,
     cap: Option<u32>,
+    reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
 ) -> Response {
     let missing = match missing_units(state, subscribe, media, cap) {
         Ok(units) => units,
@@ -101,17 +134,16 @@ fn queue_missing_search(
         let mut active = subscribe.clone();
         active.tracking_state = "active".into();
         if let Err(error) = state.store.as_ref().update_subscribe(&active) {
+            if matches!(error, store::StoreError::WriteBusy) {
+                return super::store_wait::busy_response();
+            }
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "store.error",
                 &error.to_string(),
             );
         }
-        let _ = state
-            .store
-            .as_ref()
-            .delete_setting(&format!("subscribe.completed:{}", subscribe.id));
-        crate::subscribe_job_sync::sync_held_best_effort(state, subscribe.id);
+        *reactivated_slot.lock() = Some(subscribe.id);
         reactivated = true;
     }
     let queue = match state.jobs.acquire() {

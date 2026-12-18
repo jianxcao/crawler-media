@@ -32,16 +32,6 @@ pub(crate) fn reconcile_pending(state: &ApiState) -> Result<(), JobsMutationErro
     Ok(())
 }
 
-/// Best-effort foreground sync when the caller ALREADY holds `state.subscribe_guard(id)`.
-pub(crate) fn sync_held_best_effort(state: &ApiState, id: domain::SubscribeId) {
-    if state.subscribe_is_deleting(id) {
-        return;
-    }
-    if let Err(error) = reconcile_one(state, id) {
-        tracing::warn!(subscribe_id = %id, %error, "同步订阅搜索任务状态暂缓，等待后台重协调");
-    }
-}
-
 /// Best-effort foreground sync for a single Subscribe's Jobs configuration.
 /// Leaves `jobs_sync_pending = 1` intact on contention so background recovery retries.
 pub(crate) fn sync_now_best_effort(state: &ApiState, id: domain::SubscribeId) {
@@ -49,7 +39,12 @@ pub(crate) fn sync_now_best_effort(state: &ApiState, id: domain::SubscribeId) {
     let Some(_guard) = guard.try_lock_for(crate::http::store_wait::STORE_WRITE_WAIT) else {
         return;
     };
-    sync_held_best_effort(state, id);
+    if state.subscribe_is_deleting(id) {
+        return;
+    }
+    if let Err(error) = reconcile_one(state, id) {
+        tracing::warn!(subscribe_id = %id, %error, "同步订阅搜索任务状态暂缓，等待后台重协调");
+    }
 }
 
 fn reconcile_one(state: &ApiState, id: domain::SubscribeId) -> Result<(), JobsMutationError> {

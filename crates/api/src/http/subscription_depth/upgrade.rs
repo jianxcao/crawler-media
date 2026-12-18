@@ -7,11 +7,19 @@ pub(crate) async fn run_upgrade(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
+    let reactivated_id = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let reactivated_slot = reactivated_id.clone();
     let blocking = state.clone();
-    crate::http::subscriptions::guarded_blocking(&blocking, move || {
-        upgrade_blocking(state, user_id, id, body)
+    let worker_state = state.clone();
+    let response = crate::http::subscriptions::guarded_blocking(&blocking, move || {
+        upgrade_blocking(worker_state, user_id, id, body, &reactivated_slot)
     })
-    .await
+    .await;
+    let reactivated = *reactivated_id.lock();
+    if let Some(sub_id) = reactivated {
+        crate::http::subscriptions::finish_reactivated_subscribe(&state, sub_id).await;
+    }
+    response
 }
 
 struct Snapshot {
@@ -30,6 +38,7 @@ fn capture(
     id: &str,
     user: domain::UserId,
     body: axum::body::Bytes,
+    reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
 ) -> Result<Snapshot, Response> {
     crate::http::store_wait::with_foreground_store(state, |store| {
         state.require_writable()?;
@@ -85,7 +94,7 @@ fn capture(
         if dirty {
             store.update_subscribe(&subscribe).map_err(store_error)?;
             if reactivated {
-                let _ = store.delete_setting(&format!("subscribe.completed:{}", subscribe.id));
+                *reactivated_slot.lock() = Some(subscribe.id);
             }
         }
         let (target_score, target_label) = wash_target(store, &subscribe);
@@ -111,6 +120,7 @@ fn upgrade_blocking(
     user: domain::UserId,
     id: String,
     body: axum::body::Bytes,
+    reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
 ) -> Response {
     let (initial, _) = match resolve_subscribe(&state, &id, user) {
         Ok(pair) => pair,
@@ -127,14 +137,11 @@ fn upgrade_blocking(
             "订阅正在删除，无法修改",
         );
     }
-    let snapshot = match capture(&state, &id, user, body) {
+    let snapshot = match capture(&state, &id, user, body, reactivated_slot) {
         Ok(snapshot) => snapshot,
         Err(response) => return response,
     };
     let evaluation = evaluate(&snapshot);
-    if snapshot.reactivated {
-        crate::subscribe_job_sync::sync_held_best_effort(&state, snapshot.subscribe.id);
-    }
     if evaluation.counts["upgradable"].as_i64().unwrap_or(0) > 0
         || evaluation.counts["missing"].as_i64().unwrap_or(0) > 0
     {

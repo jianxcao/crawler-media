@@ -321,19 +321,26 @@ pub(crate) async fn run_subscription_search(
     .await;
     let reactivated = *reactivated_id.lock();
     if let Some(sub_id) = reactivated {
-        let sync_state = state.clone();
-        let _ = state
-            .http_work
-            .run_to_completion(move || {
-                let _ = sync_state
-                    .store
-                    .as_ref()
-                    .delete_setting(&format!("subscribe.completed:{sub_id}"));
-                crate::subscribe_job_sync::sync_now_best_effort(&sync_state, sub_id);
-            })
-            .await;
+        finish_reactivated_subscribe(&state, sub_id).await;
     }
     response
+}
+
+/// Clear the completion notification sentinel and sync the re-enabled
+/// `SubscribeSearch` JobDef OUTSIDE `with_write_admission` so best-effort
+/// cleanup contention can never poison a committed HTTP response with a false 503.
+pub(crate) async fn finish_reactivated_subscribe(state: &ApiState, sub_id: domain::SubscribeId) {
+    let sync_state = state.clone();
+    let _ = state
+        .http_work
+        .run_to_completion(move || {
+            let _ = sync_state
+                .store
+                .as_ref()
+                .delete_setting(&format!("subscribe.completed:{sub_id}"));
+            crate::subscribe_job_sync::sync_now_best_effort(&sync_state, sub_id);
+        })
+        .await;
 }
 
 fn subscription_search_blocking(
@@ -389,6 +396,7 @@ fn subscription_search_blocking(
                 &error.to_string(),
             );
         }
+        *reactivated_slot.lock() = Some(current.id);
         reactivated = true;
     }
     let queue = match state.jobs.acquire() {
@@ -401,12 +409,7 @@ fn subscription_search_blocking(
         crate::jobs_api::seed_subscribe_search(&queue, current.id, Some(&media.title))
     };
     match queued {
-        Ok(_) => {
-            if reactivated {
-                *reactivated_slot.lock() = Some(current.id);
-            }
-            ok(json!({ "queued": true })).into_response()
-        }
+        Ok(_) => ok(json!({ "queued": true })).into_response(),
         Err(error) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "job.seed_failed",
