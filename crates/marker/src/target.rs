@@ -262,16 +262,23 @@ fn apply_ffprobe_remote_known_stream(cmd: &mut Command, resolved_url: &str) {
     .arg(resolved_url);
 }
 
+pub const MAX_STRM_PARSE_BYTES: usize = 65_536;
+
 pub fn read_strm_url(path: &Path) -> Option<String> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
-    let mut handle = file.take(65_537);
+    let mut handle = file.take((MAX_STRM_PARSE_BYTES + 1) as u64);
     let mut buf = Vec::new();
     handle.read_to_end(&mut buf).ok()?;
-    if buf.len() > 65_536 {
+    parse_strm_url(&buf)
+}
+
+/// Select the first HTTP(S) URL just as playback and probe do.
+pub fn parse_strm_url(buf: &[u8]) -> Option<String> {
+    if buf.len() > MAX_STRM_PARSE_BYTES {
         return None;
     }
-    let content = String::from_utf8(buf).ok()?;
+    let content = std::str::from_utf8(buf).ok()?;
     content
         .lines()
         .map(|line| line.trim().trim_start_matches('\u{feff}').trim())

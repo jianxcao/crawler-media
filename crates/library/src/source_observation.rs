@@ -19,13 +19,10 @@ use std::io::{Read, Seek};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use marker::target::{MAX_STRM_PARSE_BYTES, parse_strm_url};
 use sha2::{Digest, Sha256};
 
 use crate::LibraryError;
-
-/// Maximum `.strm` payload size considered for HTTP(S) URL normalization
-/// (matches [`crate::read_strm_url`]). Larger files stream raw SHA-256 directly.
-const MAX_STRM_PARSE_BYTES: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceObservation {
@@ -78,11 +75,6 @@ pub fn strm_urls_equivalent(a: &str, b: &str) -> bool {
     }
 }
 
-fn extract_normalized_strm_target(bytes: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    text.lines().find_map(normalize_strm_target)
-}
-
 fn modified_ns(metadata: &fs::Metadata) -> i64 {
     metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000
 }
@@ -93,9 +85,8 @@ fn hash_strm_reader(mut reader: impl Read) -> Result<(String, Option<String>), L
         .by_ref()
         .take((MAX_STRM_PARSE_BYTES + 1) as u64)
         .read_to_end(&mut prefix)?;
-    let digest = if prefix.len() <= MAX_STRM_PARSE_BYTES
-        && let Some(target) = extract_normalized_strm_target(&prefix)
-    {
+    let normalized_target = parse_strm_url(&prefix).and_then(|url| normalize_strm_target(&url));
+    let digest = if let Some(target) = normalized_target {
         // `url::Url::path()` for `http`/`https` always begins with `/`, so it is
         // disjoint from the `raw\0`-prefixed fallback domain below while keeping
         // existing HTTP STRM digests stable.

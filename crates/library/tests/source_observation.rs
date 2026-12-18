@@ -105,3 +105,20 @@ fn strm_observation_streams_exact_sha256_for_large_and_open_files() {
         Some(expected_digest.as_str())
     );
 }
+
+#[test]
+fn strm_identity_follows_the_url_selected_for_playback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let strm = tmp.path().join("Episode.strm");
+    let legacy_note = "https:legacy.invalid/keep";
+    let a = "https://media.invalid/stream-a";
+    let b = "https://media.invalid/stream-b";
+
+    std::fs::write(&strm, format!("{legacy_note}\n{a}\n")).unwrap();
+    assert_eq!(library::read_strm_url(&strm).as_deref(), Some(a));
+    let original = library::current_source_version(&strm);
+
+    std::fs::write(&strm, format!("{legacy_note}\n{b}\n")).unwrap();
+    assert_eq!(library::read_strm_url(&strm).as_deref(), Some(b));
+    assert_ne!(library::current_source_version(&strm), original);
+}
