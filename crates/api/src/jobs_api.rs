@@ -70,6 +70,28 @@ pub fn seed_subscribe_search(
     Ok(())
 }
 
+/// Ensure a reactivated subscription's `SubscribeSearch` JobDef exists, is enabled
+/// (preserving any customized schedule interval when it already exists), and is
+/// immediately scheduled for execution.
+pub fn enable_and_seed_subscribe_search(
+    queue: &Queue,
+    subscribe: &domain::Subscribe,
+    media_title: Option<&str>,
+) -> Result<(), jobs::JobError> {
+    let identity = jobs::JobIdentity::subscribe_search(subscribe.id);
+    if queue.def_for_identity(identity)?.is_none() {
+        return seed_subscribe_search_every(
+            queue,
+            subscribe.id,
+            subscribe.search_interval_secs,
+            media_title,
+        );
+    }
+    queue.set_def_enabled(identity, true)?;
+    queue.ensure_scheduled_identity(0, identity)?;
+    Ok(())
+}
+
 pub fn seed_subscribe_search_every(
     queue: &Queue,
     subscribe_id: domain::SubscribeId,

@@ -249,14 +249,100 @@ pub(crate) async fn run_subscription_search(
     axum::Extension(user_id): axum::Extension<UserId>,
     Path(id): Path<String>,
 ) -> Response {
+    // Perform any live catalog completion check OUTSIDE `with_write_admission` so
+    // external TMDB latency never exhausts the 1s write-admission deadline or turns
+    // a committed reactivation into a false 503.
+    let precheck_state = state.clone();
+    let precheck_id = id.clone();
+    let prechecked_completed = match state
+        .http_work
+        .run_to_completion(move || {
+            let (subscribe, _) = resolve_subscribe(&precheck_state, &precheck_id, user_id)?;
+            if subscribe.tracking_state == "paused" {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "subscription.paused",
+                    "订阅已暂停，无法搜索",
+                ));
+            }
+            if subscribe.tracking_state == crate::completion::COMPLETED {
+                match crate::completion::library_complete_state(&precheck_state, &subscribe, false)
+                {
+                    crate::completion::CompletionCheck::Complete => {
+                        return Err(err(
+                            StatusCode::CONFLICT,
+                            "subscription.completed",
+                            "订阅已完成，无需继续搜索",
+                        ));
+                    }
+                    crate::completion::CompletionCheck::Indeterminate => {
+                        return Err(err(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "subscription.completion_check_unavailable",
+                            "暂时无法校验订阅完结状态，请稍后重试",
+                        ));
+                    }
+                    crate::completion::CompletionCheck::Incomplete => {
+                        return Ok(Some(subscribe));
+                    }
+                }
+            }
+            Ok(None)
+        })
+        .await
+    {
+        Ok(Ok(prechecked)) => prechecked,
+        Ok(Err(response)) => return response,
+        Err(crate::blocking_budget::BlockingError::Busy) => {
+            return super::store_wait::busy_response();
+        }
+        Err(error) => {
+            tracing::error!(%error, "订阅搜索前校验工作失败");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "runtime.worker_failed",
+                &error.to_string(),
+            );
+        }
+    };
+    let reactivated_id = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let reactivated_slot = reactivated_id.clone();
     let blocking = state.clone();
-    guarded_blocking(&blocking, move || {
-        subscription_search_blocking(&state, user_id, &id)
+    let search_state = state.clone();
+    let response = guarded_blocking(&blocking, move || {
+        subscription_search_blocking(
+            &search_state,
+            user_id,
+            &id,
+            prechecked_completed.as_ref(),
+            &reactivated_slot,
+        )
     })
-    .await
+    .await;
+    let reactivated = *reactivated_id.lock();
+    if let Some(sub_id) = reactivated {
+        let sync_state = state.clone();
+        let _ = state
+            .http_work
+            .run_to_completion(move || {
+                let _ = sync_state
+                    .store
+                    .as_ref()
+                    .delete_setting(&format!("subscribe.completed:{sub_id}"));
+                crate::subscribe_job_sync::sync_now_best_effort(&sync_state, sub_id);
+            })
+            .await;
+    }
+    response
 }
 
-fn subscription_search_blocking(state: &ApiState, user_id: UserId, id: &str) -> Response {
+fn subscription_search_blocking(
+    state: &ApiState,
+    user_id: UserId,
+    id: &str,
+    prechecked_completed: Option<&domain::Subscribe>,
+    reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
+) -> Response {
     let state = state.clone();
     let id = id.to_string();
     let (initial, _) = match resolve_subscribe(&state, &id, user_id) {
@@ -272,105 +358,55 @@ fn subscription_search_blocking(state: &ApiState, user_id: UserId, id: &str) -> 
             "订阅正在删除，无法搜索",
         );
     }
-    let (subscribe, media) = match resolve_subscribe(&state, &id, user_id) {
+    let (mut current, media) = match resolve_subscribe(&state, &id, user_id) {
         Ok(pair) => pair,
         Err(response) => return response,
     };
-    if subscribe.tracking_state == "paused" {
+    if current.tracking_state == "paused" {
         return err(
             StatusCode::CONFLICT,
             "subscription.paused",
             "订阅已暂停，无法搜索",
         );
     }
-    if subscribe.tracking_state == crate::completion::COMPLETED {
-        // Release the per-subscribe guard around live catalog evaluation, then reload
-        // and verify under the lock before mutating or queueing a search job.
-        drop(_guard);
-        let still_complete = crate::completion::library_complete(&state, &subscribe);
-        let _guard = guard.lock();
-        if state.subscribe_is_deleting(subscribe.id) {
+    let mut reactivated = false;
+    if current.tracking_state == crate::completion::COMPLETED {
+        if prechecked_completed != Some(&current) {
             return err(
                 StatusCode::CONFLICT,
-                "subscription.deleting",
-                "订阅正在删除，无法搜索",
+                "subscription.changed",
+                "订阅状态已变更，请重新搜索",
             );
         }
-        let (mut current, media) = match resolve_subscribe(&state, &id, user_id) {
-            Ok(pair) => pair,
-            Err(response) => return response,
-        };
-        if current.tracking_state == "paused" {
-            return err(
-                StatusCode::CONFLICT,
-                "subscription.paused",
-                "订阅已暂停，无法搜索",
-            );
-        }
-        let mut reactivated = false;
-        if current.tracking_state == crate::completion::COMPLETED {
-            if current != subscribe {
-                return err(
-                    StatusCode::CONFLICT,
-                    "subscription.changed",
-                    "订阅配置已变更，请重新搜索",
-                );
+        current.tracking_state = "active".into();
+        if let Err(error) = state.store.as_ref().update_subscribe(&current) {
+            if matches!(error, store::StoreError::WriteBusy) {
+                return crate::http::store_wait::busy_response();
             }
-            if still_complete {
-                return err(
-                    StatusCode::CONFLICT,
-                    "subscription.completed",
-                    "订阅已完成，无需继续搜索",
-                );
-            }
-            current.tracking_state = "active".into();
-            if let Err(error) = state.store.as_ref().update_subscribe(&current) {
-                if matches!(error, store::StoreError::WriteBusy) {
-                    return crate::http::store_wait::busy_response();
-                }
-                return err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store.error",
-                    &error.to_string(),
-                );
-            }
-            let _ = state
-                .store
-                .as_ref()
-                .delete_setting(&format!("subscribe.completed:{}", current.id));
-            crate::subscribe_job_sync::sync_held_best_effort(&state, current.id);
-            reactivated = true;
-        }
-        let queue = match state.jobs.acquire() {
-            Ok(queue) => queue,
-            Err(error) => return crate::http::jobs::jobs_acquire_response(error),
-        };
-        if reactivated
-            && let Err(error) =
-                crate::http::subscribe_schedule::sync_search_job(&queue, current.id, false)
-        {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "job.seed_failed",
+                "store.error",
                 &error.to_string(),
             );
         }
-        return match crate::jobs_api::seed_subscribe_search(&queue, current.id, Some(&media.title))
-        {
-            Ok(_) => ok(json!({ "queued": true })).into_response(),
-            Err(error) => err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "job.seed_failed",
-                &error.to_string(),
-            ),
-        };
+        reactivated = true;
     }
     let queue = match state.jobs.acquire() {
         Ok(queue) => queue,
         Err(error) => return crate::http::jobs::jobs_acquire_response(error),
     };
-    match crate::jobs_api::seed_subscribe_search(&queue, subscribe.id, Some(&media.title)) {
-        Ok(_) => ok(json!({ "queued": true })).into_response(),
+    let queued = if reactivated {
+        crate::jobs_api::enable_and_seed_subscribe_search(&queue, &current, Some(&media.title))
+    } else {
+        crate::jobs_api::seed_subscribe_search(&queue, current.id, Some(&media.title))
+    };
+    match queued {
+        Ok(_) => {
+            if reactivated {
+                *reactivated_slot.lock() = Some(current.id);
+            }
+            ok(json!({ "queued": true })).into_response()
+        }
         Err(error) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "job.seed_failed",

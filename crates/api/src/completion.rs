@@ -142,7 +142,7 @@ pub(crate) fn library_complete(state: &ApiState, subscribe: &Subscribe) -> bool 
     library_complete_state(state, subscribe, false) == CompletionCheck::Complete
 }
 
-fn library_complete_state(
+pub(crate) fn library_complete_state(
     state: &ApiState,
     subscribe: &Subscribe,
     cached_only: bool,

@@ -96,6 +96,7 @@ fn queue_missing_search(
             "订阅当前没有可搜索的缺失资源",
         );
     }
+    let mut reactivated = false;
     if subscribe.tracking_state == crate::completion::COMPLETED {
         let mut active = subscribe.clone();
         active.tracking_state = "active".into();
@@ -111,24 +112,18 @@ fn queue_missing_search(
             .as_ref()
             .delete_setting(&format!("subscribe.completed:{}", subscribe.id));
         crate::subscribe_job_sync::sync_held_best_effort(state, subscribe.id);
+        reactivated = true;
     }
     let queue = match state.jobs.acquire() {
         Ok(queue) => queue,
         Err(error) => return crate::http::jobs::jobs_acquire_response(error),
     };
-    if subscribe.tracking_state == crate::completion::COMPLETED
-        && let Err(error) =
-            crate::http::subscribe_schedule::sync_search_job(&queue, subscribe.id, false)
-    {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "job.seed_failed",
-            &error.to_string(),
-        );
-    }
-    if let Err(error) =
+    let seed_res = if reactivated {
+        crate::jobs_api::enable_and_seed_subscribe_search(&queue, subscribe, Some(&media.title))
+    } else {
         crate::jobs_api::seed_subscribe_search(&queue, subscribe.id, Some(&media.title))
-    {
+    };
+    if let Err(error) = seed_res {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "job.seed_failed",

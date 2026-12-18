@@ -148,25 +148,20 @@ fn upgrade_blocking(
         {
             return response;
         }
-        if snapshot.reactivated
-            && let Err(error) = crate::http::subscribe_schedule::sync_search_job(
+        let seed_res = if snapshot.reactivated {
+            crate::jobs_api::enable_and_seed_subscribe_search(
+                &queue,
+                &snapshot.subscribe,
+                Some(&snapshot.media.title),
+            )
+        } else {
+            crate::jobs_api::seed_subscribe_search(
                 &queue,
                 snapshot.subscribe.id,
-                false,
+                Some(&snapshot.media.title),
             )
-        {
-            tracing::error!(%error, subscribe_id=%snapshot.subscribe.id, "Subscribe upgrade job re-enable failed");
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "job.seed_failed",
-                &error.to_string(),
-            );
-        }
-        if let Err(error) = crate::jobs_api::seed_subscribe_search(
-            &queue,
-            snapshot.subscribe.id,
-            Some(&snapshot.media.title),
-        ) {
+        };
+        if let Err(error) = seed_res {
             tracing::error!(%error, subscribe_id=%snapshot.subscribe.id, "Subscribe upgrade queue failed");
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,

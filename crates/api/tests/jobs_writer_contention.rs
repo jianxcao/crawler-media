@@ -255,8 +255,11 @@ fn healthy_jobs_manual_config_survives_unrelated_subscribe_updates_and_tick() {
             .set_def_enabled(subscribe_identity(&payload), false)
             .unwrap();
     }
+    // Updating fields unrelated to Jobs scheduling (neither active/non-active state
+    // nor search_interval_secs) must not arm `jobs_sync_pending` or overwrite manual
+    // Jobs edits. (`active -> completed` intentionally disables the search JobDef.)
     subscribe.follow_future = true;
-    subscribe.tracking_state = "completed".into();
+    subscribe.wash_cut = true;
     fixture.state.store().update_subscribe(&subscribe).unwrap();
     assert!(
         fixture
