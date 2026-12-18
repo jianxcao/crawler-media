@@ -14,47 +14,10 @@ from typing import Any, Dict, List, Optional
 import uuid
 
 from ..lib.client import ApiError
-from ..lib.fixtures import (
-    build_cmplugin,
-    build_dishonest_torrent,
-    build_torrent_bytes,
-    generate_minisign_keypair,
-    sign_cmplugin_sha256,
-    verify_minisign,
-)
+from ..lib.fixtures import build_cmplugin, build_dishonest_torrent, build_torrent_bytes
 from ..lib.instance import InstanceSupervisor
 from . import SuiteRegistry, TestContext
-from ._helpers import (
-    assert_api_error,
-    create_member_client,
-    create_subscribe,
-    disable_plugin,
-    enable_plugin,
-    ensure_downloader,
-    ensure_library,
-    ensure_plugin_enabled,
-    ensure_site,
-    extract_prep_grants,
-    grant_site_browser_permission,
-    grant_ui_trust,
-    make_temp_web_dir,
-    obtain_reauth,
-    pin_trust_key,
-    poll_library_operation,
-    poll_operation,
-    post_multipart_phase1,
-    put_browser_settings,
-    resolve_bin_path,
-    restart_and_relogin,
-    run_plugin_cli,
-    set_developer_mode,
-    setup_signed_plugin_ready,
-    trigger_job,
-    uniq,
-    unwrap_items,
-    unwrap_list,
-    upload_cmplugin,
-)
+from ._helpers import assert_api_error, create_member_client, create_subscribe, disable_plugin, enable_plugin, ensure_downloader, ensure_library, ensure_plugin_enabled, ensure_site, extract_prep_grants, grant_site_browser_permission, grant_ui_trust, make_temp_web_dir, obtain_reauth, poll_library_operation, poll_operation, post_multipart_phase1, put_browser_settings, resolve_bin_path, restart_and_relogin, run_plugin_cli, set_developer_mode, setup_local_plugin_ready, trigger_job, uniq, unwrap_items, unwrap_list, upload_cmplugin
 from .t1_p5 import _set_watch_intake, _wait_for_webhooks, poll_operation_removal
 from .t1_p6 import _find_first_party_plugin
 from .tier3_combinations import (
@@ -128,22 +91,19 @@ def register_cases(registry: SuiteRegistry) -> None:
             assert exc.status == 401
 
     # -----------------------------------------------------------------------
-    # Scenario 1: Signed Plugin Full Lifecycle
+    # Scenario 1: Local Plugin Full Lifecycle
     # -----------------------------------------------------------------------
 
     @registry.case(
         id="T4-SCEN-01",
         tier=4,
         feature_id=2,
-        name="Scenario 1: Signed Plugin Full Lifecycle (CLI scaffold/pack/sign -> trust -> install -> config -> enable -> run -> upgrade -> uninstall)",
+        name="Scenario 1: Local Plugin Full Lifecycle (CLI scaffold/pack/validate -> install -> config -> enable -> run -> upgrade -> uninstall)",
         self_test=False,
         related_features=(1, 2, 3, 4, 6, 7, 8, 23),
     )
-    def test_t4_scen01_signed_plugin_full_lifecycle(ctx: TestContext) -> None:
+    def test_t4_scen01_local_plugin_full_lifecycle(ctx: TestContext) -> None:
         ctx.call_phase1("GET", "/api/v1/plugins")
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        key_file = ctx.tmp_dir / "t4s1_pub.key"
-        key_file.write_text(kp.secret_seed.hex(), encoding="utf-8")
         pid = f"org.example.{uniq('t4s1')}"
         proj = ctx.tmp_dir / "t4s1_proj"
         pkg1_path = ctx.tmp_dir / "t4s1_v1.cmplugin"
@@ -160,17 +120,12 @@ def register_cases(registry: SuiteRegistry) -> None:
         assert run_plugin_cli(ctx, ["build", str(proj)]).returncode == 0
         assert run_plugin_cli(ctx, ["pack", str(proj), "--output", str(pkg1_path)]).returncode == 0
         assert pkg1_path.is_file()
-        assert run_plugin_cli(ctx, ["sign", str(pkg1_path), "--key", str(key_file)]).returncode == 0
-        sig1_path = pkg1_path.with_suffix(".cmplugin.minisig")
-        assert sig1_path.is_file()
 
-        pin_trust_key(ctx, kp, label=uniq("t4s1k"))
         try:
             up1 = upload_cmplugin(
-                ctx, pkg1_path.read_bytes(), sig_text=sig1_path.read_text(encoding="utf-8")
+                ctx, pkg1_path.read_bytes(),
             )
             assert up1.get("hash") == hashlib.sha256(pkg1_path.read_bytes()).hexdigest()
-            assert up1.get("signature_status") in ("signed", "trusted", "verified")
 
             prep_op = ctx.call_phase1(
                 "POST",
@@ -207,7 +162,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 json_body={
                     "schema_revision": _require_dict_key(cfg0, "schema_revision", "GET /config"),
                     "values": values_v1,
-                    "secrets": {},
+
                 },
                 if_match=str(cfg_rev),
                 idempotency_key=uniq("t4s1cfg"),
@@ -254,11 +209,9 @@ def register_cases(registry: SuiteRegistry) -> None:
             assert run_plugin_cli(ctx, ["validate", str(proj)]).returncode == 0
             assert run_plugin_cli(ctx, ["build", str(proj)]).returncode == 0
             assert run_plugin_cli(ctx, ["pack", str(proj), "--output", str(pkg2_path)]).returncode == 0
-            assert run_plugin_cli(ctx, ["sign", str(pkg2_path), "--key", str(key_file)]).returncode == 0
-            sig2_path = pkg2_path.with_suffix(".cmplugin.minisig")
 
             up2 = upload_cmplugin(
-                ctx, pkg2_path.read_bytes(), sig_text=sig2_path.read_text(encoding="utf-8")
+                ctx, pkg2_path.read_bytes(),
             )
             p_dis = disable_plugin(ctx, pid)
             up_prep_op = ctx.call_phase1(
@@ -271,7 +224,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                     "target_config": {
                         "schema_revision": str(cfg0["schema_revision"]),
                         "values": values_v1,
-                        "secrets": {},
+
                     },
                 },
                 if_match=str(p_dis["revision"]),
@@ -327,7 +280,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t4_scen02_breaking_upgrade_and_rollback(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('t4s2')}"
         try:
-            pkg1, kp, p1 = setup_signed_plugin_ready(
+            pkg1,  p1 = setup_local_plugin_ready(
                 ctx, plugin_id=pid, version="1.0.0", state_schema=1, kind="task", enable=True
             )
             cfg0 = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}/config")
@@ -363,7 +316,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             assert poll_operation(ctx, _require_dict_key(run1, "operation_id", "task run 1"))["state"] == "succeeded"
 
             pkg2 = build_cmplugin(plugin_id=pid, version="2.0.0", state_schema=2, kind="task")
-            up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp, hashed=True))
+            up2 = upload_cmplugin(ctx, pkg2.bytes)
 
             p1_dis = disable_plugin(ctx, pid)
             try:
@@ -374,7 +327,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                         "upload_id": up2["upload_id"],
                         "version": "2.0.0",
                         "state_policy": "preserve",
-                        "target_config": {"schema_revision": schema_rev, "values": {}, "secrets": {}},
+                        "target_config": {"schema_revision": schema_rev, "values": {}},
                     },
                     if_match=str(p1_dis["revision"]),
                     idempotency_key=uniq("t4s2pres"),
@@ -390,7 +343,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             target_cfg_v2 = {
                 "schema_revision": schema_rev,
                 "values": {"dry_run": False, "threshold": 77},
-                "secrets": {},
+
             }
             prep_op = ctx.call_phase1(
                 "POST",
@@ -410,7 +363,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             digest_v2 = _extract_target_config_digest(prep)
             grants_v2 = extract_prep_grants(prep)
 
-            wrong_reauth = obtain_reauth(ctx, purpose="trust-key:create")
+            wrong_reauth = obtain_reauth(ctx, purpose="plugin:upload")
             assert_api_error(
                 lambda: ctx.call_phase1(
                     "POST",
@@ -479,7 +432,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                     "target_config": {
                         "schema_revision": schema_rev,
                         "values": {"dry_run": True, "threshold": 10},
-                        "secrets": {},
+
                     },
                 },
                 if_match=str(p2_dis["revision"]),
@@ -525,13 +478,11 @@ def register_cases(registry: SuiteRegistry) -> None:
         related_features=(5, 6, 8),
     )
     def test_t4_scen03_crash_resilient_install_and_upgrade(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pin_trust_key(ctx, kp, label=uniq("t4s3"))
         pid = f"org.example.{uniq('t4s3')}"
         pkg1 = build_cmplugin(plugin_id=pid, version="1.0.0", kind="task")
         pkg2 = build_cmplugin(plugin_id=pid, version="1.1.0", kind="task")
-        up1 = upload_cmplugin(ctx, pkg1.bytes, sig_text=sign_cmplugin_sha256(pkg1.bytes, kp, hashed=True))
-        up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp, hashed=True))
+        up1 = upload_cmplugin(ctx, pkg1.bytes)
+        up2 = upload_cmplugin(ctx, pkg2.bytes)
 
         prep1_op = ctx.call_phase1(
             "POST",
@@ -587,7 +538,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                     "upload_id": up2["upload_id"],
                     "version": "1.1.0",
                     "state_policy": "preserve",
-                    "target_config": {"schema_revision": str(cfg0["schema_revision"]), "values": {}, "secrets": {}},
+                    "target_config": {"schema_revision": str(cfg0["schema_revision"]), "values": {}},
                 },
                 if_match=str(p1_dis["revision"]),
                 idempotency_key=uniq("t4s3upprep"),
@@ -656,9 +607,9 @@ def register_cases(registry: SuiteRegistry) -> None:
         try:
             dl = ensure_downloader(ctx, qb.url)
             lib = ensure_library(ctx)
-            setup_signed_plugin_ready(ctx, plugin_id=yaml_pid, kind="yaml-only", site_id="e2e-demo", enable=True)
-            setup_signed_plugin_ready(ctx, plugin_id=idx_pid, kind="indexer", enable=True)
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(ctx, plugin_id=yaml_pid, kind="yaml-only", site_id="e2e-demo", enable=True)
+            setup_local_plugin_ready(ctx, plugin_id=idx_pid, kind="indexer", enable=True)
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=hook_pid,
                 kind="hook",
@@ -853,7 +804,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         hook_pid = f"org.example.{uniq('t4s6')}"
         maint_pid = f"org.example.{uniq('t4s6m')}"
         try:
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=hook_pid,
                 kind="hook",
@@ -862,7 +813,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 http_rules=[{"origin": pt.url, "path_prefix": "/", "methods": ["POST"]}],
                 enable=True,
             )
-            setup_signed_plugin_ready(ctx, plugin_id=maint_pid, kind="maintenance", enable=True)
+            setup_local_plugin_ready(ctx, plugin_id=maint_pid, kind="maintenance", enable=True)
             site = ensure_site(ctx, pt.url, profile_id="demo", cookie="uid=42; pass=v1")
             op1 = ctx.call_phase1(
                 "POST",
@@ -957,7 +908,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         untrusted_pid = f"org.example.{uniq('t4s7')}"
         try:
             put_browser_settings(ctx, True, cdp.url)
-            _, _, p_untr = setup_signed_plugin_ready(ctx, plugin_id=untrusted_pid, kind="maintenance", enable=True)
+            _,  p_untr = setup_local_plugin_ready(ctx, plugin_id=untrusted_pid, kind="maintenance", enable=True)
             site1 = ensure_site(ctx, pt.url, profile_id="demo")
             ctx.call_phase1("PATCH", f"/api/v1/sites/{site1['id']}", json_body={"maintenance_via": "browser"})
 
@@ -1285,7 +1236,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         prev_watch: Optional[str] = None
         watch_set = False
         try:
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=hook_pid,
                 kind="hook",
@@ -1352,7 +1303,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         id="T4-SCEN-11",
         tier=4,
         feature_id=23,
-        name="Scenario 11: Author CLI end-to-end dev workflow (scaffold -> validate -> test -> build -> pack -> sign -> dev)",
+        name="Scenario 11: Author CLI end-to-end dev workflow (scaffold -> validate -> test -> build -> pack -> dev)",
         self_test=False,
         related_features=(1, 2, 3, 22, 23, 24, 26),
     )
@@ -1360,9 +1311,6 @@ def register_cases(registry: SuiteRegistry) -> None:
         ctx.call_phase1("GET", "/api/v1/plugins")
         proj = ctx.tmp_dir / "t4s11_proj"
         out_pkg = ctx.tmp_dir / "t4s11.cmplugin"
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        key_file = ctx.tmp_dir / "t4s11.key"
-        key_file.write_text(kp.secret_seed.hex(), encoding="utf-8")
         pid = f"org.example.{uniq('t4s11')}"
 
         assert run_plugin_cli(
@@ -1378,18 +1326,6 @@ def register_cases(registry: SuiteRegistry) -> None:
         assert run_plugin_cli(ctx, ["build", str(proj)]).returncode == 0
         assert run_plugin_cli(ctx, ["pack", str(proj), "--output", str(out_pkg)]).returncode == 0
         assert out_pkg.is_file()
-        assert run_plugin_cli(ctx, ["sign", str(out_pkg), "--key", str(key_file)]).returncode == 0
-        sig_path = out_pkg.with_suffix(".cmplugin.minisig")
-        assert sig_path.is_file()
-        assert verify_minisign(
-            hashlib.sha256(out_pkg.read_bytes()).digest(),
-            sig_path.read_text(encoding="utf-8"),
-            kp.public_key_text,
-        ).valid
-
-        _safe_restore_developer_mode(ctx, False)
-        assert run_plugin_cli(ctx, ["dev", str(proj), "--instance", ctx.base_url]).returncode != 0
-
         try:
             set_developer_mode(ctx, True)
             assert run_plugin_cli(ctx, ["dev", str(proj), "--instance", ctx.base_url]).returncode == 0
@@ -1483,7 +1419,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         # Trust revoke + upgrade invalidation on custom ui-only plugin
         custom_pid = f"org.example.{uniq('t4s12')}"
         try:
-            pkg1, kp, _ = setup_signed_plugin_ready(
+            pkg1,  _ = setup_local_plugin_ready(
                 ctx, plugin_id=custom_pid, version="1.0.0", kind="ui-only", enable=True
             )
             granted = grant_ui_trust(ctx, custom_pid, pkg1.sha256_hex)
@@ -1507,7 +1443,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 kind="ui-only",
                 extra_ui_assets={"ui/assets/v2.js": (b"export const v = 2;\n", "application/javascript")},
             )
-            up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp, hashed=True))
+            up2 = upload_cmplugin(ctx, pkg2.bytes)
             cfg0 = ctx.call_phase1("GET", f"/api/v1/plugins/{custom_pid}/config")
             p_dis = disable_plugin(ctx, custom_pid)
             prep_op = ctx.call_phase1(
@@ -1517,7 +1453,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                     "upload_id": up2["upload_id"],
                     "version": "1.1.0",
                     "state_policy": "preserve",
-                    "target_config": {"schema_revision": str(cfg0["schema_revision"]), "values": {}, "secrets": {}},
+                    "target_config": {"schema_revision": str(cfg0["schema_revision"]), "values": {}},
                 },
                 if_match=str(p_dis["revision"]),
                 idempotency_key=uniq("t4s12prep"),
@@ -1569,7 +1505,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         prev_watch: Optional[str] = None
         watch_set = False
         try:
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=obs_pid,
                 kind="hook",

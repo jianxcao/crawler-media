@@ -30,8 +30,7 @@ pub fn metadata(id: &str, bound: bool) -> PluginVersionMetadata {
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "/never-read/package".into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: bound,
     }

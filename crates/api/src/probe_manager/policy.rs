@@ -41,6 +41,47 @@ pub fn is_marker_detection_enabled_for_path(store: &Store, path: &Path, kind: Me
     matching_library(store, path, kind).is_none_or(|library| library.detect_intros)
 }
 
+/// Direct HTTP requests can be frequent. Playback needs only a current
+/// stream cache and the metadata retry gate, never fingerprint reads.
+pub(super) fn assess_playback_metadata(
+    store: &Store,
+    row: &domain::FileCoverage,
+    now_ms: i64,
+    source_version: &str,
+) -> (bool, ProbeRequestResult) {
+    let ledger_id = row.file.file_id.to_string();
+    let metadata_valid = has_current_metadata(
+        store
+            .get_media_info_cache_version(&ledger_id)
+            .ok()
+            .flatten()
+            .as_ref(),
+        source_version,
+    );
+    let retry = retry_gate(
+        store,
+        ProbeRequestOrigin::Playback,
+        &ledger_id,
+        source_version,
+        "",
+        metadata_valid,
+        false,
+        false,
+        false,
+        now_ms,
+    );
+    (metadata_valid, retry)
+}
+
+fn has_current_metadata(version: Option<&store::MediaInfoCacheVersion>, source: &str) -> bool {
+    version.is_some_and(|version| {
+        version.source_version == source
+            && version
+                .format_duration_ms
+                .is_some_and(|duration| duration > 0)
+    })
+}
+
 pub(super) struct ProbeNeed {
     pub kind: MediaKind,
     pub fingerprint_enabled: bool,
@@ -89,12 +130,7 @@ pub(super) fn assess_probe_need(
         .get_media_info_cache_version(&ledger_id)
         .ok()
         .flatten();
-    let metadata_valid = cached_meta.as_ref().is_some_and(|version| {
-        version.source_version == source_version
-            && version
-                .format_duration_ms
-                .is_some_and(|duration| duration > 0)
-    });
+    let metadata_valid = has_current_metadata(cached_meta.as_ref(), &source_version);
     let media_duration_ms = cached_meta.and_then(|version| version.format_duration_ms);
     let outro_expected = media_duration_ms
         .filter(|duration| *duration > 0)

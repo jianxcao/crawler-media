@@ -105,7 +105,7 @@ fn add_plugin_providers(
         .store
         .get_plugin_grants(&plugin.plugin_id)
         .map_err(|e| e.to_string())?;
-    if version.signature_status == "builtin" {
+    if version.package_source == "builtin" {
         if plugin.plugin_id == super::builtins::BUILTIN_NEXUSPHP_MAINTENANCE_PLUGIN_ID
             && has_provider_grant(&grants, "maintenance:provide")
         {
@@ -126,7 +126,7 @@ fn add_plugin_providers(
     let base_dir = resolve_artifact_path(state.store.data_dir(), &version.artifact_path);
     let trust = resolve_plugin_trust(
         &plugin.plugin_id,
-        &version.signature_status,
+        &version.package_source,
         &state.admin_trusted_plugins,
     );
 
@@ -397,7 +397,7 @@ fn build_registry_candidate(
                 .is_ok_and(|m| manifest_contributes_providers(&m))
     });
     let has_non_builtin_providers = enabled.iter().any(|(_, v)| {
-        v.signature_status != "builtin"
+        v.package_source != "builtin"
             && v.manifest_json != "{}"
             && serde_json::from_str::<PluginManifest>(&v.manifest_json)
                 .is_ok_and(|m| manifest_contributes_providers(&m))

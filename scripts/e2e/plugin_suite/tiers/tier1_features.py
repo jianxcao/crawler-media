@@ -3,14 +3,9 @@ from __future__ import annotations
 
 import uuid
 
-from ..lib.fixtures import (
-    build_cmplugin,
-    generate_minisign_keypair,
-    sign_cmplugin_sha256,
-    verify_minisign,
-)
+from ..lib.fixtures import build_cmplugin
 from . import SuiteRegistry, TestContext, t1_p1c, t1_p2, t1_p3_p4, t1_p5, t1_p6
-from ._helpers import pin_trust_key, uniq, upload_cmplugin
+from ._helpers import upload_cmplugin
 
 
 def register_cases(registry: SuiteRegistry) -> None:
@@ -36,7 +31,6 @@ def register_cases(registry: SuiteRegistry) -> None:
             "/api/v1/plugin-repos",
             "/api/v1/list-subscriptions",
             "/api/v1/plugins/org.example.none/widgets",
-            "/api/v1/plugins/org.example.none/endpoint-keys",
         ):
             resp = ctx.client.raw_request("GET", deferred)
             assert resp.status == 404, (
@@ -47,24 +41,16 @@ def register_cases(registry: SuiteRegistry) -> None:
         id="T1-F01-SMOKE-02",
         tier=1,
         feature_id=1,
-        name="Build signed .cmplugin archive and verify multipart upload + reauth contract",
+        name="Build ordinary .cmplugin archive and verify multipart upload + reauth contract",
         self_test=True,
     )
-    def test_t1_signed_package_upload(ctx: TestContext) -> None:
+    def test_t1_local_package_upload(ctx: TestContext) -> None:
         pkg = build_cmplugin(plugin_id="org.example.t1-smoke", version="1.0.0", kind="hook")
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        sig_text = sign_cmplugin_sha256(pkg.bytes, kp, hashed=True)
-        ver = verify_minisign(pkg.sha256_bytes, sig_text, kp.public_key_text)
-        assert ver.valid, f"Local minisign verification failed: {ver.reason}"
-
-        pinned = pin_trust_key(ctx, kp, label=uniq("smoke"))
-        assert pinned.get("fingerprint"), f"Missing trust key fingerprint: {pinned!r}"
-
         upload_id = str(uuid.uuid4())
         uploaded = upload_cmplugin(
             ctx,
             pkg.bytes,
-            sig_text=sig_text,
+
             upload_id=upload_id,
             idempotency_key=f"idem-{upload_id}",
         )

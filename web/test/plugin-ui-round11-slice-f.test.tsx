@@ -72,7 +72,7 @@ function makeDescriptor(overrides: Partial<UiDescriptorView> = {}): UiDescriptor
   };
 }
 
-test("R11-F1: active descendant secret inside optional nested object enforces required sibling fields", async () => {
+test("R11-F1: a normal value inside optional nested object enforces required sibling fields", async () => {
   const saves: Array<Record<string, unknown>> = [];
   const schema = {
     type: "object",
@@ -83,11 +83,7 @@ test("R11-F1: active descendant secret inside optional nested object enforces re
         required: ["host"],
         properties: {
           host: { type: "string", title: "Proxy Host" },
-          password: {
-            type: "string",
-            title: "Proxy Password",
-            "x-ui": { secret: true },
-          },
+          label: { type: "string", title: "Proxy Label" },
         },
       },
     },
@@ -98,7 +94,6 @@ test("R11-F1: active descendant secret inside optional nested object enforces re
       <PluginSchemaForm
         schema={schema}
         values={{}}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}
@@ -108,13 +103,7 @@ test("R11-F1: active descendant secret inside optional nested object enforces re
       />,
     );
 
-    // Replace proxy.password while leaving required sibling proxy.host blank
-    fireEvent.change(screen.getByLabelText("proxy.password 操作"), {
-      target: { value: "replace" },
-    });
-    fireEvent.change(screen.getByLabelText("proxy.password 新密钥"), {
-      target: { value: "s3cr3t" },
-    });
+    fireEvent.change(screen.getByLabelText("Proxy Label"), { target: { value: "peer" } });
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
 
     assert.match((await screen.findByRole("alert")).textContent ?? "", /proxy\.host/);
@@ -153,7 +142,6 @@ test("R11-F2: clearing an optional child field inside a saved optional nested ob
         values={{
           proxy: { protocol: "socks5", username: "alice", verify_tls: true },
         }}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}
@@ -201,11 +189,7 @@ test("R11-F3: mergeSchemaNode preserves accumulated $ref patterns on array items
     { tags: ["a123"] },
     undefined,
     [],
-    defs,
-    new Set(),
-    false,
-    0,
-    true,
+    defs, 0, true,
   );
   assert.equal(badRes.ok, false, "expected ^[a-z]+$ from $ref to reject 'a123'");
 });
@@ -228,11 +212,7 @@ test("R11-F4: fromJsonLiteral validates null/empty literals strictly and unset e
     { count: null },
     undefined,
     [],
-    defs,
-    new Set(),
-    false,
-    0,
-    true,
+    defs, 0, true,
   );
   assert.equal(nullInt.ok, false, "explicit null on integer in JSON literal must fail");
 
@@ -241,11 +221,7 @@ test("R11-F4: fromJsonLiteral validates null/empty literals strictly and unset e
     { mode: "" },
     undefined,
     [],
-    defs,
-    new Set(),
-    false,
-    0,
-    true,
+    defs, 0, true,
   );
   assert.equal(emptyEnum.ok, false, "explicit empty string on non-empty enum in JSON literal must fail");
 
@@ -254,11 +230,7 @@ test("R11-F4: fromJsonLiteral validates null/empty literals strictly and unset e
     { prefix: "" },
     undefined,
     [],
-    defs,
-    new Set(),
-    false,
-    0,
-    true,
+    defs, 0, true,
   );
   assert.equal(emptyDefaultStr.ok, true);
   if (emptyDefaultStr.ok) {
@@ -271,11 +243,7 @@ test("R11-F4: fromJsonLiteral validates null/empty literals strictly and unset e
     {},
     undefined,
     [],
-    defs,
-    new Set(),
-    false,
-    0,
-    false,
+    defs, 0, false,
   );
   assert.equal(formRes.ok, true);
   if (formRes.ok) {
@@ -350,7 +318,6 @@ test("R11-F5: federation loader aborts before init on eviction, PluginConfigHost
                 schema_revision: "r1",
                 revision: 1,
                 values: {},
-                secrets: {},
               },
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
@@ -384,7 +351,6 @@ test("R11-F5: federation loader aborts before init on eviction, PluginConfigHost
                 generation: 1,
                 revision: 1,
                 package_hash: desc.package_hash,
-                signature_status: "trusted",
                 credential_bound: false,
                 description: "desc",
                 authors: ["Test"],

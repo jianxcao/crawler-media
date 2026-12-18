@@ -20,8 +20,7 @@ fn dev_version(id: &str, ver: &str, hash: &str) -> PluginVersionMetadata {
             .into(),
         state_schema: "1".into(),
         artifact_path: format!("plugins/{id}/{hash}.cmplugin"),
-        signing_key_id: None,
-        signature_status: "development".into(),
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: false,
     }

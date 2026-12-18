@@ -357,3 +357,45 @@ fn movie_auto_resolve_passes_release_year_to_catalog_search() {
         (MediaKind::Movie, "流浪地球".to_string(), Some(2023))
     );
 }
+
+#[test]
+fn same_name_match_requires_explicit_zero_votes_and_comparable_popularity() {
+    let wanted = tv("新生", Some(2024), None);
+    let main = rich_hit(
+        wanted.clone(),
+        Some("/main.jpg"),
+        Some("/backdrop.jpg"),
+        8.0,
+        25,
+        20.0,
+    );
+    let mut main = main;
+    main.media.tmdb_id = Some("101".into());
+    for (votes, backdrop, popularity, expected) in [
+        (None, true, None, None),
+        (None, false, Some(0.0), None),
+        (Some(0), true, None, None),
+        (Some(0), true, Some(4.0), Some("101")),
+        (Some(0), true, Some(4.1), None),
+        (Some(0), false, None, Some("101")),
+    ] {
+        let mut other = rich_hit(
+            tv("新生", Some(2024), Some("202")),
+            Some("/other.jpg"),
+            backdrop.then_some("/other-backdrop.jpg"),
+            0.0,
+            0,
+            0.0,
+        );
+        other.vote_count = votes;
+        other.popularity = popularity;
+        for candidates in [vec![main.clone(), other.clone()], vec![other, main.clone()]] {
+            let found = resolve(&wanted, candidates).and_then(|media| media.tmdb_id);
+            assert_eq!(
+                found.as_deref(),
+                expected,
+                "votes={votes:?} backdrop={backdrop} popularity={popularity:?}"
+            );
+        }
+    }
+}

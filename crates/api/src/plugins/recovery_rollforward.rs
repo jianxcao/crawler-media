@@ -1,8 +1,5 @@
-use std::collections::BTreeMap;
-
 use domain::UserId;
 use plugin_package::validate_cmplugin_bytes;
-use sha2::{Digest, Sha256};
 use store::plugins::{
     ApplyPluginPackageSwitch, PluginConfig, PluginError, PluginLifecycle, PluginOperationState,
     PluginStatePolicy, PluginUpgradeConfig, PluginVersionMetadata,
@@ -14,8 +11,8 @@ use super::install_ops::{seed_manifest_task_bindings_in_app, validate_grant_targ
 use super::recovery::{is_transient_or_admission_err, read_recovery_archive};
 use super::service::run_foreground_app_tx;
 use super::staging::{
-    build_package_policy_for_source, hex_lower, materialize_immutable_package_sync,
-    version_metadata_from_validated_source,
+    PackageSource, check_package_source_enabled, materialize_immutable_package_sync,
+    package_policy, version_metadata_from_validated_source,
 };
 use super::types::PluginServiceError;
 use super::wasm_runner::{compile_validated_package_components, validate_installed_components};
@@ -34,74 +31,31 @@ fn verify_preserve_rollforward_config<L: PluginConfigLookup>(
     expected_digest: Option<&str>,
 ) -> Result<Option<(Option<PluginUpgradeConfig>, PluginConfig)>, PluginServiceError> {
     let existing_cfg = lookup.get_plugin_config(plugin_id)?;
-    let summary = lookup.get_plugin_config_summary(plugin_id)?;
-    let Ok(resolved) = super::config_ops::resolve_config_write_for_scopes(
-        lookup,
-        &validated.config_schema,
-        existing_cfg.as_ref().map(|c| &c.values),
-        &BTreeMap::new(),
-        &summary.secrets,
-        validated.credential_bound,
-        None,
-    )?
+    let empty = serde_json::json!({});
+    let Ok(public_values) = validated
+        .config_schema
+        .validate_values(existing_cfg.as_ref().map_or(&empty, |c| &c.values), true)
     else {
         return Ok(None);
     };
-    if let Err(err) = validate_config_object_grants(lookup, &resolved.public_values) {
+    if let Err(err) = validate_config_object_grants(lookup, &public_values) {
         if is_transient_or_admission_err(&err) {
             return Err(err);
         }
         return Ok(None);
     }
-    let by_scope = super::config_ops::live_secret_keys_by_scope(
-        lookup,
-        &summary.secrets,
-        validated.credential_bound,
-        None,
-    )?;
     let schema_rev = validated.config_schema.schema_revision();
-    let matches_digest = expected_digest.is_some_and(|exp| {
-        let d_empty = serde_json::to_vec(&serde_json::json!({
-            "schema_revision": schema_rev,
-            "values": resolved.public_values,
-            "secrets": BTreeMap::<String, String>::new(),
-        }))
-        .map(|b| format!("sha256:{}", hex_lower(&Sha256::digest(&b))));
-        if d_empty.is_ok_and(|d| d == exp) {
-            return true;
-        }
-        by_scope.iter().any(|(_, scope_keys)| {
-            if validated
-                .config_schema
-                .resolve_config_write(&resolved.public_values, &BTreeMap::new(), scope_keys)
-                .is_err()
-            {
-                return false;
-            }
-            let keep_map: BTreeMap<String, String> = scope_keys
-                .iter()
-                .map(|k| (k.clone(), "keep".to_string()))
-                .collect();
-            serde_json::to_vec(&serde_json::json!({
-                "schema_revision": schema_rev,
-                "values": resolved.public_values,
-                "secrets": keep_map,
-            }))
-            .map(|b| format!("sha256:{}", hex_lower(&Sha256::digest(&b))))
-            .is_ok_and(|d| d == exp)
-        })
-    });
-    if !matches_digest {
+    let digest = super::upgrade_ops::upgrade_config_digest(schema_rev, &public_values)?;
+    if expected_digest != Some(digest.as_str()) {
         return Ok(None);
     }
     let upgrade_cfg = if existing_cfg
         .as_ref()
-        .is_none_or(|c| c.schema_revision != schema_rev)
+        .is_none_or(|c| c.schema_revision != schema_rev || c.values != public_values)
     {
         Some(PluginUpgradeConfig {
             schema_revision: schema_rev.to_string(),
-            values: resolved.public_values.clone(),
-            secret_scope_updates: Vec::new(),
+            values: public_values.clone(),
         })
     } else {
         None
@@ -109,7 +63,7 @@ fn verify_preserve_rollforward_config<L: PluginConfigLookup>(
     let validation_cfg = PluginConfig {
         schema_revision: schema_rev.to_string(),
         revision: existing_cfg.as_ref().map_or(0, |c| c.revision),
-        values: resolved.public_values,
+        values: public_values,
     };
     Ok(Some((upgrade_cfg, validation_cfg)))
 }
@@ -121,7 +75,7 @@ fn prepare_rollforward_target(
     target_hash: &str,
     actor: UserId,
 ) -> Result<Option<PreparedRollforward>, PluginServiceError> {
-    let (bytes, sig, source) = match read_recovery_archive(
+    let (bytes, source) = match read_recovery_archive(
         state.store.data_dir(),
         intent.artifact_path.as_deref(),
         &intent.target_plugin_id,
@@ -132,7 +86,7 @@ fn prepare_rollforward_target(
         Err(err) if is_transient_or_admission_err(&err) => return Err(err),
         Err(_) => return Ok(None),
     };
-    let policy = match build_package_policy_for_source(&state.store, sig.clone(), source) {
+    let policy = match package_policy(&state.store, source) {
         Ok(p) => p,
         Err(err) if is_transient_or_admission_err(&err) => return Err(err),
         Err(_) => return Ok(None),
@@ -172,12 +126,9 @@ fn prepare_rollforward_target(
     {
         Some(existing) => (existing, false),
         None => {
-            let Ok(rel) = materialize_immutable_package_sync(
-                state.store.data_dir(),
-                &bytes,
-                sig.as_deref(),
-                &validated,
-            ) else {
+            let Ok(rel) =
+                materialize_immutable_package_sync(state.store.data_dir(), &bytes, &validated)
+            else {
                 return Ok(None);
             };
             (
@@ -244,9 +195,13 @@ pub(super) fn try_roll_forward_preserve_upgrade(
         else {
             return Err(PluginServiceError::conflict(
                 "plugin.consent_stale",
-                "rollforward config or secret scope invalidated before commit",
+                "rollforward configuration invalidated before commit",
             ));
         };
+        check_package_source_enabled(
+            PackageSource::from_label(&prep.target_ver.package_source)?,
+            app.plugin_developer_mode()?.enabled,
+        )?;
         validate_grant_targets(app, &intent.grants)?;
         let op_id = claim.operation_id();
         let reg = prep

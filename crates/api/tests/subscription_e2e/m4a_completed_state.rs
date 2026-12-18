@@ -242,3 +242,74 @@ async fn cleanup_completed_endpoint_deletes_only_completed_subscriptions_and_kee
         .collect();
     assert_eq!(videos.len(), 2, "cleanup must never touch library files");
 }
+
+#[tokio::test]
+async fn round34_completion_publishes_notice_from_the_accepted_catalog_observation() {
+    use std::sync::Arc;
+    let yesterday = date_in(-1);
+    let catalog = FakeCatalog::with_episodes(&[
+        (1, 1, Some(yesterday.clone())),
+        (1, 2, Some(yesterday.clone())),
+    ]);
+    catalog.set_status(Some("Returning Series"));
+    let h = Harness::with_catalog(catalog.clone());
+    h.create_site().await;
+    let id = tv_subscribe(
+        &h,
+        json!({"kind":"tv","season":1,"episode_from":1,"episode_to":null}),
+        json!({"follow_future":false}),
+    )
+    .await;
+    let video = probed_video(1080, "h264", false);
+    h.set_search_rows(&[(E01, 1), (E02, 2)]);
+    h.scheduled_search(id).await.unwrap();
+    h.qb.complete(0, E01, &[(&format!("{E01}.mkv"), &video)]);
+    h.qb.complete(1, E02, &[(&format!("{E02}.mkv"), &video)]);
+    h.transfer(id).await.unwrap();
+    assert_eq!(state_of(&h, id), "active");
+
+    catalog.set_status(Some("Ended"));
+    let store = h.state.store();
+    let store = Arc::downgrade(&store);
+    *catalog.observe_episodes.lock() = Some(Arc::new(move |episodes| {
+        if store
+            .upgrade()
+            .unwrap()
+            .get_subscribe(id)
+            .unwrap()
+            .unwrap()
+            .tracking_state
+            == "completed"
+        {
+            episodes.push(media::SeasonEpisode {
+                episode_number: 3,
+                air_date: Some(yesterday.clone()),
+            });
+        }
+        Ok(())
+    }));
+    h.scheduled_search(id).await.unwrap();
+    assert_eq!(state_of(&h, id), "completed");
+    assert_eq!(search_def_enabled(&h, id), Some(false));
+    let marker = format!("subscribe.completed:{id}");
+    assert_eq!(
+        h.state.store().get_setting(&marker).unwrap().as_deref(),
+        Some("1")
+    );
+
+    *catalog.observe_episodes.lock() =
+        Some(Arc::new(|_| Err("catalog temporarily offline".into())));
+    h.scheduled_search(id).await.unwrap();
+    assert_eq!(state_of(&h, id), "completed");
+    assert_eq!(
+        h.state.store().get_setting(&marker).unwrap().as_deref(),
+        Some("1")
+    );
+
+    *catalog.observe_episodes.lock() = None;
+    catalog.episodes.lock().push((1, 3, Some(date_in(-1))));
+    h.scheduled_search(id).await.unwrap();
+    assert_eq!(state_of(&h, id), "active");
+    assert_eq!(search_def_enabled(&h, id), Some(true));
+    assert_eq!(h.state.store().get_setting(&marker).unwrap(), None);
+}

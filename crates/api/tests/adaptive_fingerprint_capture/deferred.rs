@@ -175,3 +175,73 @@ async fn round32_deferred_recapture_requires_new_job_evidence() {
         }
     }
 }
+
+#[tokio::test]
+async fn round34_deferred_transfer_preserves_physical_attempt_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let store = Arc::new(Store::open(&data).unwrap());
+    let (ctx, mut req) = capture_fixture(&store);
+    req.media_duration_ms = None;
+    req.capture_policy = CapturePolicy::Recapture;
+    let file = req.row.file.file_id.to_string();
+    let tracks = store.get_file_meta(&file).unwrap().unwrap();
+    store
+        .put_file_meta_versioned(&file, &tracks, Some(&req.source_version), None)
+        .unwrap();
+    admit_fingerprint(&store, &req);
+    for n in 0..3 {
+        store
+            .begin_fingerprint_attempt(&store::StoredFingerprintAttempt {
+                attempt_id: format!("old-interrupted-{n}"),
+                job_id: req.job_id.clone(),
+                ledger_id: file.clone(),
+                kind: "intro".into(),
+                window_start_ms: 0,
+                window_end_ms: 180_000,
+                phase: "initial".into(),
+                started_at_ms: n,
+                finished_at_ms: Some(n),
+                status: "interrupted".into(),
+                error_kind: None,
+                metrics_json: "{}".into(),
+            })
+            .unwrap();
+    }
+    let head = capture_episode_adaptive(&ctx, &req)
+        .await
+        .unwrap()
+        .intro_evidence
+        .unwrap();
+    assert_eq!(
+        store
+            .list_fingerprint_attempts_for_job(&req.job_id)
+            .unwrap()
+            .len(),
+        4
+    );
+    let next = SampleWindow::new(120_000, 420_000);
+    let successor_job_id = queue_deferred_fallback(&store, &req, &head, &next);
+    drop(ctx);
+    drop(store);
+
+    let state = build_probe_state(
+        data,
+        temp.path().join("stage"),
+        Arc::new(MockEngine::new(0)),
+    );
+    wait_unit_idle(&state, &file).await;
+    state.probe.shutdown_workers().await.unwrap();
+    let attempts = state
+        .store()
+        .list_fingerprint_attempts_for_job(&successor_job_id)
+        .unwrap();
+    assert!(attempts.iter().all(|a| a.kind != "intro"), "{attempts:?}");
+    let unit = state
+        .store()
+        .probe_job_units(&successor_job_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(unit.status, "succeeded", "{:?}", unit.error);
+}

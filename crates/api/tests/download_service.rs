@@ -664,7 +664,6 @@ async fn production_effect_adapter_executes_and_reconciles_downloader_add() {
     let inst = env
         .install_pkg(
             &pkg_bytes,
-            None,
             json!([
                 { "capability": "hooks:download.after", "scope": "Global", "sensitive": false },
                 { "capability": "events:download.after", "scope": "Global", "sensitive": false },
@@ -763,7 +762,6 @@ async fn download_service_runs_download_before_and_after_hooks() {
     let inst = env
         .install_pkg(
             &pkg_bytes,
-            None,
             json!([
                 { "capability": "hooks:download.before", "scope": "Global", "sensitive": false },
                 { "capability": "hooks:download.after", "scope": "Global", "sensitive": false },

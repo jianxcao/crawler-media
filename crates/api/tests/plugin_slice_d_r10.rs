@@ -114,18 +114,13 @@ async fn draining_not_drained_plugin_drops_yaml_profile_and_does_not_abort_recov
     let inst_a = env
         .install_pkg(
             &build_yaml_site_and_cmd_zip(pid_a, "r10sitea"),
-            None,
             grants.clone(),
         )
         .await;
     env.enable_plugin(pid_a, inst_a["revision"].as_i64().unwrap(), "en-a")
         .await;
     let inst_b = env
-        .install_pkg(
-            &build_yaml_site_and_cmd_zip(pid_b, "r10siteb"),
-            None,
-            grants,
-        )
+        .install_pkg(&build_yaml_site_and_cmd_zip(pid_b, "r10siteb"), grants)
         .await;
     env.enable_plugin(pid_b, inst_b["revision"].as_i64().unwrap(), "en-b")
         .await;
@@ -193,11 +188,7 @@ async fn non_cb_task_enforces_live_plugin_state_authority() {
     let grants =
         json!([{ "capability": "command:schedule.set", "scope": "Global", "sensitive": false }]);
     let inst = env
-        .install_pkg(
-            &build_yaml_site_and_cmd_zip(pid, "r10tasksite"),
-            None,
-            grants,
-        )
+        .install_pkg(&build_yaml_site_and_cmd_zip(pid, "r10tasksite"), grants)
         .await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r10-lt-en")
         .await;
@@ -377,8 +368,7 @@ async fn foreground_fail_cancel_requested_staged_op_respects_read_only_gate_befo
                     config_schema_json: "{}".into(),
                     state_schema: "1".into(),
                     artifact_path: "plugins/packages/missing.cmplugin".into(),
-                    signing_key_id: None,
-                    signature_status: "development".into(),
+                    package_source: "development".into(),
                     ui_metadata_ref: None,
                     credential_bound: false,
                 },

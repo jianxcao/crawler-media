@@ -9,8 +9,7 @@ fn metadata(hash: &str, version: &str) -> PluginVersionMetadata {
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "/not-read-by-store/package".into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: false,
     }

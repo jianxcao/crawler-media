@@ -281,7 +281,7 @@ pub async fn enable_hooks_plugin(env: &HttpEnv, id: &str, hooks: &[&str]) {
         .map(|c| json!({ "capability": c, "scope": "Global", "sensitive": false }))
         .collect();
     let pkg_bytes = build_policy_pkg(id, &hooks_toml, &perm_refs);
-    let inst = env.install_pkg(&pkg_bytes, None, json!(caps)).await;
+    let inst = env.install_pkg(&pkg_bytes, json!(caps)).await;
     let rev = inst["revision"].as_i64().unwrap();
     env.enable_plugin(id, rev, &format!("en-{id}")).await;
 }

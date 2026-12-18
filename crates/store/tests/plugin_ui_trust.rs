@@ -48,7 +48,7 @@ fn ver_meta(
     package_hash: &str,
     version: &str,
     remote_name: &str,
-    sig_status: &str,
+    source: &str,
 ) -> PluginVersionMetadata {
     PluginVersionMetadata {
         plugin_id: plugin_id.into(),
@@ -58,8 +58,7 @@ fn ver_meta(
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: String::new(),
-        signing_key_id: None,
-        signature_status: sig_status.into(),
+        package_source: source.into(),
         ui_metadata_ref: None,
         credential_bound: false,
     }
@@ -182,7 +181,7 @@ fn remote_name_uniqueness_enforced_across_plugins_and_cleaned_on_uninstall_or_de
         "hash-r2",
         "1.0.0",
         "sharedRemote",
-        "signed",
+        "repository",
     );
     let err = store.register_plugin_version(&dup, 0).unwrap_err();
     assert!(matches!(
@@ -204,7 +203,13 @@ fn remote_name_uniqueness_enforced_across_plugins_and_cleaned_on_uninstall_or_de
     );
 
     // Distinct remote_name succeeds.
-    let distinct = ver_meta("org.example.r2", "hash-r2", "1.0.0", "remoteTwo", "signed");
+    let distinct = ver_meta(
+        "org.example.r2",
+        "hash-r2",
+        "1.0.0",
+        "remoteTwo",
+        "repository",
+    );
     let rec2 = store.register_plugin_version(&distinct, 0).unwrap();
 
     // Upgrading r2 to clash with r1's remote_name fails at version registration AND on switch.
@@ -213,7 +218,7 @@ fn remote_name_uniqueness_enforced_across_plugins_and_cleaned_on_uninstall_or_de
         "hash-r2-v2",
         "1.1.0",
         "sharedRemote",
-        "signed",
+        "repository",
     );
     assert!(matches!(
         store.register_plugin_version(&r2_clash, rec2.revision),
@@ -226,12 +231,18 @@ fn remote_name_uniqueness_enforced_across_plugins_and_cleaned_on_uninstall_or_de
         "hash-r2-v2-ok",
         "1.1.0",
         "remoteSwap",
-        "signed",
+        "repository",
     );
     let rec2 = store
         .register_plugin_version(&r2_ok, rec2.revision)
         .unwrap();
-    let r4_claims = ver_meta("org.example.r4", "hash-r4", "1.0.0", "remoteSwap", "signed");
+    let r4_claims = ver_meta(
+        "org.example.r4",
+        "hash-r4",
+        "1.0.0",
+        "remoteSwap",
+        "repository",
+    );
     store.register_plugin_version(&r4_claims, 0).unwrap();
     let switch_err = store
         .apply_plugin_package_switch(&ApplyPluginPackageSwitch {
@@ -262,7 +273,13 @@ fn ui_trust_cleaned_on_dev_reload_and_uninstall_freeing_remote_name() {
         "development",
     );
     store.register_plugin_version(&v1, 0).unwrap();
-    let distinct = ver_meta("org.example.r2", "hash-r2", "1.0.0", "remoteTwo", "signed");
+    let distinct = ver_meta(
+        "org.example.r2",
+        "hash-r2",
+        "1.0.0",
+        "remoteTwo",
+        "repository",
+    );
     store.register_plugin_version(&distinct, 0).unwrap();
 
     // Grant trust on r1, then dev-reload to hash-r1-v2 -> old trust row removed.
@@ -339,7 +356,7 @@ fn ui_trust_cleaned_on_dev_reload_and_uninstall_freeing_remote_name() {
         "hash-r3",
         "1.0.0",
         "sharedRemote",
-        "signed",
+        "repository",
     );
     store.register_plugin_version(&reused, 0).unwrap();
 }

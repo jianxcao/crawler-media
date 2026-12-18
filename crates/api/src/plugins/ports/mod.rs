@@ -1,5 +1,6 @@
 mod authz;
 mod boost_download;
+mod config;
 mod cookies_and_manifest;
 mod http;
 mod ops_and_errors;
@@ -602,34 +603,7 @@ impl HostPorts for StoreHostPorts {
     }
 
     fn config_get(&self, inv: &Invocation) -> Result<ConfigView, ApiError> {
-        let ctx = self.lookup(inv)?;
-        let cfg = match &ctx.auth {
-            ActiveAuth::Runtime { authority, .. } => {
-                ctx.deps
-                    .store
-                    .validate_plugin_state_authority(authority)
-                    .map_err(map_store_error)?;
-                ctx.deps
-                    .store
-                    .get_plugin_config(authority.plugin_id())
-                    .map_err(map_store_error)?
-            }
-            ActiveAuth::Lifecycle { config, .. } => config.clone(),
-        };
-        match cfg {
-            Some(cfg) => {
-                let validated_json = serde_json::to_string(&cfg.values)
-                    .map_err(|e| api_err(ErrorCode::InvalidArgument, &e.to_string()))?;
-                Ok(ConfigView {
-                    revision: u64::try_from(cfg.revision).unwrap_or(0),
-                    validated_json,
-                })
-            }
-            None => Ok(ConfigView {
-                revision: 0,
-                validated_json: "{}".into(),
-            }),
-        }
+        config::config_for_invocation(self.lookup(inv)?)
     }
 
     fn log_write(

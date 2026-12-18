@@ -1,5 +1,3 @@
-use std::time::{Duration, Instant};
-
 use axum::http::StatusCode;
 use domain::DownloaderId;
 use serde_json::{Value, json};
@@ -62,7 +60,7 @@ async fn slice_d_r4_item1a_register_staged_version_enforces_activation_policy() 
         })
         .unwrap();
 
-    let unsigned_ver = PluginVersionMetadata {
+    let development_ver = PluginVersionMetadata {
         plugin_id: pid.into(),
         package_hash: hash.into(),
         version: "1.0.0".into(),
@@ -70,13 +68,12 @@ async fn slice_d_r4_item1a_register_staged_version_enforces_activation_policy() 
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "plugins/packages/unused".into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: false,
     };
     let err = store
-        .register_staged_plugin_version(&mut claim, &unsigned_ver, &[], 1_700_000_001)
+        .register_staged_plugin_version(&mut claim, &development_ver, &[], 1_700_000_001)
         .unwrap_err();
     assert!(
         matches!(err, StoreError::Plugin(PluginError::Denied)),
@@ -85,7 +82,7 @@ async fn slice_d_r4_item1a_register_staged_version_enforces_activation_policy() 
 }
 
 #[tokio::test]
-async fn slice_d_r4_item1b_stage_upload_rechecks_dev_mode_and_trust_key_in_write_tx() {
+async fn slice_d_r4_item1b_stage_upload_accepts_local_package_with_developer_mode_off() {
     let env = HttpEnv::new().await;
     let zip = task_pkg("org.example.r4-up-local", "1.0.0", &[]);
     let upload_id = Uuid::new_v4();
@@ -105,82 +102,7 @@ async fn slice_d_r4_item1b_stage_upload_rechecks_dev_mode_and_trust_key_in_write
     );
     let (st, _, body) = env.send(req).await;
     let staged = assert_ok(st, &body, StatusCode::CREATED);
-    assert_eq!(staged["signature_status"], "local");
-
-    assert_signed_upload_revoked_key_race(&env).await;
-}
-
-async fn assert_signed_upload_revoked_key_race(env: &HttpEnv) {
-    let store = env.state.store();
-    let key = pkg::TestSigningKey::generate(9401);
-    let pinned = env.pin_trust_key(&key, "r4-sign-race").await;
-    let kid = pinned["key_id"].as_str().unwrap().to_string();
-    let krev = pinned["revision"].as_i64().unwrap();
-
-    let zip = task_pkg("org.example.r4-up-sig-race", "1.0.0", &[]);
-    let sig = key.sign_package(&zip);
-    let upload_id = Uuid::new_v4();
-    let reauth = env.reauth("plugin:upload").await;
-    let up_dir = store
-        .data_dir()
-        .join("plugins/uploads")
-        .join(upload_id.to_string());
-
-    let store_bg = store.clone();
-    let up_dir_bg = up_dir.clone();
-    let kid_bg = kid.clone();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let bg = std::thread::spawn(move || {
-        store_bg
-            .app_write(|app| {
-                let _ = entered_tx.send(());
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !up_dir_bg.exists() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                app.revoke_plugin_trust_key(
-                    &kid_bg,
-                    Some(krev),
-                    "compromised",
-                    &admin_id().to_string(),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-    });
-    entered_rx.recv().unwrap();
-
-    let uid_s = upload_id.to_string();
-    let parts = [
-        ("upload_id", None, uid_s.as_bytes()),
-        ("file", Some("plugin.cmplugin"), zip.as_slice()),
-        ("signature", Some("plugin.minisig"), sig.as_bytes()),
-        ("reauth_token", None, reauth.as_bytes()),
-    ];
-    let req = req_multipart(
-        "/api/v1/plugin-uploads",
-        Some(TOKEN),
-        &[("if-match", "\"0\""), ("idempotency-key", "r4-up-sig-race")],
-        "----R4SigBoundary",
-        &parts,
-    );
-    let (st, _, body) = env.send(req).await;
-    bg.join().unwrap();
-
-    assert_err(st, &body, StatusCode::FORBIDDEN, "plugin.key_revoked");
-    assert!(!up_dir.exists());
-    assert!(
-        env.state
-            .plugins()
-            .peek_reauth_token(
-                &env.state,
-                admin_id(),
-                api::plugins::ReauthPurpose::PluginUpload,
-                &reauth,
-            )
-            .await
-            .is_ok()
-    );
+    assert_eq!(staged["upload_id"], uid_s);
 }
 
 #[tokio::test]
@@ -191,7 +113,7 @@ async fn slice_d_r4_item1c_downloader_grant_scope_validated_and_switch_rolls_bac
 
     let pid = "org.example.r4-dl-sw";
     let z1 = pkg::build_task_package_custom(pid, "1.0.0", 1, false, None, false, &["read:boost"]);
-    let rev1 = env.install_pkg(&z1, None, json!([])).await["revision"]
+    let rev1 = env.install_pkg(&z1, json!([])).await["revision"]
         .as_i64()
         .unwrap();
 
@@ -210,7 +132,7 @@ async fn slice_d_r4_item1c_downloader_grant_scope_validated_and_switch_rolls_bac
     }
 
     let z2 = pkg::build_task_package_custom(pid, "1.1.0", 2, false, None, false, &["read:boost"]);
-    let up2 = env.upload_pkg(&z2, None, "r4-up-z2").await;
+    let up2 = env.upload_pkg(&z2, "r4-up-z2").await;
     let uid2 = up2["upload_id"].as_str().unwrap();
     let hash2 = up2["hash"].as_str().unwrap().to_string();
 

@@ -1,14 +1,8 @@
 #![allow(dead_code)]
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
-use blake2::{Blake2b512, Digest};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
-use plugin_package::{PackagePolicy, TrustedKey};
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::io::Write;
 
 pub const MINIMAL_WASM: &[u8] = b"\0asm\x0d\x00\x01\x00";
@@ -132,75 +126,6 @@ pub fn build_zip(entries: &[ZipEntrySpec]) -> Vec<u8> {
     out
 }
 
-pub struct TestSigningKey {
-    pub key_id_bytes: [u8; 8],
-    pub key_id_hex: String,
-    pub public_key_str: String,
-    pub fingerprint: String,
-    keypair: Ed25519KeyPair,
-}
-
-impl TestSigningKey {
-    pub fn generate(key_id_seed: u64) -> Self {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("pkcs8");
-        let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("keypair");
-        let key_id_bytes = key_id_seed.to_le_bytes();
-        let key_id_hex = format!("{key_id_seed:016X}");
-        let mut raw_pk = Vec::with_capacity(42);
-        raw_pk.extend_from_slice(b"Ed");
-        raw_pk.extend_from_slice(&key_id_bytes);
-        raw_pk.extend_from_slice(keypair.public_key().as_ref());
-        let public_key_str = B64.encode(&raw_pk);
-        let fp_digest = Sha256::digest(&raw_pk);
-        let fingerprint = hex_lower(&fp_digest);
-        Self {
-            key_id_bytes,
-            key_id_hex,
-            public_key_str,
-            fingerprint,
-            keypair,
-        }
-    }
-
-    pub fn trusted_key(&self, revoked: bool) -> TrustedKey {
-        TrustedKey {
-            key_id: self.key_id_hex.clone(),
-            public_key: self.public_key_str.clone(),
-            revoked,
-        }
-    }
-
-    pub fn sign_sha256_hashed(&self, package_sha256: &[u8; 32], comment: &str) -> String {
-        let digest = Blake2b512::digest(package_sha256);
-        self.format_sig(b"ED", digest.as_slice(), comment)
-    }
-
-    pub fn sign_sha256_legacy(&self, package_sha256: &[u8; 32], comment: &str) -> String {
-        self.format_sig(b"Ed", package_sha256, comment)
-    }
-
-    fn format_sig(&self, alg: &[u8; 2], msg: &[u8], trusted_comment: &str) -> String {
-        let main_sig = self.keypair.sign(msg);
-        let mut sig_raw = Vec::with_capacity(74);
-        sig_raw.extend_from_slice(alg);
-        sig_raw.extend_from_slice(&self.key_id_bytes);
-        sig_raw.extend_from_slice(main_sig.as_ref());
-
-        let mut global_msg = Vec::with_capacity(64 + trusted_comment.len());
-        global_msg.extend_from_slice(main_sig.as_ref());
-        global_msg.extend_from_slice(trusted_comment.as_bytes());
-        let global_sig = self.keypair.sign(&global_msg);
-
-        format!(
-            "untrusted comment: signature from crawler-media test\n{}\ntrusted comment: {}\n{}\n",
-            B64.encode(&sig_raw),
-            trusted_comment,
-            B64.encode(global_sig.as_ref()),
-        )
-    }
-}
-
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let d = Sha256::digest(data);
     let mut out = [0u8; 32];
@@ -271,11 +196,4 @@ pub fn build_minimal_hook_zip() -> Vec<u8> {
         ),
         ZipEntrySpec::stored("components/policy.wasm", MINIMAL_WASM),
     ])
-}
-
-pub fn dev_policy() -> PackagePolicy {
-    PackagePolicy {
-        dev_mode: true,
-        ..PackagePolicy::default()
-    }
 }

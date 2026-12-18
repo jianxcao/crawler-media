@@ -90,7 +90,7 @@ async fn uninstall_and_reinstall_same_plugin_id_does_not_brick_runtime_dispatch(
     let zip = build_ep_zip(pid, &[], None);
     let grants = json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]);
 
-    let inst1 = env.install_pkg(&zip, None, grants.clone()).await;
+    let inst1 = env.install_pkg(&zip, grants.clone()).await;
     env.enable_plugin(pid, inst1["revision"].as_i64().unwrap(), "r7-ri-en1")
         .await;
 
@@ -144,7 +144,7 @@ async fn uninstall_and_reinstall_same_plugin_id_does_not_brick_runtime_dispatch(
     assert_ok(st_un, &b_un, StatusCode::ACCEPTED);
     assert!(env.state.store().get_plugin(pid).unwrap().is_none());
 
-    let inst2 = env.install_pkg(&zip, None, grants).await;
+    let inst2 = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, inst2["revision"].as_i64().unwrap(), "r7-ri-en2")
         .await;
 
@@ -339,7 +339,7 @@ priority = {}
         { "capability": "events:download.after", "scope": "Global", "sensitive": false },
         { "capability": "http", "scope": "Global", "sensitive": false }
     ]);
-    let inst = env.install_pkg(&zip, None, grants).await;
+    let inst = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), idem)
         .await;
 }
@@ -466,7 +466,7 @@ async fn object_site_grant_authorizes_command_indexer_search_and_rss() {
         { "capability": "command:indexer.search", "scope": { "Object": { "kind": "site", "id": site_id.to_string() } }, "sensitive": false },
         { "capability": "command:indexer.rss", "scope": { "Object": { "kind": "site", "id": site_id.to_string() } }, "sensitive": false }
     ]);
-    let inst = env.install_pkg(&zip, None, grants).await;
+    let inst = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r7-ic-en")
         .await;
 
@@ -536,7 +536,7 @@ async fn config_validation_accepts_empty_optional_site_id_and_trimmed_sites_arra
     }"#;
     let zip = build_ep_zip(pid, &[], Some(custom_schema));
     let grants = json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]);
-    let inst = env.install_pkg(&zip, None, grants).await;
+    let inst = env.install_pkg(&zip, grants).await;
     let rev = inst["revision"].as_i64().unwrap();
     let (st_pkg, _, pkg_cfg) = env
         .send(req_json(

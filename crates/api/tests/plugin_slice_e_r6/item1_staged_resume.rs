@@ -61,7 +61,6 @@ async fn seed_draining_staged_upgrade(
     let inst = env
         .install_pkg(
             &zip_v1,
-            None,
             json!([{"capability": "kv", "scope": "Global", "sensitive": false}]),
         )
         .await;
@@ -75,7 +74,7 @@ async fn seed_draining_staged_upgrade(
     assert_eq!(en_op["state"], "succeeded");
 
     let zip_v2 = pkg::build_task_package_custom(pid, "1.1.0", 1, false, None, false, &["kv"]);
-    let up_v2 = env.upload_pkg(&zip_v2, None, &format!("up-v2-{tag}")).await;
+    let up_v2 = env.upload_pkg(&zip_v2, &format!("up-v2-{tag}")).await;
     let cur = env.state.store().get_plugin(pid).unwrap().unwrap();
     let inv = Invocation::new(pid, Duration::from_secs(30));
     let guard: Box<dyn Send> = Box::new(
@@ -145,7 +144,7 @@ async fn slice_e_r6_item1a_staged_resume_preclaim_idempotency_and_duplicate_coor
         false,
         &["kv"],
     );
-    let up1 = env.upload_pkg(&zip1, None, "up-r6-pre1").await;
+    let up1 = env.upload_pkg(&zip1, "up-r6-pre1").await;
     let (q_op, q_rev) = seed_queued_staged_install(&env, "org.example.r6-preclaim", &up1, 21);
 
     let store_bg = env.state.store();

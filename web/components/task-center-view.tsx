@@ -121,7 +121,7 @@ export function TaskCenterView({
   }
 
   async function cancelBackgroundJob(job: JobView) {
-    if (cancellingJobId != null) return;
+    if (cancellingJobId != null || job.kind === "plugin_task") return;
     setCancellingJobId(job.id);
     try {
       await cancelJob(job.id);

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{
     HttpEnv, TOKEN, assert_ok,
-    pkg::{TestSigningKey, build_stored_zip, task_wasm},
+    pkg::{build_stored_zip, task_wasm},
     req_json,
 };
 
@@ -408,17 +408,13 @@ pub async fn grant_ui_trust(env: &HttpEnv, pid: &str) -> Value {
     assert_ok(st_g, &b_g, StatusCode::OK)
 }
 
-pub async fn install_signed_and_enable(
+pub async fn install_local_and_enable(
     env: &HttpEnv,
-    seed: u64,
     pkg: &[u8],
     grants: Value,
     trust_ui: bool,
 ) -> Value {
-    let key = TestSigningKey::generate(seed);
-    env.pin_trust_key(&key, &format!("test-key-{seed}")).await;
-    let sig = key.sign_package(pkg);
-    let detail = env.install_pkg(pkg, Some(&sig), grants).await;
+    let detail = env.install_pkg(pkg, grants).await;
     let pid = detail["id"].as_str().unwrap().to_string();
     let rev = detail["revision"].as_i64().unwrap();
     env.enable_plugin(&pid, rev, &format!("en-{pid}-{}", Uuid::new_v4()))
@@ -445,7 +441,6 @@ pub fn cm_checkin_pkg(with_ui: bool, declare_browser_maint: bool, extra_perms: &
 pub async fn install_cm_checkin_with_id(
     env: &HttpEnv,
     plugin_id: &str,
-    seed: u64,
     with_ui: bool,
     declare_browser_maint: bool,
     grant_browser_maint: bool,
@@ -453,7 +448,7 @@ pub async fn install_cm_checkin_with_id(
 ) -> Value {
     let pkg = cm_checkin_pkg_for_id(plugin_id, with_ui, declare_browser_maint, &[]);
     let grants = default_cm_checkin_grants(grant_browser_maint);
-    install_signed_and_enable(env, seed, &pkg, grants, trust_ui).await
+    install_local_and_enable(env, &pkg, grants, trust_ui).await
 }
 
 pub async fn install_cm_checkin(
@@ -466,7 +461,6 @@ pub async fn install_cm_checkin(
     install_cm_checkin_with_id(
         env,
         "cm.checkin",
-        9101,
         with_ui,
         declare_browser_maint,
         grant_browser_maint,
@@ -483,7 +477,7 @@ pub async fn install_cm_boost(
 ) -> Value {
     let pkg = cm_boost_pkg(with_ui, with_hook);
     let grants = default_cm_boost_grants(with_hook);
-    install_signed_and_enable(env, 9102, &pkg, grants, trust_ui).await
+    install_local_and_enable(env, &pkg, grants, trust_ui).await
 }
 
 pub fn set_plugin_lifecycle_store(

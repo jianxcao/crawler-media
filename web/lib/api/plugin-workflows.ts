@@ -16,7 +16,6 @@ import {
   type PluginDetailView,
   type PluginTaskRevision,
   type PluginTaskView,
-  type SecretWriteAction,
   updatePluginConfig,
   updatePluginTask,
   waitOperationTerminal,
@@ -207,12 +206,12 @@ function matchesTransition(
     after.lifecycle === (enabled ? "enabled" : "disabled");
 }
 
-async function readLiveTasks(pluginId: string) {
+export async function readLiveTasks(pluginId: string, signal?: AbortSignal) {
   const tasks = new Map<string, PluginTaskView>();
   const seen = new Set<string>();
   let cursor: string | null = null;
   do {
-    const page = await listPluginTasks(pluginId, cursor);
+    const page = await listPluginTasks(pluginId, cursor, signal);
     if (!Array.isArray(page.items)) throw new Error("任务列表格式无效");
     for (const task of page.items) {
       if (task?.plugin_id !== pluginId || typeof task.id !== "string" || !task.id ||
@@ -288,8 +287,6 @@ export async function savePluginConfigLive(
   body: {
     schema_revision: string;
     values: Record<string, unknown>;
-    secrets?: Record<string, SecretWriteAction>;
-    site_id?: string;
   },
   opts: {
     expectedRevision: number | string;

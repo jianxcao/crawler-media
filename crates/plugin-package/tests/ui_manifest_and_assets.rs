@@ -1,6 +1,6 @@
 mod common;
 
-use common::{ZipEntrySpec, build_zip, dev_policy, minimal_config_schema_json, sha256_hex};
+use common::{ZipEntrySpec, build_zip, minimal_config_schema_json, sha256_hex};
 use plugin_package::{
     ArchiveEntryMeta, PackageError, PackagePolicy, validate_cmplugin_bytes, validate_manifest_toml,
     validate_ui_manifest,
@@ -95,7 +95,8 @@ fn build_ui_only_zip(extra_entries: Vec<ZipEntrySpec>) -> Vec<u8> {
 #[test]
 fn ui_01_and_man_10_valid_ui_only_package() {
     let zip = build_ui_only_zip(vec![]);
-    let pkg = validate_cmplugin_bytes(&zip, dev_policy()).expect("valid ui-only package");
+    let pkg = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default())
+        .expect("valid ui-only package");
     assert!(pkg.components.is_empty());
     let ui = pkg.ui.expect("ui bundle");
     assert_eq!(ui.declaration.remote_name, "cm_example_checkin");
@@ -270,7 +271,7 @@ fn ui_06_asset_manifest_integrity_checks() {
     // Extra undeclared file under ui/ inside archive
     let zip_extra = build_ui_only_zip(vec![ZipEntrySpec::stored("ui/assets/undeclared.js", b"1")]);
     assert!(matches!(
-        validate_cmplugin_bytes(&zip_extra, dev_policy()),
+        validate_cmplugin_bytes(&zip_extra, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidUiManifest(_) | PackageError::ForbiddenExecutable(_))
     ));
 }
@@ -552,7 +553,7 @@ fn ui_12_asset_manifest_must_use_ui_prefix_and_js_entry_and_valid_mime() {
     for bad_path in ["UI/evil.html", "UI/extra.txt"] {
         let zip = build_ui_only_zip(vec![ZipEntrySpec::stored(bad_path, b"evil")]);
         assert!(matches!(
-            validate_cmplugin_bytes(&zip, dev_policy()),
+            validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()),
             Err(PackageError::ForbiddenUiAsset(_) | PackageError::InvalidUiManifest(_))
         ));
     }
@@ -649,7 +650,7 @@ fn ui_13_phase2_commands_rejected_in_ui_capabilities_by_default() {
         ]);
         assert!(
             matches!(
-                validate_cmplugin_bytes(&zip, dev_policy()),
+                validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()),
                 Err(PackageError::InvalidUiManifest(_))
             ),
             "expected validate_cmplugin_bytes to reject UI command `{cmd}`"

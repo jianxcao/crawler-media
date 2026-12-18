@@ -1,6 +1,6 @@
 use store::{Store, StoreError, plugins::*};
 
-fn version(id: &str, hash: &str, key_id: Option<&str>, sig_status: &str) -> PluginVersionMetadata {
+fn version(id: &str, hash: &str, source: &str) -> PluginVersionMetadata {
     PluginVersionMetadata {
         plugin_id: id.into(),
         package_hash: hash.into(),
@@ -9,21 +9,20 @@ fn version(id: &str, hash: &str, key_id: Option<&str>, sig_status: &str) -> Plug
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "/never-read/pkg".into(),
-        signing_key_id: key_id.map(Into::into),
-        signature_status: sig_status.into(),
+        package_source: source.into(),
         ui_metadata_ref: None,
         credential_bound: false,
     }
 }
 
 #[test]
-fn checked_enable_enforces_developer_mode_and_trust_key_policy() {
+fn checked_enable_only_requires_developer_mode_for_development_packages() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
 
-    // Unsigned plugin cannot enable when developer mode is off
+    // Development package cannot enable when developer mode is off
     let dev = store
-        .register_plugin_version(&version("org.example.dev", "h-dev", None, "development"), 0)
+        .register_plugin_version(&version("org.example.dev", "h-dev", "development"), 0)
         .unwrap();
     assert!(matches!(
         store.begin_plugin_enable_checked(&dev.plugin_id, dev.revision, uuid::Uuid::new_v4()),
@@ -36,7 +35,7 @@ fn checked_enable_enforces_developer_mode_and_trust_key_policy() {
         .unwrap();
     assert!(snap.developer_mode_enabled);
     assert_eq!(snap.plugin.lifecycle, PluginLifecycle::Enabling);
-    assert_eq!(store.list_active_unsigned_plugins().unwrap().len(), 1);
+    assert_eq!(store.list_active_development_plugins().unwrap().len(), 1);
 
     let enabled_dev = store
         .finalize_plugin_lifecycle_checked(
@@ -54,46 +53,24 @@ fn checked_enable_enforces_developer_mode_and_trust_key_policy() {
         .unwrap();
     assert_eq!(enabled_dev.lifecycle, PluginLifecycle::Enabled);
 
-    // Signed plugin fails without trusted key, succeeds when pinned, refuses finalize if revoked mid-enable
-    store
-        .pin_plugin_trust_key(&PinPluginTrustKey {
-            key_id: "key-1".into(),
-            label: "K1".into(),
-            public_key: "pk1".into(),
-            fingerprint: "fp1".into(),
-            actor: "admin".into(),
-        })
-        .unwrap();
-    let signed = store
+    let pending = store
         .register_plugin_version(
-            &version("org.example.signed", "h-sig", Some("key-1"), "signed"),
+            &version("org.example.pending", "h-pending", "development"),
             0,
         )
         .unwrap();
-    let op_sig = uuid::Uuid::new_v4();
-    let snap_sig = store
-        .begin_plugin_enable_checked(&signed.plugin_id, signed.revision, op_sig)
+    let op = uuid::Uuid::new_v4();
+    let snapshot = store
+        .begin_plugin_enable_checked(&pending.plugin_id, pending.revision, op)
         .unwrap();
-    assert_eq!(snap_sig.signing_key_active, Some(true));
-    assert_eq!(
-        store
-            .list_active_plugins_for_trust_key("key-1")
-            .unwrap()
-            .len(),
-        1
-    );
-
-    // Revoke key while Enabling -> finalize refuses activation and leaves Disabled with failure_reason
-    store
-        .revoke_plugin_trust_key("key-1", Some(1), "compromised", "admin")
-        .unwrap();
+    store.set_plugin_developer_mode(false, 1, "admin").unwrap();
     let refused = store
         .finalize_plugin_lifecycle_checked(
             &PluginLifecycleObservation {
-                plugin_id: signed.plugin_id.clone(),
-                operation_id: op_sig,
-                revision: snap_sig.plugin.revision,
-                generation: snap_sig.plugin.generation,
+                plugin_id: pending.plugin_id,
+                operation_id: op,
+                revision: snapshot.plugin.revision,
+                generation: snapshot.plugin.generation,
                 workers_exited: true,
                 unknown_effects_reconciled: true,
                 validation_succeeded: true,
@@ -103,13 +80,33 @@ fn checked_enable_enforces_developer_mode_and_trust_key_policy() {
         .unwrap();
     assert_eq!(refused.lifecycle, PluginLifecycle::Disabled);
     assert!(!refused.desired_enabled);
-    assert!(refused.failure_reason.is_some());
-    assert!(
-        store
-            .list_active_plugins_for_trust_key("key-1")
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        refused.failure_reason.as_deref(),
+        Some("developer-mode-disabled")
     );
+
+    for source in ["builtin", "local", "repository"] {
+        let id = format!("org.example.{source}");
+        let metadata = version(&id, &format!("h-{source}"), source);
+        let p = store.register_plugin_version(&metadata, 0).unwrap();
+        assert_eq!(
+            store
+                .get_plugin_version(&id, &metadata.package_hash)
+                .unwrap()
+                .unwrap()
+                .package_source,
+            source
+        );
+        assert_eq!(
+            enable_plugin(&store, &p).lifecycle,
+            PluginLifecycle::Enabled
+        );
+    }
+    assert_eq!(store.list_active_development_plugins().unwrap().len(), 1);
+
+    let invalid = version("org.example.invalid", "h-invalid", "unexpected");
+    assert!(store.register_plugin_version(&invalid, 0).is_err());
+    assert!(store.get_plugin(&invalid.plugin_id).unwrap().is_none());
 }
 
 fn enable_plugin(store: &Store, p: &PluginRecord) -> PluginRecord {
@@ -160,7 +157,7 @@ fn grant_and_revoke_permissions_transition_enabled_plugin_to_draining() {
     let store = Store::open(dir.path()).unwrap();
     store.set_plugin_developer_mode(true, 0, "admin").unwrap();
     let p = store
-        .register_plugin_version(&version("org.example.perms", "h-p", None, "development"), 0)
+        .register_plugin_version(&version("org.example.perms", "h-p", "development"), 0)
         .unwrap();
     let kv_grant = PluginGrant {
         capability: "kv".into(),
@@ -268,7 +265,7 @@ fn revoke_permissions_while_enabled_rejects_invalid_or_runtime_operation_id() {
         sensitive: false,
     };
     let p = store
-        .register_plugin_version(&version("org.example.revval", "h1", None, "development"), 0)
+        .register_plugin_version(&version("org.example.revval", "h1", "development"), 0)
         .unwrap();
     let p = store
         .grant_plugin_permissions(
@@ -330,7 +327,7 @@ fn revoke_permissions_while_enabled_rejects_invalid_or_runtime_operation_id() {
 
     // Other plugin's management operation rejected
     let other = store
-        .register_plugin_version(&version("org.example.other", "h2", None, "development"), 0)
+        .register_plugin_version(&version("org.example.other", "h2", "development"), 0)
         .unwrap();
     let other_op = accept_revoke_op(&store, &other, "other-op");
     assert!(matches!(
@@ -350,10 +347,7 @@ fn semantic_grant_scopes_reject_whitespace_invalid_site_and_duplicates() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let p = store
-        .register_plugin_version(
-            &version("org.example.sem1", "h-sem1", None, "development"),
-            0,
-        )
+        .register_plugin_version(&version("org.example.sem1", "h-sem1", "development"), 0)
         .unwrap();
     let sid = domain::SiteId::new();
 
@@ -417,7 +411,7 @@ fn semantic_grant_scopes_revoke_and_regrant_symmetrically() {
     let store = Store::open(dir.path()).unwrap();
     store.set_plugin_developer_mode(true, 0, "admin").unwrap();
     let p = store
-        .register_plugin_version(&version("org.example.sem", "h-sem", None, "development"), 0)
+        .register_plugin_version(&version("org.example.sem", "h-sem", "development"), 0)
         .unwrap();
     let sid = domain::SiteId::new();
     let dl_id = domain::DownloaderId::new();
@@ -490,7 +484,7 @@ fn grant_validation_rejects_padded_or_uppercase_object_kind_and_capability_white
     let store = Store::open(dir.path()).unwrap();
     let p = store
         .register_plugin_version(
-            &version("org.example.r6grant", "h-r6grant", None, "development"),
+            &version("org.example.r6grant", "h-r6grant", "development"),
             0,
         )
         .unwrap();

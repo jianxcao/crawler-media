@@ -98,7 +98,7 @@ fn build_policy_zip(id: &str, cred_bound: bool, hooks_toml: &str, perms: &[&str]
 }
 
 async fn install_and_enable(env: &HttpEnv, id: &str, zip: &[u8], grants: Value) {
-    let inst = env.install_pkg(zip, None, grants).await;
+    let inst = env.install_pkg(zip, grants).await;
     let rev = inst["revision"].as_i64().unwrap();
     env.enable_plugin(id, rev, &format!("en-{id}")).await;
 }

@@ -1,4 +1,4 @@
-//! Public Transfer completion must preserve a concurrent Subscribe PATCH.
+//! Public Transfer completion rejects stale Subscribe and Library observations.
 use super::support::*;
 use axum::http::StatusCode;
 use downloader::{Downloader, DownloaderError};
@@ -33,46 +33,36 @@ struct CompletionFileRead {
     blocked: AtomicBool,
     path: PathBuf,
     gate: Arc<Gate>,
-    after_completed: Option<(Arc<api::Store>, domain::SubscribeId)>,
 }
 impl api::file_stat_read::FileStatRead for CompletionFileRead {
     fn read_nfo(&self, path: &Path) -> Option<library::NfoMeta> {
         library::read_nfo(path)
     }
     fn metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
-        std::fs::metadata(path)
-    }
-    fn is_file(&self, path: &Path) -> bool {
-        // Before collectable_files, Transfer observes its input facts. With no
-        // newly placed files, its next existence observation is completion.
-        let phase_ready = self.after_completed.as_ref().is_none_or(|(store, id)| {
-            store
-                .get_subscribe(*id)
-                .unwrap()
-                .is_some_and(|subscribe| subscribe.tracking_state == "completed")
-        });
+        let result = std::fs::metadata(path);
+        // Capture a successful result before the concurrent mutation. The
+        // Library snapshot, not a second stat after completion, must fence it.
         if path == self.path
-            && phase_ready
             && self.observed.load(Ordering::Acquire)
             && !self.blocked.swap(true, Ordering::AcqRel)
         {
             self.gate.block();
         }
-        path.is_file()
+        result
     }
 }
 
 #[test]
 fn transfer_completion_observation_does_not_overwrite_pause() {
-    assert_pause_preserved(false);
+    assert_stale_completion_rejected(false);
 }
 
 #[test]
-fn transfer_completion_notice_observation_does_not_publish_after_pause() {
-    assert_pause_preserved(true);
+fn transfer_completion_does_not_publish_after_library_ledger_changes() {
+    assert_stale_completion_rejected(true);
 }
 
-fn assert_pause_preserved(after_completed: bool) {
+fn assert_stale_completion_rejected(remove_ledger: bool) {
     let observed = Arc::new(AtomicBool::new(false));
     let gate = Arc::new(Gate::default());
     let mut fixture = Fixture::new(Arc::new(CompletionDownloader {
@@ -80,7 +70,7 @@ fn assert_pause_preserved(after_completed: bool) {
     }));
     let path = fixture.root.join("The.Matrix.1999.mkv");
     std::fs::write(&path, b"complete local Library fixture").unwrap();
-    store::test_support::publish_fixture_file(
+    let file = store::test_support::publish_fixture_file(
         &fixture.state.store(),
         &store::test_support::FixtureFile {
             media_id: fixture.media,
@@ -90,7 +80,6 @@ fn assert_pause_preserved(after_completed: bool) {
     )
     .unwrap();
     fixture.pending();
-    let after_completed = after_completed.then(|| (fixture.state.store(), fixture.subscribe));
     fixture.state = fixture
         .state
         .with_file_stat_read(Arc::new(CompletionFileRead {
@@ -98,7 +87,6 @@ fn assert_pause_preserved(after_completed: bool) {
             blocked: AtomicBool::new(false),
             path,
             gate: gate.clone(),
-            after_completed,
         }));
     let _release = ReleaseOnDrop(gate.clone());
     runtime().block_on(async {
@@ -106,25 +94,37 @@ fn assert_pause_preserved(after_completed: bool) {
         let id = fixture.subscribe;
         let transfer = tokio::task::spawn_blocking(move || api::worker::transfer_one(&state, id));
         gate.entered().await;
-        let mutation = tokio::time::timeout(
-            POSITIVE_SLO,
-            fixture.request(
-                "PATCH",
-                &format!("/api/v1/subscriptions/{id}"),
-                json!({"tracking_state": "paused"}),
-            ),
-        )
-        .await;
+        let store = fixture.state.store();
+        if remove_ledger {
+            assert_eq!(
+                store
+                    .delete_files(file.library_id, &[file.file_id])
+                    .unwrap(),
+                1
+            );
+            assert!(
+                file.path.is_file(),
+                "the prior file observation still reports present"
+            );
+        } else {
+            let (status, body) = tokio::time::timeout(
+                POSITIVE_SLO,
+                fixture.request(
+                    "PATCH",
+                    &format!("/api/v1/subscriptions/{id}"),
+                    json!({"tracking_state": "paused"}),
+                ),
+            )
+            .await
+            .expect("completion disk observation must release Subscribe guard");
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
         gate.release();
         transfer.await.unwrap().unwrap();
-        let (status, body) =
-            mutation.expect("completion disk observation must release Subscribe guard");
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let store = fixture.state.store();
         assert_eq!(
             store.get_subscribe(id).unwrap().unwrap().tracking_state,
-            "paused",
-            "completion observed before PATCH cannot overwrite its pause"
+            if remove_ledger { "active" } else { "paused" },
+            "an observation taken before this mutation cannot publish completion"
         );
         assert!(
             store

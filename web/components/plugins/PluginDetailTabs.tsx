@@ -11,16 +11,16 @@ import {
   type PluginGrantSpec,
   type PluginPermissionsView,
   type PluginTaskView,
-  type TaskReceiptView,
   type UiDescriptorView,
   type UiTrustPreparationView,
   ensureOperationSucceeded,
-  listPluginTaskReceipts,
   newIdempotencyKey,
   runPluginTask,
   updatePluginTask,
   waitOperationTerminal,
 } from "@/lib/api/plugins";
+
+import { usePluginTaskReceipts } from "./usePluginTaskReceipts";
 
 export function PluginOverviewSection({
   pluginId,
@@ -293,8 +293,6 @@ async function runDefaultTaskAction(
 export function PluginTasksTab({
   pluginId,
   tasks,
-  receiptsByTask,
-  onReceiptsLoaded,
   busyAction,
   onRunTask,
   onToggleTask,
@@ -302,14 +300,12 @@ export function PluginTasksTab({
 }: {
   pluginId: string;
   tasks: PluginTaskView[];
-  receiptsByTask: Record<string, TaskReceiptView[]>;
-  onReceiptsLoaded: (taskId: string, items: TaskReceiptView[]) => void;
   busyAction: string | null;
-  onRunTask?: (task: PluginTaskView) => void;
+  onRunTask?: (task: PluginTaskView) => Promise<boolean>;
   onToggleTask?: (task: PluginTaskView) => void;
   onTasksChanged?: () => void;
 }) {
-  const [loadingTaskId, setLoadingTaskId] = useState<string | null>(null);
+  const { pages, load: loadReceipts } = usePluginTaskReceipts(pluginId);
   const [localBusy, setLocalBusy] = useState<string | null>(null);
   const [taskError, setTaskError] = useState<string | null>(null);
   const isBusy = busyAction !== null || localBusy !== null;
@@ -317,10 +313,14 @@ export function PluginTasksTab({
   async function trigger(task: PluginTaskView, kind: "toggle" | "run") {
     setTaskError(null);
     if (kind === "toggle" && onToggleTask) return onToggleTask(task);
-    if (kind === "run" && onRunTask) return onRunTask(task);
+    if (kind === "run" && onRunTask) {
+      if (await onRunTask(task)) await loadReceipts(task);
+      return;
+    }
     setLocalBusy(`${kind}:${task.id}`);
     try {
       await runDefaultTaskAction(pluginId, task, kind, onTasksChanged);
+      if (kind === "run" && task.enabled) await loadReceipts(task);
     } catch (e) {
       setTaskError(e instanceof Error ? e.message : "执行任务操作失败");
     } finally {
@@ -339,7 +339,8 @@ export function PluginTasksTab({
         </div>
       )}
       {tasks.map((task) => {
-        const receipts = receiptsByTask[task.id] ?? [];
+        const receiptPage = pages[task.binding_id];
+        const receipts = receiptPage?.items ?? [];
         return (
           <div key={task.id} className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -360,19 +361,8 @@ export function PluginTasksTab({
                 </button>
                 <button
                   type="button"
-                  disabled={loadingTaskId === task.id}
-                  onClick={async () => {
-                    setTaskError(null);
-                    setLoadingTaskId(task.id);
-                    try {
-                      const rc = await listPluginTaskReceipts(pluginId, task.id);
-                      onReceiptsLoaded(task.id, rc.items);
-                    } catch (e) {
-                      setTaskError(e instanceof Error ? e.message : "加载任务回执失败");
-                    } finally {
-                      setLoadingTaskId(null);
-                    }
-                  }}
+                  disabled={receiptPage?.loading}
+                  onClick={() => void loadReceipts(task)}
                   className="btn-glass px-3 py-1.5 text-caption"
                 >
                   查看回执
@@ -388,9 +378,10 @@ export function PluginTasksTab({
                 </button>
               </div>
             </div>
+            {receiptPage?.error && <p role="alert" className="text-caption text-[var(--danger)]">{receiptPage.error}</p>}
             {receipts.length > 0 && (
               <div className="space-y-1 border-t border-white/10 pt-2 text-caption text-[var(--text-muted)]">
-                {receipts.slice(0, 5).map((r) => (
+                {receipts.map((r) => (
                   <div key={r.operation_id} className="flex justify-between gap-3">
                     <span>
                       {r.state} ({r.phase})
@@ -398,6 +389,12 @@ export function PluginTasksTab({
                     <span className="text-[var(--text-faint)]">{r.observed_at}</span>
                   </div>
                 ))}
+                {receiptPage?.cursor && (
+                  <button type="button" disabled={receiptPage.loading} onClick={() => void loadReceipts(task, true)}
+                    className="btn-glass mt-2 px-3 py-1.5 text-caption">
+                    加载更早回执
+                  </button>
+                )}
               </div>
             )}
           </div>

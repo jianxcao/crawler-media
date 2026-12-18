@@ -4,12 +4,7 @@ from __future__ import annotations
 import uuid
 
 from ..lib.client import ApiError
-from ..lib.fixtures import (
-    build_cmplugin,
-    build_negative_cmplugin,
-    generate_minisign_keypair,
-    sign_cmplugin_sha256,
-)
+from ..lib.fixtures import build_cmplugin, build_negative_cmplugin
 from . import SuiteRegistry, TestContext
 from ._helpers import (
     assert_api_error,
@@ -23,7 +18,7 @@ from ._helpers import (
     post_multipart_phase1,
     put_browser_settings,
     set_developer_mode,
-    setup_signed_plugin_ready,
+    setup_local_plugin_ready,
     uniq,
 )
 
@@ -72,7 +67,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     )
     def test_t2_f09_duplicate_provider_isolation(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('dupidx')}"
-        _, kp, _ = setup_signed_plugin_ready(
+        _, _ = setup_local_plugin_ready(
             ctx, plugin_id=pid, version="1.0.0", kind="yaml-only", site_id="e2e-demo", enable=True
         )
         pkg_dup = build_cmplugin(
@@ -89,7 +84,6 @@ def register_cases(registry: SuiteRegistry) -> None:
             fields={"upload_id": str(uuid.uuid4())},
             files=[
                 ("file", "dup.cmplugin", pkg_dup.bytes, "application/zip"),
-                ("signature", "dup.minisig", sign_cmplugin_sha256(pkg_dup.bytes, kp).encode("utf-8"), "text/plain"),
             ],
             reauth_token=reauth,
             idempotency_key=uniq("dup"),
@@ -119,7 +113,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t2_f09_disabled_provider_no_fallback(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         pid = f"org.example.{uniq('disprov')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="yaml-only", site_id="e2e-demo", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="yaml-only", site_id="e2e-demo", enable=True)
         site = ensure_site(ctx, pt.url, profile_id=f"plugin:{pid}/e2e-demo")
         disable_plugin(ctx, pid)
         status = ctx.call_phase1("GET", f"/api/v1/sites/{site['id']}/plugin-status")
@@ -381,7 +375,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         pt_a = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         pt_b = ctx.new_pt_site(expected_cookie="uid=42; pass=other")
         pid = f"org.example.{uniq('xsite')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
         site_a = ensure_site(ctx, pt_a.url, profile_id=f"plugin:{pid}/fixture")
         site_b = ensure_site(ctx, pt_b.url, profile_id=f"plugin:{pid}/fixture", cookie="uid=42; pass=other")
         assert site_a["id"] != site_b["id"]
@@ -408,7 +402,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t2_f11_credential_epoch_isolation(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=v1")
         pid = f"org.example.{uniq('epoch')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="maintenance", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="maintenance", enable=True)
         site = ensure_site(ctx, pt.url, profile_id="demo", cookie="uid=42; pass=v1")
         act1 = ctx.call_phase1(
             "POST",
@@ -442,7 +436,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t2_f11_undeclared_capability(ctx: TestContext) -> None:
         pt = ctx.new_pt_site()
         pid = f"org.example.{uniq('uncap')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
         site = ensure_site(ctx, pt.url, profile_id=f"plugin:{pid}/fixture")
         assert_api_error(
             lambda: ctx.call_phase1(
@@ -466,7 +460,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t2_f11_disabled_plugin_actions_fail(ctx: TestContext) -> None:
         pt = ctx.new_pt_site()
         pid = f"org.example.{uniq('disact')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="maintenance", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="maintenance", enable=True)
         site = ensure_site(ctx, pt.url, profile_id="demo")
         disable_plugin(ctx, pid)
         assert_api_error(
@@ -525,7 +519,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         cdp = ctx.new_cdp()
         put_browser_settings(ctx, True, cdp.url)
         pid = f"org.example.{uniq('untrbr')}"
-        _, _, plugin = setup_signed_plugin_ready(ctx, plugin_id=pid, kind="maintenance", enable=True)
+        _,  plugin = setup_local_plugin_ready(ctx, plugin_id=pid, kind="maintenance", enable=True)
         site = ensure_site(ctx, pt.url, profile_id="demo")
         avail = ctx.call_phase1(
             "GET",

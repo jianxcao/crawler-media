@@ -31,14 +31,6 @@ pub enum PackageError {
     ForbiddenExecutable(String),
     #[error("missing required plugin.toml manifest")]
     MissingManifest,
-    #[error("package signature required in normal mode")]
-    SignatureRequired,
-    #[error("signature verification failed: {0}")]
-    InvalidSignature(String),
-    #[error("signing key `{0}` is not trusted")]
-    UntrustedKey(String),
-    #[error("signing key `{0}` has been revoked")]
-    KeyRevoked(String),
     #[error("invalid plugin manifest: {0}")]
     InvalidManifest(String),
     #[error("empty plugin package: must declare at least one component, site profile, or ui")]

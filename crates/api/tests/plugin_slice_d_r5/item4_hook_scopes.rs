@@ -54,7 +54,7 @@ async fn slice_d_r5_item4_hook_object_grants_normalize_library_and_subscribe_sco
 
     let pid = "org.example.r5-hook-norm";
     let zip = build_rename_hook_zip(pid);
-    let detail = env.install_pkg(&zip, None, json!([])).await;
+    let detail = env.install_pkg(&zip, json!([])).await;
     let hash = detail["package_hash"].as_str().unwrap().to_string();
     let rev = detail["revision"].as_i64().unwrap();
 

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use domain::{PluginTaskBindingId, UserId};
+use domain::UserId;
 use store::StoreError;
 use store::plugins::{
     AcceptPluginOperation, AcceptStagedPluginOperation, CanonicalPluginRequest, PluginCommandCause,
@@ -9,7 +9,7 @@ use store::plugins::{
 };
 use uuid::Uuid;
 
-use super::config_ops::{run_app_write_tx, validate_config_for_enable};
+use super::config_ops::{effective_public_config, run_app_write_tx};
 use super::idempotency::{OpBegin, load_app_operation_admin_view};
 use super::lifecycle_drain::drain_claimed_management_op_sync;
 use super::op_settlement::complete_non_staged_app_op;
@@ -119,7 +119,7 @@ fn finalize_enable_in_store(
     if succeeded {
         let latest_cfg = app.get_plugin_config(plugin_id)?;
         if let Err((reason, _)) =
-            validate_config_for_enable(app, plugin_id, &snapshot.version, latest_cfg.as_ref())
+            effective_public_config(app, &snapshot.version, latest_cfg.as_ref())
         {
             succeeded = false;
             phase = reason;
@@ -285,9 +285,8 @@ fn validate_enabling_snapshot_sync(
     store::plugins::PluginActivationSnapshot,
     Result<(), (&'static str, String)>,
 ) {
-    let cfg = match validate_config_for_enable(
+    let cfg = match effective_public_config(
         service_state.store.as_ref(),
-        &snapshot.plugin.plugin_id,
         &snapshot.version,
         snapshot.config.as_ref(),
     ) {
@@ -710,16 +709,13 @@ fn execute_staged_uninstall(
         let view = load_app_operation_admin_view(app, op_id)?;
         Ok((uninstalled, prev_gen, view))
     })?;
-    if !uninstalled.removed_task_bindings.is_empty()
-        && let Ok(reservation) = s.jobs.reserve()
-        && let Ok(queue) = reservation.acquire()
-    {
-        for binding in &uninstalled.removed_task_bindings {
-            let _ = queue.delete_def(jobs::JobIdentity::plugin_task(
-                PluginTaskBindingId::from_uuid(binding.binding_id),
-            ));
-        }
-    }
+    super::reconcile::cleanup_plugin_tasks(
+        s,
+        uninstalled
+            .removed_task_bindings
+            .iter()
+            .map(|binding| binding.binding_id),
+    );
     s.plugins.cache().evict_plugin(pid);
     s.plugins
         .in_flight()

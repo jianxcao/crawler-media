@@ -9,7 +9,6 @@ use serde_json::json;
 
 use super::support::plugin_http_support::{
     HttpEnv, TOKEN, assert_err, assert_ok,
-    pkg::TestSigningKey,
     plugins_fixture::{install_cm_boost, install_cm_checkin},
     req_json,
 };
@@ -22,8 +21,6 @@ use super::{
 #[tokio::test]
 async fn ui_query_media_get_enriches_routing_fields_and_enforces_handle_and_search_ownership() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(702);
-    env.pin_trust_key(&key, "k-702").await;
     let site_id = env.insert_site("PT-Ownership");
     let lib_dir = env._dir.path().join("movies_lib");
     std::fs::create_dir_all(&lib_dir).unwrap();
@@ -64,7 +61,6 @@ async fn ui_query_media_get_enriches_routing_fields_and_enforces_handle_and_sear
     );
     env.install_pkg(
         &pkg_full,
-        Some(&key.sign_package(&pkg_full)),
         json!([{ "capability": "command:indexer.search", "scope": "Global", "sensitive": false }]),
     )
     .await;
@@ -101,13 +97,11 @@ async fn ui_query_media_get_enriches_routing_fields_and_enforces_handle_and_sear
     assert!(m2["douban_id"].is_null() && m2["library_id"].is_null());
     assert_eq!(m2["revision"], "1");
 
-    assert_handle_caps_and_search_ownership(&env, &key, pid_full, site_id, &lib_id, lib_media_id)
-        .await;
+    assert_handle_caps_and_search_ownership(&env, pid_full, site_id, &lib_id, lib_media_id).await;
 }
 
 async fn assert_handle_caps_and_search_ownership(
     env: &HttpEnv,
-    key: &TestSigningKey,
     pid_full: &str,
     site_id: SiteId,
     lib_id: &str,
@@ -115,8 +109,7 @@ async fn assert_handle_caps_and_search_ownership(
 ) {
     let pid_sites = "org.example.uisitesonly";
     let pkg_sites = build_ui_pkg(pid_sites, "uiSitesOnlyRemote", &["read:sites"], false);
-    env.install_pkg(&pkg_sites, Some(&key.sign_package(&pkg_sites)), json!([]))
-        .await;
+    env.install_pkg(&pkg_sites, json!([])).await;
     let rev_s = env.get_plugin_rev(pid_sites).await;
     env.enable_plugin(pid_sites, rev_s, "en-so").await;
     grant_ui_trust_http(env, pid_sites).await;
@@ -222,8 +215,6 @@ async fn sdk_read_endpoints_enforce_ui_attribution_and_external_assets_verify_sh
     let env = HttpEnv::new().await;
     install_cm_checkin(&env, true, true, false, true).await;
     install_cm_boost(&env, true, false, true).await;
-    let key = TestSigningKey::generate(705);
-    env.pin_trust_key(&key, "k-705").await;
     let site_id = env.insert_site("PT-AttrRead");
     let admin_cookie = login_admin_cookie(&env).await;
 
@@ -232,7 +223,6 @@ async fn sdk_read_endpoints_enforce_ui_attribution_and_external_assets_verify_sh
     let pkg_hash = sha256_hex(&pkg);
     env.install_pkg(
         &pkg,
-        Some(&key.sign_package(&pkg)),
         json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]),
     )
     .await;
@@ -395,13 +385,10 @@ async fn assert_get_op_cross_plugin_and_corrupted_asset(
 #[tokio::test]
 async fn ui_trust_grant_and_revoke_replay_cleanly_and_validate_idempotency() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(706);
-    env.pin_trust_key(&key, "k-706").await;
     let pid = "org.example.trustreplay";
     let pkg = build_ui_pkg(pid, "trustReplayRemote", &["read:sites"], false);
     let pkg_hash = sha256_hex(&pkg);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-        .await;
+    env.install_pkg(&pkg, json!([])).await;
 
     let (st_p, _, b_p) = env
         .send(req_json(

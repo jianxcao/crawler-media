@@ -55,7 +55,7 @@ async fn operations_get_etag_cancel_and_resume_routes() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.ops", "1.0.0", 1, false);
-    let rev = env.install_pkg(&pkg, None, json!([])).await["revision"]
+    let rev = env.install_pkg(&pkg, json!([])).await["revision"]
         .as_i64()
         .unwrap();
 
@@ -130,7 +130,7 @@ async fn tasks_list_update_and_interval_validation() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.tskup", "1.0.0", 1, false);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
+    let detail = env.install_pkg(&pkg, json!([])).await;
     env.enable_plugin(
         "org.example.tskup",
         detail["revision"].as_i64().unwrap(),
@@ -199,7 +199,7 @@ async fn tasks_run_and_receipts_cursor_pagination() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.tskrun", "1.0.0", 1, false);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
+    let detail = env.install_pkg(&pkg, json!([])).await;
     env.enable_plugin(
         "org.example.tskrun",
         detail["revision"].as_i64().unwrap(),
@@ -299,7 +299,7 @@ async fn commands_submit_supported_and_unsupported_422() {
         { "capability": "command:schedule.set", "scope": "Global", "sensitive": false },
         { "capability": "command:notify.send", "scope": "Global", "sensitive": false }
     ]);
-    let detail = env.install_pkg(&pkg, None, grants).await;
+    let detail = env.install_pkg(&pkg, grants).await;
     env.enable_plugin(
         "org.example.cmd",
         detail["revision"].as_i64().unwrap(),
@@ -381,7 +381,7 @@ async fn audit_filtering_and_cursor_pagination() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.aud", "1.0.0", 1, false);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
+    let detail = env.install_pkg(&pkg, json!([])).await;
     env.enable_plugin(
         "org.example.aud",
         detail["revision"].as_i64().unwrap(),
@@ -458,7 +458,7 @@ async fn metrics_endpoint_and_validation() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.met", "1.0.0", 1, false);
-    env.install_pkg(&pkg, None, json!([])).await;
+    env.install_pkg(&pkg, json!([])).await;
 
     let (st_m, _, b_m) = env
         .send(req_json(
@@ -494,7 +494,7 @@ async fn audit_remains_readable_after_plugin_uninstall() {
     env.enable_dev_mode().await;
     let pid = "org.example.auduninst";
     let pkg = build_task_package(pid, "1.0.0", 1, false);
-    let d0 = env.install_pkg(&pkg, None, json!([])).await;
+    let d0 = env.install_pkg(&pkg, json!([])).await;
     let rev = d0["revision"].as_i64().unwrap();
     let (st_u, _, b_u) = env
         .send(req_json(
@@ -565,7 +565,7 @@ async fn plugin_metrics_counts_unknown_operations_beyond_the_first_global_page()
     const OTHER: &str = "org.example.metricsother";
     for plugin_id in [PID, OTHER] {
         let pkg = build_task_package(plugin_id, "1.0.0", 1, false);
-        env.install_pkg(&pkg, None, json!([])).await;
+        env.install_pkg(&pkg, json!([])).await;
     }
     let store = env.state.store();
     for (plugin_id, unknown_count) in [(PID, 201), (OTHER, 2)] {
@@ -619,3 +619,6 @@ async fn plugin_metrics_counts_unknown_operations_beyond_the_first_global_page()
         assert_eq!(metrics["unknown_operations"], expected, "{metrics}");
     }
 }
+
+#[path = "plugin_http_ops_tasks/round34.rs"]
+mod round34;

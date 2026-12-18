@@ -2,9 +2,9 @@
 mod plugin_p1c_support;
 
 use api::plugins::*;
-use plugin_p1c_support::pkg::{TestSigningKey, build_task_package, build_task_package_custom};
+use plugin_p1c_support::pkg::{build_task_package, build_task_package_custom};
 use plugin_p1c_support::{
-    ADMIN_PASS, admin_id, build_state, enable_dev_mode, enable_plugin_ok, pin_trust_key, req_ctx,
+    ADMIN_PASS, admin_id, build_state, enable_dev_mode, enable_plugin_ok, req_ctx,
     upload_and_install, upload_pkg,
 };
 use store::plugins::{
@@ -24,7 +24,7 @@ async fn reauth_token_single_use_purpose_and_redaction() {
             &state,
             actor,
             ADMIN_PASS.into(),
-            ReauthPurpose::TrustKeyCreate,
+            ReauthPurpose::PluginUpload,
         )
         .await
         .unwrap();
@@ -46,7 +46,7 @@ async fn reauth_token_single_use_purpose_and_redaction() {
             &state,
             actor,
             ADMIN_PASS.into(),
-            ReauthPurpose::TrustKeyCreate,
+            ReauthPurpose::PluginUpload,
         )
         .await
         .unwrap();
@@ -56,7 +56,7 @@ async fn reauth_token_single_use_purpose_and_redaction() {
         .verify_and_consume_reauth_token(
             &state,
             actor,
-            ReauthPurpose::TrustKeyCreate,
+            ReauthPurpose::PluginUpload,
             &tok2.reauth_token,
         )
         .await
@@ -66,7 +66,7 @@ async fn reauth_token_single_use_purpose_and_redaction() {
         .verify_and_consume_reauth_token(
             &state,
             actor,
-            ReauthPurpose::TrustKeyCreate,
+            ReauthPurpose::PluginUpload,
             &tok2.reauth_token,
         )
         .await
@@ -156,7 +156,7 @@ async fn crash_recovery_resumes_pre_register_staged_install() {
     enable_dev_mode(&state).await;
 
     let pkg = build_task_package("org.example.crashrec", "1.0.0", 1, false);
-    let upload = upload_pkg(&state, pkg, None).await.unwrap();
+    let upload = upload_pkg(&state, pkg).await.unwrap();
     let (ik, ir) = req_ctx("POST", "/plugin-installations", "crash-inst", 30);
     let accepted = state
         .store()
@@ -205,7 +205,7 @@ async fn plant_cancel_req_post_register_install(
     actor: domain::UserId,
 ) -> uuid::Uuid {
     let pkg = build_task_package("org.example.postreg", "1.0.0", 1, false);
-    let upload = upload_pkg(state, pkg, None).await.unwrap();
+    let upload = upload_pkg(state, pkg).await.unwrap();
     let (ik, ir) = req_ctx("POST", "/plugin-installations", "postreg-i", 50);
     let accepted = state
         .store()
@@ -251,8 +251,7 @@ async fn plant_cancel_req_post_register_install(
                 config_schema_json: "{}".into(),
                 state_schema: "1".into(),
                 artifact_path: format!("plugins/uploads/{}/package.cmplugin", upload.upload_id),
-                signing_key_id: None,
-                signature_status: "development".into(),
+                package_source: "development".into(),
                 ui_metadata_ref: None,
                 credential_bound: false,
             },
@@ -278,7 +277,7 @@ async fn crash_recovery_settles_cancel_requested_unknown_post_register_install_a
 
     // 2. Staged upgrade pre-switch cancel-requested -> Unknown
     let pkg_u = build_task_package("org.example.upcan", "1.0.0", 1, false);
-    let pu = upload_and_install(&state, pkg_u, None, vec![]).await;
+    let pu = upload_and_install(&state, pkg_u, vec![]).await;
     let (uk, ur) = req_ctx("POST", "/plugins/org.example.upcan/upgrade", "upcan-u", 51);
     let u_acc = state
         .store()
@@ -351,7 +350,7 @@ async fn crash_recovery_settles_interrupted_enable_and_disable_operations() {
     enable_dev_mode(&state).await;
 
     let pkg1 = build_task_package("org.example.int-en", "1.0.0", 1, false);
-    let p1 = upload_and_install(&state, pkg1, None, vec![]).await;
+    let p1 = upload_and_install(&state, pkg1, vec![]).await;
     let (ek, er) = req_ctx("POST", "/plugins/org.example.int-en/enable", "int-en-1", 60);
     let en_acc = state
         .store()
@@ -386,7 +385,7 @@ async fn crash_recovery_settles_interrupted_enable_and_disable_operations() {
         .unwrap();
 
     let pkg2 = build_task_package("org.example.int-dis", "1.0.0", 1, false);
-    let p2 = upload_and_install(&state, pkg2, None, vec![]).await;
+    let p2 = upload_and_install(&state, pkg2, vec![]).await;
     enable_plugin_ok(&state, "org.example.int-dis", p2.revision, "int-dis-en").await;
     let p2_en = state
         .plugins()
@@ -462,12 +461,9 @@ async fn crash_recovery_preserve_upgrade_respects_target_config_and_seeds_tasks(
     let tmp = tempfile::tempdir().unwrap();
     let state = build_state(tmp.path());
     let actor = admin_id();
-    let key = TestSigningKey::generate(909);
-    pin_trust_key(&state, &key).await;
 
     let pkg1 = build_task_package("org.example.rfpres", "1.0.0", 1, false);
-    let sig1 = key.sign_package(&pkg1);
-    let p1 = upload_and_install(&state, pkg1, Some(sig1), vec![]).await;
+    let p1 = upload_and_install(&state, pkg1, vec![]).await;
 
     // v1.1.0 with invalid lifecycle validation ("reject") -> roll-forward must abort safely
     let pkg_bad = build_task_package_custom(
@@ -479,8 +475,7 @@ async fn crash_recovery_preserve_upgrade_respects_target_config_and_seeds_tasks(
         false,
         &["kv"],
     );
-    let sig_bad = key.sign_package(&pkg_bad);
-    let u_bad = upload_pkg(&state, pkg_bad, Some(sig_bad)).await.unwrap();
+    let u_bad = upload_pkg(&state, pkg_bad).await.unwrap();
     let (rk1, rr1) = req_ctx("POST", "/plugins/org.example.rfpres/upgrade", "rf-bad", 70);
     let bad_op = state
         .store()
@@ -592,7 +587,7 @@ async fn crash_recovery_draining_upgrade_with_interrupted_runtime_cmd_reconciles
         scope: store::plugins::PluginGrantScope::Global,
         sensitive: false,
     }];
-    let p1 = upload_and_install(&state, pkg1, None, grants).await;
+    let p1 = upload_and_install(&state, pkg1, grants).await;
     enable_plugin_ok(&state, "org.example.drrec", p1.revision, "en-drrec-1").await;
     let p_en = state
         .store()
@@ -695,7 +690,7 @@ async fn crash_recovery_draining_non_staged_disable_with_interrupted_runtime_cmd
         scope: store::plugins::PluginGrantScope::Global,
         sensitive: false,
     }];
-    let p1 = upload_and_install(&state, pkg1, None, grants).await;
+    let p1 = upload_and_install(&state, pkg1, grants).await;
     enable_plugin_ok(&state, "org.example.nsrec", p1.revision, "en-nsrec-1").await;
     let p_en = state
         .store()

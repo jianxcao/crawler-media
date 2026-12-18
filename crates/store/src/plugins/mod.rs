@@ -12,17 +12,13 @@ pub(crate) mod paging;
 mod quota;
 pub(crate) use quota::purge_retired_site_scopes;
 mod records;
-mod secrets;
 mod staged_accept;
 mod staged_operations;
 mod state;
 mod state_types;
-mod trust_keys;
 mod ui_trust;
 mod upgrade;
-pub use admin_reads::{
-    PluginAuditEvent, PluginConfigSummary, PluginSecretMetadata, PluginTaskReceiptSummary,
-};
+pub use admin_reads::{PluginAuditEvent, PluginConfigSummary, PluginTaskReceiptSummary};
 pub use audit::RecordPluginAudit;
 pub use authority::{PluginConfigAuthority, PluginSecurityScope, PluginStateAuthority};
 pub use developer_mode::{PLUGIN_DEVELOPER_MODE_SETTING_KEY, PluginDeveloperMode};
@@ -34,9 +30,6 @@ pub use staged_operations::{
     StagedPluginIntent, StagedPluginOpKind,
 };
 pub use state_types::*;
-pub use trust_keys::{
-    PinPluginTrustKey, PluginTrustKey, PluginTrustKeyStatus, PluginTrustKeySummary,
-};
 pub use ui_trust::{GrantPluginUiTrust, PluginUiTrustRecord};
 pub use upgrade::{
     ApplyPluginPackageSwitch, PluginStatePolicy, PluginStateResetPreview, PluginStateResetResult,

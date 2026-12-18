@@ -23,7 +23,6 @@ use store::plugins::{PluginGrant, PluginLifecycleObservation};
 use store::{BoostTaskState, PrepareBoostCleanupPlanInput};
 use support::plugin_http_support::{
     ADMIN_PASS, HttpEnv, TOKEN, assert_err, assert_ok,
-    pkg::TestSigningKey,
     plugins_fixture::{install_cm_boost, seed_cm_boost_task},
     req_json,
 };
@@ -531,8 +530,6 @@ async fn ui_attributed_indexer_search_rejects_site_ids_bypass_and_delete_files_a
         })
         .unwrap();
 
-    let key = TestSigningKey::generate(701);
-    env.pin_trust_key(&key, "k-701").await;
     let pid = "org.example.searchbypass";
     let pkg = build_ui_pkg(
         pid,
@@ -543,7 +540,6 @@ async fn ui_attributed_indexer_search_rejects_site_ids_bypass_and_delete_files_a
     let pkg_hash = sha256_hex(&pkg);
     env.install_pkg(
         &pkg,
-        Some(&key.sign_package(&pkg)),
         json!([{ "capability": "command:indexer.search", "scope": "Global", "sensitive": false }]),
     )
     .await;

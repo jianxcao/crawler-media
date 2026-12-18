@@ -220,7 +220,7 @@ fn build_browser_probe_inputs(
     let sig_status = loaded
         .version
         .as_ref()
-        .map_or("", |v| v.signature_status.as_str());
+        .map_or("", |v| v.package_source.as_str());
     let trust = resolve_plugin_trust(
         &loaded.plugin.plugin_id,
         sig_status,

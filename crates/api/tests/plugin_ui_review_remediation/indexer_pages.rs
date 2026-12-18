@@ -108,7 +108,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let env = HttpEnv::new().await;
-        let hash = setup_indexer_plugin(&env, 754, PID).await;
+        let hash = setup_indexer_plugin(&env, PID).await;
         publish_page_provider(&env);
         let site = env.insert_site("Page test");
         let store = env.state.store();
@@ -349,12 +349,10 @@ async fn guest_search_without_a_typed_payload_is_not_accepted_or_queued() {
     use plugin_host::Invocation;
     use store::plugins::PluginSubject;
 
-    use super::{TestSigningKey, build_ui_pkg};
+    use super::build_ui_pkg;
 
     let env = HttpEnv::new().await;
     let pid = "org.example.guest.search";
-    let key = TestSigningKey::generate(755);
-    env.pin_trust_key(&key, "k-755").await;
     let pkg = build_ui_pkg(
         pid,
         "guestSearchRemote",
@@ -366,8 +364,7 @@ async fn guest_search_without_a_typed_payload_is_not_accepted_or_queued() {
         { "capability": "kv", "scope": "Global", "sensitive": false },
         { "capability": "command:indexer.search", "scope": "Global", "sensitive": false }
     ]);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), grants)
-        .await;
+    env.install_pkg(&pkg, grants).await;
     env.enable_plugin(pid, env.get_plugin_rev(pid).await, "guest-search")
         .await;
 
@@ -402,14 +399,11 @@ async fn guest_search_without_a_typed_payload_is_not_accepted_or_queued() {
 
 #[tokio::test]
 async fn catalog_read_does_not_include_the_site_search_cache() {
-    use super::{TestSigningKey, build_ui_pkg, grant_ui_trust};
+    use super::{build_ui_pkg, grant_ui_trust};
 
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(756);
-    env.pin_trust_key(&key, "k-756").await;
     let pkg = build_ui_pkg(PID, "catalogOnlyRemote", &["read:catalog"], None, None);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-        .await;
+    env.install_pkg(&pkg, json!([])).await;
     env.enable_plugin(PID, env.get_plugin_rev(PID).await, "catalog-only")
         .await;
     grant_ui_trust(&env, PID).await;

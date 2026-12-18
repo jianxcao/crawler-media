@@ -58,7 +58,6 @@ priority = {priority}
     let inst = env
         .install_pkg(
             &pkg_bytes,
-            None,
             json!([{ "capability": cap, "scope": "Global", "sensitive": false }]),
         )
         .await;

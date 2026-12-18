@@ -383,6 +383,21 @@ fn cancel_job_blocking(state: &ApiState, id: JobDefId) -> Response {
         Ok(queue) => queue,
         Err(error) => return jobs_acquire_response(error),
     };
+    // Keep plugin schedules on their revisioned management surface. Cancelling
+    // just the next child leaves the definition enabled and can advance it.
+    match queue.def(id) {
+        Ok(Some(def)) if def.kind == jobs::JobKind::PluginTask => {
+            return plugin_task_configuration_conflict();
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "job.cancel_failed",
+                &error.to_string(),
+            );
+        }
+    }
     match queue.cancel_def_children(id) {
         Ok(count) => ok(json!({ "cancelled": count })).into_response(),
         Err(error) => err(

@@ -5,8 +5,8 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use store::plugins::{
-    AcceptStagedPluginOperation, CanonicalPluginRequest, PinPluginTrustKey, PluginCommandCause,
-    PluginOperationState, PluginSubject, StagedPluginIntent, StagedPluginOpKind,
+    AcceptStagedPluginOperation, CanonicalPluginRequest, PluginCommandCause, PluginOperationState,
+    PluginSubject, StagedPluginIntent, StagedPluginOpKind,
 };
 
 use crate::support::plugin_http_support::{HttpEnv, admin_id, assert_ok, pkg};
@@ -25,90 +25,6 @@ fn http_canon_req(method: &str, path: &str, body: &Value) -> CanonicalPluginRequ
 async fn slice_d_r4_item5a_inflight_wal_commit_replays_after_token_consumption() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
-    let store = env.state.store();
-
-    // Part A: `create_trust_key` (`check_idempotent_replay_after_write`) while winner's
-    // `tx.commit()` is still in flight on `Db::App` after consuming `reauth_token`!
-    let key = pkg::TestSigningKey::generate(9501);
-    let (_, b_p) = post_prep(
-        &env,
-        "/api/v1/plugin-trust-keys/prepare",
-        json!({ "public_key": key.public_key_str, "label": "r4-wal-key" }),
-    )
-    .await;
-    let prep = &b_p["data"];
-    let reauth = env.reauth("trust-key:create").await;
-    let idem = "r4-wal-tk-1";
-    let body = json!({
-        "consent_token": prep["consent_token"],
-        "fingerprint": prep["fingerprint"],
-        "label": "r4-wal-key",
-        "public_key": prep["public_key"],
-        "reauth_token": reauth,
-    });
-    let creq = http_canon_req("POST", "/plugin-trust-keys", &body);
-
-    // Consume reauth token in memory just as winner does right before `tx.commit()`.
-    env.state
-        .plugins()
-        .verify_and_consume_reauth_token(
-            &env.state,
-            admin_id(),
-            api::plugins::ReauthPurpose::TrustKeyCreate,
-            &reauth,
-        )
-        .await
-        .unwrap();
-
-    let kid = prep["key_id"].as_str().unwrap().to_string();
-    let pk = prep["public_key"].as_str().unwrap().to_string();
-    let fp = prep["fingerprint"].as_str().unwrap().to_string();
-    let store_bg = store.clone();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let bg = std::thread::spawn(move || {
-        store_bg
-            .app_write(|app| {
-                let created = app.pin_plugin_trust_key(&PinPluginTrustKey {
-                    key_id: kid.clone(),
-                    label: "r4-wal-key".into(),
-                    public_key: pk,
-                    fingerprint: fp,
-                    actor: admin_id().to_string(),
-                })?;
-                let view = json!({
-                    "key_id": created.key_id,
-                    "label": created.label,
-                    "public_key": created.public_key,
-                    "fingerprint": created.fingerprint,
-                    "status": "trusted",
-                    "revision": created.revision,
-                    "associated_package_count": 0,
-                    "created_at": "2026-11-24T00:00:00Z",
-                    "created_by": created.created_by,
-                    "revoked_at": Value::Null,
-                    "revoked_by": Value::Null,
-                    "revoked_reason": Value::Null,
-                });
-                app.put_plugin_idempotency_envelope(
-                    &PluginSubject::User(admin_id()),
-                    "trust-key-create",
-                    idem,
-                    &creq,
-                    &view,
-                )?;
-                let _ = entered_tx.send(());
-                std::thread::sleep(Duration::from_millis(60));
-                Ok(())
-            })
-            .unwrap();
-    });
-    entered_rx.recv().unwrap();
-
-    let (st_tk, b_tk) = post_write(&env, "/api/v1/plugin-trust-keys", 0, idem, body).await;
-    bg.join().unwrap();
-    let replayed_tk = assert_ok(st_tk, &b_tk, StatusCode::CREATED);
-    assert_eq!(replayed_tk["label"], "r4-wal-key");
-
     assert_inflight_wal_management_replay(&env).await;
 }
 
@@ -116,7 +32,7 @@ async fn assert_inflight_wal_management_replay(env: &HttpEnv) {
     let store = env.state.store();
     let pid = "org.example.r4-wal-sr";
     let zip = pkg::build_task_package_custom(pid, "1.0.0", 1, false, None, false, &["kv"]);
-    let rev = env.install_pkg(&zip, None, json!([])).await["revision"]
+    let rev = env.install_pkg(&zip, json!([])).await["revision"]
         .as_i64()
         .unwrap();
 
@@ -236,41 +152,9 @@ async fn slice_d_r4_item5b_concurrent_identical_retries_replay_across_token_gate
     let env = Arc::new(HttpEnv::new().await);
     env.enable_dev_mode().await;
 
-    for round in 0..3u64 {
-        let key = pkg::TestSigningKey::generate(9600 + round);
-        let (st_p, b_p) = post_prep(
-            &env,
-            "/api/v1/plugin-trust-keys/prepare",
-            json!({ "public_key": key.public_key_str, "label": format!("r4-b-{round}") }),
-        )
-        .await;
-        let prep = assert_ok(st_p, &b_p, StatusCode::OK);
-        let reauth = env.reauth("trust-key:create").await;
-        let replies = burst_posts(
-            &env,
-            "/api/v1/plugin-trust-keys".into(),
-            0,
-            format!("r4-tk-burst-{round}"),
-            json!({
-                "label": format!("r4-b-{round}"),
-                "public_key": prep["public_key"],
-                "fingerprint": prep["fingerprint"],
-                "consent_token": prep["consent_token"],
-                "reauth_token": reauth,
-            }),
-        )
-        .await;
-        for (st, b) in replies {
-            assert_eq!(
-                assert_ok(st, &b, StatusCode::CREATED)["key_id"],
-                prep["key_id"]
-            );
-        }
-    }
-
     let pid = "org.example.r4-burst-perm";
     let zip = pkg::build_task_package_custom(pid, "1.0.0", 1, false, None, false, &["kv"]);
-    let mut rev = env.install_pkg(&zip, None, json!([])).await["revision"]
+    let mut rev = env.install_pkg(&zip, json!([])).await["revision"]
         .as_i64()
         .unwrap();
     let kv_grants = json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]);

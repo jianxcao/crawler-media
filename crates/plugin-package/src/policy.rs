@@ -21,13 +21,6 @@ impl Default for ArchiveLimits {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrustedKey {
-    pub key_id: String,
-    pub public_key: String,
-    pub revoked: bool,
-}
-
 #[derive(Clone, Debug)]
 pub struct PackagePolicy {
     pub api_version: String,
@@ -35,15 +28,11 @@ pub struct PackagePolicy {
     pub allowed_hooks: Vec<String>,
     pub allowed_events: Vec<String>,
     pub allowed_commands: Vec<String>,
-    pub allowed_endpoint_auths: Vec<String>,
     pub ui_contract: String,
     pub react_version: String,
     pub react_dom_version: String,
     pub allowed_ui_icons: Vec<String>,
     pub reserved_remote_names: Vec<String>,
-    pub dev_mode: bool,
-    pub detached_signature: Option<String>,
-    pub trust_keys: Vec<TrustedKey>,
     pub limits: ArchiveLimits,
 }
 
@@ -63,8 +52,6 @@ pub const DEFAULT_ALLOWED_COMMANDS: &[&str] = &[
     "schedule.set",
     "schedule.disable",
 ];
-
-pub const DEFAULT_ALLOWED_ENDPOINT_AUTHS: &[&str] = &["admin", "user"];
 
 pub const DEFAULT_ALLOWED_UI_ICONS: &[&str] = &[
     "calendar-check",
@@ -210,10 +197,6 @@ impl Default for PackagePolicy {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            allowed_endpoint_auths: DEFAULT_ALLOWED_ENDPOINT_AUTHS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
             ui_contract: "1.0.0".to_string(),
             react_version: "19.3.0".to_string(),
             react_dom_version: "19.3.0".to_string(),
@@ -225,38 +208,7 @@ impl Default for PackagePolicy {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            dev_mode: false,
-            detached_signature: None,
-            trust_keys: Vec::new(),
             limits: ArchiveLimits::default(),
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SignatureStatus {
-    Trusted { key_id: String, fingerprint: String },
-    UnsignedDevMode,
-}
-
-impl SignatureStatus {
-    pub fn as_store_str(&self) -> &'static str {
-        match self {
-            Self::Trusted { .. } => "trusted",
-            Self::UnsignedDevMode => "development",
-        }
-    }
-
-    pub fn signing_key_id(&self) -> Option<&str> {
-        match self {
-            Self::Trusted { key_id, .. } => Some(key_id.as_str()),
-            Self::UnsignedDevMode => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignatureVerification {
-    pub status: SignatureStatus,
-    pub package_sha256_hex: String,
 }

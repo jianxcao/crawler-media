@@ -4,13 +4,7 @@ const ID: &str = "org.example.atomic-management";
 
 async fn installed(state: &api::ApiState, grants: Vec<PluginGrant>) -> PluginDetailView {
     enable_dev_mode(state).await;
-    upload_and_install(
-        state,
-        build_task_package(ID, "1.0.0", 1, false),
-        None,
-        grants,
-    )
-    .await
+    upload_and_install(state, build_task_package(ID, "1.0.0", 1, false), grants).await
 }
 
 fn fail_management_ack(state: &api::ApiState) -> rusqlite::Connection {

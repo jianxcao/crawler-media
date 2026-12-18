@@ -1,14 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use plugin_package::{
-    SecretWriteAction, ValidatedConfigSchema, ValidatedPackage, validate_cmplugin_bytes,
-};
+use plugin_package::{ValidatedConfigSchema, ValidatedPackage, validate_cmplugin_bytes};
 use sha2::{Digest, Sha256};
 use store::Store;
 use store::plugins::{
     AcceptStagedPluginOperation, PluginCommandCause, PluginError, PluginGrant, PluginLifecycle,
-    PluginOperationState, PluginRecord, PluginSecretChange, PluginSecretUpdate,
-    PluginSecurityScope, PluginSubject, PluginUpgradeConfig, StagedPluginIntent,
+    PluginOperationState, PluginRecord, PluginSubject, PluginUpgradeConfig, StagedPluginIntent,
     StagedPluginOpKind,
 };
 use uuid::Uuid;
@@ -20,8 +17,7 @@ use super::lifecycle_ops::{check_management_replay, check_management_replay_afte
 use super::reauth::{ConsentPayload, UpgradeGrantCeiling, now_unix};
 use super::service::{PluginService, run_app_read, run_blocking};
 use super::staging::{
-    PackageTrustSource, build_package_policy_for_source, hex_lower,
-    map_signature_status_for_source, read_packaged_archive_for_version,
+    PackageSource, hex_lower, package_policy, read_packaged_archive_for_version,
     read_staged_upload_for_actor_sync,
 };
 use super::types::{
@@ -33,14 +29,22 @@ use super::upgrade_switch::SwitchRequest;
 use super::wasm_runner::compile_validated_package_components;
 use crate::management::ApiState;
 
+pub(super) fn upgrade_config_digest(
+    schema_revision: &str,
+    values: &serde_json::Value,
+) -> Result<String, PluginServiceError> {
+    let canonical = serde_json::to_vec(&serde_json::json!({
+        "schema_revision": schema_revision,
+        "values": values,
+    }))
+    .map_err(|e| PluginServiceError::Io(e.to_string()))?;
+    Ok(format!("sha256:{}", hex_lower(&Sha256::digest(&canonical))))
+}
+
 fn validate_upgrade_config_and_digest(
     store: &Store,
-    plugin: &PluginRecord,
-    credential_bound: bool,
-    site_obs: Option<&store::SiteObservation>,
     schema: &ValidatedConfigSchema,
     input: UpgradeTargetConfigInput,
-    summary_secrets: &[store::plugins::PluginSecretMetadata],
 ) -> Result<(PluginUpgradeConfig, String), PluginServiceError> {
     if !input.schema_revision.is_empty() && input.schema_revision != schema.schema_revision() {
         return Err(PluginServiceError::config_invalid(
@@ -48,85 +52,16 @@ fn validate_upgrade_config_and_digest(
             Vec::new(),
         ));
     }
-    let invalid = |fields| PluginServiceError::config_invalid("invalid target_config", fields);
-    let specific_site = site_obs.filter(|_| credential_bound).map(|o| o.site().id);
-    let resolved = super::config_ops::resolve_config_write_for_scopes(
-        store,
-        schema,
-        (!input.use_schema_defaults).then_some(&input.values),
-        &input.secrets,
-        summary_secrets,
-        credential_bound,
-        specific_site,
-    )?
-    .map_err(invalid)?;
-    super::config_ops::validate_config_object_grants(store, &resolved.public_values)?;
-
-    let mut action_summary = BTreeMap::new();
-    let mut secret_updates = Vec::new();
-    for u in resolved.secret_updates {
-        let (label, change) = match u.change {
-            SecretWriteAction::Keep => ("keep", PluginSecretChange::Keep),
-            SecretWriteAction::Replace(s) => {
-                ("replace", PluginSecretChange::Replace(s.into_bytes()))
-            }
-            SecretWriteAction::Clear => ("clear", PluginSecretChange::Clear),
-        };
-        action_summary.insert(u.key.clone(), label.to_string());
-        secret_updates.push(PluginSecretUpdate { key: u.key, change });
-    }
-    let digest_payload = serde_json::json!({
-        "schema_revision": schema.schema_revision(),
-        "values": resolved.public_values,
-        "secrets": action_summary,
-    });
-    let canonical =
-        serde_json::to_vec(&digest_payload).map_err(|e| PluginServiceError::Io(e.to_string()))?;
-    let digest = format!("sha256:{}", hex_lower(&Sha256::digest(&canonical)));
-
-    let bind_site_implicit =
-        credential_bound && !schema.secret_fields().is_empty() && site_obs.is_some();
-    let secret_scope_updates = if secret_updates.is_empty() && !bind_site_implicit {
-        Vec::new()
-    } else if !matches!(
-        plugin.lifecycle,
-        PluginLifecycle::Enabled | PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
-    ) {
-        return Err(PluginServiceError::conflict(
-            "plugin.not_drained",
-            "plugin is mid-transition",
-        ));
-    } else if !credential_bound {
-        vec![(PluginSecurityScope::global(), secret_updates)]
-    } else if let Some(obs) = site_obs {
-        vec![(PluginSecurityScope::for_site(obs), secret_updates)]
-    } else {
-        let mut distinct: Vec<PluginSecurityScope> = Vec::new();
-        for s in summary_secrets {
-            if s.configured
-                && super::config_ops::is_live_secret_scope(store, true, None, &s.scope)?
-                && let Some(sid) = s.scope.site_id()
-                && !distinct.iter().any(|d| d.site_id() == Some(sid))
-            {
-                distinct.push(s.scope.clone());
-            }
-        }
-        if distinct.len() == 1 {
-            vec![(distinct[0].clone(), secret_updates)]
-        } else {
-            return Err(PluginServiceError::invalid(
-                "plugin.scope_invalid",
-                "credential-bound plugin requires site_id or a single existing site secret scope",
-            ));
-        }
-    };
-
-    let upgrade_cfg = PluginUpgradeConfig {
-        schema_revision: schema.schema_revision().to_string(),
-        values: resolved.public_values,
-        secret_scope_updates,
-    };
-    Ok((upgrade_cfg, digest))
+    let values = super::config_ops::checked_values(store, schema, &input.values)?;
+    let revision = schema.schema_revision();
+    let digest = upgrade_config_digest(revision, &values)?;
+    Ok((
+        PluginUpgradeConfig {
+            schema_revision: revision.to_string(),
+            values,
+        },
+        digest,
+    ))
 }
 
 impl PluginService {
@@ -221,7 +156,7 @@ impl PluginService {
                 target_config_digest: input.target_config_digest,
                 reauth_token: input.reauth_token,
                 reauth_purpose: ReauthPurpose::PluginUpgrade,
-                trust_ui: input.trust_ui,
+
                 expected_revision: input.expected_revision,
                 idempotency_key: input.idempotency_key,
                 request: input.request,
@@ -251,7 +186,7 @@ impl PluginService {
                 target_config_digest: input.target_config_digest,
                 reauth_token: input.reauth_token,
                 reauth_purpose: ReauthPurpose::PluginRollback,
-                trust_ui: false,
+
                 expected_revision: input.expected_revision,
                 idempotency_key: input.idempotency_key,
                 request: input.request,
@@ -284,7 +219,7 @@ async fn finish_prepare_upgrade(
     input: &PrepareUpgradeInput,
     ctx: UpgradeContext,
 ) -> Result<OperationAdminView, PluginServiceError> {
-    let (validated, trust_source) = compile_upgrade_source(
+    let validated = compile_upgrade_source(
         service,
         state,
         plugin_id,
@@ -294,34 +229,18 @@ async fn finish_prepare_upgrade(
         ctx.historical_ver.clone(),
     )
     .await?;
-    let analysis = analyze_upgrade_target(
-        state,
-        plugin_id,
-        &ctx.plugin,
-        &ctx.config_summary,
-        &validated,
-        input,
-    )
-    .await?;
-    let (prep_view, pkg_hash, ver_str) = build_upgrade_prep_view(
-        service,
-        plugin_id,
-        input,
-        &ctx,
-        &validated,
-        trust_source,
-        analysis,
-    )?;
+    let analysis =
+        analyze_upgrade_target(state, plugin_id, &ctx.config_summary, &validated, input).await?;
+    let (prep_view, pkg_hash, ver_str) =
+        build_upgrade_prep_view(service, plugin_id, input, &ctx, &validated, analysis)?;
     persist_prepare_upgrade_op(state, plugin_id, input, pkg_hash, ver_str, &prep_view).await
 }
 
 fn validate_prepare_upgrade_input(input: &PrepareUpgradeInput) -> Result<(), PluginServiceError> {
     let bad = |msg: &str| PluginServiceError::invalid("plugin.invalid_input", msg);
     let target = &input.target_config;
-    if target.use_schema_defaults
-        && (target.values != serde_json::json!({}) || !target.secrets.is_empty())
-    {
-        return Err(bad("schema defaults forbid value and secret overrides"));
+    if target.use_schema_defaults && target.values != serde_json::json!({}) {
+        return Err(bad("schema defaults forbid value overrides"));
     }
     if !matches!(input.state_policy.as_str(), "preserve" | "reset") {
         return Err(bad("state_policy must be `preserve` or `reset`"));
@@ -422,7 +341,7 @@ async fn compile_upgrade_source(
     expected_version: &str,
     upload_id: Option<Uuid>,
     historical_ver: Option<store::plugins::PluginVersionMetadata>,
-) -> Result<(ValidatedPackage, PackageTrustSource), PluginServiceError> {
+) -> Result<ValidatedPackage, PluginServiceError> {
     let s = state.clone();
     let host = service
         .wasm_host()
@@ -431,24 +350,20 @@ async fn compile_upgrade_source(
     let expected_pid = plugin_id.to_string();
     let expected_ver = expected_version.to_string();
     run_blocking(move || {
-        let (pkg_bytes, sig_text, source) = if let Some(uid) = upload_id {
-            let (b, sig, meta) =
+        let (pkg_bytes, source) = if let Some(uid) = upload_id {
+            let (b, meta) =
                 read_staged_upload_for_actor_sync(s.store.data_dir(), uid, Some(actor_user_id))?;
-            (b, sig, meta.trust_source())
+            (b, meta.source)
         } else if let Some(hist) = historical_ver {
-            let (b, sig) = read_packaged_archive_for_version(s.store.data_dir(), &hist)?;
-            (
-                b,
-                sig,
-                PackageTrustSource::from_signature_status(&hist.signature_status),
-            )
+            let b = read_packaged_archive_for_version(s.store.data_dir(), &hist)?;
+            (b, PackageSource::from_label(&hist.package_source)?)
         } else {
             return Err(PluginServiceError::invalid(
                 "plugin.invalid_input",
                 "missing upgrade source",
             ));
         };
-        let policy = build_package_policy_for_source(&s.store, sig_text, source)?;
+        let policy = package_policy(&s.store, source)?;
         let pkg = validate_cmplugin_bytes(&pkg_bytes, &policy).map_err(map_package_err)?;
         if pkg.manifest.id != expected_pid
             || (!expected_ver.is_empty() && pkg.manifest.version != expected_ver)
@@ -460,7 +375,7 @@ async fn compile_upgrade_source(
         }
         compile_validated_package_components(&host, &pkg)
             .map_err(|e| PluginServiceError::invalid("plugin.invalid_component", e.to_string()))?;
-        Ok((pkg, source))
+        Ok(pkg)
     })
     .await
 }
@@ -468,56 +383,34 @@ async fn compile_upgrade_source(
 fn evaluate_existing_config_for_upgrade(
     store: &Store,
     new_schema: &ValidatedConfigSchema,
-    no_saved_config: bool,
     existing_values: &serde_json::Value,
-    summary_secrets: &[store::plugins::PluginSecretMetadata],
-    credential_bound: bool,
-    specific_site: Option<domain::SiteId>,
     require_existing: bool,
 ) -> Result<(bool, Vec<plugin_package::SchemaFieldError>), PluginServiceError> {
-    match super::config_ops::resolve_config_write_for_scopes(
-        store,
-        new_schema,
-        (!no_saved_config).then_some(existing_values),
-        &BTreeMap::new(),
-        summary_secrets,
-        credential_bound,
-        specific_site,
-    )? {
-        Ok(resolved_existing) => {
-            let grants_res = super::config_ops::validate_config_object_grants(
-                store,
-                &resolved_existing.public_values,
-            );
+    match new_schema.validate_values(existing_values, true) {
+        Ok(values) => {
+            let result = super::config_ops::validate_config_object_grants(store, &values);
             if require_existing {
-                grants_res?;
+                result?;
                 return Ok((true, Vec::new()));
             }
-            Ok((grants_res.is_ok(), Vec::new()))
+            Ok((result.is_ok(), Vec::new()))
         }
-        Err(errs) => Ok((false, errs)),
+        Err(fields) => Ok((false, fields)),
     }
 }
 
 async fn analyze_upgrade_target(
     state: &ApiState,
     plugin_id: &str,
-    plugin: &PluginRecord,
     config_summary: &store::plugins::PluginConfigSummary,
     validated: &ValidatedPackage,
     input: &PrepareUpgradeInput,
 ) -> Result<UpgradeAnalysis, PluginServiceError> {
-    let no_saved_config = config_summary.config.is_none();
-    let summary_secrets = config_summary.secrets.clone();
     let existing_values = config_summary
         .config
         .as_ref()
         .map_or_else(|| serde_json::json!({}), |c| c.values.clone());
-    let (pid_check, cred_bound, site_id) = (
-        plugin_id.to_string(),
-        validated.credential_bound,
-        input.site_id,
-    );
+    let pid_check = plugin_id.to_string();
     let hash_check = validated.package_sha256_hex.clone();
     let ver_check = validated.manifest.version.clone();
     let reset_scopes_clone = input.reset_scopes.clone();
@@ -525,7 +418,6 @@ async fn analyze_upgrade_target(
     let target_cfg_input = input.target_config.clone();
     let require_existing = state_policy_str == "preserve" && !target_cfg_input.use_schema_defaults;
     let new_schema = validated.config_schema.clone();
-    let plugin_for_read = plugin.clone();
     let ui_remote_name = validated
         .manifest
         .ui
@@ -549,35 +441,12 @@ async fn analyze_upgrade_target(
                 format!("ui.remote_name `{remote_name}` is already registered by plugin `{owner}`"),
             ));
         }
-        let site_obs = match site_id {
-            Some(sid) => Some(store.observe_site(sid)?.ok_or_else(|| {
-                PluginServiceError::invalid(
-                    "plugin.scope_invalid",
-                    "referenced site_id does not exist",
-                )
-            })?),
-            None => None,
-        };
-        let specific_site = cred_bound
-            .then(|| site_obs.as_ref().map(|o| o.site().id))
-            .flatten();
-        let (upgrade_cfg, target_config_digest) = validate_upgrade_config_and_digest(
-            store,
-            &plugin_for_read,
-            cred_bound,
-            site_obs.as_ref(),
-            &new_schema,
-            target_cfg_input,
-            &summary_secrets,
-        )?;
+        let (upgrade_cfg, target_config_digest) =
+            validate_upgrade_config_and_digest(store, &new_schema, target_cfg_input)?;
         let (existing_valid, val_errs) = evaluate_existing_config_for_upgrade(
             store,
             &new_schema,
-            no_saved_config,
             &existing_values,
-            &summary_secrets,
-            cred_bound,
-            specific_site,
             require_existing,
         )?;
         let reset_preview = if state_policy_str == "reset" {
@@ -646,7 +515,6 @@ fn build_upgrade_prep_view(
     input: &PrepareUpgradeInput,
     ctx: &UpgradeContext,
     validated: &ValidatedPackage,
-    source: PackageTrustSource,
     analysis: UpgradeAnalysis,
 ) -> Result<(UpgradePreparationView, String, String), PluginServiceError> {
     let (plugin, current_version, config_summary) =
@@ -671,8 +539,6 @@ fn build_upgrade_prep_view(
     let grant_diff = compute_upgrade_grant_diff(validated, &ctx.existing_grants);
     let pkg_hash = validated.package_sha256_hex.clone();
     let ver_str = validated.manifest.version.clone();
-    let (sig_status, signing_key_id) =
-        map_signature_status_for_source(&validated.signature.status, source);
     let preparation_id = Uuid::new_v4();
     let (consent_token, expires_at) = service.consent().mint(
         input.actor_user_id,
@@ -697,8 +563,6 @@ fn build_upgrade_prep_view(
         version: ver_str.clone(),
         package_hash: pkg_hash.clone(),
         base_revision: input.expected_revision,
-        signature_status: sig_status.to_string(),
-        signing_key_id,
         state_policy: input.state_policy.clone(),
         target_config_digest: analysis.target_config_digest.clone(),
         grant_diff,

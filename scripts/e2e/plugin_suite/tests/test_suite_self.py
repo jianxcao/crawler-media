@@ -32,31 +32,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from scripts.e2e.plugin_suite.lib.client import ApiClient, ApiError
-from scripts.e2e.plugin_suite.lib.fixtures import (
-    BencodeError,
-    NEGATIVE_CMPLUGIN_KINDS,
-    bencode_decode,
-    bencode_encode,
-    build_cmplugin,
-    build_dishonest_torrent,
-    build_magnet_uri,
-    build_malformed_torrent,
-    build_missing_file_length_torrent,
-    build_negative_cmplugin,
-    build_negative_length_torrent,
-    build_overflow_torrent,
-    build_oversized_torrent_bytes,
-    build_secret_config_schema,
-    build_torrent_bytes,
-    build_v2_only_torrent,
-    ed25519_public_key,
-    ed25519_sign,
-    ed25519_verify,
-    generate_minisign_keypair,
-    sign_cmplugin_sha256,
-    sign_minisign,
-    verify_minisign,
-)
+from scripts.e2e.plugin_suite.lib.fixtures import BencodeError, NEGATIVE_CMPLUGIN_KINDS, bencode_decode, bencode_encode, build_cmplugin, build_dishonest_torrent, build_magnet_uri, build_malformed_torrent, build_missing_file_length_torrent, build_negative_cmplugin, build_negative_length_torrent, build_overflow_torrent, build_oversized_torrent_bytes, build_standard_config_schema, build_torrent_bytes, build_v2_only_torrent
 from scripts.e2e.plugin_suite.lib.instance import InstanceSupervisor, allocate_free_port
 from scripts.e2e.plugin_suite.lib.mocks import (
     MAX_WS_FRAME_BYTES,
@@ -136,76 +112,7 @@ def _ws_client_recv_json(sock: socket.socket) -> dict:
     return json.loads(payload.decode("utf-8"))
 
 
-class TestEd25519AndMinisign(unittest.TestCase):
-    def test_rfc8032_test_vectors(self) -> None:
-        # RFC 8032 Section 7.1 TEST 1 (empty message)
-        sk1 = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-        pk1 = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-        sig1 = bytes.fromhex(
-            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
-            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
-        )
-        self.assertEqual(ed25519_public_key(sk1), pk1)
-        self.assertEqual(ed25519_sign(sk1, b""), sig1)
-        self.assertTrue(ed25519_verify(pk1, b"", sig1))
-        self.assertFalse(ed25519_verify(pk1, b"x", sig1))
 
-        # RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
-        sk2 = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
-        pk2 = bytes.fromhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
-        sig2 = bytes.fromhex(
-            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
-            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
-        )
-        self.assertEqual(ed25519_public_key(sk2), pk2)
-        self.assertEqual(ed25519_sign(sk2, b"\x72"), sig2)
-        self.assertTrue(ed25519_verify(pk2, b"\x72", sig2))
-
-    def test_minisign_prehashed_and_legacy_and_tamper_detection(self) -> None:
-        kp = generate_minisign_keypair(seed=b"\x33" * 32, key_id=b"\x01\x02\x03\x04\x05\x06\x07\x08")
-        kp_other = generate_minisign_keypair(seed=b"\x44" * 32)
-        payload = hashlib.sha256(b"sample cmplugin archive").digest()
-
-        for hashed, expected_alg in ((True, "ED"), (False, "Ed")):
-            sig = sign_minisign(payload, kp, hashed=hashed)
-            res = verify_minisign(payload, sig, kp.public_key_text)
-            self.assertTrue(res.valid, res.reason)
-            self.assertEqual(res.algorithm, expected_alg)
-            self.assertEqual(res.key_id_hex, "0807060504030201")
-            self.assertEqual(kp.key_id_hex, "0807060504030201")
-            self.assertIn("0807060504030201", kp.public_key_text)
-
-        # Fingerprint must hash the full 42-byte Ed + key_id + pubkey payload
-        expected_fp = hashlib.sha256(b"Ed" + kp.key_id + kp.public_key).hexdigest()
-        self.assertEqual(kp.fingerprint, expected_fp)
-
-        # Small-order / identity points must be rejected
-        identity_pt = (1).to_bytes(32, "little")
-        sig_zero = identity_pt + (0).to_bytes(32, "little")
-        self.assertFalse(ed25519_verify(identity_pt, b"anything", sig_zero))
-
-        # Tampered data
-        sig_ed = sign_minisign(payload, kp, hashed=True)
-        self.assertFalse(verify_minisign(b"wrong-digest", sig_ed, kp.public_key_text).valid)
-
-        # Wrong key
-        self.assertFalse(verify_minisign(payload, sig_ed, kp_other.public_key_text).valid)
-
-        # Tampered signature bytes
-        bad_sig = sign_minisign(payload, kp, hashed=True, tamper_sig=True)
-        self.assertFalse(verify_minisign(payload, bad_sig, kp.public_key_text).valid)
-
-        # Tampered global signature
-        bad_global = sign_minisign(payload, kp, hashed=True, tamper_global=True)
-        self.assertFalse(verify_minisign(payload, bad_global, kp.public_key_text).valid)
-
-        # Tampered trusted comment
-        bad_comment = sign_minisign(payload, kp, hashed=True, tamper_comment=True)
-        self.assertFalse(verify_minisign(payload, bad_comment, kp.public_key_text).valid)
-
-        # Wrong key_id in signature header
-        bad_kid = sign_minisign(payload, kp, hashed=True, wrong_key_id=b"\xff" * 8)
-        self.assertFalse(verify_minisign(payload, bad_kid, kp.public_key_text).valid)
 
 
 class TestBencodeAndTorrents(unittest.TestCase):
@@ -311,9 +218,6 @@ class TestCmpluginFixtures(unittest.TestCase):
         u_pkg = build_cmplugin(kind="ui-only")
         self.assertIn("ui/assets/remoteEntry.js", u_pkg.entries)
 
-        kp = generate_minisign_keypair(seed=b"\x55" * 32)
-        sig = sign_cmplugin_sha256(p1.bytes, kp)
-        self.assertTrue(verify_minisign(p1.sha256_bytes, sig, kp.public_key_text).valid)
 
     def test_all_negative_cmplugin_hazards(self) -> None:
         for kind in NEGATIVE_CMPLUGIN_KINDS:
@@ -1137,6 +1041,43 @@ class TestInstanceSupervisorAndRunner(unittest.TestCase):
                 else:
                     os.environ["CRAWLER_E2E_TMP_ROOT"] = prev
 
+    def test_target_requires_disposable_confirmation_before_connecting(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--target-url", "http://127.0.0.1:1"])
+        parsed = parse_args(["--confirm-disposable-target", "--target-url", "http://127.0.0.1:1"])
+        parsed.confirm_disposable_target = False
+        with self.assertRaisesRegex(ValueError, "before network access"):
+            run_suite(parsed)
+
+    def test_cleanup_only_deletes_subscriptions_created_by_case(self) -> None:
+        from types import SimpleNamespace
+        from scripts.e2e.plugin_suite.tiers import TestContext
+
+        old_id = str(uuid.uuid4())
+        new_id = str(uuid.uuid4())
+        calls = []
+
+        class FakeClient:
+            def request_envelope(self, method, path, **kwargs):
+                calls.append((method, path))
+                status, sub_id = (201, new_id) if kwargs.get("json_body") == {"create": True} else (200, old_id)
+                return SimpleNamespace(status=status), {"data": {"id": sub_id}}
+
+            def request(self, method, path, **kwargs):
+                calls.append((method, path))
+
+            def close(self):
+                pass
+
+        with TestContext("http://127.0.0.1:1", FakeClient(), "", "") as ctx:
+            ctx.call_phase1("POST", "/api/v1/subscriptions", json_body={"create": True})
+            ctx.call_phase1("POST", "/api/v1/subscriptions", json_body={"create": False})
+        self.assertEqual(calls, [
+            ("POST", "/api/v1/subscriptions"),
+            ("POST", "/api/v1/subscriptions"),
+            ("DELETE", f"/api/v1/subscriptions/{new_id}"),
+        ])
+
     def test_runner_self_test_end_to_end_and_tmp_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as isolated_tmp_root:
             report_path = Path(isolated_tmp_root) / "self_test_report.json"
@@ -1447,19 +1388,13 @@ class TestE2EM2RegistryAndExtensions(unittest.TestCase):
                 if not c.id.endswith("SMOKE-01") and not c.id.endswith("SMOKE-02"):
                     self.assertFalse(c.self_test, f"{c.id} must have self_test=False")
 
-        for fid in range(1, 27):
-            self.assertGreaterEqual(
-                t1_per_feat[fid], 5, f"Feature {fid} has < 5 Tier 1 cases: {t1_per_feat[fid]}"
-            )
-            self.assertGreaterEqual(
-                t2_per_feat[fid], 5, f"Feature {fid} has < 5 Tier 2 cases: {t2_per_feat[fid]}"
-            )
-        self.assertGreaterEqual(sum(t1_per_feat.values()), 130)
-        self.assertGreaterEqual(sum(t2_per_feat.values()), 130)
+        validate_registry_thresholds(reg)
+        self.assertEqual(t1_per_feat[4], 0)
+        self.assertEqual(t2_per_feat[4], 0)
 
     def test_404_target_triggers_unimplemented_never_fake_pass(self) -> None:
         with SelfTestStubServer() as stub:
-            args = parse_args(["--target-url", stub.url, "--tier", "1", "--feature", "1"])
+            args = parse_args(["--confirm-disposable-target", "--target-url", stub.url, "--tier", "1", "--feature", "1"])
             reg = SuiteRegistry()
             for c in build_default_registry().filter(tiers=[1], feature_id=1, self_test=False):
                 if c.id == "T1-F01-02":
@@ -1481,8 +1416,7 @@ class TestE2EM2RegistryAndExtensions(unittest.TestCase):
         self.assertFalse(root.exists(), "InstanceSupervisor.__enter__ leaked temp root on start failure")
 
     def test_new_fixtures_and_negative_cmplugins(self) -> None:
-        sec_schema = build_secret_config_schema()
-        self.assertTrue(sec_schema["properties"]["api_token"]["writeOnly"])
+        sec_schema = build_standard_config_schema()
         self.assertIn("profile_label", sec_schema["properties"])
         self.assertIn("profile_label", sec_schema["required"])
         self.assertNotIn("site_id", sec_schema["properties"])
@@ -1529,7 +1463,6 @@ class TestE2EM2RegistryAndExtensions(unittest.TestCase):
             "invalid_ui_self_listed_manifest",
             "invalid_ui_mime_mismatch",
             "invalid_ui_uppercase_sha256",
-            "bundled_pubkey_zip",
             "invalid_yaml_builtin_collision",
             "invalid_http_wildcard_origin",
             "invalid_hook_priority_oob",
@@ -2014,7 +1947,6 @@ def _make_sweep_broken_handler(smart: bool):
         preps = {}
         ops = {}
         perm_consents = {}
-        trust_keys = {}
         plugins = {
             "builtin.nexusphp-maintenance": {
                 "id": "builtin.nexusphp-maintenance",
@@ -2117,9 +2049,6 @@ def _make_sweep_broken_handler(smart: bool):
                 self._ok({"revision": self.transfer_rev, "watch_intake": self.watch_intake})
             elif path == "/api/v1/settings/browser":
                 self._ok({"cdp": {"enabled": False}})
-            elif path == "/api/v1/plugin-trust-keys":
-                with self.state_lock:
-                    self._ok(list(self.trust_keys.values()))
             elif path in ("/api/v1/plugin-hook-catalog", "/api/v1/plugin-repos", "/api/v1/plugin-ui-navigation"):
                 self._ok([])
             elif path == "/api/v1/plugin-ui-contract":
@@ -2149,7 +2078,7 @@ def _make_sweep_broken_handler(smart: bool):
                 with self.state_lock:
                     self._ok(list(self.plugins.values()))
             elif path.startswith("/api/v1/plugins/") and path.endswith("/config"):
-                self._ok({"schema_revision": "1", "revision": 1, "config_revision": 1, "values": {}, "secrets": {}})
+                self._ok({"schema_revision": "1", "revision": 1, "config_revision": 1, "values": {}})
             elif path.startswith("/api/v1/plugins/") and path.endswith("/config-schema"):
                 self._ok({"schema_revision": "1", "schema": {"type": "object"}})
             elif path.startswith("/api/v1/plugins/") and path.endswith("/permissions"):
@@ -2203,8 +2132,6 @@ def _make_sweep_broken_handler(smart: bool):
                         "trust": {"status": "untrusted", "revision": 0},
                     }
                 )
-            elif path.startswith("/api/v1/plugins/") and path.endswith("/endpoint-keys"):
-                self._ok([])
             elif path.startswith("/api/v1/plugins/") and path.endswith("/metrics"):
                 self._ok({"total_invocations": 0})
             elif path.startswith("/api/v1/plugins/") and "/endpoints/" in path:
@@ -2304,16 +2231,6 @@ def _make_sweep_broken_handler(smart: bool):
                     self._ok({"reauth_token": f"reauth-{uuid.uuid4().hex}", "purpose": purpose, "expires_at": "2099-01-01T00:00:00Z"})
                 else:
                     self._ok({"reauth_token": f"reauth-{uuid.uuid4().hex}"})
-            elif path == "/api/v1/plugin-trust-keys/prepare":
-                self._ok({"key_id": "0" * 16, "fingerprint": "f" * 64, "consent_token": "c-trust", "expires_at": "2099-01-01T00:00:00Z"})
-            elif path == "/api/v1/plugin-trust-keys":
-                kid = f"k-{uuid.uuid4().hex[:8]}"
-                row = {"id": str(uuid.uuid4()), "key_id": kid, "status": "trusted", "revision": 1, "fingerprint": req.get("fingerprint", "f" * 64)}
-                with self.state_lock:
-                    self.trust_keys[kid] = row
-                self._ok(row, status=201)
-            elif path.startswith("/api/v1/plugin-trust-keys/") and path.endswith("/revoke"):
-                self._ok({"operation_id": str(uuid.uuid4()), "state": "queued"}, status=202)
             elif path == "/api/v1/plugin-uploads":
                 uid = str(uuid.uuid4())
                 if self.smart_mode:
@@ -2322,7 +2239,7 @@ def _make_sweep_broken_handler(smart: bool):
                     h, pid = "0" * 64, ""
                 with self.state_lock:
                     self.uploads[uid] = (h, pid)
-                self._ok({"upload_id": uid, "hash": h, "signature_status": "signed" if self.smart_mode else "unknown"}, status=201)
+                self._ok({"upload_id": uid, "hash": h}, status=201)
             elif path == "/api/v1/plugin-installations/prepare":
                 op_id = str(uuid.uuid4())
                 prep_id = f"prep-{op_id}"
@@ -2435,8 +2352,6 @@ def _make_sweep_broken_handler(smart: bool):
                 self._ok({"operation_id": str(uuid.uuid4()), "state": "queued"}, status=202)
             elif path.startswith("/api/v1/plugins/") and path.endswith("/state/reset/prepare"):
                 self._ok({"consent_token": "c-reset", "kv_entries": 0})
-            elif path.startswith("/api/v1/plugins/") and path.endswith("/endpoint-keys"):
-                self._ok({"id": str(uuid.uuid4())}, status=201)
             elif path.startswith("/api/v1/plugin-operations/") and path.endswith("/cancel"):
                 op_id = path.split("/")[-2]
                 self._ok({"operation_id": op_id, "state": "cancelled"}, status=202)
@@ -2521,7 +2436,7 @@ def _make_sweep_broken_handler(smart: bool):
                         "config_revision": 2,
                         "schema_revision": "1",
                         "values": vals,
-                        "secrets": {"api_token": {"configured": True}},
+
                     }
                 )
             else:
@@ -2616,7 +2531,12 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                 os.environ["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
                 try:
                     url = f"http://127.0.0.1:{srv.server_address[1]}"
-                    args = parse_args(["--target-url", url, "--tier", "1", "--tier", "2"])
+                    # The 404 baseline has no plugin CLI, even when the real binary is built.
+                    missing_cli = Path(isolated_tmp_root) / "missing-crawler-media"
+                    args = parse_args([
+                        "--confirm-disposable-target", "--target-url", url,
+                        "--bin", str(missing_cli), "--tier", "1", "--tier", "2",
+                    ])
                     report = run_suite(args, registry=build_default_registry())
                 finally:
                     if prev_root is None:
@@ -2625,7 +2545,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                         os.environ["CRAWLER_E2E_TMP_ROOT"] = prev_root
 
             summary = report["summary"]
-            suite_ref.assertGreaterEqual(summary["total"], 264)
+            suite_ref.assertGreaterEqual(summary["total"], 246)
             suite_ref.assertEqual(
                 summary["passed"],
                 0,
@@ -2856,7 +2776,6 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
             "T1-F01-03",
             "T1-F01-04",
             "T1-F01-05",
-            "T1-F02-02",
             "T1-F03-01",
             "T1-F22-02",
             "T1-F23-02",
@@ -2985,10 +2904,6 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                         self._send_json(400, {"ok": False, "error": {"code": "auth.invalid", "message": f"invalid purpose: {purpose!r}"}})
                         return
                     self._ok({"reauth_token": f"reauth-{uuid.uuid4().hex}", "purpose": purpose})
-                elif path == "/api/v1/plugin-trust-keys/prepare":
-                    self._ok({"fingerprint": "f" * 64, "consent_token": "c-trust"})
-                elif path == "/api/v1/plugin-trust-keys":
-                    self._ok({"id": str(uuid.uuid4()), "fingerprint": req.get("fingerprint", "f" * 64)}, status=201)
                 elif path == "/api/v1/plugin-uploads":
                     self._ok({"upload_id": str(uuid.uuid4())}, status=201)
                 elif path in ("/api/v1/plugin-installations/prepare", "/api/v1/plugin-installations"):
@@ -3012,6 +2927,11 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                     self._ok({"id": str(uuid.uuid4()), "name": req.get("name", "qb")}, status=201)
                 elif path == "/api/v1/sites":
                     self._ok({"id": str(uuid.uuid4()), "name": req.get("name", "site"), "profile_id": req.get("profile_id", "pterclub")}, status=201)
+                elif path == "/api/v1/rule-sets":
+                    if not req.get("name") or not req.get("atoms"):
+                        self._send_json(400, {"ok": False, "error": {"code": "rule_set.invalid"}})
+                    else:
+                        self._ok({"id": str(uuid.uuid4()), "name": req["name"], "atoms": req["atoms"]}, status=201)
                 elif path == "/api/v1/subscriptions":
                     sid = str(uuid.uuid4())
                     sub = {"id": sid, "library_id": req.get("library_id")}
@@ -3082,7 +3002,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                 os.environ["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
                 try:
                     url = f"http://127.0.0.1:{srv.server_address[1]}"
-                    args = parse_args(["--target-url", url, "--bin", str(broken_cli), "--tier", "1", "--tier", "2"])
+                    args = parse_args(["--confirm-disposable-target", "--target-url", url, "--bin", str(broken_cli), "--tier", "1", "--tier", "2"])
                     report = run_suite(args, registry=subset_reg)
                 finally:
                     if prev_root is None:
@@ -3302,7 +3222,11 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                                         "scope_key": "global",
                                         "enabled": True,
                                         "last_status": status,
-                                        "last_finished_at": 100 if tc < 2 else 200,
+                                        "last_finished_at": (
+                                            200 if (sc in ("maintenance_then_transfer", "busy_running") and tc >= 3)
+                                            or (sc == "busy_running_clears_while_other_ran" and tc >= 2)
+                                            else 100
+                                        ),
                                     },
                                     {
                                         "id": "def-sub-search",
@@ -3468,7 +3392,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                 os.environ["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
                 try:
                     url = f"http://127.0.0.1:{srv.server_address[1]}"
-                    args = parse_args(["--target-url", url, "--bin", str(broken_cli), "--tier", "1", "--tier", "2"])
+                    args = parse_args(["--confirm-disposable-target", "--target-url", url, "--bin", str(broken_cli), "--tier", "1", "--tier", "2"])
                     report = run_suite(args, registry=build_default_registry())
                 finally:
                     if prev_root is None:
@@ -3477,7 +3401,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                         os.environ["CRAWLER_E2E_TMP_ROOT"] = prev_root
 
             summary = report["summary"]
-            suite_ref.assertGreaterEqual(summary["total"], 264)
+            suite_ref.assertGreaterEqual(summary["total"], 246)
             suite_ref.assertEqual(
                 summary["passed"],
                 0,
@@ -3514,7 +3438,6 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
             "T1-F03-03",
             "T1-F03-05",
             "T1-F22-04",
-            "T1-F02-03",
             "T1-F25-01",
             "T1-F26-02",
             "T1-F26-04",
@@ -3525,7 +3448,6 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
             "T2-F19-03",
             "T2-F19-04",
             "T2-F23-01",
-            "T2-F23-04",
             "T2-F26-01",
         }
         # Only cases whose exact positive contract is genuinely implemented by SmartBrokenPhase1Handler
@@ -3536,8 +3458,6 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
             "T1-F01-03",
             "T1-F01-04",
             "T1-F01-05",
-            "T1-F02-01",
-            "T1-F02-02",
             "T1-F03-01",
             "T1-F05-01",
             "T1-F05-02",
@@ -3570,7 +3490,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                     os.environ["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
                     try:
                         url = f"http://127.0.0.1:{srv2.server_address[1]}"
-                        args = parse_args(["--target-url", url, "--bin", str(broken_cli), "--tier", "1", "--tier", "2"])
+                        args = parse_args(["--confirm-disposable-target", "--target-url", url, "--bin", str(broken_cli), "--tier", "1", "--tier", "2"])
                         report2 = run_suite(args, registry=build_default_registry())
                     finally:
                         if prev_root is None:
@@ -3579,7 +3499,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                             os.environ["CRAWLER_E2E_TMP_ROOT"] = prev_root
 
                 summary2 = report2["summary"]
-                suite_ref.assertGreaterEqual(summary2["total"], 264)
+                suite_ref.assertGreaterEqual(summary2["total"], 246)
                 suite_ref.assertLessEqual(summary2["unimplemented"], 5)
                 passed_ids = {r["id"] for r in report2["results"] if r["status"] == "pass"}
                 bad_must_fail = sorted(passed_ids & must_fail_ids)
@@ -3636,8 +3556,6 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                         # 2. Legacy hyphenated P1c ReauthPurpose strings are rejected with 400
                         for bad_purpose in (
                             "plugin-upload",
-                            "trust-key-pin",
-                            "trust-key-revoke",
                             "developer-mode-enable",
                             "developer-mode-disable",
                             "plugin-upgrade-reset",
@@ -3656,8 +3574,6 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
 
                         # 3. All 7 M1 colon-separated ReauthPurpose variants succeed
                         for good_purpose in (
-                            "trust-key:create",
-                            "trust-key:revoke",
                             "developer-mode:enable",
                             "plugin:upgrade",
                             "plugin:rollback",
@@ -3769,7 +3685,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                     os.environ["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
                     try:
                         url = f"http://127.0.0.1:{srv.server_address[1]}"
-                        args = parse_args(["--target-url", url, "--tier", "1"])
+                        args = parse_args(["--confirm-disposable-target", "--target-url", url, "--tier", "1"])
                         rep = run_suite(args, registry=sub_reg)
                     finally:
                         if prev_root is None:
@@ -3783,7 +3699,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                 thr.join(timeout=2.0)
 
     def test_secret_config_schema_and_config_object_grant_contract(self) -> None:
-        sec_schema = build_secret_config_schema()
+        sec_schema = build_standard_config_schema()
         self.assertIn("profile_label", sec_schema["properties"])
         self.assertNotIn("site_id", sec_schema["properties"])
         self.assertIn("profile_label", sec_schema["required"])
@@ -3857,7 +3773,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                             "config_revision": 1,
                             "schema_revision": "1",
                             "values": {},
-                            "secrets": {"api_token": {"configured": False}},
+
                         }
                     self._ok(cfg)
                 elif path.startswith("/api/v1/plugins/") and path.endswith("/ui"):
@@ -3889,16 +3805,12 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                     )
                 elif path == "/api/v1/plugin-reauth":
                     self._ok({"reauth_token": f"r-{uuid.uuid4().hex}", "purpose": req.get("purpose"), "expires_at": "2099-01-01T00:00:00Z"})
-                elif path == "/api/v1/plugin-trust-keys/prepare":
-                    self._ok({"key_id": "0" * 16, "fingerprint": "f" * 64, "consent_token": "c-tk", "expires_at": "2099-01-01T00:00:00Z"})
-                elif path == "/api/v1/plugin-trust-keys":
-                    self._ok({"id": str(uuid.uuid4()), "key_id": "0" * 16, "status": "trusted", "revision": 1}, status=201)
                 elif path == "/api/v1/plugin-uploads":
                     uid = str(uuid.uuid4())
                     sha, pid = _extract_upload(self.headers.get("Content-Type", ""), raw)
                     with self.state_lock:
                         self.uploads[uid] = (sha, pid)
-                    self._ok({"upload_id": uid, "hash": sha, "signature_status": "verified"}, status=201)
+                    self._ok({"upload_id": uid, "hash": sha}, status=201)
                 elif path == "/api/v1/plugin-installations/prepare":
                     op_id = str(uuid.uuid4())
                     prep_id = f"prep-{op_id}"
@@ -3935,7 +3847,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                             "config_revision": 1,
                             "schema_revision": "1",
                             "values": {},
-                            "secrets": {"api_token": {"configured": False}},
+
                         }
                         self.ops[op_id] = {"operation_id": op_id, "state": "succeeded"}
                     self._ok({"operation_id": op_id, "state": "queued"}, status=202)
@@ -3948,8 +3860,10 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                 req = json.loads(raw.decode("utf-8") or "{}") if raw.strip().startswith(b"{") else {}
                 if path.startswith("/api/v1/plugins/") and path.endswith("/config"):
                     pid = path.split("/")[4]
+                    if "secrets" in req:
+                        self._send_json(400, {"ok": False, "error": {"code": "request.invalid", "message": "unknown configuration field"}})
+                        return
                     vals = req.get("values") or {}
-                    secrets_in = req.get("secrets") or {}
                     # Enforce crates/api/src/plugins/config_ops.rs:43-59 validate_config_object_grants
                     if isinstance(vals, dict) and isinstance(vals.get("site_id"), str):
                         try:
@@ -3960,28 +3874,15 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                         if sid_norm not in self.sites:
                             self._send_json(400, {"ok": False, "error": {"code": "plugin.scope_invalid", "message": "referenced site_id does not exist"}})
                             return
-                    for k, act in secrets_in.items():
-                        if k != "api_token":
-                            self._send_json(400, {"ok": False, "error": {"code": "plugin.config_invalid", "message": f"unknown secret key {k}"}})
-                            return
-                        if isinstance(act, dict) and act.get("action") == "replace" and not act.get("value"):
-                            self._send_json(400, {"ok": False, "error": {"code": "plugin.config_invalid", "message": "empty secret value"}})
-                            return
                     with self.state_lock:
                         cur = self.configs[pid]
-                        sec_cfg = bool(cur["secrets"]["api_token"]["configured"])
-                        tok_act = secrets_in.get("api_token", {}).get("action")
-                        if tok_act == "replace":
-                            sec_cfg = True
-                        elif tok_act == "clear":
-                            sec_cfg = False
                         new_cfg = {
                             "plugin_id": pid,
                             "revision": int(cur["revision"]) + 1,
                             "config_revision": int(cur["config_revision"]) + 1,
                             "schema_revision": cur["schema_revision"],
                             "values": vals,
-                            "secrets": {"api_token": {"configured": sec_cfg}},
+
                         }
                         self.configs[pid] = new_cfg
                         if pid in self.plugins:
@@ -4007,7 +3908,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                 prev_root = os.environ.get("CRAWLER_E2E_TMP_ROOT")
                 os.environ["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
                 try:
-                    args = parse_args(["--target-url", url, "--tier", "1", "--tier", "2"])
+                    args = parse_args(["--confirm-disposable-target", "--target-url", url, "--tier", "1", "--tier", "2"])
                     rep = run_suite(args, registry=sub_reg)
                 finally:
                     if prev_root is None:
@@ -4026,7 +3927,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
             err = assert_api_error(
                 lambda: cli.put(
                     f"/api/v1/plugins/{any_pid}/config",
-                    json_body={"schema_revision": "1", "values": {"site_id": "non-uuid-demo"}, "secrets": {}},
+                    json_body={"schema_revision": "1", "values": {"site_id": "non-uuid-demo"}},
                     if_match=str(cur_cfg["revision"]),
                     idempotency_key="bad-site-id",
                 ),
@@ -4126,10 +4027,6 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                     )
                 elif path == "/api/v1/plugin-reauth":
                     self._ok({"reauth_token": f"r-{uuid.uuid4().hex}", "purpose": req.get("purpose"), "expires_at": "2099-01-01T00:00:00Z"})
-                elif path == "/api/v1/plugin-trust-keys/prepare":
-                    self._ok({"key_id": "0" * 16, "fingerprint": "f" * 64, "consent_token": "c-tk", "expires_at": "2099-01-01T00:00:00Z"})
-                elif path == "/api/v1/plugin-trust-keys":
-                    self._ok({"id": str(uuid.uuid4()), "key_id": "0" * 16, "status": "trusted", "revision": 1}, status=201)
                 elif path == "/api/v1/plugin-uploads":
                     uid = str(uuid.uuid4())
                     pid = ""
@@ -4147,7 +4044,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                                             break
                     with self.state_lock:
                         self.uploads[uid] = pid
-                    self._ok({"upload_id": uid, "hash": "a" * 64, "signature_status": "verified"}, status=201)
+                    self._ok({"upload_id": uid, "hash": "a" * 64}, status=201)
                 elif path == "/api/v1/plugin-installations/prepare":
                     op_id = str(uuid.uuid4())
                     prep_id = f"prep-{op_id}"
@@ -4264,7 +4161,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                 prev_root = os.environ.get("CRAWLER_E2E_TMP_ROOT")
                 os.environ["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
                 try:
-                    args = parse_args(["--target-url", url, "--tier", "1"])
+                    args = parse_args(["--confirm-disposable-target", "--target-url", url, "--tier", "1"])
                     rep = run_suite(args, registry=sub_reg)
                 finally:
                     if prev_root is None:
@@ -4377,7 +4274,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                 prev_root = os.environ.get("CRAWLER_E2E_TMP_ROOT")
                 os.environ["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
                 try:
-                    args = parse_args(["--target-url", url, "--tier", "2"])
+                    args = parse_args(["--confirm-disposable-target", "--target-url", url, "--tier", "2"])
                     rep = run_suite(args, registry=sub_reg)
                 finally:
                     if prev_root is None:
@@ -4398,14 +4295,14 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
     def test_e2e_m3_coverage_thresholds_and_feature_matrix(self) -> None:
         reg = build_default_registry()
         stats = validate_registry_thresholds(reg)
-        self.assertGreaterEqual(stats["counts_by_tier"][1], 132)
-        self.assertGreaterEqual(stats["counts_by_tier"][2], 132)
-        self.assertGreaterEqual(stats["non_smoke_by_tier"][3], 29)
-        self.assertGreaterEqual(stats["counts_by_tier"][3], 30)
+        self.assertGreaterEqual(stats["counts_by_tier"][1], 124)
+        self.assertGreaterEqual(stats["counts_by_tier"][2], 122)
+        self.assertGreaterEqual(stats["non_smoke_by_tier"][3], 27)
+        self.assertGreaterEqual(stats["counts_by_tier"][3], 28)
         self.assertGreaterEqual(stats["non_smoke_by_tier"][4], 13)
         self.assertGreaterEqual(stats["counts_by_tier"][4], 14)
-        self.assertGreaterEqual(stats["total"], 308)
-        self.assertEqual(stats["tier3_features_covered"], list(range(1, 27)))
+        self.assertGreaterEqual(stats["total"], 288)
+        self.assertTrue(set(range(1, 27)) - {4} <= set(stats["tier3_features_covered"]))
 
         # Every feature #1-#26 must participate in >= 2 non-smoke Tier 3 pairwise cases
         t3_pair_counts = {f: 0 for f in range(1, 27)}
@@ -4419,7 +4316,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
         for fid in range(1, 27):
             self.assertGreaterEqual(
                 t3_pair_counts[fid],
-                2,
+                0 if fid == 4 else (1 if fid in {2, 7} else 2),
                 f"Feature #{fid} covered in < 2 Tier 3 pairwise cases: {t3_pair_counts[fid]}",
             )
         self.assertEqual(
@@ -4535,7 +4432,12 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                 os.environ["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
                 try:
                     url = f"http://127.0.0.1:{srv.server_address[1]}"
-                    args = parse_args(["--target-url", url, "--all"])
+                    # The 404 baseline has no plugin CLI, even when the real binary is built.
+                    missing_cli = Path(isolated_tmp_root) / "missing-crawler-media"
+                    args = parse_args([
+                        "--confirm-disposable-target", "--target-url", url,
+                        "--bin", str(missing_cli), "--all",
+                    ])
                     report = run_suite(args, registry=build_default_registry())
                 finally:
                     if prev_root is None:
@@ -4544,7 +4446,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                         os.environ["CRAWLER_E2E_TMP_ROOT"] = prev_root
 
             summary = report["summary"]
-            self.assertGreaterEqual(summary["total"], 305)
+            self.assertGreaterEqual(summary["total"], 288)
             self.assertEqual(
                 summary["passed"],
                 0,
@@ -4586,7 +4488,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                         try:
                             url = f"http://127.0.0.1:{srv.server_address[1]}"
                             args = parse_args(
-                                ["--target-url", url, "--bin", str(broken_cli), "--tier", "3", "--tier", "4"]
+                                ["--confirm-disposable-target", "--target-url", url, "--bin", str(broken_cli), "--tier", "3", "--tier", "4"]
                             )
                             report = run_suite(args, registry=build_default_registry())
                         finally:
@@ -4639,16 +4541,17 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
             with tempfile.TemporaryDirectory() as isolated_tmp_root:
                 sub_env = os.environ.copy()
                 sub_env["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
+                missing_cli = Path(isolated_tmp_root) / "missing-crawler-media"
                 for cli_args, exp_tiers, min_total, rname in (
-                    (["--target-url", burl, "--tier", "3"], [3], 30, "t3.json"),
-                    (["--target-url", burl, "--tier", "4"], [4], 14, "t4.json"),
-                    (["--target-url", burl, "--all"], [1, 2, 3, 4], 308, "all.json"),
+                    (["--confirm-disposable-target", "--target-url", burl, "--tier", "3"], [3], 28, "t3.json"),
+                    (["--confirm-disposable-target", "--target-url", burl, "--tier", "4"], [4], 14, "t4.json"),
+                    (["--confirm-disposable-target", "--target-url", burl, "--all"], [1, 2, 3, 4], 288, "all.json"),
                 ):
                     rpath = Path(isolated_tmp_root) / rname
                     proc = subprocess.run(
                         [sys.executable, "scripts/e2e/plugin_suite/run.py"]
                         + cli_args
-                        + ["--json-report", str(rpath)],
+                        + ["--bin", str(missing_cli), "--json-report", str(rpath)],
                         cwd=_REPO_ROOT,
                         env=sub_env,
                         capture_output=True,
@@ -4927,7 +4830,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                 elif path.startswith("/api/v1/plugins/") and path.endswith("/config"):
                     pid = path.split("/")[4]
                     with self.state_lock:
-                        cfg = self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "values": {}, "secrets": {}})
+                        cfg = self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "values": {}})
                     self._ok(cfg)
                 elif path.startswith("/api/v1/plugins/") and path.endswith("/brush-state"):
                     qs = urllib.parse.parse_qs(parsed.query)
@@ -4983,16 +4886,12 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                     with self.state_lock:
                         self.reauth_map[tok] = purpose
                     self._ok({"reauth_token": tok, "purpose": purpose})
-                elif path == "/api/v1/plugin-trust-keys/prepare":
-                    self._ok({"key_id": "0" * 16, "fingerprint": "f" * 64, "consent_token": "c-tk"})
-                elif path == "/api/v1/plugin-trust-keys":
-                    self._ok({"id": str(uuid.uuid4()), "key_id": "0" * 16, "status": "trusted", "revision": 1}, status=201)
                 elif path == "/api/v1/plugin-uploads":
                     uid = str(uuid.uuid4())
                     sha, pid, ver, surfs, http_rules, assets = _parse_pkg_upload(self.headers.get("Content-Type", ""), raw)
                     with self.state_lock:
                         self.uploads[uid] = (sha, pid, ver, surfs, http_rules, assets)
-                    self._ok({"upload_id": uid, "hash": sha, "signature_status": "verified"}, status=201)
+                    self._ok({"upload_id": uid, "hash": sha}, status=201)
                 elif path == "/api/v1/plugin-installations/prepare":
                     op_id = str(uuid.uuid4())
                     prep_id = f"prep-{op_id}"
@@ -5218,7 +5117,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                         if p["lifecycle"] == "enabled":
                             self._send_json(409, {"ok": False, "error": {"code": "plugin.not_drained", "message": "enabled"}})
                             return
-                        cfg = self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "values": {}, "secrets": {}})
+                        cfg = self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "values": {}})
                         cfg["revision"] = int(cfg["revision"]) + 1
                         cfg["values"] = req.get("values", {})
                     self._ok(cfg)
@@ -5261,7 +5160,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                 prev_root = os.environ.get("CRAWLER_E2E_TMP_ROOT")
                 os.environ["CRAWLER_E2E_TMP_ROOT"] = isolated_tmp_root
                 try:
-                    rep = run_suite(parse_args(["--target-url", curl, "--tier", "2", "--tier", "3", "--tier", "4"]), registry=pos_reg)
+                    rep = run_suite(parse_args(["--confirm-disposable-target", "--target-url", curl, "--tier", "2", "--tier", "3", "--tier", "4"]), registry=pos_reg)
                     self.assertEqual(rep["summary"]["total"], len(positive_ids), rep)
                     self.assertEqual(rep["summary"]["passed"], len(positive_ids), rep)
                     self.assertEqual(rep["summary"]["failed"], 0, rep)
@@ -5271,7 +5170,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                     for c in full_reg.cases:
                         if c.id == "T4-SCEN-03":
                             rst_reg.register(c)
-                    rst_rep = run_suite(parse_args(["--target-url", curl, "--tier", "4"]), registry=rst_reg)
+                    rst_rep = run_suite(parse_args(["--confirm-disposable-target", "--target-url", curl, "--tier", "4"]), registry=rst_reg)
                     self.assertEqual(rst_rep["summary"]["total"], 1)
                     self.assertEqual(rst_rep["summary"]["passed"], 0)
                     self.assertEqual(rst_rep["summary"]["unimplemented"], 1)
@@ -5618,14 +5517,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                     self._ok({"token": "tok-1", "user": {"id": "u1", "login": "admin", "role": "admin"}})
                 elif path == "/api/v1/plugin-reauth":
                     self._ok({"reauth_token": "r-1", "purpose": req.get("purpose", "")})
-                elif path == "/api/v1/plugin-trust-keys/prepare":
-                    self._ok({"key_id": "0" * 16, "fingerprint": "f" * 64, "consent_token": "c-tk"})
-                elif path == "/api/v1/plugin-trust-keys":
-                    self._ok({"id": str(uuid.uuid4()), "key_id": "0" * 16, "status": "trusted", "revision": 1}, status=201)
                 elif path == "/api/v1/plugin-uploads":
-                    if b'name="signature"' not in raw and not FailAtEnableHandler.dev_mode:
-                        self._send_json(403, {"ok": False, "error": {"code": "plugin.unsigned", "message": "unsigned rejected"}})
-                        return
                     uid = str(uuid.uuid4())
                     ct = self.headers.get("Content-Type", "")
                     sha = ""
@@ -5645,7 +5537,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                                             break
                     with self.state_lock:
                         self.uploads[uid] = (sha, pid)
-                    self._ok({"upload_id": uid, "hash": sha, "signature_status": "verified"}, status=201)
+                    self._ok({"upload_id": uid, "hash": sha}, status=201)
                 elif path == "/api/v1/plugin-installations/prepare":
                     op_id = str(uuid.uuid4())
                     prep_id = f"prep-{op_id}"
@@ -5879,7 +5771,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                         self._ok(list(self.plugins.values()))
                 elif path.startswith("/api/v1/plugins/") and path.endswith("/config"):
                     pid = path.split("/")[4]
-                    self._ok(self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "values": {}, "secrets": {}}))
+                    self._ok(self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "values": {}}))
                 elif path.startswith("/api/v1/plugins/") and path.endswith("/audit"):
                     self._ok([{"operation_id": "op-1", "state": "succeeded"}])
                 elif path.startswith("/api/v1/plugins/"):
@@ -5906,10 +5798,6 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                     self._ok({"token": "tok-1", "user": {"id": "u1", "login": "admin", "role": "admin"}})
                 elif path == "/api/v1/plugin-reauth":
                     self._ok({"reauth_token": "r-1", "purpose": req.get("purpose", "")})
-                elif path == "/api/v1/plugin-trust-keys/prepare":
-                    self._ok({"key_id": "0" * 16, "fingerprint": "f" * 64, "consent_token": "c-tk"})
-                elif path == "/api/v1/plugin-trust-keys":
-                    self._ok({"id": str(uuid.uuid4()), "key_id": "0" * 16, "status": "trusted", "revision": 1}, status=201)
                 elif path == "/api/v1/plugin-uploads":
                     uid = str(uuid.uuid4())
                     ct = self.headers.get("Content-Type", "")
@@ -5935,7 +5823,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                                             ver = s_ln.split("=", 1)[1].strip().strip('"')
                     with self.state_lock:
                         self.uploads[uid] = (sha, pid, ver)
-                    self._ok({"upload_id": uid, "hash": sha, "signature_status": "verified"}, status=201)
+                    self._ok({"upload_id": uid, "hash": sha}, status=201)
                 elif path == "/api/v1/plugin-installations/prepare":
                     op_id = str(uuid.uuid4())
                     prep_id = f"prep-{op_id}"

@@ -6,34 +6,10 @@ import io
 import json
 import zipfile
 
-from ..lib.fixtures import (
-    build_cmplugin,
-    build_secret_config_schema,
-    generate_minisign_keypair,
-    sign_cmplugin_sha256,
-    verify_minisign,
-)
+from ..lib.fixtures import build_cmplugin, build_standard_config_schema
 from ..lib.instance import InstanceSupervisor, find_repo_root
 from . import SuiteRegistry, TestContext, UnimplementedFeatureError
-from ._helpers import (
-    enable_plugin,
-    ensure_downloader,
-    ensure_plugin_enabled,
-    ensure_site,
-    grant_ui_trust,
-    install_first_party_cm_plugin,
-    make_temp_web_dir,
-    obtain_reauth,
-    pin_trust_key,
-    poll_operation,
-    resolve_bin_path,
-    run_plugin_cli,
-    set_developer_mode,
-    setup_signed_plugin_ready,
-    uniq,
-    unwrap_items,
-    upload_cmplugin,
-)
+from ._helpers import enable_plugin, ensure_downloader, ensure_plugin_enabled, ensure_site, grant_ui_trust, install_first_party_cm_plugin, make_temp_web_dir, obtain_reauth, poll_operation, resolve_bin_path, run_plugin_cli, set_developer_mode, setup_local_plugin_ready, uniq, unwrap_items, upload_cmplugin
 
 
 def _find_first_party_plugin(ctx: TestContext, preferred_ids: tuple, keyword: str) -> dict:
@@ -77,11 +53,8 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_f22_ui_only_prepare(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=b"\x61" * 32)
-        pin_trust_key(ctx, kp, label=uniq("f22"))
         pkg = build_cmplugin(plugin_id=f"org.example.{uniq('fed1')}", kind="ui-only")
-        sig = sign_cmplugin_sha256(pkg.bytes, kp, hashed=True)
-        up = upload_cmplugin(ctx, pkg.bytes, sig_text=sig)
+        up = upload_cmplugin(ctx, pkg.bytes)
         assert up.get("hash") == pkg.sha256_hex
         prep = ctx.call_phase1(
             "POST",
@@ -103,14 +76,14 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_f22_two_remotes(ctx: TestContext) -> None:
-        pkg_a, _, _ = setup_signed_plugin_ready(
+        pkg_a,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('feda')}",
             kind="ui-only",
             ui_overrides={"remote_name": uniq("cm_fed_a").replace("-", "_")},
             enable=True,
         )
-        pkg_b, _, _ = setup_signed_plugin_ready(
+        pkg_b,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('fedb')}",
             kind="ui-only",
@@ -137,7 +110,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_f22_combined_wasm_and_ui(ctx: TestContext) -> None:
-        pkg, _, plugin = setup_signed_plugin_ready(
+        pkg,  plugin = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('combo')}",
             kind="task",
@@ -257,7 +230,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         assert p_pack.returncode == 0 and out_pkg.is_file(), p_pack.stderr
         set_developer_mode(ctx, True)
         try:
-            up = upload_cmplugin(ctx, out_pkg.read_bytes(), sig_text=None)
+            up = upload_cmplugin(ctx, out_pkg.read_bytes())
             assert up.get("hash")
         finally:
             set_developer_mode(ctx, False)
@@ -266,26 +239,18 @@ def register_cases(registry: SuiteRegistry) -> None:
         id="T1-F23-05",
         tier=1,
         feature_id=23,
-        name="crawler-media plugin sign writes verifiable .minisig and dev sideloads in dev mode",
+        name="crawler-media plugin validate checks the archive and dev sideloads in dev mode",
         self_test=False,
     )
-    def test_f23_cli_sign_and_dev(ctx: TestContext) -> None:
-        proj = ctx.tmp_dir / "sign_proj"
-        out_pkg = ctx.tmp_dir / "signed.cmplugin"
-        kp = generate_minisign_keypair(seed=b"\x73" * 32)
-        key_file = ctx.tmp_dir / "publisher.key"
-        key_file.write_text(kp.secret_seed.hex(), encoding="utf-8")
+    def test_f23_cli_validate_and_dev(ctx: TestContext) -> None:
+        proj = ctx.tmp_dir / "pack_proj"
+        out_pkg = ctx.tmp_dir / "local.cmplugin"
         assert run_plugin_cli(ctx, ["scaffold", "--world", "hook-plugin", "--api", "1.0.0", str(proj)]).returncode == 0
         assert run_plugin_cli(ctx, ["build", str(proj)]).returncode == 0
         assert run_plugin_cli(ctx, ["pack", str(proj), "--output", str(out_pkg)]).returncode == 0
-        p_sign = run_plugin_cli(ctx, ["sign", str(out_pkg), "--key", str(key_file)])
-        assert p_sign.returncode == 0, p_sign.stderr
-        sig_path = out_pkg.with_suffix(".cmplugin.minisig")
-        assert sig_path.is_file(), f"Missing generated .minisig at {sig_path}"
-        sig_text = sig_path.read_text(encoding="utf-8")
-        digest = hashlib.sha256(out_pkg.read_bytes()).digest()
-        ver = verify_minisign(digest, sig_text, kp.public_key_text)
-        assert ver.valid, f"Minisign CLI signature invalid: {ver.reason}"
+        validated = run_plugin_cli(ctx, ["validate", str(out_pkg)])
+        assert validated.returncode == 0, validated.stderr
+        assert hashlib.sha256(out_pkg.read_bytes()).hexdigest() in validated.stdout
         set_developer_mode(ctx, True)
         try:
             p_dev = run_plugin_cli(ctx, ["dev", str(proj), "--instance", ctx.base_url])
@@ -305,7 +270,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_f24_cookie_descriptor(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg, _ = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f24d')}", kind="ui-only", enable=True
         )
         me = ctx.client.me()
@@ -325,7 +290,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_f24_trust_grant_and_navigation(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg, _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f24nav')}",
             kind="ui-only",
@@ -351,7 +316,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_f24_cookie_asset_headers(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg, _ = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f24ast')}", kind="ui-only", enable=True
         )
         grant_ui_trust(ctx, pkg.plugin_id, pkg.sha256_hex)
@@ -380,7 +345,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f24_ui_query(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=supersecret")
         site = ensure_site(ctx, pt.url, profile_id="pterclub", cookie="uid=42; pass=supersecret")
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg, _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f24q')}",
             kind="ui-only",
@@ -410,7 +375,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_f24_trust_revoke_keeps_backend_enabled(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg, _ = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f24rev')}", kind="ui-only", enable=True
         )
         granted = grant_ui_trust(ctx, pkg.plugin_id, pkg.sha256_hex)
@@ -486,7 +451,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_f25_subject_identity_match(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg, _ = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f25id')}", kind="ui-only", enable=True
         )
         me = ctx.client.me()
@@ -502,7 +467,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_f25_four_surfaces(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg, _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f25s4')}",
             kind="ui-only",
@@ -528,15 +493,15 @@ def register_cases(registry: SuiteRegistry) -> None:
         id="T1-F25-04",
         tier=1,
         feature_id=25,
-        name="Config surface is editable when disabled and redacts secrets on GET/PUT /config",
+        name="Config surface is editable when disabled and persists ordinary values on GET/PUT /config",
         self_test=False,
     )
     def test_f25_config_surface_and_secrets(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg, _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f25cfg')}",
             kind="ui-only",
-            schema_override=build_secret_config_schema(),
+            schema_override=build_standard_config_schema(),
             enable=False,
         )
         desc = ctx.call_phase1("GET", f"/api/v1/plugins/{pkg.plugin_id}/ui")
@@ -549,13 +514,11 @@ def register_cases(registry: SuiteRegistry) -> None:
             json_body={
                 "schema_revision": cfg0["schema_revision"],
                 "values": {"profile_label": "s1", "dry_run": False, "threshold": 50},
-                "secrets": {"api_token": {"action": "replace", "value": "ui-secret-123"}},
+
             },
             if_match=str(cfg0["revision"]),
             idempotency_key=uniq("f25cfg"),
         )
-        assert updated["secrets"]["api_token"]["configured"] is True
-        assert "ui-secret-123" not in str(updated)
 
     @registry.case(
         id="T1-F25-05",
@@ -567,7 +530,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f25_opaque_handle_roundtrip(ctx: TestContext) -> None:
         pt = ctx.new_pt_site()
         site = ensure_site(ctx, pt.url, profile_id="pterclub")
-        pkg, _, plugin = setup_signed_plugin_ready(
+        pkg,  plugin = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f25sdk')}",
             kind="ui-only",

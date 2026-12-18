@@ -1,21 +1,23 @@
 mod common;
 
 use common::{
-    MINIMAL_WASM, ZipEntrySpec, build_minimal_hook_zip, build_zip, dev_policy,
-    minimal_config_schema_json, minimal_hook_manifest_toml,
+    MINIMAL_WASM, ZipEntrySpec, build_minimal_hook_zip, build_zip, minimal_config_schema_json,
+    minimal_hook_manifest_toml,
 };
-use plugin_package::{
-    PackageError, SignatureStatus, validate_cmplugin_bytes, validate_cmplugin_reader,
-};
+use plugin_package::{PackageError, validate_cmplugin_bytes, validate_cmplugin_reader};
 use std::io::Cursor;
 
 #[test]
 fn arc_01_valid_bytes_and_reader_parity() {
     let zip = build_minimal_hook_zip();
-    let res_bytes = validate_cmplugin_bytes(&zip, dev_policy()).expect("bytes ok");
-    let res_reader = validate_cmplugin_reader(Cursor::new(&zip), dev_policy()).expect("reader ok");
+    let res_bytes =
+        validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).expect("bytes ok");
+    let res_reader =
+        validate_cmplugin_reader(Cursor::new(&zip), plugin_package::PackagePolicy::default())
+            .expect("reader ok");
 
-    assert_eq!(res_bytes.package_sha256_hex.len(), 64);
+    assert_eq!(res_bytes.package_sha256, common::sha256_bytes(&zip));
+    assert_eq!(res_bytes.package_sha256_hex, common::sha256_hex(&zip));
     assert!(
         res_bytes
             .package_sha256_hex
@@ -23,8 +25,7 @@ fn arc_01_valid_bytes_and_reader_parity() {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     );
     assert_eq!(res_bytes.package_sha256_hex, res_reader.package_sha256_hex);
-    assert_eq!(res_bytes.signature.status, SignatureStatus::UnsignedDevMode);
-    assert_eq!(res_bytes.signature, res_reader.signature);
+    assert_eq!(res_bytes.package_sha256, res_reader.package_sha256);
     assert_eq!(
         res_bytes.component_bytes.get("components/policy.wasm"),
         Some(&MINIMAL_WASM.to_vec())
@@ -34,10 +35,14 @@ fn arc_01_valid_bytes_and_reader_parity() {
 
 #[test]
 fn arc_02_empty_and_non_zip_rejected() {
-    let err1 = validate_cmplugin_bytes(b"", dev_policy()).unwrap_err();
+    let err1 = validate_cmplugin_bytes(b"", plugin_package::PackagePolicy::default()).unwrap_err();
     assert!(matches!(err1, PackageError::InvalidArchive(_)));
 
-    let err2 = validate_cmplugin_bytes(b"not a zip archive at all", dev_policy()).unwrap_err();
+    let err2 = validate_cmplugin_bytes(
+        b"not a zip archive at all",
+        plugin_package::PackagePolicy::default(),
+    )
+    .unwrap_err();
     assert!(matches!(err2, PackageError::InvalidArchive(_)));
 }
 
@@ -60,7 +65,7 @@ fn arc_03_spoofed_header_uncompressed_size_caught_by_stream() {
         entry,
     ]);
 
-    let mut policy = dev_policy();
+    let mut policy = plugin_package::PackagePolicy::default();
     policy.limits.max_entry_uncompressed_bytes = 64 * 1024;
     let err = validate_cmplugin_bytes(&zip, policy).unwrap_err();
     assert!(matches!(err, PackageError::LimitExceeded(_)));
@@ -80,7 +85,7 @@ fn arc_04_compression_ratio_bomb_rejected() {
         ZipEntrySpec::deflated("README.md", &zeros),
     ]);
 
-    let mut policy = dev_policy();
+    let mut policy = plugin_package::PackagePolicy::default();
     policy.limits.max_compression_ratio = 100;
     let err = validate_cmplugin_bytes(&zip, policy).unwrap_err();
     assert!(matches!(err, PackageError::CompressionRatioExceeded(_)));
@@ -100,7 +105,7 @@ fn arc_05_entry_count_cap_enforced() {
         entries.push(ZipEntrySpec::stored(&format!("docs/f{i}.txt"), b"hi"));
     }
     let zip = build_zip(&entries);
-    let mut policy = dev_policy();
+    let mut policy = plugin_package::PackagePolicy::default();
     policy.limits.max_entries = 8;
     let err = validate_cmplugin_bytes(&zip, policy).unwrap_err();
     assert!(matches!(err, PackageError::LimitExceeded(_)));
@@ -119,7 +124,7 @@ fn arc_06_total_uncompressed_cap_enforced() {
         ZipEntrySpec::stored("docs/a.txt", &chunk),
         ZipEntrySpec::stored("docs/b.txt", &chunk),
     ]);
-    let mut policy = dev_policy();
+    let mut policy = plugin_package::PackagePolicy::default();
     policy.limits.max_total_uncompressed_bytes = 32 * 1024;
     let err = validate_cmplugin_bytes(&zip, policy).unwrap_err();
     assert!(matches!(err, PackageError::LimitExceeded(_)));
@@ -128,7 +133,7 @@ fn arc_06_total_uncompressed_cap_enforced() {
 #[test]
 fn arc_07_compressed_package_byte_cap_enforced() {
     let zip = build_minimal_hook_zip();
-    let mut policy = dev_policy();
+    let mut policy = plugin_package::PackagePolicy::default();
     policy.limits.max_package_bytes = 128;
     let err = validate_cmplugin_reader(Cursor::new(&zip), &policy).unwrap_err();
     assert!(matches!(err, PackageError::LimitExceeded(_)));
@@ -158,7 +163,8 @@ fn arc_08_unsafe_paths_rejected() {
             ZipEntrySpec::stored("components/policy.wasm", MINIMAL_WASM),
             ZipEntrySpec::stored(bad, b"x"),
         ]);
-        let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+        let err =
+            validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
         assert!(
             matches!(err, PackageError::UnsafePath { .. }),
             "expected UnsafePath for `{bad:?}`, got {err:?}"
@@ -181,7 +187,8 @@ fn arc_09_symlinks_and_special_entry_types_rejected() {
             ZipEntrySpec::stored("components/policy.wasm", MINIMAL_WASM),
             entry,
         ]);
-        let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+        let err =
+            validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
         assert!(
             matches!(err, PackageError::ForbiddenEntryType { .. }),
             "expected ForbiddenEntryType for mode {mode:#o}, got {err:?}"
@@ -201,7 +208,7 @@ fn arc_10_duplicate_paths_rejected() {
         ZipEntrySpec::stored("README.md", b"one"),
         ZipEntrySpec::stored("README.md", b"two"),
     ]);
-    let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+    let err = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
     assert!(matches!(err, PackageError::DuplicatePath(_)));
 }
 
@@ -217,7 +224,7 @@ fn arc_11_case_colliding_paths_rejected() {
         ZipEntrySpec::stored("docs/Readme.md", b"one"),
         ZipEntrySpec::stored("docs/readme.md", b"two"),
     ]);
-    let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+    let err = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
     assert!(matches!(err, PackageError::PathCollision { .. }));
 }
 
@@ -233,7 +240,7 @@ fn arc_12_unicode_nfc_nfd_collision_rejected() {
         ZipEntrySpec::stored("docs/cafe\u{0301}.txt", b"nfd"),
         ZipEntrySpec::stored("docs/caf\u{00e9}.txt", b"nfc"),
     ]);
-    let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+    let err = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
     assert!(matches!(err, PackageError::PathCollision { .. }));
 }
 
@@ -259,7 +266,8 @@ fn arc_13_encrypted_entries_rejected() {
             ZipEntrySpec::stored("components/policy.wasm", MINIMAL_WASM),
             entry,
         ]);
-        let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+        let err =
+            validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
         assert!(matches!(err, PackageError::EncryptedArchiveEntry(_)));
     }
 }
@@ -277,7 +285,7 @@ fn arc_14_unsupported_compression_method_rejected() {
         ZipEntrySpec::stored("components/policy.wasm", MINIMAL_WASM),
         entry,
     ]);
-    let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+    let err = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
     assert!(matches!(
         err,
         PackageError::UnsupportedCompression { method: 93, .. }
@@ -308,7 +316,8 @@ fn arc_15_forbidden_executable_extensions_and_exec_bits_rejected() {
             ZipEntrySpec::stored("components/policy.wasm", MINIMAL_WASM),
             ZipEntrySpec::stored(ext, b"echo hi"),
         ]);
-        let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+        let err =
+            validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
         assert!(
             matches!(err, PackageError::ForbiddenExecutable(_)),
             "expected ForbiddenExecutable for {ext}, got {err:?}"
@@ -326,7 +335,7 @@ fn arc_15_forbidden_executable_extensions_and_exec_bits_rejected() {
         ZipEntrySpec::stored("components/policy.wasm", MINIMAL_WASM),
         exec_readme,
     ]);
-    let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+    let err = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
     assert!(matches!(err, PackageError::ForbiddenExecutable(_)));
 }
 
@@ -342,7 +351,7 @@ fn arc_16_directory_file_conflict_rejected() {
         ZipEntrySpec::stored("docs", b"file"),
         ZipEntrySpec::stored("docs/readme.txt", b"nested"),
     ]);
-    let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+    let err = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
     assert!(matches!(err, PackageError::InvalidArchive(_)));
 }
 
@@ -357,7 +366,7 @@ fn arc_17_undeclared_wasm_or_js_rejected() {
         ZipEntrySpec::stored("components/policy.wasm", MINIMAL_WASM),
         ZipEntrySpec::stored("components/extra.wasm", MINIMAL_WASM),
     ]);
-    let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+    let err = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
     assert!(matches!(err, PackageError::ForbiddenExecutable(_)));
 
     let zip_js = build_zip(&[
@@ -369,14 +378,15 @@ fn arc_17_undeclared_wasm_or_js_rejected() {
         ZipEntrySpec::stored("components/policy.wasm", MINIMAL_WASM),
         ZipEntrySpec::stored("scripts/extra.mjs", b"export default 1;"),
     ]);
-    let err_js = validate_cmplugin_bytes(&zip_js, dev_policy()).unwrap_err();
+    let err_js =
+        validate_cmplugin_bytes(&zip_js, plugin_package::PackagePolicy::default()).unwrap_err();
     assert!(matches!(err_js, PackageError::ForbiddenExecutable(_)));
 }
 
 #[test]
 fn arc_18_missing_plugin_toml_rejected() {
     let zip = build_zip(&[ZipEntrySpec::stored("README.md", b"no manifest")]);
-    let err = validate_cmplugin_bytes(&zip, dev_policy()).unwrap_err();
+    let err = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()).unwrap_err();
     assert!(matches!(err, PackageError::MissingManifest));
 }
 
@@ -393,7 +403,7 @@ fn arc_19_case_and_unicode_file_vs_implied_dir_collision_rejected() {
         ZipEntrySpec::stored("docs/readme.txt", b"nested"),
     ]);
     assert!(matches!(
-        validate_cmplugin_bytes(&zip_case, dev_policy()),
+        validate_cmplugin_bytes(&zip_case, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidArchive(_) | PackageError::PathCollision { .. })
     ));
 
@@ -408,7 +418,7 @@ fn arc_19_case_and_unicode_file_vs_implied_dir_collision_rejected() {
         ZipEntrySpec::stored("cafe\u{0301}/readme.txt", b"nested"),
     ]);
     assert!(matches!(
-        validate_cmplugin_bytes(&zip_unicode, dev_policy()),
+        validate_cmplugin_bytes(&zip_unicode, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidArchive(_) | PackageError::PathCollision { .. })
     ));
 }
@@ -428,7 +438,7 @@ fn arc_20_deflate_trailing_padding_and_aggregate_ratio_bomb_rejected() {
         padded,
     ]);
     assert!(matches!(
-        validate_cmplugin_bytes(&zip_padded, dev_policy()),
+        validate_cmplugin_bytes(&zip_padded, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidArchive(_) | PackageError::CompressionRatioExceeded(_))
     ));
 
@@ -449,7 +459,7 @@ fn arc_20_deflate_trailing_padding_and_aggregate_ratio_bomb_rejected() {
         ));
     }
     let zip_agg = build_zip(&entries);
-    let mut policy = dev_policy();
+    let mut policy = plugin_package::PackagePolicy::default();
     policy.limits.max_compression_ratio = 50;
     assert!(matches!(
         validate_cmplugin_bytes(&zip_agg, policy),
@@ -486,7 +496,7 @@ fn arc_21_polyglot_lfh_mismatch_special_mode_dir_attr_and_wasm_v1() {
     eocd[16..20].copy_from_slice(&(cd_offset as u32 + shift).to_le_bytes());
     poly.extend_from_slice(&eocd);
     assert!(matches!(
-        validate_cmplugin_bytes(&poly, dev_policy()),
+        validate_cmplugin_bytes(&poly, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidArchive(_))
     ));
 
@@ -494,7 +504,7 @@ fn arc_21_polyglot_lfh_mismatch_special_mode_dir_attr_and_wasm_v1() {
     let mut lfh_mismatch = build_minimal_hook_zip();
     lfh_mismatch[14] ^= 0xFF;
     assert!(matches!(
-        validate_cmplugin_bytes(&lfh_mismatch, dev_policy()),
+        validate_cmplugin_bytes(&lfh_mismatch, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidArchive(_))
     ));
 
@@ -512,7 +522,7 @@ fn arc_21_polyglot_lfh_mismatch_special_mode_dir_attr_and_wasm_v1() {
             entry,
         ]);
         assert!(matches!(
-            validate_cmplugin_bytes(&zip, dev_policy()),
+            validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default()),
             Err(PackageError::ForbiddenExecutable(_))
         ));
     }
@@ -530,7 +540,7 @@ fn arc_21_polyglot_lfh_mismatch_special_mode_dir_attr_and_wasm_v1() {
         fake_dir,
     ]);
     assert!(matches!(
-        validate_cmplugin_bytes(&zip_fake_dir, dev_policy()),
+        validate_cmplugin_bytes(&zip_fake_dir, plugin_package::PackagePolicy::default()),
         Err(PackageError::ForbiddenEntryType { .. })
     ));
 
@@ -553,7 +563,7 @@ fn arc_21_polyglot_lfh_mismatch_special_mode_dir_attr_and_wasm_v1() {
             ZipEntrySpec::stored("components/policy.wasm", bad_wasm),
         ]);
         assert!(matches!(
-            validate_cmplugin_bytes(&zip_bad_wasm, dev_policy()),
+            validate_cmplugin_bytes(&zip_bad_wasm, plugin_package::PackagePolicy::default()),
             Err(PackageError::InvalidManifest(_))
         ));
     }
@@ -571,7 +581,7 @@ fn arc_22_undeclared_cjs_and_case_variant_ui_dir_rejected() {
         ZipEntrySpec::stored("evil.cjs", b"module.exports = 1;"),
     ]);
     assert!(matches!(
-        validate_cmplugin_bytes(&zip_cjs, dev_policy()),
+        validate_cmplugin_bytes(&zip_cjs, plugin_package::PackagePolicy::default()),
         Err(PackageError::ForbiddenExecutable(_))
     ));
 
@@ -586,7 +596,7 @@ fn arc_22_undeclared_cjs_and_case_variant_ui_dir_rejected() {
             ZipEntrySpec::stored(ui_path, b"evil"),
         ]);
         assert!(matches!(
-            validate_cmplugin_bytes(&zip_ui, dev_policy()),
+            validate_cmplugin_bytes(&zip_ui, plugin_package::PackagePolicy::default()),
             Err(PackageError::ForbiddenUiAsset(_) | PackageError::InvalidUiManifest(_))
         ));
     }
@@ -618,7 +628,7 @@ fn arc_23_reader_interrupted_chunked_and_exact_max_package_bytes() {
     }
 
     let zip = build_minimal_hook_zip();
-    let mut exact_policy = dev_policy();
+    let mut exact_policy = plugin_package::PackagePolicy::default();
     exact_policy.limits.max_package_bytes = zip.len() as u64;
     let ok = validate_cmplugin_reader(
         ChunkedInterruptedReader {
@@ -631,7 +641,7 @@ fn arc_23_reader_interrupted_chunked_and_exact_max_package_bytes() {
     .expect("exact max_package_bytes with Interrupted + 1-byte reads must pass");
     assert_eq!(ok.manifest.id, "org.example.hook-demo");
 
-    let mut under_policy = dev_policy();
+    let mut under_policy = plugin_package::PackagePolicy::default();
     under_policy.limits.max_package_bytes = (zip.len() - 1) as u64;
     let err = validate_cmplugin_reader(
         ChunkedInterruptedReader {
@@ -657,7 +667,8 @@ fn arc_24_cd_to_eocd_gap_rejected() {
         gapped.extend_from_slice(&raw_zip[..eocd_pos]);
         gapped.extend_from_slice(smuggled);
         gapped.extend_from_slice(&raw_zip[eocd_pos..]);
-        let err = validate_cmplugin_bytes(&gapped, dev_policy()).unwrap_err();
+        let err =
+            validate_cmplugin_bytes(&gapped, plugin_package::PackagePolicy::default()).unwrap_err();
         assert!(
             matches!(err, PackageError::InvalidArchive(_)),
             "expected InvalidArchive for CD-to-EOCD gap of {} bytes, got {err:?}",

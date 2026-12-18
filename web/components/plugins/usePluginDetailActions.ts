@@ -1,5 +1,5 @@
-import type React from "react";
 import { useNavigate } from "react-router-dom";
+import { uninstallPrompt } from "./plugin-uninstall";
 
 import { useConfirm, useToast } from "@/components/feedback";
 import {
@@ -10,7 +10,6 @@ import {
   grantPermissions,
   grantPluginUiTrust,
   isPluginConfigEditable,
-  listPluginTaskReceipts,
   newIdempotencyKey,
   notifyPluginsChanged,
   type PluginDetailView as PluginDetailData,
@@ -24,7 +23,6 @@ import {
   revokePermissions,
   revokePluginUiTrust,
   runPluginTask,
-  type TaskReceiptView,
   type UiDescriptorView,
   type UiTrustPreparationView,
   uninstallPlugin,
@@ -44,7 +42,6 @@ export interface DetailActionsArgs {
   setTrustPrep: (v: UiTrustPreparationView | null) => void;
   setReauthPassword: (v: string) => void;
   setTrustBusy: (v: boolean) => void;
-  setReceiptsByTask: React.Dispatch<React.SetStateAction<Record<string, TaskReceiptView[]>>>;
   loadAll: () => Promise<void>;
 }
 
@@ -66,16 +63,7 @@ function usePluginTrustAndLifecycleActions(args: DetailActionsArgs) {
       if (!ok) return;
     }
     if (action === "uninstall") {
-      const res = await confirm({
-        title: `卸载插件「${detail.name}」？`,
-        description: "卸载后将移除插件版本与授权。",
-        confirmLabel: "卸载",
-        tone: "danger",
-        checkbox: {
-          label: "同时删除插件私有数据",
-          description: "一并清除该插件保存的配置、密钥和状态数据",
-        },
-      });
+      const res = await confirm(uninstallPrompt(detail.name));
       if (!res.ok) return;
       removePrivateData = res.checked;
     }
@@ -231,7 +219,7 @@ function usePluginTaskActions(args: DetailActionsArgs) {
   async function handleRunTask(task: PluginTaskView) {
     if (!task.enabled) {
       toast.error("任务已停用，请先启用再运行");
-      return;
+      return false;
     }
     args.setBusyAction(`task:${task.id}`);
     try {
@@ -240,11 +228,10 @@ function usePluginTaskActions(args: DetailActionsArgs) {
         toast.info(`已触发任务 ${task.id} (${op.state})`);
       }
       ensureOperationSucceeded(await waitOperationTerminal(op));
-      const rc = await listPluginTaskReceipts(pluginId, task.id);
-      args.setReceiptsByTask((prev) => ({ ...prev, [task.id]: rc.items }));
-      await loadAll();
+      return true;
     } catch (err) {
       toast.error((err as Error).message || "触发任务失败");
+      return false;
     } finally {
       args.setBusyAction(null);
     }

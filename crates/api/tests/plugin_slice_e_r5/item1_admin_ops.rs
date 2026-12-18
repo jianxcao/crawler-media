@@ -136,7 +136,7 @@ async fn slice_e_r5_item1a_cancel_and_resume_enforce_write_admission_and_reject_
         false,
         &["kv"],
     );
-    let up1 = env.upload_pkg(&zip1, None, "up-r5-st1").await;
+    let up1 = env.upload_pkg(&zip1, "up-r5-st1").await;
     let (term_op, term_rev) =
         seed_staged_install_op(&env, "org.example.r5-term-st", &up1, 10, true);
     let (st_term, _, b_term) = env
@@ -166,7 +166,7 @@ async fn assert_staged_resume_enforces_post_lock_admission(env: &HttpEnv) {
         false,
         &["kv"],
     );
-    let up2 = env.upload_pkg(&zip2, None, "up-r5-st2").await;
+    let up2 = env.upload_pkg(&zip2, "up-r5-st2").await;
     let (q_op, q_rev) = seed_staged_install_op(env, "org.example.r5-adm-st", &up2, 11, false);
 
     let store_bg = env.state.store();

@@ -94,17 +94,14 @@ fn build_site_cfg_task_zip(id: &str, version: &str, perms: &[&str]) -> (Vec<u8>,
 }
 
 fn sha256_hex_of_pkg(bytes: &[u8]) -> String {
-    let policy = plugin_package::PackagePolicy {
-        dev_mode: true,
-        ..Default::default()
-    };
+    let policy = plugin_package::PackagePolicy::default();
     validate_cmplugin_bytes(bytes, &policy)
         .unwrap()
         .package_sha256_hex
 }
 
 async fn prep_install_http(env: &HttpEnv, zip: &[u8], tag: &str) -> Value {
-    let up = env.upload_pkg(zip, None, &format!("up-{tag}")).await;
+    let up = env.upload_pkg(zip, &format!("up-{tag}")).await;
     let uid = up["upload_id"].as_str().unwrap();
     let (st, b) = post_write(
         env,
@@ -188,7 +185,7 @@ async fn slice_d_r3_item1_zero_capability_manifest_enforces_grant_bounds() {
     env.enable_dev_mode().await;
 
     let pid_zero = "org.example.r3-zerocap";
-    env.install_pkg(&task_pkg(pid_zero, "1.0.0", &[]), None, json!([]))
+    env.install_pkg(&task_pkg(pid_zero, "1.0.0", &[]), json!([]))
         .await;
     let zero_prep = format!("/api/v1/plugins/{pid_zero}/permissions/prepare");
     let (st_ok, b_ok) = post_prep(&env, &zero_prep, json!({ "requested_grants": [] })).await;
@@ -206,7 +203,7 @@ async fn slice_d_r3_item1_zero_capability_manifest_enforces_grant_bounds() {
 
     let pid_tx = "org.example.r3-granttx";
     let rev_tx = env
-        .install_pkg(&task_pkg(pid_tx, "1.0.0", &["kv"]), None, json!([]))
+        .install_pkg(&task_pkg(pid_tx, "1.0.0", &["kv"]), json!([]))
         .await["revision"]
         .as_i64()
         .unwrap();
@@ -242,7 +239,7 @@ async fn slice_d_r3_item2_object_site_scope_and_app_write_revalidation() {
 
     let pid_perm = "org.example.r3-perm-scope";
     let zip_perm = task_pkg(pid_perm, "1.0.0", &["read:sites"]);
-    let rev_perm = env.install_pkg(&zip_perm, None, json!([])).await["revision"]
+    let rev_perm = env.install_pkg(&zip_perm, json!([])).await["revision"]
         .as_i64()
         .unwrap();
     let perm_prep = format!("/api/v1/plugins/{pid_perm}/permissions/prepare");
@@ -304,10 +301,10 @@ async fn assert_install_and_upgrade_site_deletion_races(env: &HttpEnv, prep_i: &
     let pid_up = "org.example.r3-up-scope";
     let z1 = task_pkg(pid_up, "1.0.0", &["read:sites"]);
     let z2 = task_pkg(pid_up, "1.1.0", &["read:sites"]);
-    let rev_u = env.install_pkg(&z1, None, json!([])).await["revision"]
+    let rev_u = env.install_pkg(&z1, json!([])).await["revision"]
         .as_i64()
         .unwrap();
-    let uid_u2 = env.upload_pkg(&z2, None, "up-r3-u2").await["upload_id"]
+    let uid_u2 = env.upload_pkg(&z2, "up-r3-u2").await["upload_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -407,14 +404,14 @@ async fn slice_d_r3_item3_recovery_validates_scopes_and_gcs_failed_resume_artifa
     let pid_cfg = "org.example.r3-rec-cfg";
     let (z1, sr) = build_site_cfg_task_zip(pid_cfg, "1.0.0", &["kv"]);
     let (z2, _) = build_site_cfg_task_zip(pid_cfg, "1.1.0", &["kv"]);
-    let rev1 = env.install_pkg(&z1, None, json!([])).await["revision"]
+    let rev1 = env.install_pkg(&z1, json!([])).await["revision"]
         .as_i64()
         .unwrap();
     let site_c = env.insert_site("RecCfgSite");
     let saved = store
         .save_plugin_config(pid_cfg, rev1, &sr, &json!({ "site_id": site_c }))
         .unwrap();
-    let up_c2 = env.upload_pkg(&z2, None, "up-rec-c2").await;
+    let up_c2 = env.upload_pkg(&z2, "up-rec-c2").await;
     let u_c2 = up_c2["upload_id"].as_str().unwrap();
     let prep_c = prep_upgrade_http(
         &env,
@@ -443,10 +440,10 @@ async fn slice_d_r3_item3_recovery_validates_scopes_and_gcs_failed_resume_artifa
     let pid_ug = "org.example.r3-rec-ug";
     let zu1 = task_pkg(pid_ug, "1.0.0", &["read:sites"]);
     let zu2 = task_pkg(pid_ug, "1.1.0", &["read:sites"]);
-    let rev_ug = env.install_pkg(&zu1, None, json!([])).await["revision"]
+    let rev_ug = env.install_pkg(&zu1, json!([])).await["revision"]
         .as_i64()
         .unwrap();
-    let up_ug2 = env.upload_pkg(&zu2, None, "up-rec-ug2").await;
+    let up_ug2 = env.upload_pkg(&zu2, "up-rec-ug2").await;
     let prep_ug = prep_upgrade_http(
         &env,
         (
@@ -501,7 +498,7 @@ async fn assert_resume_install_scope_and_gc(env: &HttpEnv, dead_obj: PluginGrant
     let store = env.state.store();
     let pid_ri1 = "org.example.r3-rec-inst1";
     let zi1 = task_pkg(pid_ri1, "1.0.0", &["read:sites"]);
-    let up_i1 = env.upload_pkg(&zi1, None, "up-ri1").await;
+    let up_i1 = env.upload_pkg(&zi1, "up-ri1").await;
     let h_i1 = up_i1["hash"].as_str().unwrap().to_string();
     let pre_pkg_dir = store.data_dir().join("plugins/packages").join(&h_i1);
     std::fs::create_dir_all(&pre_pkg_dir).unwrap();
@@ -613,7 +610,7 @@ async fn burst_identical_posts(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn slice_d_r3_item5_concurrent_identical_retry_revoke_trust_key_and_enable_dev_mode() {
+async fn slice_d_r3_item5_concurrent_identical_retry_enable_developer_mode() {
     let env = Arc::new(HttpEnv::new().await);
 
     for round in 0..4u64 {
@@ -653,30 +650,6 @@ async fn slice_d_r3_item5_concurrent_identical_retry_revoke_trust_key_and_enable
         )
         .await;
         assert_ok(st_d, &b_d, StatusCode::ACCEPTED);
-    }
-
-    for round in 0..4u64 {
-        let key = pkg::TestSigningKey::generate(9300 + round);
-        let pinned = env.pin_trust_key(&key, &format!("r3-k-{round}")).await;
-        let kid = pinned["key_id"].as_str().unwrap();
-        let krev = pinned["revision"].as_i64().unwrap();
-        let reauth = env.reauth("trust-key:revoke").await;
-        let replies = burst_identical_posts(
-            &env,
-            format!("/api/v1/plugin-trust-keys/{kid}/revoke"),
-            krev,
-            format!("r3-rev-idem-{round}"),
-            json!({ "reason": "rotate", "reauth_token": reauth }),
-        )
-        .await;
-        let mut op_id: Option<String> = None;
-        for (st, b) in replies {
-            let cur = assert_ok(st, &b, StatusCode::ACCEPTED)["operation_id"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            assert_eq!(op_id.get_or_insert(cur.clone()), &cur);
-        }
     }
 }
 
@@ -718,7 +691,6 @@ async fn slice_d_r3_item6_site_relative_disabled_site_and_boost_downloader_scope
     let detail = env
         .install_pkg(
             &zip,
-            None,
             json!([
                 { "capability": "http", "scope": "Global", "sensitive": false },
                 { "capability": "read:boost", "scope": { "Object": { "kind": "downloader", "id": format!("  {dl_id}  ") } }, "sensitive": false }

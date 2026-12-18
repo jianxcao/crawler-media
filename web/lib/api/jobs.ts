@@ -151,6 +151,11 @@ export function parseMaintenanceReport(report: string | null | undefined): Maint
 /** 任务中心的视图模型 = 任务定义（组件引用名保持旧名 JobView）。 */
 export type JobView = JobDef;
 
+export function pluginJobSettingsPath(pluginId?: string | null): string {
+  return pluginId ? `/settings/plugins/${encodeURIComponent(pluginId)}?tab=tasks` : "/settings/plugins";
+}
+
+
 /** 活跃（未终结）任务状态集合：用于轮询「还有没有任务在跑」。 */
 export const ACTIVE_JOB_STATUSES = new Set<JobStatus>(["queued", "running"]);
 

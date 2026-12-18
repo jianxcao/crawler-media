@@ -275,7 +275,6 @@ async fn in_flight_fences_generations_across_disabled_upgrade_grant_and_startup_
     let inst = env
         .install_pkg(
             &zip1,
-            None,
             json!([{ "capability": "endpoints", "scope": "Global", "sensitive": false }]),
         )
         .await;
@@ -283,7 +282,7 @@ async fn in_flight_fences_generations_across_disabled_upgrade_grant_and_startup_
 
     // Upgrade v1 -> v2 while still `InstalledDisabled` (`gen` advances 0 -> 1)
     let zip2 = build_ep_submit_zip(pid, "1.1.0");
-    let up2 = env.upload_pkg(&zip2, None, "r9-gf-up2").await;
+    let up2 = env.upload_pkg(&zip2, "r9-gf-up2").await;
     let (st_p, _, b_p) = env
         .send(req_json(
             "POST",
@@ -349,7 +348,7 @@ async fn non_credential_bound_endpoint_propagates_site_id_and_validates_live_aut
         { "capability": "endpoints", "scope": "Global", "sensitive": false },
         { "capability": "command:site.verify-session", "scope": { "Site": site_a.to_string() }, "sensitive": false }
     ]);
-    let ep_inst = env.install_pkg(&ep_zip, None, ep_grants).await;
+    let ep_inst = env.install_pkg(&ep_zip, ep_grants).await;
     env.enable_plugin(
         ep_pid,
         ep_inst["revision"].as_i64().unwrap(),
@@ -457,7 +456,7 @@ async fn non_credential_bound_task_propagates_site_id_to_guest_and_ports() {
         { "capability": "blob", "scope": "Global", "sensitive": false },
         { "capability": "command:site.check-in", "scope": { "Site": site_a.to_string() }, "sensitive": false }
     ]);
-    let tk_inst = env.install_pkg(&tk_zip, None, tk_grants).await;
+    let tk_inst = env.install_pkg(&tk_zip, tk_grants).await;
     env.enable_plugin(
         tk_pid,
         tk_inst["revision"].as_i64().unwrap(),
@@ -550,7 +549,7 @@ async fn foreground_resume_syncs_registry_snapshot_after_draining_to_disabled() 
         ("config.schema.json", empty_schema.as_bytes()),
         ("sites/custom.yaml", yaml.as_bytes()),
     ]);
-    let inst = env.install_pkg(&zip, None, json!([])).await;
+    let inst = env.install_pkg(&zip, json!([])).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r9-rs-en")
         .await;
     let prof_key = format!("plugin:{pid}/r9regsite");

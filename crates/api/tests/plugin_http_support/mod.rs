@@ -13,7 +13,6 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use domain::{Site, SiteId, UserId};
 use downloader::MemoryDownloader;
 use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
-use pkg::TestSigningKey;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -176,48 +175,14 @@ impl HttpEnv {
         assert_ok(st, &body, StatusCode::OK)
     }
 
-    pub async fn pin_trust_key(&self, key: &TestSigningKey, label: &str) -> Value {
-        let (st_p, _, b_p) = self
-            .send(req_json(
-                "POST",
-                "/api/v1/plugin-trust-keys/prepare",
-                Some(TOKEN),
-                &[],
-                Some(json!({ "public_key": key.public_key_str, "label": label })),
-            ))
-            .await;
-        let prep = assert_ok(st_p, &b_p, StatusCode::OK);
-        let reauth = self.reauth("trust-key:create").await;
-        let idem = format!("tk-create-{}", Uuid::new_v4());
-        let (st_c, _, b_c) = self
-            .send(req_json(
-                "POST",
-                "/api/v1/plugin-trust-keys",
-                Some(TOKEN),
-                &[("if-match", "\"0\""), ("idempotency-key", &idem)],
-                Some(json!({
-                    "label": label,
-                    "public_key": prep["public_key"],
-                    "fingerprint": prep["fingerprint"],
-                    "consent_token": prep["consent_token"],
-                    "reauth_token": reauth,
-                })),
-            ))
-            .await;
-        assert_ok(st_c, &b_c, StatusCode::CREATED)
-    }
-
-    pub async fn upload_pkg(&self, pkg: &[u8], sig: Option<&str>, key: &str) -> Value {
+    pub async fn upload_pkg(&self, pkg: &[u8], key: &str) -> Value {
         let upload_id = Uuid::new_v4().to_string();
         let reauth = self.reauth("plugin:upload").await;
-        let mut parts: Vec<(&str, Option<&str>, &[u8])> = vec![
+        let parts: Vec<(&str, Option<&str>, &[u8])> = vec![
             ("upload_id", None, upload_id.as_bytes()),
             ("file", Some("plugin.cmplugin"), pkg),
             ("reauth_token", None, reauth.as_bytes()),
         ];
-        if let Some(s) = sig {
-            parts.push(("signature", Some("plugin.minisig"), s.as_bytes()));
-        }
         let req = req_multipart(
             "/api/v1/plugin-uploads",
             Some(TOKEN),
@@ -229,9 +194,9 @@ impl HttpEnv {
         assert_ok(st, &body, StatusCode::CREATED)
     }
 
-    pub async fn install_pkg(&self, pkg: &[u8], sig: Option<&str>, grants: Value) -> Value {
+    pub async fn install_pkg(&self, pkg: &[u8], grants: Value) -> Value {
         let up_key = format!("up-{}", Uuid::new_v4());
-        let up = self.upload_pkg(pkg, sig, &up_key).await;
+        let up = self.upload_pkg(pkg, &up_key).await;
         let upload_id = up["upload_id"].as_str().unwrap();
         let prep_key = format!("prep-{}", Uuid::new_v4());
         let (st_p, _, b_p) = self

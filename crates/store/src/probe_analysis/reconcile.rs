@@ -139,6 +139,15 @@ fn create_reconciliation_successor(
     };
     // A cursor transfer may also take over an outstanding capture. Only that
     // exact owner can pass on explicit intent, never an ordinary past result.
+    let raw: Option<String> = tx.query_row(
+        "SELECT sampling_plan_json FROM probe_job_units WHERE job_id=?1 AND file_id=?2",
+        params![previous, file],
+        |r| r.get(0),
+    )?;
+    let plan = raw
+        .as_deref()
+        .map(|raw| super::deferred::inherit_prior_attempts(tx, &previous, &file, raw))
+        .transpose()?;
     let owner = super::deferred::pending_owner(tx, &file)?;
     tx.execute("INSERT INTO probe_jobs(id,kind,media_id,season,scope_key,status,total,created_at_ms)
         SELECT ?1,'fingerprint_probe',media_id,season,'ledger:'||?2,'queued',1,?4 FROM probe_jobs WHERE id=?3",
@@ -149,8 +158,8 @@ fn create_reconciliation_successor(
         SELECT ?1,file_id,kind,1,
                CASE WHEN job_id=?5 THEN reuse_fingerprint_cache ELSE 1 END,
                CASE WHEN job_id=?5 THEN overwrite_markers ELSE 0 END,
-               'queued',1,'analysis',sampling_plan_json,analysis_context_json,?4,file_revision,source_version
-        FROM probe_job_units WHERE job_id=?2 AND file_id=?3",params![new_job,previous,file,state,owner])?;
+               'queued',1,'analysis',?6,analysis_context_json,?4,file_revision,source_version
+        FROM probe_job_units WHERE job_id=?2 AND file_id=?3",params![new_job,previous,file,state,owner,plan])?;
     super::deferred::forget(tx, &file)?;
     Ok(Some((new_job, file, state)))
 }
@@ -362,7 +371,10 @@ impl crate::LibraryConnection<'_> {
             )? {
                 continue;
             }
-            let plan = history.reusable_plan(&candidate.context);
+            let plan = history
+                .reusable_plan(&candidate.context)
+                .map(|raw| super::deferred::inherit_prior_attempts(tx, &history.job_id, id, raw))
+                .transpose()?;
             if candidate.context.sampling_mode == "adaptive" && plan.is_none() {
                 // A real current result can still be reconsidered. Let the
                 // usual capture path pin a plan instead of feeding Analysis NULL.

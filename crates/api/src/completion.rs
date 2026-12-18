@@ -3,7 +3,9 @@
 //! `SubscribeSearch` JobDef so finished shows stop firing empty search rounds;
 //! editing/resuming or losing a library file reactivates it.
 
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use domain::{Coverage, MediaId, MediaKind, Subscribe, SubscribeId};
 
@@ -93,11 +95,17 @@ fn completion_units(state: &ApiState, subscribe: &Subscribe, cached_only: bool) 
             } else {
                 match state.catalog.metadata(MediaKind::Tv, tmdb_id) {
                     Ok(Some(meta)) => meta,
-                    Ok(None) => return CompletionUnits::NotComplete,
-                    Err(_) => return CompletionUnits::Indeterminate,
+                    Ok(None) | Err(_) => return CompletionUnits::Indeterminate,
                 }
             };
-            if !meta.status.as_deref().is_some_and(is_ended_show_status) {
+            let Some(status) = meta
+                .status
+                .as_deref()
+                .filter(|status| !status.trim().is_empty())
+            else {
+                return CompletionUnits::Indeterminate;
+            };
+            if !is_ended_show_status(status) {
                 return CompletionUnits::NotComplete;
             }
             let episodes = if cached_only {
@@ -136,12 +144,6 @@ fn completion_units(state: &ApiState, subscribe: &Subscribe, cached_only: bool) 
     }
 }
 
-/// Every unit of a bounded (or TMDB-ended open-window), non-wash coverage owns
-/// a file that still exists.
-pub(crate) fn library_complete(state: &ApiState, subscribe: &Subscribe) -> bool {
-    library_complete_state(state, subscribe, false) == CompletionCheck::Complete
-}
-
 pub(crate) fn library_complete_state(
     state: &ApiState,
     subscribe: &Subscribe,
@@ -150,45 +152,95 @@ pub(crate) fn library_complete_state(
     if subscribe.wash_cut {
         return CompletionCheck::Incomplete;
     }
-    units_on_disk_state(state, subscribe, cached_only)
+    observe_completion(state, subscribe, cached_only).check
 }
 
-/// Every unit of the coverage has a fact whose file exists.
-/// Unlike `library_complete`, wash-cut subscriptions are not excluded.
-pub(crate) fn units_on_disk(state: &ApiState, subscribe: &Subscribe) -> bool {
-    units_on_disk_state(state, subscribe, false) == CompletionCheck::Complete
+struct CompletionEvidence {
+    check: CompletionCheck,
+    snapshot: Option<store::SubscribeLibrarySnapshot>,
 }
 
-fn units_on_disk_state(
+impl CompletionEvidence {
+    fn without_snapshot(check: CompletionCheck) -> Self {
+        Self {
+            check,
+            snapshot: None,
+        }
+    }
+
+    fn is_current(&self, state: &ApiState) -> Result<bool, store::StoreError> {
+        match &self.snapshot {
+            Some(snapshot) => state
+                .store
+                .subscribe_snapshot_is_current(snapshot, &Default::default()),
+            None => Ok(true),
+        }
+    }
+}
+
+fn observe_completion(
     state: &ApiState,
     subscribe: &Subscribe,
     cached_only: bool,
-) -> CompletionCheck {
-    // G-L1: only facts inside the subscription's target library count.
+) -> CompletionEvidence {
     let units = match completion_units(state, subscribe, cached_only) {
         CompletionUnits::Units(units) => units,
-        CompletionUnits::NotComplete => return CompletionCheck::Incomplete,
-        CompletionUnits::Indeterminate => return CompletionCheck::Indeterminate,
+        CompletionUnits::NotComplete => {
+            return CompletionEvidence::without_snapshot(CompletionCheck::Incomplete);
+        }
+        CompletionUnits::Indeterminate => {
+            return CompletionEvidence::without_snapshot(CompletionCheck::Indeterminate);
+        }
     };
     let kind = match subscribe.coverage {
-        Coverage::Movie => domain::MediaKind::Movie,
-        Coverage::Tv { .. } => domain::MediaKind::Tv,
+        Coverage::Movie => MediaKind::Movie,
+        Coverage::Tv { .. } => MediaKind::Tv,
     };
-    let Ok(facts) =
-        crate::subscribe_library_read::read_subscribe_library_facts(state, subscribe, kind)
-    else {
-        return CompletionCheck::Indeterminate;
+    // Reuse one filesystem result per path, including the selected saved
+    // destinations. Permission/timeouts must not look like confirmed loss.
+    let seen = RefCell::new(HashMap::<PathBuf, bool>::new());
+    let indeterminate = Cell::new(false);
+    let present = |path: &Path| {
+        *seen
+            .borrow_mut()
+            .entry(path.to_path_buf())
+            .or_insert_with(|| match state.file_stats.metadata(path) {
+                Ok(meta) => meta.is_file(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    tracing::debug!(subscribe_id=%subscribe.id, %error, "无法确认订阅文件是否存在");
+                    indeterminate.set(true);
+                    false
+                }
+            })
     };
-    let all_present = units.iter().all(|(season, episode)| {
-        facts
-            .get(*season, *episode)
+    let observation = match crate::subscribe_library_read::observe_subscribe_library_facts_with(
+        state, subscribe, kind, &present,
+    ) {
+        Ok(observation) => observation,
+        Err(error) => {
+            tracing::debug!(subscribe_id=%subscribe.id, %error, "无法观测订阅完成状态");
+            return CompletionEvidence::without_snapshot(CompletionCheck::Indeterminate);
+        }
+    };
+    let mut all_present = true;
+    for (season, episode) in units {
+        all_present &= observation
+            .facts
+            .get(season, episode)
             .and_then(|fact| fact.path.as_deref())
-            .is_some_and(|path| std::path::Path::new(path).exists())
-    });
-    if all_present {
+            .is_some_and(|path| present(Path::new(path)));
+    }
+    let check = if all_present {
         CompletionCheck::Complete
+    } else if indeterminate.get() {
+        CompletionCheck::Indeterminate
     } else {
         CompletionCheck::Incomplete
+    };
+    CompletionEvidence {
+        check,
+        snapshot: Some(observation.snapshot),
     }
 }
 
@@ -202,46 +254,77 @@ pub(crate) fn current_is_unchanged(
         && state.store.get_subscribe(expected.id)?.as_ref() == Some(expected))
 }
 
-/// After Transfer / search, publish completion only for the Subscribe observed.
-/// The returned value includes this call's own accepted state transition.
-pub(crate) fn mark_if_complete(state: &ApiState, subscribe: &Subscribe) -> Option<Subscribe> {
-    if subscribe.tracking_state == "paused" {
-        return None;
-    }
-    let complete = library_complete(state, subscribe);
-    let accepted = {
-        let guard = state.subscribe_guard(subscribe.id);
-        let _guard = guard.lock();
-        match accept_completion(state, subscribe, complete) {
-            Ok(accepted) => accepted?,
-            Err(error) => {
-                tracing::warn!(subscribe_id = %subscribe.id, %error, "更新订阅追踪状态失败");
-                return None;
-            }
-        }
-    };
-    if complete {
-        crate::subscribe_job_sync::sync_now_best_effort(state, accepted.id);
-        create_next_season(state, &accepted);
-    }
-    Some(accepted)
+pub(crate) struct PublishedCompletion {
+    subscribe: Subscribe,
+    snapshot: store::SubscribeLibrarySnapshot,
+    pub(crate) should_notify: bool,
 }
 
-fn accept_completion(
+/// One accepted, verified observation governs both tracking and the notice.
+/// Do not read the catalog or filesystem after publishing the result.
+pub(crate) fn publish_completion(
     state: &ApiState,
     subscribe: &Subscribe,
-    complete: bool,
-) -> Result<Option<Subscribe>, store::StoreError> {
-    if !current_is_unchanged(state, subscribe)? {
+) -> Result<Option<PublishedCompletion>, store::StoreError> {
+    if subscribe.tracking_state == "paused" {
         return Ok(None);
     }
-    let mut accepted = subscribe.clone();
-    if complete && accepted.tracking_state == "active" {
-        accepted.tracking_state = COMPLETED.into();
-        state.store.update_subscribe(&accepted)?;
-        tracing::info!(subscribe_id = %subscribe.id, "订阅已全部入库，标记 completed，后续搜索跳过索引站");
+    let evidence = observe_completion(state, subscribe, false);
+    if evidence.check == CompletionCheck::Indeterminate {
+        return Ok(None);
     }
-    Ok(Some(accepted))
+    let complete = evidence.check == CompletionCheck::Complete;
+    let (accepted, should_notify, changed) = {
+        let guard = state.subscribe_guard(subscribe.id);
+        let _guard = guard.lock();
+        if !current_is_unchanged(state, subscribe)? || !evidence.is_current(state)? {
+            return Ok(None);
+        }
+        let mut accepted = subscribe.clone();
+        let state_changed = if complete && !accepted.wash_cut && accepted.tracking_state == "active"
+        {
+            accepted.tracking_state = COMPLETED.into();
+            true
+        } else if !complete && accepted.tracking_state == COMPLETED {
+            accepted.tracking_state = "active".into();
+            true
+        } else {
+            false
+        };
+        if state_changed {
+            state.store.update_subscribe(&accepted)?;
+            tracing::info!(subscribe_id=%subscribe.id, tracking_state=%accepted.tracking_state, "订阅入库状态已更新");
+        }
+        let key = completion_notice_key(subscribe.id);
+        let notify = if !complete {
+            state.store.delete_setting(&key)?;
+            false
+        } else if state.store.get_setting(&key)?.is_none() {
+            state.store.put_setting(&key, "1")?;
+            true
+        } else {
+            false
+        };
+        (accepted, notify, state_changed)
+    };
+    if changed || accepted.tracking_state == COMPLETED {
+        crate::subscribe_job_sync::sync_now_best_effort(state, accepted.id);
+    }
+    let Some(snapshot) = evidence.snapshot.filter(|_| complete) else {
+        return Ok(None);
+    };
+    if accepted.tracking_state == COMPLETED {
+        create_next_season(state, &accepted, &snapshot);
+    }
+    Ok(Some(PublishedCompletion {
+        subscribe: accepted,
+        snapshot,
+        should_notify,
+    }))
+}
+
+fn completion_notice_key(id: SubscribeId) -> String {
+    format!("subscribe.completed:{id}")
 }
 
 fn auto_next_key(id: domain::SubscribeId) -> String {
@@ -268,7 +351,11 @@ pub(crate) fn set_auto_next_season(state: &ApiState, id: domain::SubscribeId, on
 /// G-M3: once a single-season subscription completes and the catalog lists
 /// season S+1, create one open subscription for it (copying filter, library,
 /// downloader and wash settings). Idempotent. Call without the store lock.
-fn create_next_season(state: &ApiState, subscribe: &Subscribe) {
+fn create_next_season(
+    state: &ApiState,
+    subscribe: &Subscribe,
+    snapshot: &store::SubscribeLibrarySnapshot,
+) {
     let Coverage::Tv { season, .. } = subscribe.coverage else {
         return;
     };
@@ -305,10 +392,11 @@ fn create_next_season(state: &ApiState, subscribe: &Subscribe) {
     let published = {
         let guard = state.subscribe_guard(subscribe.id);
         let _guard = guard.lock();
-        publish_next_season(state, subscribe, &media, next)
+        publish_next_season(state, subscribe, &media, next, snapshot)
     };
     match published {
         Ok(Some(created)) => {
+            crate::subscribe_job_sync::sync_now_best_effort(state, created);
             tracing::info!(subscribe_id = %subscribe.id, next_subscribe = %created, season = next, "已自动创建下一季订阅");
             crate::worker::notify(
                 state,
@@ -337,9 +425,11 @@ fn publish_next_season(
     subscribe: &Subscribe,
     media: &domain::Media,
     next: u32,
+    snapshot: &store::SubscribeLibrarySnapshot,
 ) -> Result<Option<domain::SubscribeId>, crate::subscribe_create::CreateError> {
     let store = state.store.as_ref();
     if !current_is_unchanged(state, subscribe)?
+        || !store.subscribe_snapshot_is_current(snapshot, &Default::default())?
         || !next_season_enabled(store, subscribe.id)?
         || store.get_media(subscribe.media_id)?.as_ref() != Some(media)
     {
@@ -353,8 +443,8 @@ fn publish_next_season(
         episode_to: None,
     };
     follow.tracking_state = "active".into();
-    match crate::subscribe_create::create(state, media.clone(), follow, None) {
-        Ok((_, created)) => {
+    match crate::subscribe_create::create_followup_with_pending_jobs(store, media.clone(), follow) {
+        Ok(created) => {
             store.put_setting(&next_created_key(subscribe.id), &created.id.to_string())?;
             store.put_setting(&auto_next_key(created.id), "1")?;
             Ok(Some(created.id))
@@ -372,7 +462,8 @@ pub(crate) fn skip_search(state: &ApiState, subscribe: &mut Subscribe) -> bool {
     if subscribe.tracking_state != COMPLETED {
         return false;
     }
-    match library_complete_state(state, subscribe, false) {
+    let evidence = observe_completion(state, subscribe, false);
+    match evidence.check {
         CompletionCheck::Complete => {
             crate::subscribe_job_sync::sync_now_best_effort(state, subscribe.id);
             return true;
@@ -383,7 +474,7 @@ pub(crate) fn skip_search(state: &ApiState, subscribe: &mut Subscribe) -> bool {
         }
         CompletionCheck::Incomplete => {}
     }
-    let revived = reactivate_completed_subscribe(state, subscribe);
+    let revived = reactivate_completed_subscribe(state, subscribe, Some(&evidence));
     match revived {
         Some(active) => {
             *subscribe = active;
@@ -393,11 +484,20 @@ pub(crate) fn skip_search(state: &ApiState, subscribe: &mut Subscribe) -> bool {
     }
 }
 
-fn reactivate_completed_subscribe(state: &ApiState, subscribe: &Subscribe) -> Option<Subscribe> {
+fn reactivate_completed_subscribe(
+    state: &ApiState,
+    subscribe: &Subscribe,
+    evidence: Option<&CompletionEvidence>,
+) -> Option<Subscribe> {
     let active = {
         let guard = state.subscribe_guard(subscribe.id);
         let _guard = guard.lock();
-        match current_is_unchanged(state, subscribe) {
+        match current_is_unchanged(state, subscribe).and_then(|current| {
+            if !current {
+                return Ok(false);
+            }
+            evidence.map_or(Ok(true), |evidence| evidence.is_current(state))
+        }) {
             Ok(true) => {}
             Ok(false) => return None,
             Err(error) => {
@@ -414,7 +514,7 @@ fn reactivate_completed_subscribe(state: &ApiState, subscribe: &Subscribe) -> Op
         // L4: the completion notice may fire again after the next completion.
         if let Err(error) = state
             .store
-            .delete_setting(&format!("subscribe.completed:{}", subscribe.id))
+            .delete_setting(&completion_notice_key(subscribe.id))
         {
             tracing::warn!(subscribe_id = %subscribe.id, %error, "清除订阅完成通知标记失败");
         }
@@ -469,7 +569,7 @@ fn reactivate_completed_candidates(state: &ApiState, candidates: Vec<Subscribe>)
         // `active` so the next search round re-verifies with live catalog instead of
         // remaining permanently stuck `completed` with its search job disabled.
         if library_complete_state(state, &subscribe, true) != CompletionCheck::Complete {
-            let _ = reactivate_completed_subscribe(state, &subscribe);
+            let _ = reactivate_completed_subscribe(state, &subscribe, None);
         }
     }
 }
@@ -479,18 +579,20 @@ fn reactivate_completed_candidates(state: &ApiState, candidates: Vec<Subscribe>)
 /// library files and downloader torrents untouched.
 pub(crate) fn auto_delete_completed_if_enabled(
     state: &ApiState,
-    subscribe: &Subscribe,
+    completion: &PublishedCompletion,
     caller_holds_active_transfer: bool,
 ) -> bool {
+    let subscribe = &completion.subscribe;
     if subscribe.tracking_state != COMPLETED || !auto_delete_completed_enabled(state.store.as_ref())
     {
         return false;
     }
-    match delete_completed_subscription_only(
+    match delete_completed(
         state,
         subscribe.id,
         Some(subscribe),
         caller_holds_active_transfer,
+        Some(&completion.snapshot),
     ) {
         Ok(deleted) => deleted,
         Err(error) => {
@@ -500,38 +602,46 @@ pub(crate) fn auto_delete_completed_if_enabled(
     }
 }
 
-/// Delete a single `completed` subscription's records and `SubscribeSearch` JobDef
-/// without touching any library files or downloader torrents.
+/// Manual cleanup operates only on completed rows, with no filesystem effects.
 pub(crate) fn delete_completed_subscription_only(
     state: &ApiState,
     id: SubscribeId,
     expected: Option<&Subscribe>,
     caller_holds_active_transfer: bool,
 ) -> Result<bool, store::StoreError> {
-    let guard = state.subscribe_guard(id);
-    let _guard = guard.lock();
-    if state.subscribe_is_deleting(id) {
-        return Ok(false);
-    }
-    // Unless the caller itself holds the `ActiveTransfer` guard for `id`, never
-    // delete a subscription while a Transfer round is actively placing files for it.
-    if !caller_holds_active_transfer && state.active_transfers.lock().contains(&id) {
-        return Ok(false);
-    }
+    delete_completed(state, id, expected, caller_holds_active_transfer, None)
+}
+
+fn delete_completed(
+    state: &ApiState,
+    id: SubscribeId,
+    expected: Option<&Subscribe>,
+    caller_holds_active_transfer: bool,
+    snapshot: Option<&store::SubscribeLibrarySnapshot>,
+) -> Result<bool, store::StoreError> {
     let store = state.store.as_ref();
-    let Some(current) = store.get_subscribe(id)? else {
-        return Ok(false);
-    };
-    if current.tracking_state != COMPLETED {
-        return Ok(false);
-    }
-    if let Some(expected) = expected
-        && current != *expected
     {
-        return Ok(false);
-    }
-    if !store.delete_subscribe(id)? {
-        return Ok(false);
+        let guard = state.subscribe_guard(id);
+        let _guard = guard.lock();
+        if state.subscribe_is_deleting(id)
+            || (!caller_holds_active_transfer && state.active_transfers.lock().contains(&id))
+        {
+            return Ok(false);
+        }
+        let Some(current) = store.get_subscribe(id)? else {
+            return Ok(false);
+        };
+        if current.tracking_state != COMPLETED || expected.is_some_and(|sub| &current != sub) {
+            return Ok(false);
+        }
+        if let Some(snapshot) = snapshot
+            && !store.subscribe_snapshot_is_current(snapshot, &Default::default())?
+        {
+            return Ok(false);
+        }
+        if !store.delete_subscribe(id)? {
+            return Ok(false);
+        }
     }
     match store.subscribe_jobs_cleanup(id) {
         Ok(Some(generation)) => {
@@ -545,7 +655,7 @@ pub(crate) fn delete_completed_subscription_only(
         }
     }
     for key in [
-        format!("subscribe.completed:{id}"),
+        completion_notice_key(id),
         auto_next_key(id),
         next_created_key(id),
     ] {

@@ -1,11 +1,10 @@
 use crate::archive::{ExtractedEntry, extract_zip_entries, read_bounded_bytes};
-use crate::minisign::{hex_lower, verify_minisign};
+use crate::digest::hex_lower;
 use crate::ui_manifest::validate_ui_manifest_with_policy;
 use crate::yaml_guard::reject_yaml_anchors_and_aliases;
 use crate::{
-    PackageError, PackagePolicy, PluginManifest, SignatureStatus, SignatureVerification,
-    UiAssetManifest, UiManifest, ValidatedConfigSchema, validate_config_schema,
-    validate_manifest_toml_with_policy,
+    PackageError, PackagePolicy, PluginManifest, UiAssetManifest, UiManifest,
+    ValidatedConfigSchema, validate_config_schema, validate_manifest_toml_with_policy,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -82,7 +81,6 @@ pub struct ValidatedUiBundle {
 pub struct ValidatedPackage {
     pub package_sha256: [u8; 32],
     pub package_sha256_hex: String,
-    pub signature: SignatureVerification,
     pub manifest: PluginManifest,
     pub manifest_json: String,
     pub config_schema: ValidatedConfigSchema,
@@ -131,8 +129,6 @@ pub fn validate_cmplugin_reader<R: Read>(
 ) -> Result<ValidatedPackage, PackageError> {
     let policy = policy.borrow();
     let bounded = read_bounded_bytes(reader, &policy.limits)?;
-    let signature =
-        verify_package_signature(&bounded.package_sha256, &bounded.package_sha256_hex, policy)?;
     let entries = extract_zip_entries(&bounded.raw, &policy.limits)?;
 
     let manifest_entry = entries
@@ -171,7 +167,6 @@ pub fn validate_cmplugin_reader<R: Read>(
     Ok(ValidatedPackage {
         package_sha256: bounded.package_sha256,
         package_sha256_hex: bounded.package_sha256_hex,
-        signature,
         credential_bound: manifest.credential_binding.is_some(),
         state_schema: manifest.state_schema,
         manifest,
@@ -186,21 +181,6 @@ pub fn validate_cmplugin_reader<R: Read>(
         site_yaml_bytes,
         ui_asset_bytes,
     })
-}
-
-fn verify_package_signature(
-    package_sha256: &[u8; 32],
-    package_sha256_hex: &str,
-    policy: &PackagePolicy,
-) -> Result<SignatureVerification, PackageError> {
-    match &policy.detached_signature {
-        Some(sig_text) => verify_minisign(package_sha256, sig_text, &policy.trust_keys),
-        None if policy.dev_mode => Ok(SignatureVerification {
-            status: SignatureStatus::UnsignedDevMode,
-            package_sha256_hex: package_sha256_hex.to_string(),
-        }),
-        None => Err(PackageError::SignatureRequired),
-    }
 }
 
 fn read_and_validate_schema(

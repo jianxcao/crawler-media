@@ -85,7 +85,20 @@ pub(super) fn sync_task_binding_with_handles(
     jobs: &crate::JobsWriter,
     binding: &PluginTaskBinding,
 ) -> Result<(), PluginServiceError> {
-    let plugin = store.get_plugin(&binding.plugin_id)?;
+    let reservation = jobs.reserve()?;
+    let (plugin, current) = store.with_read_snapshot(
+        &[store::Db::App],
+        crate::http::store_wait::STORE_READ_WAIT,
+        || -> Result<_, StoreError> {
+            Ok((
+                store.get_plugin(&binding.plugin_id)?,
+                store.get_plugin_task_binding_by_id(binding.binding_id)?,
+            ))
+        },
+    )??;
+    let Some(current) = current else {
+        return Ok(());
+    };
     // Enabling can still succeed at this same generation. Closing its
     // fence now would make any subsequent projection permanently stale.
     if plugin.as_ref().is_some_and(|p| {
@@ -100,18 +113,15 @@ pub(super) fn sync_task_binding_with_handles(
             && p.desired_enabled
             && p.generation == binding.generation
     });
-    let Some(current) = store.get_plugin_task_binding_by_id(binding.binding_id)? else {
-        return Ok(());
-    };
     if current.generation != binding.generation
         || current.definition_revision != binding.definition_revision
         || !current.projection_pending()
     {
         return Ok(());
     }
+    // Deleted bindings cannot be read after their cleanup acquired admission.
     let binding_id = PluginTaskBindingId::from_uuid(current.binding_id);
     let def_id = {
-        let reservation = jobs.reserve()?;
         let queue = reservation.acquire()?;
         let proj = if plugin_active {
             queue.project_plugin_task(&task_spec(binding_id, &current))?
@@ -126,6 +136,7 @@ pub(super) fn sync_task_binding_with_handles(
         }
         proj.fence.def_id
     };
+    drop(reservation);
     acknowledge_projection(store, &current, def_id)
 }
 

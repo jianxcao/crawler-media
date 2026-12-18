@@ -73,7 +73,7 @@ async fn setup_narrow_plugin(
     env.enable_dev_mode().await;
     let pkg = build_task_package_custom(plugin_id, "1.0.0", 1, false, None, false, permissions);
     let grants_json = serde_json::to_value(&grants).unwrap();
-    let detail = env.install_pkg(&pkg, None, grants_json).await;
+    let detail = env.install_pkg(&pkg, grants_json).await;
     env.enable_plugin(plugin_id, detail["revision"].as_i64().unwrap(), "en-narrow")
         .await;
     env.get_plugin_rev(plugin_id).await
@@ -88,8 +88,7 @@ fn setup_registered_narrow_plugin(store: &Store, plugin_id: &str, grants: Vec<Pl
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "unused".into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: false,
     };

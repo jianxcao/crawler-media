@@ -10,8 +10,7 @@ fn meta(id: &str, hash: &str) -> PluginVersionMetadata {
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "/pkg/a".into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: false,
     }
@@ -39,7 +38,7 @@ fn enable_plugin(store: &Store, p: &PluginRecord) -> PluginRecord {
 }
 
 #[test]
-fn plugins_page_and_config_summary_enforce_bounds_redaction_and_reader_pool() {
+fn plugins_page_and_config_summary_enforce_bounds_and_reader_pool() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(dir.path()).unwrap());
     store.set_plugin_developer_mode(true, 0, "admin").unwrap();
@@ -62,25 +61,21 @@ fn plugins_page_and_config_summary_enforce_bounds_redaction_and_reader_pool() {
     assert_eq!(page2.next_cursor, None);
 
     let p = store.get_plugin("org.example.p000").unwrap().unwrap();
-    let cfg_auth = store.issue_plugin_config_authority(&p, None).unwrap();
-    let p = store
-        .save_plugin_config_with_secrets(
-            &cfg_auth,
-            p.revision,
-            "1",
-            &serde_json::json!({"public":true}),
-            &[PluginSecretUpdate {
-                key: "api_secret".into(),
-                change: PluginSecretChange::Replace(b"super-secret-plaintext-token".to_vec()),
-            }],
-        )
+    let values = serde_json::json!({"enabled": false, "count": 0, "label": ""});
+    let configured = store
+        .save_plugin_config(&p.plugin_id, p.revision, "schema-1", &values)
         .unwrap();
-    let enabled = enable_plugin(&store, &p);
+    assert!(matches!(
+        store.save_plugin_config(&p.plugin_id, p.revision, "schema-2", &serde_json::json!({})),
+        Err(StoreError::Plugin(PluginError::Conflict))
+    ));
+    let enabled = enable_plugin(&store, &configured);
     let summary = store.get_plugin_config_summary(&enabled.plugin_id).unwrap();
-    assert_eq!(summary.secrets.len(), 1);
-    assert!(summary.secrets[0].configured);
-    assert_eq!(summary.secrets[0].key, "api_secret");
-    assert!(!format!("{summary:?}").contains("super-secret-plaintext-token"));
+    assert_eq!(summary.revision, enabled.revision);
+    assert_eq!(summary.config_revision, configured.config_revision);
+    let config = summary.config.unwrap();
+    assert_eq!(config.schema_revision, "schema-1");
+    assert_eq!(config.values, values);
 
     let (tx_locked, rx_locked) = mpsc::channel();
     let (tx_release, rx_release) = mpsc::channel();
@@ -107,9 +102,10 @@ fn plugins_page_and_config_summary_enforce_bounds_redaction_and_reader_pool() {
         store
             .get_plugin_config_summary(&enabled.plugin_id)
             .unwrap()
-            .secrets
-            .len(),
-        1
+            .config
+            .unwrap()
+            .values,
+        values
     );
     assert!(matches!(
         store.get_plugin_config_summary("missing-plugin"),
@@ -185,7 +181,7 @@ fn task_bindings_operations_and_audit_queries_return_redacted_pages() {
 }
 
 #[test]
-fn task_receipts_audit_cursor_and_secret_debug_redaction() {
+fn task_receipts_audit_cursor_and_payload_redaction() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     store.set_plugin_developer_mode(true, 0, "admin").unwrap();
@@ -296,10 +292,4 @@ fn task_receipts_audit_cursor_and_secret_debug_redaction() {
         .unwrap();
     assert_eq!(a_page2.items.len(), 2);
     assert_eq!(a_page2.next_cursor, None);
-
-    let secret_update = PluginSecretUpdate {
-        key: "token".into(),
-        change: PluginSecretChange::Replace(b"my-raw-secret-value".to_vec()),
-    };
-    assert!(!format!("{secret_update:?}").contains("my-raw-secret-value"));
 }

@@ -71,8 +71,6 @@ mod plugin_quota;
 mod plugin_scoped_results;
 #[path = "plugin_staged_install.rs"]
 mod plugin_staged_install;
-#[path = "plugin_trust_keys.rs"]
-mod plugin_trust_keys;
 #[path = "probe_counter_transitions.rs"]
 mod probe_counter_transitions;
 #[path = "probe_publication.rs"]

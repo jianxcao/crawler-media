@@ -163,7 +163,7 @@ async fn plugin_enable_disable_revoke_uninstall_updates_registry_snapshot() {
         {"capability": "indexer:provide", "scope": "Global", "sensitive": false},
         {"capability": "maintenance:provide", "scope": "Global", "sensitive": false}
     ]);
-    let installed = env.install_pkg(&pkg, None, grants).await;
+    let installed = env.install_pkg(&pkg, grants).await;
     let gen0 = env.state.indexer().snapshot().generation();
 
     let enabled_op = env
@@ -249,7 +249,7 @@ async fn colliding_provider_candidate_is_rejected_without_mutating_snapshot() {
         {"capability": "indexer:provide", "scope": "Global", "sensitive": false},
         {"capability": "maintenance:provide", "scope": "Global", "sensitive": false}
     ]);
-    let installed = env.install_pkg(&pkg, None, grants).await;
+    let installed = env.install_pkg(&pkg, grants).await;
     let before = env.state.indexer().snapshot();
 
     let if_match = format!("\"{}\"", installed["revision"].as_i64().unwrap());
@@ -286,7 +286,7 @@ async fn startup_recovery_restores_enabled_plugin_providers_and_overlay_profiles
         {"capability": "indexer:provide", "scope": "Global", "sensitive": false},
         {"capability": "maintenance:provide", "scope": "Global", "sensitive": false}
     ]);
-    let installed = env.install_pkg(&pkg, None, grants).await;
+    let installed = env.install_pkg(&pkg, grants).await;
     let op = env
         .enable_plugin(
             "org.example.recov",
@@ -552,7 +552,7 @@ async fn upgrade_to_non_provider_and_rollback_remove_stale_providers_from_snapsh
         {"capability": "indexer:provide", "scope": "Global", "sensitive": false},
         {"capability": "maintenance:provide", "scope": "Global", "sensitive": false}
     ]);
-    let inst = env.install_pkg(&pkg1, None, grants1).await;
+    let inst = env.install_pkg(&pkg1, grants1).await;
     let hash1 = inst["package_hash"].as_str().unwrap().to_string();
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "en-u1")
         .await;
@@ -569,7 +569,7 @@ async fn upgrade_to_non_provider_and_rollback_remove_stale_providers_from_snapsh
     );
 
     let pkg2 = build_non_provider_task_package(pid, "2.0.0");
-    let up2 = env.upload_pkg(&pkg2, None, "up-u2").await;
+    let up2 = env.upload_pkg(&pkg2, "up-u2").await;
     let rev1 = env.get_plugin_rev(pid).await;
     prepare_and_switch_pkg(
         &env,
@@ -625,7 +625,7 @@ async fn failed_switch_after_drain_and_maintenance_only_sync_evict_providers() {
         {"capability": "read:sites", "scope": "Global", "sensitive": false},
         {"capability": "maintenance:provide", "scope": "Global", "sensitive": false}
     ]);
-    let inst = env.install_pkg(&pkg, None, grants).await;
+    let inst = env.install_pkg(&pkg, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "en-mo")
         .await;
     assert!(
@@ -681,7 +681,7 @@ async fn ungranted_indexer_and_maintenance_plugins_are_not_registered_in_snapsho
         {"capability": "http", "scope": "Global", "sensitive": false},
         {"capability": "read:sites", "scope": "Global", "sensitive": false}
     ]);
-    let inst = env.install_pkg(&pkg, None, grants).await;
+    let inst = env.install_pkg(&pkg, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "en-ng-1")
         .await;
     let snap1 = env.state.indexer().snapshot();

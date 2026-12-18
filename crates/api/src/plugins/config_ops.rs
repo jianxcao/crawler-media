@@ -1,10 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
-
-use plugin_package::{SecretWriteAction, validate_config_schema};
-use store::plugins::{
-    PluginError, PluginLifecycle, PluginSecretChange, PluginSecretMetadata, PluginSecretUpdate,
-    PluginSecurityScope, PluginSubject,
-};
+use plugin_package::{ValidatedConfigSchema, validate_config_schema};
+use store::plugins::{PluginError, PluginLifecycle, PluginSubject};
 use store::{App, StoreError};
 
 use super::idempotency::{check_idempotent_replay, validate_idempotency_input};
@@ -16,47 +11,7 @@ use super::types::{
 };
 use crate::management::ApiState;
 
-fn validate_secret_actions_for_scopes<L: ConfigObjectLookup>(
-    lookup: &L,
-    schema: &plugin_package::ValidatedConfigSchema,
-    values: &serde_json::Value,
-    secrets: &BTreeMap<String, SecretWriteAction>,
-    stored_secrets: &[PluginSecretMetadata],
-    credential_bound: bool,
-    specific_site: Option<domain::SiteId>,
-) -> Result<(serde_json::Value, Vec<PluginSecretUpdate>), PluginServiceError> {
-    let resolved = resolve_config_write_for_scopes(
-        lookup,
-        schema,
-        Some(values),
-        secrets,
-        stored_secrets,
-        credential_bound,
-        specific_site,
-    )?
-    .map_err(|fields| {
-        PluginServiceError::config_invalid("configuration validation failed", fields)
-    })?;
-    let updates = resolved
-        .secret_updates
-        .into_iter()
-        .map(|u| PluginSecretUpdate {
-            key: u.key,
-            change: match u.change {
-                SecretWriteAction::Keep => PluginSecretChange::Keep,
-                SecretWriteAction::Replace(v) => PluginSecretChange::Replace(v.into_bytes()),
-                SecretWriteAction::Clear => PluginSecretChange::Clear,
-            },
-        })
-        .collect();
-    Ok((resolved.public_values, updates))
-}
-
 pub(super) trait ConfigObjectLookup {
-    fn observe_site(
-        &self,
-        id: domain::SiteId,
-    ) -> Result<Option<store::SiteObservation>, PluginServiceError>;
     fn site_exists(&self, site_id: domain::SiteId) -> Result<bool, StoreError>;
     fn downloader_exists(&self, dl_id: domain::DownloaderId) -> Result<bool, StoreError>;
 }
@@ -66,19 +21,9 @@ pub(super) trait PluginConfigLookup: ConfigObjectLookup {
         &self,
         id: &str,
     ) -> Result<Option<store::plugins::PluginConfig>, StoreError>;
-    fn get_plugin_config_summary(
-        &self,
-        id: &str,
-    ) -> Result<store::plugins::PluginConfigSummary, StoreError>;
 }
 
 impl ConfigObjectLookup for App<'_> {
-    fn observe_site(
-        &self,
-        id: domain::SiteId,
-    ) -> Result<Option<store::SiteObservation>, PluginServiceError> {
-        Ok(App::observe_site(self, id)?)
-    }
     fn site_exists(&self, site_id: domain::SiteId) -> Result<bool, StoreError> {
         Ok(App::observe_site(self, site_id)?.is_some())
     }
@@ -96,21 +41,9 @@ impl PluginConfigLookup for App<'_> {
     ) -> Result<Option<store::plugins::PluginConfig>, StoreError> {
         App::get_plugin_config(self, id)
     }
-    fn get_plugin_config_summary(
-        &self,
-        id: &str,
-    ) -> Result<store::plugins::PluginConfigSummary, StoreError> {
-        App::get_plugin_config_summary(self, id)
-    }
 }
 
 impl ConfigObjectLookup for store::Store {
-    fn observe_site(
-        &self,
-        id: domain::SiteId,
-    ) -> Result<Option<store::SiteObservation>, PluginServiceError> {
-        Ok(store::Store::observe_site(self, id)?)
-    }
     fn site_exists(&self, site_id: domain::SiteId) -> Result<bool, StoreError> {
         Ok(store::Store::observe_site(self, site_id)?.is_some())
     }
@@ -128,122 +61,6 @@ impl PluginConfigLookup for store::Store {
     ) -> Result<Option<store::plugins::PluginConfig>, StoreError> {
         store::Store::get_plugin_config(self, id)
     }
-    fn get_plugin_config_summary(
-        &self,
-        id: &str,
-    ) -> Result<store::plugins::PluginConfigSummary, StoreError> {
-        store::Store::get_plugin_config_summary(self, id)
-    }
-}
-
-pub(super) fn is_live_secret_scope<L: ConfigObjectLookup>(
-    lookup: &L,
-    credential_bound: bool,
-    specific_site: Option<domain::SiteId>,
-    scope: &PluginSecurityScope,
-) -> Result<bool, PluginServiceError> {
-    if !credential_bound {
-        return Ok(scope == &PluginSecurityScope::global());
-    }
-    let Some(sid) = scope.site_id() else {
-        return Ok(false);
-    };
-    if specific_site.is_some_and(|s| s != sid) {
-        return Ok(false);
-    }
-    let obs = lookup.observe_site(sid)?;
-    Ok(obs.is_some_and(|o| &PluginSecurityScope::for_site(&o) == scope))
-}
-
-pub(super) fn live_secret_keys_by_scope<L: ConfigObjectLookup>(
-    lookup: &L,
-    secrets: &[PluginSecretMetadata],
-    credential_bound: bool,
-    specific_site: Option<domain::SiteId>,
-) -> Result<Vec<(PluginSecurityScope, BTreeSet<String>)>, PluginServiceError> {
-    let mut by_scope: Vec<(PluginSecurityScope, BTreeSet<String>)> = Vec::new();
-    for s in secrets {
-        if s.configured && is_live_secret_scope(lookup, credential_bound, specific_site, &s.scope)?
-        {
-            if let Some((_, keys)) = by_scope.iter_mut().find(|(sc, _)| sc == &s.scope) {
-                keys.insert(s.key.clone());
-            } else {
-                let mut keys = BTreeSet::new();
-                keys.insert(s.key.clone());
-                by_scope.push((s.scope.clone(), keys));
-            }
-        }
-    }
-    Ok(by_scope)
-}
-
-/// None selects schema defaults; Some({}) is an explicit empty public config.
-pub(super) fn resolve_config_write_for_scopes<L: ConfigObjectLookup>(
-    lookup: &L,
-    schema: &plugin_package::ValidatedConfigSchema,
-    values: Option<&serde_json::Value>,
-    actions: &BTreeMap<String, SecretWriteAction>,
-    secrets: &[PluginSecretMetadata],
-    credential_bound: bool,
-    specific_site: Option<domain::SiteId>,
-) -> Result<
-    Result<plugin_package::ValidatedConfigWrite, Vec<plugin_package::SchemaFieldError>>,
-    PluginServiceError,
-> {
-    let by_scope = live_secret_keys_by_scope(lookup, secrets, credential_bound, specific_site)?;
-    let defaults;
-    let values = if let Some(values) = values {
-        values
-    } else {
-        // The union only activates public object parents. Never use it to
-        // satisfy required secrets: each candidate below uses a single scope.
-        let active = by_scope
-            .iter()
-            .flat_map(|(_, keys)| keys.iter().cloned())
-            .collect();
-        defaults = match schema.materialize_public_defaults(&active) {
-            Ok(values) => values,
-            Err(errors) => return Ok(Err(errors)),
-        };
-        &defaults
-    };
-    if !credential_bound || specific_site.is_some() {
-        let keys = by_scope
-            .into_iter()
-            .next()
-            .map(|(_, k)| k)
-            .unwrap_or_default();
-        return Ok(schema.resolve_config_write(values, actions, &keys));
-    }
-    let empty = BTreeSet::new();
-    let mut fallback_errs = match schema.resolve_config_write(values, actions, &empty) {
-        Ok(resolved) => return Ok(Ok(resolved)),
-        Err(errs) => errs,
-    };
-    for (_, scope_keys) in &by_scope {
-        match schema.resolve_config_write(values, actions, scope_keys) {
-            Ok(resolved) => return Ok(Ok(resolved)),
-            Err(errs) if errs.len() < fallback_errs.len() => fallback_errs = errs,
-            Err(_) => {}
-        }
-    }
-    Ok(Err(fallback_errs))
-}
-
-fn live_configured_secret_keys_for_redaction<L: ConfigObjectLookup>(
-    lookup: &L,
-    secrets: &[PluginSecretMetadata],
-    credential_bound: bool,
-    specific_site: Option<domain::SiteId>,
-) -> Result<BTreeSet<String>, PluginServiceError> {
-    let mut keys = BTreeSet::new();
-    for s in secrets {
-        if s.configured && is_live_secret_scope(lookup, credential_bound, specific_site, &s.scope)?
-        {
-            keys.insert(s.key.clone());
-        }
-    }
-    Ok(keys)
 }
 
 pub(super) fn validate_config_object_grants<L: ConfigObjectLookup>(
@@ -307,27 +124,6 @@ pub(super) fn validate_config_object_grants<L: ConfigObjectLookup>(
         }
     }
     Ok(())
-}
-
-fn resolve_config_scope(
-    app: &App<'_>,
-    plugin: &store::plugins::PluginRecord,
-    credential_bound: bool,
-    site_id: Option<domain::SiteId>,
-) -> Result<store::plugins::PluginConfigAuthority, PluginServiceError> {
-    if !credential_bound {
-        return Ok(app.issue_plugin_config_authority(plugin, None)?);
-    }
-    let sid = site_id.ok_or_else(|| {
-        PluginServiceError::invalid(
-            "plugin.scope_invalid",
-            "credential-bound plugin config update requires site_id",
-        )
-    })?;
-    let obs = app.observe_site(sid)?.ok_or_else(|| {
-        PluginServiceError::invalid("plugin.scope_invalid", "referenced site_id does not exist")
-    })?;
-    Ok(app.issue_plugin_config_authority(plugin, Some(&obs))?)
 }
 
 fn sync_interval_secs_task_binding_in_app(
@@ -421,68 +217,25 @@ fn apply_config_update_tx(
             Vec::new(),
         ));
     }
-    let specific_site = if ver.credential_bound {
-        if let Some(sid) = input.site_id
-            && app.observe_site(sid)?.is_none()
-        {
-            return Err(PluginServiceError::invalid(
-                "plugin.scope_invalid",
-                "referenced site_id does not exist",
-            ));
-        }
-        input.site_id
-    } else {
-        None
-    };
-    let summary = app.get_plugin_config_summary(pid)?;
-    let (public_values, secret_updates) = validate_secret_actions_for_scopes(
-        app,
-        &schema,
-        &input.values,
-        &input.secrets,
-        &summary.secrets,
-        ver.credential_bound,
-        specific_site,
+    let public_values = checked_values(app, &schema, &input.values)?;
+    let updated = app.save_plugin_config(
+        pid,
+        input.expected_revision,
+        schema.schema_revision(),
+        &public_values,
     )?;
-    validate_config_object_grants(app, &public_values)?;
-    let updated = if secret_updates.is_empty() {
-        app.save_plugin_config(
-            pid,
-            input.expected_revision,
-            schema.schema_revision(),
-            &public_values,
-        )?
-    } else {
-        let auth = resolve_config_scope(app, &p, ver.credential_bound, input.site_id)?;
-        app.save_plugin_config_with_secrets(
-            &auth,
-            input.expected_revision,
-            schema.schema_revision(),
-            &public_values,
-            &secret_updates,
-        )?
-    };
     let (updated_binding, task_revision_change) =
         match sync_interval_secs_task_binding_in_app(app, &updated, &public_values)? {
             Some((binding, change)) => (Some(binding), Some(change)),
             None => (None, None),
         };
-    let after_summary = app.get_plugin_config_summary(pid)?;
-    let after_keys = live_configured_secret_keys_for_redaction(
-        app,
-        &after_summary.secrets,
-        ver.credential_bound,
-        specific_site,
-    )?;
-    let redacted = schema.redact_config(&public_values, &after_keys);
     Ok((
         PluginConfigView {
             plugin_id: pid.to_string(),
             revision: updated.revision,
             config_revision: updated.config_revision,
             schema_revision: schema.schema_revision().to_string(),
-            values: redacted.values,
-            secrets: redacted.secrets,
+            values: public_values,
             task_revision_change,
         },
         updated_binding,
@@ -569,25 +322,17 @@ impl PluginService {
                 .map_err(|e| PluginServiceError::Io(e.to_string()))?;
             let schema = validate_config_schema(&raw_schema).map_err(map_package_err)?;
             let summary = store.get_plugin_config_summary(&pid)?;
-            let configured_keys = live_configured_secret_keys_for_redaction(
-                store,
-                &summary.secrets,
-                ver.credential_bound,
-                None,
-            )?;
             let values = summary
                 .config
                 .as_ref()
                 .map(|c| c.values.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
-            let redacted = schema.redact_config(&values, &configured_keys);
             Ok(PluginConfigView {
                 plugin_id: pid,
                 revision: summary.revision,
                 config_revision: summary.config_revision,
                 schema_revision: schema.schema_revision().to_string(),
-                values: redacted.values,
-                secrets: redacted.secrets,
+                values,
                 task_revision_change: None,
             })
         })
@@ -619,17 +364,7 @@ impl PluginService {
                     Vec::new(),
                 ));
             }
-            let summary = store.get_plugin_config_summary(&pid)?;
-            let (public_values, _) = validate_secret_actions_for_scopes(
-                store,
-                &schema,
-                &input.values,
-                &input.secrets,
-                &summary.secrets,
-                ver.credential_bound,
-                None,
-            )?;
-            validate_config_object_grants(store, &public_values)?;
+            let public_values = checked_values(store, &schema, &input.values)?;
             Ok(ConfigValidationView {
                 valid: true,
                 schema_revision: schema.schema_revision().to_string(),
@@ -694,9 +429,20 @@ impl PluginService {
     }
 }
 
-pub(super) fn validate_config_for_enable<L: PluginConfigLookup>(
+pub(super) fn checked_values<L: ConfigObjectLookup>(
     lookup: &L,
-    plugin_id: &str,
+    schema: &ValidatedConfigSchema,
+    values: &serde_json::Value,
+) -> Result<serde_json::Value, PluginServiceError> {
+    let values = schema.validate_values(values, true).map_err(|fields| {
+        PluginServiceError::config_invalid("configuration validation failed", fields)
+    })?;
+    validate_config_object_grants(lookup, &values)?;
+    Ok(values)
+}
+
+pub(super) fn effective_public_config<L: ConfigObjectLookup>(
+    lookup: &L,
     version: &store::plugins::PluginVersionMetadata,
     saved_config: Option<&store::plugins::PluginConfig>,
 ) -> Result<store::plugins::PluginConfig, (&'static str, String)> {
@@ -709,37 +455,23 @@ pub(super) fn validate_config_for_enable<L: PluginConfigLookup>(
         })?;
     let schema =
         validate_config_schema(&raw_schema).map_err(|e| ("config-invalid", e.to_string()))?;
-    let summary = lookup
-        .get_plugin_config_summary(plugin_id)
-        .map_err(|e| ("config-invalid", e.to_string()))?;
-    let resolved = resolve_config_write_for_scopes(
-        lookup,
-        &schema,
-        saved_config.map(|c| &c.values),
-        &BTreeMap::new(),
-        &summary.secrets,
-        version.credential_bound,
-        None,
-    )
-    .map_err(|e| ("config-invalid", e.to_string()))?
-    .map_err(|fields| {
-        (
-            "config-invalid",
-            fields
-                .into_iter()
-                .map(|f| format!("{}: {}", f.path, f.message))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
-    })?;
-    validate_config_object_grants(lookup, &resolved.public_values)
-        .map_err(|e| ("scope-invalid", e.to_string()))?;
+    let empty = serde_json::json!({});
+    let values = schema
+        .validate_values(saved_config.map_or(&empty, |c| &c.values), true)
+        .map_err(|fields| {
+            (
+                "config-invalid",
+                fields
+                    .into_iter()
+                    .map(|field| format!("{}: {}", field.path, field.message))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
+    validate_config_object_grants(lookup, &values).map_err(|e| ("scope-invalid", e.to_string()))?;
     Ok(store::plugins::PluginConfig {
-        schema_revision: saved_config.map_or_else(
-            || schema.schema_revision().to_string(),
-            |c| c.schema_revision.clone(),
-        ),
+        schema_revision: schema.schema_revision().to_string(),
         revision: saved_config.map_or(0, |c| c.revision),
-        values: resolved.public_values,
+        values,
     })
 }

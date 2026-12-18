@@ -7,18 +7,10 @@ use crate::{App, Store, StoreError};
 use rusqlite::{OptionalExtension, params};
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PluginSecretMetadata {
-    pub scope: PluginSecurityScope,
-    pub key: String,
-    pub configured: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct PluginConfigSummary {
     pub revision: i64,
     pub config_revision: i64,
     pub config: Option<PluginConfig>,
-    pub secrets: Vec<PluginSecretMetadata>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,9 +56,6 @@ fn subject_kind_label(subject_json: &str) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(subject_json) {
         if val.get("User").is_some() {
             return "user".into();
-        }
-        if val.get("EndpointKey").is_some() {
-            return "endpoint-key".into();
         }
         if val.get("Task").is_some() {
             return "task".into();
@@ -160,41 +149,12 @@ impl App<'_> {
     pub fn get_plugin_config_summary(&self, id: &str) -> Result<PluginConfigSummary, StoreError> {
         let tx = crate::read_tx(self.app)?;
         let p = self.get_plugin(id)?.ok_or(PluginError::NotFound)?;
-        let active_ver = self
-            .get_plugin_version(id, &p.package_hash)?
-            .ok_or(PluginError::NotFound)?;
         let config = self.get_plugin_config(id)?;
-        let mut stmt = tx.prepare(
-            "SELECT security_scope,key FROM plugin_config_secrets WHERE plugin_id=?1 ORDER BY security_scope,key",
-        )?;
-        let raw = stmt
-            .query_map([id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        let mut secrets = Vec::new();
-        for (scope_raw, key) in raw {
-            let scope = PluginSecurityScope::from_key(&scope_raw)?;
-            if scope.site_id().is_some() != active_ver.credential_bound {
-                continue;
-            }
-            match scope.validate(self, false) {
-                Ok(()) => secrets.push(PluginSecretMetadata {
-                    scope,
-                    key,
-                    configured: true,
-                }),
-                Err(StoreError::Plugin(PluginError::StaleAuthority)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
         tx.commit()?;
         Ok(PluginConfigSummary {
             revision: p.revision,
             config_revision: p.config_revision,
             config,
-            secrets,
         })
     }
 
@@ -405,50 +365,76 @@ impl App<'_> {
             plugin_id: plugin_id.into(),
             task_id: task_id.into(),
         })?;
-        // Runtime commands are scoped by the task subject. Admin requests
-        // retain their actor subject for idempotency and record the target
-        // task in a host-generated cause. Do not match client request paths.
+        let run_cause = format!("task-run:{plugin_id}:{task_id}");
+        let update_cause = format!("task-update:{plugin_id}:{task_id}");
+        // Admin requests retain their actor subject; their task target comes
+        // from a host-generated cause, not the client request.
+        const SCOPE: &str = "o.plugin_id=?1 AND
+            (o.subject=?2 OR (c.command_class='management'
+                AND ((o.kind='task-run' AND c.cause_id=?3)
+                     OR (o.kind='task-update' AND c.cause_id=?4))))";
         let tx = crate::read_tx(self.app)?;
-        let mut stmt = tx.prepare(
+        let cursor = after
+            .map(|id| {
+                tx.query_row(
+                    &format!(
+                        "SELECT o.created_at,o.rowid FROM plugin_operations o
+                        JOIN plugin_commands c ON c.operation_id=o.operation_id
+                        WHERE {SCOPE} AND o.operation_id=?5"
+                    ),
+                    params![plugin_id, subject, run_cause, update_cause, id.to_string()],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    StoreError::from(PluginError::Invalid("invalid task receipt cursor"))
+                })
+            })
+            .transpose()?;
+        let window = if cursor.is_some() {
+            "AND (o.created_at,o.rowid) < (?7,?8)"
+        } else {
+            ""
+        };
+        let mut stmt = tx.prepare(&format!(
             "SELECT o.operation_id,o.kind,o.generation,o.state,o.phase,c.effect,
                     c.target_scopes,o.created_at,o.updated_at,result.value
              FROM plugin_operations o
              JOIN plugin_commands c ON c.operation_id=o.operation_id
-             LEFT JOIN settings result ON result.key=?7 || o.operation_id
+             LEFT JOIN settings result ON result.key=?5 || o.operation_id
                AND c.command_class='management' AND o.kind='task-run'
                AND o.state='succeeded' AND o.phase='dispatched'
-             WHERE o.operation_id>?2 AND o.plugin_id=?4
-               AND (o.subject=?1 OR (c.command_class='management'
-                    AND ((o.kind='task-run' AND c.cause_id=?5)
-                         OR (o.kind='task-update' AND c.cause_id=?6))))
-             ORDER BY o.operation_id LIMIT ?3",
-        )?;
+             WHERE {SCOPE} {window}
+             ORDER BY o.created_at DESC,o.rowid DESC LIMIT ?6",
+        ))?;
+        let prefix = super::staged_operations::RESULT_PREFIX;
+        let count = (cap + 1) as i64;
+        let mut binds: Vec<&dyn rusqlite::ToSql> = vec![
+            &plugin_id,
+            &subject,
+            &run_cause,
+            &update_cause,
+            &prefix,
+            &count,
+        ];
+        if let Some((timestamp, rowid)) = &cursor {
+            binds.extend([timestamp as &dyn rusqlite::ToSql, rowid]);
+        }
         let raw = stmt
-            .query_map(
-                params![
-                    subject,
-                    after.map(|id| id.to_string()).unwrap_or_default(),
-                    (cap + 1) as i64,
-                    plugin_id,
-                    format!("task-run:{plugin_id}:{task_id}"),
-                    format!("task-update:{plugin_id}:{task_id}"),
-                    super::staged_operations::RESULT_PREFIX,
-                ],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<i64>>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, Option<String>>(9)?,
-                    ))
-                },
-            )?
+            .query_map(rusqlite::params_from_iter(binds), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         tx.commit()?;

@@ -357,17 +357,12 @@ function renderConfig(t: TestContext) {
   return { server, onSaved };
 }
 
-async function replaceSecret() {
-  fireEvent.change(screen.getByLabelText("api_key 操作"), { target: { value: "replace" } });
-  fireEvent.change(await screen.findByLabelText("api_key 新密钥"), { target: { value: "fake-private-input" } });
-}
-
 function submitConfig() {
   fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
 }
 
-test("PluginConfigHost preserves unsaved edits on 400 validation error and clears secret fields on PluginConfigRestartError without double-toasting", async (t) => {
-  const { server } = renderConfig(t);
+test("PluginConfigHost preserves unsaved edits on 400 validation error and reports PluginConfigRestartError without double-toasting", async (t) => {
+  const { server, onSaved } = renderConfig(t);
   const nameInput = (await screen.findByDisplayValue("original")) as HTMLInputElement;
   server.validationError = "地址格式不被允许";
   fireEvent.change(nameInput, { target: { value: "draft" } });
@@ -375,21 +370,19 @@ test("PluginConfigHost preserves unsaved edits on 400 validation error and clear
   await screen.findByText("地址格式不被允许");
   assert.equal(nameInput.value, "draft");
 
+  await waitFor(() => assert.equal(onSaved.mock.callCount(), 1));
+  await waitFor(() => assert.equal((screen.getByRole("button", { name: "保存配置" }) as HTMLButtonElement).disabled, false));
   server.validationError = "";
   server.failEnable = true;
-  await replaceSecret();
   submitConfig();
   await screen.findByText(/配置已保存，但插件重新启动失败/);
-  assert.equal((screen.getByLabelText("api_key 操作") as HTMLSelectElement).value, "keep");
-  assert.equal(screen.queryByLabelText("api_key 新密钥"), null);
   assert.equal(screen.getAllByText(/配置已保存，但插件重新启动失败/).length, 1);
 });
 
-test("Round 31 PluginConfigHost retains a stale draft without reloading or echoing a secret", async (t) => {
+test("Round 31 PluginConfigHost retains a stale draft without reloading", async (t) => {
   const { server, onSaved } = renderConfig(t);
   const nameInput = (await screen.findByDisplayValue("original")) as HTMLInputElement;
   fireEvent.change(nameInput, { target: { value: "draft" } });
-  await replaceSecret();
   server.detail.revision += 5;
   server.detail.config_revision += 1;
   server.values.name = "other";
@@ -397,10 +390,7 @@ test("Round 31 PluginConfigHost retains a stale draft without reloading or echoi
   await screen.findByText(/冲突|已变更/);
   assert.equal(onSaved.mock.callCount(), 0);
   assert.equal(nameInput.value, "draft");
-  assert.equal(screen.queryByLabelText("api_key 新密钥"), null);
-  assert.equal(screen.queryByText(/fake-private-input/), null);
   assert.equal(server.values.name, "other");
-  assert.equal(server.secretConfigured, false);
 });
 
 test("Round 31 task snapshot unavailable leaves enabled tasks and plugin untouched", async (t) => {
@@ -488,19 +478,16 @@ test("Round 31 truly empty task snapshot does not prevent a live save", async (t
   assert.equal(server.detail.enabled, true);
 });
 
-test("Round 31 PluginConfigHost shows incomplete recovery without a success toast or secret echo", async (t) => {
+test("Round 31 PluginConfigHost shows incomplete recovery without a success toast", async (t) => {
   const { server } = renderConfig(t);
   const nameInput = (await screen.findByDisplayValue("original")) as HTMLInputElement;
   fireEvent.change(nameInput, { target: { value: "draft" } });
-  await replaceSecret();
   server.taskReadFailure = "after";
   submitConfig();
   await screen.findByText(/配置已保存.*任务.*check-in/);
   assert.equal(screen.queryByText("配置已保存并自动生效"), null);
-  assert.equal(screen.queryByLabelText("api_key 新密钥"), null);
   assert.equal(nameInput.value, "draft");
   assert.equal(server.values.name, "draft");
-  assert.equal(server.secretConfigured, true);
 });
 
 test("Round 31 retrying a failed status read cannot re-enable another administrator's update", async (t) => {

@@ -152,7 +152,7 @@ impl ApiServerProvider {
         media_source_id: Option<&str>,
         play_session_id: Option<&str>,
         device_id: Option<&str>,
-    ) -> Result<Option<(PathBuf, bool)>, String> {
+    ) -> Result<Option<(domain::LibraryFile, bool)>, String> {
         // Must not accept bare file UUID as a logical ID
         if id.len() == 36
             && id.chars().filter(|c| *c == '-').count() == 4
@@ -202,12 +202,12 @@ impl ApiServerProvider {
             return Ok(None);
         }
 
-        let path = file.path.clone();
-        let is_strm = path
+        let is_strm = file
+            .path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
-        Ok(Some((path, is_strm)))
+        Ok(Some((file, is_strm)))
     }
 
     pub(super) fn resolve_playback_file_sync(
@@ -321,11 +321,7 @@ impl ApiServerProvider {
                 )
                 .map_err(|e| e.to_string())
         })?;
-        super::playback::enqueue_playback_metadata_probe(
-            &self.state,
-            &snapshot.file,
-            snapshot.unit,
-        );
+        super::playback::enqueue_playback_metadata_probe(&self.state, &snapshot.file);
         Ok(session_id)
     }
     pub(super) fn report_playback_event_sync(

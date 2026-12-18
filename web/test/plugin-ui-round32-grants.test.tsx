@@ -28,7 +28,7 @@ import { ADMIN_SESSION, makeSummary, makeCatalogEntry, renderWithProviders } fro
 function installationPrep(): InstallationPreparationView {
   return {
     preparation_id: "prep-1", plugin_id: "cm.checkin", version: "2.0.0", package_hash: "b".repeat(64),
-    base_revision: 0, signature_status: "signed", signing_key_id: null, fingerprint: null,
+    base_revision: 0,
     required_capabilities: [], grant_diff: { required: [], added: [], kept: [], removed: [] },
     config_schema: {}, config_schema_revision: "s1", state_schema: 1,
     impact: { summary: "安装", requires_reauth: false, requires_drain: false, resets_state: false },
@@ -225,12 +225,11 @@ function consentServer(t: TestContext, updating = true) {
     if (path === "plugins/cm.checkin") return jsonResp({ ...installed, task_count: server.tasks.length });
     if (path === "plugins/cm.checkin/config") return jsonResp({
       plugin_id: installed.id, revision: installed.revision, config_revision: installed.config_revision,
-      values: { interval_secs: 3600 }, secrets: {}, schema_revision: "s1",
+      values: { interval_secs: 3600 }, schema_revision: "s1",
     });
     if (path === "plugin-reauth") return jsonResp({ reauth_token: "token-" + payload.purpose });
     if (path === "plugin-uploads") return jsonResp({
-      upload_id: "upload-1", hash: entry.sha256, signature_status: "local", signing_key_id: null,
-      fingerprint: null, expires_at: new Date(Date.now() + 60_000).toISOString(),
+      upload_id: "upload-1", hash: entry.sha256, expires_at: new Date(Date.now() + 60_000).toISOString(),
     }, 201);
     if (path === "plugin-installations/prepare" || path === "plugins/cm.checkin/upgrades/prepare") {
       const upgrade = path.startsWith("plugins/");
@@ -325,7 +324,7 @@ for (const source of ["market", "local"] as const) {
     fireEvent.click(read);
     fireEvent.click(button);
     await waitFor(() => assert.equal(server.installedNow, true));
-    assert.equal(server.body?.trust_ui, false);
+    assert.equal(Object.hasOwn(server.body ?? {}, "trust_ui"), false);
     assert.deepEqual(server.body?.grants, [siteA, deleteFiles]);
     assert.equal(server.installed.enabled, false);
     assert.ok(await screen.findByText(/已安装.*配置.*启动/));
@@ -363,7 +362,7 @@ for (const source of ["installed", "market", "reset"] as const) {
     await waitFor(() => assert.equal(server.installed.version, "2.0.0"));
     assert.equal(server.installed.enabled, false);
     assert.deepEqual(server.body?.grants, [siteB, deleteFiles]);
-    assert.equal(server.body?.trust_ui, false);
+    assert.equal(Object.hasOwn(server.body ?? {}, "trust_ui"), false);
     assert.equal(server.body?.preparation_id, "prep-2");
     if (source === "reset") assert.equal((server.body as ExecuteUpgradeRequest).reauth_token, "token-plugin:upgrade");
   });
@@ -441,8 +440,7 @@ function detailReviewServer(t: TestContext, tab: "overview" | "permissions") {
     }
     if (path.endsWith("/upgrades/prepare")) return jsonResp({
       state: "succeeded", operation_id: "prepared", result: {
-        plugin_id: detail.id, base_revision: detail.revision, version: "2.0.0", package_hash: target,
-        signature_status: "signed", signing_key_id: "key", preparation_id: "switch", consent_token: "upgrade", expires_at,
+        plugin_id: detail.id, base_revision: detail.revision, version: "2.0.0", package_hash: target, preparation_id: "switch", consent_token: "upgrade", expires_at,
         state_policy: "preserve", target_config_digest: "d".repeat(64),
         config_diff: { old_schema_revision: "s1", new_schema_revision: "s2", existing_valid: true },
         state_diff: { old_state_schema: 1, new_state_schema: 1, reset_preview: null },
@@ -503,7 +501,7 @@ test("Round 32 explicit consent: detail upgrade and package-specific UI trust ar
   fireEvent.click(within(dialog).getByRole("button", { name: "确认更新" }));
   await screen.findByText("v2.0.0");
   assert.deepEqual(server.upgrade?.grants, [server.added]);
-  assert.equal(server.upgrade?.trust_ui, false);
+  assert.equal(Object.hasOwn(server.upgrade ?? {}, "trust_ui"), false);
   assert.equal(server.trusted, "");
   fireEvent.click(await screen.findByRole("button", { name: /授予 UI 信任/ }));
   const trust = await screen.findByRole("dialog", { name: "授予插件 UI 信任" });
@@ -755,7 +753,7 @@ for (const mode of ["unrelated remote", "in-flight", "failed switch", "already l
       return;
     }
     await waitFor(() => assert.equal(server.installed.version, "2.0.0"));
-    assert.equal(server.body?.trust_ui, false);
+    assert.equal(Object.hasOwn(server.body ?? {}, "trust_ui"), false);
     if (mode === "unrelated remote") {
       await waitFor(() => assert.equal(refreshed, true));
       assert.equal(reloads, 0);

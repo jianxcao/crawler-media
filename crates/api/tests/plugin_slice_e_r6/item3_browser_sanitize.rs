@@ -7,10 +7,7 @@ use plugin_api::{BrowserPurpose, GuestRole, PluginTrust};
 use plugin_host::Invocation;
 use serde_json::{Value, json};
 
-use crate::support::plugin_http_support::{
-    HttpEnv,
-    pkg::{TestSigningKey, build_stored_zip},
-};
+use crate::support::plugin_http_support::{HttpEnv, pkg::build_stored_zip};
 
 const INDEXER_WASM: &[u8] =
     include_bytes!("../../../plugin-host/tests/fixtures/indexer_fixture.wasm");
@@ -80,7 +77,7 @@ impl PluginBrowserPage for R6BrowserPage {
     }
 }
 
-fn build_r6_browser_pkg(plugin_id: &str, key: &TestSigningKey) -> (Vec<u8>, String) {
+fn build_r6_browser_pkg(plugin_id: &str) -> Vec<u8> {
     let manifest = format!(
         r#"manifest_version = 1
 id = "{plugin_id}"
@@ -109,24 +106,20 @@ site_schema = "site.schema.json"
 "#
     );
     let schema = r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
-    let pkg = build_stored_zip(&[
+    build_stored_zip(&[
         ("plugin.toml", manifest.as_bytes()),
         ("config.schema.json", schema.as_bytes()),
         ("site.schema.json", schema.as_bytes()),
         ("indexer.wasm", INDEXER_WASM),
-    ]);
-    let sig = key.sign_package(&pkg);
-    (pkg, sig)
+    ])
 }
 
 #[tokio::test]
 async fn slice_e_r6_item3_browser_adapter_and_html_sanitizer_close_all_bypasses() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(631);
-    env.pin_trust_key(&key, "k-631").await;
 
     let pid = "org.example.r6-browser-sanitize";
-    let (pkg, sig) = build_r6_browser_pkg(pid, &key);
+    let pkg = build_r6_browser_pkg(pid);
     let site_id = SiteId::new();
     env.state
         .store()
@@ -160,7 +153,7 @@ async fn slice_e_r6_item3_browser_adapter_and_html_sanitizer_close_all_bypasses(
         {"capability": "browser:search", "scope": {"Site": site_id.to_string()}, "sensitive": true},
         {"capability": "indexer:provide", "scope": {"Site": site_id.to_string()}, "sensitive": true}
     ]);
-    let inst = env.install_pkg(&pkg, Some(&sig), grants).await;
+    let inst = env.install_pkg(&pkg, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "en-r6-bsan")
         .await;
 

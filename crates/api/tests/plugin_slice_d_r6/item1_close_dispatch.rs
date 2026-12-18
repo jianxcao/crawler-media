@@ -94,7 +94,7 @@ async fn slice_d_r6_item1_failed_drain_tx_does_not_close_dispatch_until_draining
     let z1 = build_ep_zip(pid, "1.0.0");
     let z2 = build_ep_zip(pid, "1.1.0");
     let grants = json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]);
-    let inst = env.install_pkg(&z1, None, grants.clone()).await;
+    let inst = env.install_pkg(&z1, grants.clone()).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r6-df-en")
         .await;
 
@@ -121,7 +121,7 @@ async fn slice_d_r6_item1_failed_drain_tx_does_not_close_dispatch_until_draining
     assert_endpoint_and_ports_open(&env, pid, gen0);
 
     // Prepare a valid upgrade while writable, then test read-only write-tx failures on all 4 ops.
-    let up2 = env.upload_pkg(&z2, None, "r6-df-up2").await;
+    let up2 = env.upload_pkg(&z2, "r6-df-up2").await;
     let uid2 = up2["upload_id"].as_str().unwrap();
     let srev = pkg::schema_rev(false, None);
     let (st_prep, b_prep) = send_write(
@@ -134,7 +134,7 @@ async fn slice_d_r6_item1_failed_drain_tx_does_not_close_dispatch_until_draining
             "version": "1.1.0",
             "upload_id": uid2,
             "state_policy": "preserve",
-            "target_config": { "schema_revision": srev, "values": { "mode": "ok" }, "secrets": {} }
+            "target_config": { "schema_revision": srev, "values": { "mode": "ok" } }
         }),
     )
     .await;

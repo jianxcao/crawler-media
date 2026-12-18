@@ -25,11 +25,15 @@ fn register_plugin(
         package_hash: format!("{id}-hash-1"),
         version: "1.0.0".into(),
         manifest_json: "{}".into(),
-        config_schema_json: "{}".into(),
+        config_schema_json: serde_json::json!({
+            "type": "object",
+            "properties": {"mode": {"type": "string"}},
+            "additionalProperties": false
+        })
+        .to_string(),
         state_schema: "1".into(),
         artifact_path: rel.into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound,
     };

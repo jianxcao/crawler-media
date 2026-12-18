@@ -4,34 +4,9 @@ from __future__ import annotations
 import json
 import uuid
 
-from ..lib.fixtures import (
-    build_cmplugin,
-    build_negative_cmplugin,
-    generate_minisign_keypair,
-    sign_cmplugin_sha256,
-)
+from ..lib.fixtures import build_cmplugin, build_negative_cmplugin
 from . import SuiteRegistry, TestContext
-from ._helpers import (
-    assert_api_error,
-    create_member_client,
-    disable_plugin,
-    enable_plugin,
-    ensure_downloader,
-    ensure_site,
-    extract_prep_grants,
-    grant_ui_trust,
-    obtain_reauth,
-    pin_trust_key,
-    poll_operation,
-    post_multipart_phase1,
-    put_browser_settings,
-    run_plugin_cli,
-    set_developer_mode,
-    setup_signed_plugin_ready,
-    uniq,
-    unwrap_items,
-    upload_cmplugin,
-)
+from ._helpers import assert_api_error, create_member_client, disable_plugin, enable_plugin, ensure_downloader, ensure_site, extract_prep_grants, grant_ui_trust, obtain_reauth, poll_operation, post_multipart_phase1, put_browser_settings, run_plugin_cli, set_developer_mode, setup_local_plugin_ready, uniq, unwrap_items, upload_cmplugin
 from .t1_p6 import _find_first_party_plugin
 
 
@@ -87,21 +62,19 @@ def register_cases(registry: SuiteRegistry) -> None:
         finally:
             set_developer_mode(ctx, False)
         shared_remote = uniq("cm_shared").replace("-", "_")
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('r1')}",
             kind="ui-only",
             ui_overrides={"remote_name": shared_remote},
             enable=False,
         )
-        kp2 = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pin_trust_key(ctx, kp2, label=uniq("r2"))
         pkg2 = build_cmplugin(
             plugin_id=f"org.example.{uniq('r2')}",
             kind="ui-only",
             ui_overrides={"remote_name": shared_remote},
         )
-        up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp2))
+        up2 = upload_cmplugin(ctx, pkg2.bytes)
         prep_op = ctx.call_phase1(
             "POST",
             "/api/v1/plugin-installations/prepare",
@@ -277,26 +250,6 @@ def register_cases(registry: SuiteRegistry) -> None:
         p = run_plugin_cli(ctx, ["pack", str(proj), "--output", str(out_pkg)])
         assert p.returncode != 0 and not out_pkg.exists()
 
-    @registry.case(
-        id="T2-F23-04",
-        tier=2,
-        feature_id=23,
-        name="plugin sign fails cleanly on missing key or missing .cmplugin without partial .minisig",
-        self_test=False,
-    )
-    def test_t2_f23_sign_missing_inputs(ctx: TestContext) -> None:
-        help_p = run_plugin_cli(ctx, ["sign", "--help"])
-        assert help_p.returncode == 0, f"plugin sign --help failed: {help_p.stderr!r}"
-        missing_pkg = ctx.tmp_dir / "missing.cmplugin"
-        missing_key = ctx.tmp_dir / "missing.key"
-        p = run_plugin_cli(ctx, ["sign", str(missing_pkg), "--key", str(missing_key)])
-        assert p.returncode != 0
-        assert not missing_pkg.with_suffix(".cmplugin.minisig").exists()
-        err = f"{p.stdout}\n{p.stderr}".lower()
-        assert any(
-            tok in err
-            for tok in ("missing.cmplugin", "missing.key", "not found", "no such file", "exist", "missing", "usage", "cannot")
-        ), f"Expected specific missing-input diagnostic stderr, got {err!r}"
 
     @registry.case(
         id="T2-F23-05",
@@ -324,7 +277,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f24_auth_and_cookie_only_assets(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f24r')}", kind="ui-only", enable=True
         )
         grant_ui_trust(ctx, pkg.plugin_id, pkg.sha256_hex)
@@ -352,7 +305,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     )
     def test_t2_f24_per_hash_trust_isolation(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('f24iso')}"
-        pkg1, kp, p1 = setup_signed_plugin_ready(ctx, plugin_id=pid, version="1.0.0", kind="ui-only", enable=False)
+        pkg1,  p1 = setup_local_plugin_ready(ctx, plugin_id=pid, version="1.0.0", kind="ui-only", enable=False)
         grant_ui_trust(ctx, pid, pkg1.sha256_hex)
         pkg2 = build_cmplugin(
             plugin_id=pid,
@@ -360,7 +313,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             kind="ui-only",
             extra_ui_assets={"ui/assets/v2.js": (b"export const v=2;\n", "application/javascript")},
         )
-        up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp))
+        up2 = upload_cmplugin(ctx, pkg2.bytes)
         prep_op = ctx.call_phase1(
             "POST",
             f"/api/v1/plugins/{pid}/upgrades/prepare",
@@ -396,7 +349,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f24_asset_path_and_lifecycle_guards(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f24pth')}",
             kind="ui-only",
@@ -438,7 +391,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f24_trust_cas_and_reauth(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f24cas')}", kind="ui-only", enable=True
         )
         prep = ctx.call_phase1(
@@ -485,7 +438,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f24_query_and_source_header_guards(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f24qgd')}",
             kind="ui-only",
@@ -555,7 +508,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f25_enabled_config_locked(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f25lk')}", kind="ui-only", enable=True
         )
         desc = ctx.call_phase1("GET", f"/api/v1/plugins/{pkg.plugin_id}/ui")
@@ -566,7 +519,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             lambda: ctx.call_phase1(
                 "PUT",
                 f"/api/v1/plugins/{pkg.plugin_id}/config",
-                json_body={"schema_revision": cfg["schema_revision"], "values": {"dry_run": False}, "secrets": {}},
+                json_body={"schema_revision": cfg["schema_revision"], "values": {"dry_run": False}},
                 if_match=str(cfg["revision"]),
                 idempotency_key=uniq("lkp"),
             ),
@@ -582,7 +535,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f25_forged_ui_handle_rejected(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f25hdl')}",
             kind="ui-only",
@@ -609,7 +562,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f25_cleanup_confirmation_token_required(ctx: TestContext) -> None:
-        pkg, _, plugin = setup_signed_plugin_ready(
+        pkg,  plugin = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f25ctok')}",
             kind="ui-only",
@@ -737,7 +690,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 json_body={
                     "schema_revision": cfg["schema_revision"],
                     "values": {"interval_secs": 10, "transport": "ftp", "sites": []},
-                    "secrets": {},
+
                 },
                 if_match=str(cfg["revision"]),
                 idempotency_key=uniq("chkbad"),

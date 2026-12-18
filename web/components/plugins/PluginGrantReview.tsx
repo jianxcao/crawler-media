@@ -11,49 +11,12 @@ export type PackagePreparation = InstallationPreparationView | UpgradePreparatio
 interface ReviewProps {
   prep: PackagePreparation;
   source: string;
-  fingerprint?: string | null;
   useDefaults?: boolean;
   local?: boolean;
   busy: boolean;
   error: string | null;
   onConfirm: (keys: ReadonlySet<string>, reauthPassword: string) => void;
   onCancel: () => void;
-}
-
-export function SignatureStatusBadge({ status, keyId }: { status: string; keyId?: string | null }) {
-  if (status === "signed" || status === "trusted" || status === "minisign") {
-    return (
-      <span className="rounded-full border border-emerald-400/30 bg-emerald-400/15 px-2.5 py-0.5 text-micro font-medium text-emerald-300">
-        已签名{keyId ? ` · ${keyId}` : ""}
-      </span>
-    );
-  }
-  if (status === "repository") {
-    return (
-      <span className="rounded-full border border-emerald-400/30 bg-emerald-400/15 px-2.5 py-0.5 text-micro font-medium text-emerald-300">
-        可信仓库 (SHA-256)
-      </span>
-    );
-  }
-  if (status === "local") {
-    return (
-      <span className="rounded-full border border-sky-400/30 bg-sky-400/15 px-2.5 py-0.5 text-micro font-medium text-sky-200">
-        本地上传
-      </span>
-    );
-  }
-  if (status === "development") {
-    return (
-      <span className="rounded-full border border-amber-400/30 bg-amber-400/15 px-2.5 py-0.5 text-micro font-medium text-amber-200">
-        开发包
-      </span>
-    );
-  }
-  return (
-    <span className="rounded-full border border-white/15 bg-white/[0.06] px-2.5 py-0.5 text-micro text-[var(--text-muted)]">
-      {status}
-    </span>
-  );
 }
 
 function GrantLabel({ grant, action }: { grant: PluginGrantSpec; action: "新增" | "保留" | "移除" }) {
@@ -72,19 +35,16 @@ function GrantLabel({ grant, action }: { grant: PluginGrantSpec; action: "新增
   );
 }
 
-function PackageDetails({ prep, source, fingerprint, useDefaults }: ReviewProps) {
+function PackageDetails({ prep, source, useDefaults }: ReviewProps) {
   const upgrade = "state_policy" in prep ? prep : null;
-  const key = fingerprint ?? ("fingerprint" in prep && prep.fingerprint);
   return (
     <div className="space-y-3 break-all text-caption">
       <div className="space-y-1.5 rounded-xl border border-white/10 bg-white/[0.03] p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-semibold">{prep.plugin_id} · v{prep.version}</span>
-          <SignatureStatusBadge status={prep.signature_status} keyId={prep.signing_key_id} />
         </div>
         <p>来源：{source}</p>
         <p className="font-mono text-[var(--text-muted)]">SHA-256: {prep.package_hash}</p>
-        {key && <p className="font-mono text-[var(--text-muted)]">密钥指纹：{key}</p>}
         <p>{prep.impact.summary}</p>
         <p className="text-[var(--text-muted)]">预检有效至 {new Date(prep.expires_at).toLocaleString()}</p>
       </div>

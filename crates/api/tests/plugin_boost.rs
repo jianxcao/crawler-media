@@ -164,8 +164,7 @@ async fn verify_boost_config_and_reenable(env: &HttpEnv, site_id: domain::SiteId
                     "sites": [site_id.to_string()],
                     "budget_bytes": 1048576,
                     "dry_run": true
-                },
-                "secrets": {}
+                }
             })),
         ))
         .await;

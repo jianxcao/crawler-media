@@ -215,6 +215,14 @@ pub(super) fn has_pending_initial_season_captures_in_conn(
     Ok(pending.is_some())
 }
 
+/// Artwork paths describe the display, not the media bytes or analysis target.
+pub(super) fn analysis_target(mut target: domain::FileCoverage) -> domain::FileCoverage {
+    target.file.poster_path = None;
+    target.file.backdrop_path = None;
+    target.file.still_path = None;
+    target
+}
+
 pub(super) fn prepare_participant(
     request: &ProbeAnalysisRequest,
     guards: Vec<evidence::EvidenceGuard>,
@@ -222,7 +230,7 @@ pub(super) fn prepare_participant(
     let mut context = ProbeAnalysisContext {
         context_key: String::new(),
         media_id: request.target.file.media_id,
-        target: request.target.clone(),
+        target: analysis_target(request.target.clone()),
         season: request.season,
         sampling_mode: request.sampling_mode.clone(),
         analysis_policy_key: request.analysis_policy_key.clone(),

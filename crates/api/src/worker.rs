@@ -291,53 +291,23 @@ pub(crate) fn notify_subscription_complete(
     media: &domain::Media,
     caller_holds_active_transfer: bool,
 ) -> Result<(), String> {
-    let Some(subscribe) = crate::completion::mark_if_complete(state, subscribe) else {
+    let Some(completion) = crate::completion::publish_completion(state, subscribe)
+        .map_err(|error| error.to_string())?
+    else {
         return Ok(());
     };
-    // L4: observe disk without holding the Subscribe decision guard.
-    let done = crate::completion::units_on_disk(state, &subscribe);
-    let mut should_notify = false;
-    {
-        let guard = state.subscribe_guard(subscribe.id);
-        let _guard = guard.lock();
-        if !crate::completion::current_is_unchanged(state, &subscribe)
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(());
-        }
-        let store = state.store.as_ref();
-        let key = format!("subscribe.completed:{}", subscribe.id);
-        if !done {
-            store
-                .delete_setting(&key)
-                .map_err(|error| error.to_string())?;
-            return Ok(());
-        }
-        if store
-            .get_setting(&key)
-            .map_err(|error| error.to_string())?
-            .is_none()
-        {
-            store
-                .put_setting(&key, "1")
-                .map_err(|error| error.to_string())?;
-            should_notify = true;
-        }
-    }
-    if should_notify {
+    if completion.should_notify {
         notify(
             state,
             "订阅已完成",
             &format!("「{}」已全部入库，订阅目标达成", media.title),
         );
     }
-    if subscribe.tracking_state == crate::completion::COMPLETED {
-        crate::completion::auto_delete_completed_if_enabled(
-            state,
-            &subscribe,
-            caller_holds_active_transfer,
-        );
-    }
+    crate::completion::auto_delete_completed_if_enabled(
+        state,
+        &completion,
+        caller_holds_active_transfer,
+    );
     Ok(())
 }
 

@@ -9,12 +9,15 @@ use serde_json::{Value, json};
 
 use super::harness::{Harness, TOKEN};
 
+type ObserveEpisodes = dyn Fn(&mut Vec<media::SeasonEpisode>) -> Result<(), String> + Send + Sync;
+
 #[derive(Default)]
 pub struct FakeCatalog {
     /// season -> [(episode, air_date YYYY-MM-DD)]
     pub episodes: Mutex<Vec<(u32, u32, Option<String>)>>,
     /// Optional TMDB series status (e.g. "Ended", "Returning Series").
     pub show_status: Mutex<Option<String>>,
+    pub observe_episodes: Mutex<Option<Arc<ObserveEpisodes>>>,
 }
 
 impl FakeCatalog {
@@ -22,6 +25,7 @@ impl FakeCatalog {
         Arc::new(Self {
             episodes: Mutex::new(rows.to_vec()),
             show_status: Mutex::new(None),
+            observe_episodes: Mutex::new(None),
         })
     }
 
@@ -54,7 +58,7 @@ impl Catalog for FakeCatalog {
         }))
     }
     fn season_episodes(&self, _: &str, season: u32) -> Result<Vec<media::SeasonEpisode>, String> {
-        Ok(self
+        let mut episodes = self
             .episodes
             .lock()
             .iter()
@@ -63,7 +67,12 @@ impl Catalog for FakeCatalog {
                 episode_number: *ep,
                 air_date: air.clone(),
             })
-            .collect())
+            .collect();
+        let observe = self.observe_episodes.lock().clone();
+        if let Some(observe) = observe {
+            observe(&mut episodes)?;
+        }
+        Ok(episodes)
     }
 }
 

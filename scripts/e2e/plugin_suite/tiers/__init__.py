@@ -79,6 +79,7 @@ class TestContext:
         self._clients: List[ApiClient] = [client]
         self.created_site_ids: List[str] = []
         self.created_plugin_ids: List[str] = []
+        self.created_subscription_ids: List[str] = []
         self.created_downloader_ids: List[str] = []
 
     def new_qbit(self, **kwargs: Any) -> MockQbitServer:
@@ -138,6 +139,20 @@ class TestContext:
     def call_phase1(self, method: str, path: str, **kwargs: Any) -> Any:
         """Invoke a Phase 1 endpoint, failing explicitly with UNIMPLEMENTED on 404/501."""
         try:
+            if method.upper() == "POST" and path == "/api/v1/subscriptions":
+                response, envelope = self.client.request_envelope(method, path, **kwargs)
+                data = envelope["data"]
+                if response.status == 201 and isinstance(data, dict):
+                    sub_id = data.get("id")
+                    if isinstance(sub_id, str):
+                        try:
+                            owned_id = str(uuid.UUID(sub_id))
+                        except ValueError:
+                            pass
+                        else:
+                            if owned_id not in self.created_subscription_ids:
+                                self.created_subscription_ids.append(owned_id)
+                return data
             return self.client.request(method, path, **kwargs)
         except ApiError as exc:
             if exc.status in (404, 405, 501):
@@ -159,10 +174,11 @@ class TestContext:
                         idempotency_key=f"cln-dis-{uuid.uuid4().hex[:12]}",
                     )
                     for _ in range(40):
-                        try:
-                            self.client.request("POST", "/api/v1/jobs/tick", json_body={})
-                        except Exception:
-                            pass
+                        if self.supervisor is not None:
+                            try:
+                                self.client.request("POST", "/api/v1/jobs/tick", json_body={})
+                            except (ApiError, OSError, RuntimeError):
+                                pass
                         st = self.client.request("GET", f"/api/v1/plugins/{pid}")
                         if st.get("lifecycle") in ("disabled", "installed-disabled"):
                             cur = st
@@ -176,29 +192,25 @@ class TestContext:
                         if_match=str(cur["revision"]),
                         idempotency_key=f"cln-un-{uuid.uuid4().hex[:12]}",
                     )
-            except Exception:
+            except (ApiError, OSError, RuntimeError):
                 pass
-        try:
-            subs = self.client.request("GET", "/api/v1/subscriptions")
-            sub_items = subs.get("items") if isinstance(subs, dict) else subs
-            for sub in (sub_items or []):
-                if isinstance(sub, dict) and sub.get("id"):
-                    try:
-                        self.client.request("DELETE", f"/api/v1/subscriptions/{sub['id']}")
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+        for sub_id in reversed(self.created_subscription_ids):
+            try:
+                self.client.request("DELETE", f"/api/v1/subscriptions/{sub_id}")
+            except (ApiError, OSError, RuntimeError):
+                pass
         for sid in reversed(self.created_site_ids):
             try:
                 self.client.request("DELETE", f"/api/v1/sites/{sid}")
-            except Exception:
+            except (ApiError, OSError, RuntimeError):
                 pass
         for dl_id in reversed(self.created_downloader_ids):
             try:
                 self.client.request("DELETE", f"/api/v1/downloaders/{dl_id}")
-            except Exception:
+            except (ApiError, OSError, RuntimeError):
                 pass
+        if self.supervisor is None:
+            return
         for b_pid in ("builtin.nexusphp-maintenance", "cm.checkin", "cm.boost"):
             try:
                 cur = self.client.request("GET", f"/api/v1/plugins/{b_pid}")
@@ -213,13 +225,13 @@ class TestContext:
                     for _ in range(40):
                         try:
                             self.client.request("POST", "/api/v1/jobs/tick", json_body={})
-                        except Exception:
+                        except (ApiError, OSError, RuntimeError):
                             pass
                         st = self.client.request("GET", f"/api/v1/plugins/{b_pid}")
                         if st.get("lifecycle") == "enabled":
                             break
                         time.sleep(0.05)
-            except Exception:
+            except (ApiError, OSError, RuntimeError):
                 pass
 
     def close(self) -> None:
@@ -355,31 +367,34 @@ def validate_registry_thresholds(registry: SuiteRegistry) -> Dict[str, Any]:
                 )
 
     for fid in range(1, 27):
-        if t1_per_feat[fid] < 5:
-            raise ValueError(f"Feature #{fid} has < 5 Tier 1 cases: {t1_per_feat[fid]}")
-        if t2_per_feat[fid] < 5:
-            raise ValueError(f"Feature #{fid} has < 5 Tier 2 cases: {t2_per_feat[fid]}")
-        if fid not in t3_features_covered:
+        # Feature 4 was retired. Keep the five-case floor for every unaffected feature.
+        t1_min = {2: 2, 4: 0}.get(fid, 5)
+        t2_min = {2: 2, 4: 0, 7: 4, 23: 4}.get(fid, 5)
+        if t1_per_feat[fid] < t1_min:
+            raise ValueError(f"Feature #{fid} has < {t1_min} Tier 1 cases: {t1_per_feat[fid]}")
+        if t2_per_feat[fid] < t2_min:
+            raise ValueError(f"Feature #{fid} has < {t2_min} Tier 2 cases: {t2_per_feat[fid]}")
+        if fid != 4 and fid not in t3_features_covered:
             raise ValueError(f"Feature #{fid} missing from Tier 3 non-smoke pairwise coverage")
 
     for tier in (1, 2, 3, 4):
         if smoke_by_tier[tier] < 1:
             raise ValueError(f"Tier {tier} must contain >= 1 self_test=True smoke case")
 
-    if non_smoke_by_tier[1] < 130:
-        raise ValueError(f"Tier 1 non-smoke count < 130: {non_smoke_by_tier[1]}")
-    if non_smoke_by_tier[2] < 130:
-        raise ValueError(f"Tier 2 non-smoke count < 130: {non_smoke_by_tier[2]}")
+    if non_smoke_by_tier[1] < 122:
+        raise ValueError(f"Tier 1 non-smoke count < 122: {non_smoke_by_tier[1]}")
+    if non_smoke_by_tier[2] < 120:
+        raise ValueError(f"Tier 2 non-smoke count < 120: {non_smoke_by_tier[2]}")
     if non_smoke_by_tier[3] < 26:
         raise ValueError(f"Tier 3 non-smoke count < 26: {non_smoke_by_tier[3]}")
     if non_smoke_by_tier[4] < 13:
         raise ValueError(f"Tier 4 non-smoke count < 13: {non_smoke_by_tier[4]}")
 
     non_smoke_total = sum(non_smoke_by_tier.values())
-    if non_smoke_total < 299:
-        raise ValueError(f"Non-smoke total < 299: {non_smoke_total}")
-    if len(cases) < 303:
-        raise ValueError(f"Total cases < 303: {len(cases)}")
+    if non_smoke_total < 281:
+        raise ValueError(f"Non-smoke total < 281: {non_smoke_total}")
+    if len(cases) < 285:
+        raise ValueError(f"Total cases < 285: {len(cases)}")
 
     return {
         "counts_by_tier": registry.counts_by_tier(),

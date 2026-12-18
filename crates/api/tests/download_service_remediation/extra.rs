@@ -31,7 +31,6 @@ async fn setup_dl_defer_kv_plugin(
     let inst = env
         .install_pkg(
             &pkg,
-            None,
             json!([
                 { "capability": "hooks:download.before", "scope": "Global", "sensitive": false },
                 { "capability": "kv", "scope": "Global", "sensitive": false },

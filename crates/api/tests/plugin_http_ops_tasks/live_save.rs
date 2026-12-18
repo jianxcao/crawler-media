@@ -24,7 +24,7 @@ async fn install_enabled() -> (HttpEnv, i64) {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package(PID, "1.0.0", 1, false);
-    let installed = env.install_pkg(&pkg, None, json!([])).await;
+    let installed = env.install_pkg(&pkg, json!([])).await;
     env.enable_plugin(PID, installed["revision"].as_i64().unwrap(), "en-live-save")
         .await;
     let rev = env.state.store().get_plugin(PID).unwrap().unwrap().revision;

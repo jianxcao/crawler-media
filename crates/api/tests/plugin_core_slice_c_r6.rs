@@ -224,7 +224,7 @@ async fn install_r6_hook_plugin(
         .iter()
         .map(|c| json!({ "capability": c, "scope": "Global", "sensitive": false }))
         .collect();
-    let inst = env.install_pkg(&zip, None, json!(grants)).await;
+    let inst = env.install_pkg(&zip, json!(grants)).await;
     env.enable_plugin(id, inst["revision"].as_i64().unwrap(), &format!("en-{id}"))
         .await;
     let plugin = env.state.store().get_plugin(id).unwrap().unwrap();

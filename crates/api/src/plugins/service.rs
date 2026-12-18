@@ -21,9 +21,7 @@ pub(crate) use super::service_exec::{
 pub(super) use super::service_exec::{
     require_foreground_write_admitted, run_foreground_app_tx, run_foreground_store_sync,
 };
-use super::staging::{
-    ActiveStagingPins, PackageTrustSource, build_package_policy_for_source, stage_upload_sync,
-};
+use super::staging::{ActiveStagingPins, stage_upload_sync};
 use super::types::{PluginServiceError, StageUploadInput, StagedUploadView};
 use super::wasm_runner::{
     ComponentCache, InFlightRegistry, WasmTaskRunner, invoke_endpoint as run_endpoint,
@@ -89,6 +87,7 @@ pub struct PluginService {
     task_runner: Arc<dyn PluginTaskRunner>,
     pre_effect_hook: Option<Arc<dyn Fn(PluginOperationId) + Send + Sync>>,
     tasks_cursor: Mutex<Option<uuid::Uuid>>,
+    task_cleanup_cursor: Mutex<Option<uuid::Uuid>>,
     commands_cursor: Mutex<Option<PluginCommandCursor>>,
     unresolved_cursor: Mutex<Option<uuid::Uuid>>,
     ports: Arc<StoreHostPorts>,
@@ -120,6 +119,7 @@ impl PluginService {
             task_runner: Arc::new(WasmTaskRunner),
             pre_effect_hook: None,
             tasks_cursor: Mutex::new(None),
+            task_cleanup_cursor: Mutex::new(None),
             commands_cursor: Mutex::new(None),
             unresolved_cursor: Mutex::new(None),
             ports: Arc::new(StoreHostPorts::default()),
@@ -394,6 +394,10 @@ impl PluginService {
         &self.tasks_cursor
     }
 
+    pub(super) fn task_cleanup_cursor(&self) -> &Mutex<Option<uuid::Uuid>> {
+        &self.task_cleanup_cursor
+    }
+
     pub(crate) fn commands_cursor(&self) -> &Mutex<Option<PluginCommandCursor>> {
         &self.commands_cursor
     }
@@ -446,32 +450,18 @@ impl PluginService {
         if let Some(replayed) = self.peek_upload_reauth_or_replay(state, &input).await? {
             return Ok(replayed);
         }
-        let sig = input.signature_text.clone();
-        let policy = run_app_read(state, move |store| {
-            build_package_policy_for_source(store, sig, PackageTrustSource::Local)
-        })
-        .await?;
         let data_dir = state.store.data_dir().to_path_buf();
         let cleanup_dir = super::staging::uploads_root(&data_dir).join(input.upload_id.to_string());
         let actor = input.actor_user_id;
         let upload_id = input.upload_id;
         let bytes = input.cmplugin_bytes;
-        let sig_text = input.signature_text;
         let exp_sha = input.expected_sha256;
         let reauth_token = input.reauth_token;
         let idem_key = input.idempotency_key;
         let req = input.request;
         let view =
             match run_blocking(move || {
-                stage_upload_sync(
-                    &data_dir,
-                    actor,
-                    upload_id,
-                    &bytes,
-                    sig_text.as_deref(),
-                    exp_sha.as_deref(),
-                    &policy,
-                )
+                stage_upload_sync(&data_dir, actor, upload_id, &bytes, exp_sha.as_deref())
             })
             .await
             {
@@ -491,8 +481,6 @@ impl PluginService {
                     return Err(err);
                 }
             };
-        let sig_status = view.signature_status.clone();
-        let signing_key_id = view.signing_key_id.clone();
         let json =
             serde_json::to_value(&view).map_err(|e| PluginServiceError::Io(e.to_string()))?;
         let reauth_tx = self.reauth.clone();
@@ -505,7 +493,6 @@ impl PluginService {
             {
                 return Ok(existing);
             }
-            verify_upload_trust_in_app(app, &sig_status, signing_key_id.as_deref())?;
             reauth_tx.consume_in_app_tx(
                 app,
                 actor,
@@ -586,62 +573,6 @@ impl PluginService {
             return Err(err);
         }
         Ok(None)
-    }
-}
-
-fn verify_upload_trust_in_app(
-    app: &store::App<'_>,
-    sig_status: &str,
-    signing_key_id: Option<&str>,
-) -> Result<(), PluginServiceError> {
-    match sig_status {
-        "local" | "repository" => {
-            if signing_key_id.is_some() {
-                return Err(PluginServiceError::invalid(
-                    "plugin.invalid_package",
-                    "unsigned package cannot carry signing_key_id",
-                ));
-            }
-            Ok(())
-        }
-        "unsigned" | "development" => {
-            if signing_key_id.is_some() {
-                return Err(PluginServiceError::invalid(
-                    "plugin.invalid_package",
-                    "unsigned package cannot carry signing_key_id",
-                ));
-            }
-            if !app.plugin_developer_mode()?.enabled {
-                return Err(PluginServiceError::forbidden(
-                    "plugin.signature_required",
-                    "package signature required",
-                ));
-            }
-            Ok(())
-        }
-        "signed" | "minisign" => {
-            let Some(kid) = signing_key_id else {
-                return Err(PluginServiceError::forbidden(
-                    "plugin.untrusted_key",
-                    "missing signing key id",
-                ));
-            };
-            match app.get_plugin_trust_key(kid)? {
-                Some(k) if k.status != store::plugins::PluginTrustKeyStatus::Revoked => Ok(()),
-                Some(_) => Err(PluginServiceError::forbidden(
-                    "plugin.key_revoked",
-                    format!("signing key `{kid}` is revoked"),
-                )),
-                None => Err(PluginServiceError::forbidden(
-                    "plugin.untrusted_key",
-                    format!("signing key `{kid}` is not trusted"),
-                )),
-            }
-        }
-        _ => Err(PluginServiceError::forbidden(
-            "plugin.signature_required",
-            "package signature required",
-        )),
     }
 }
 

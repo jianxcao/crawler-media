@@ -5,8 +5,7 @@ fn make_version(
     hash: &str,
     ver: &str,
     schema: &str,
-    key_id: Option<&str>,
-    sig: &str,
+    source: &str,
 ) -> PluginVersionMetadata {
     PluginVersionMetadata {
         plugin_id: id.into(),
@@ -16,8 +15,7 @@ fn make_version(
         config_schema_json: "{}".into(),
         state_schema: schema.into(),
         artifact_path: format!("/pkg/{id}/{hash}.cmplugin"),
-        signing_key_id: key_id.map(Into::into),
-        signature_status: sig.into(),
+        package_source: source.into(),
         ui_metadata_ref: None,
         credential_bound: false,
     }
@@ -105,7 +103,7 @@ fn seed_user_subscribe(store: &Store, user: domain::UserId) {
 
 fn install_kv_plugin(store: &Store, id: &str, hash: &str, ver: &str) -> PluginRecord {
     let p = store
-        .register_plugin_version(&make_version(id, hash, ver, "1", None, "development"), 0)
+        .register_plugin_version(&make_version(id, hash, ver, "1", "development"), 0)
         .unwrap();
     store
         .grant_plugin_permissions(
@@ -130,6 +128,14 @@ fn uninstall_retain_private_data_preserves_kv_and_subscribes_and_allows_reinstal
     seed_user_subscribe(&store, user);
 
     let p = install_kv_plugin(&store, "org.example.uninst", "h1", "1.0.0");
+    let p = store
+        .save_plugin_config(
+            &p.plugin_id,
+            p.revision,
+            "1",
+            &serde_json::json!({"label":""}),
+        )
+        .unwrap();
     let enabled = enable_dev(&store, &p);
     let auth = store.issue_plugin_state_authority(&enabled, None).unwrap();
     store
@@ -189,6 +195,12 @@ fn uninstall_retain_private_data_preserves_kv_and_subscribes_and_allows_reinstal
         .uninstall_plugin(&disabled.plugin_id, disabled.revision, None, false)
         .unwrap();
     assert!(!out.private_data_removed);
+    assert!(
+        store
+            .get_plugin_config(&disabled.plugin_id)
+            .unwrap()
+            .is_none()
+    );
     assert!(out.unreferenced_package_hashes.contains(&"h1".to_string()));
     assert_eq!(store.get_plugin(&disabled.plugin_id).unwrap(), None);
     assert!(
@@ -232,10 +244,16 @@ fn uninstall_staged_with_remove_private_data_wipes_kv_and_preserves_subscribes()
     let user = domain::UserId::new();
     seed_user_subscribe(&store, user);
 
-    let enabled = enable_dev(
-        &store,
-        &install_kv_plugin(&store, "org.example.wipe", "h1", "1.0.0"),
-    );
+    let p = install_kv_plugin(&store, "org.example.wipe", "h1", "1.0.0");
+    let p = store
+        .save_plugin_config(
+            &p.plugin_id,
+            p.revision,
+            "1",
+            &serde_json::json!({"label":""}),
+        )
+        .unwrap();
+    let enabled = enable_dev(&store, &p);
     let auth = store.issue_plugin_state_authority(&enabled, None).unwrap();
     store
         .plugin_state_put(&auth, PluginStateKind::Kv, "cursor", b"v1", 0)
@@ -282,6 +300,12 @@ fn uninstall_staged_with_remove_private_data_wipes_kv_and_preserves_subscribes()
         )
         .unwrap();
     assert!(out_wipe.private_data_removed);
+    assert!(
+        store
+            .get_plugin_config(&disabled.plugin_id)
+            .unwrap()
+            .is_none()
+    );
     store
         .complete_staged_plugin_operation(
             &claim_wipe,
@@ -293,6 +317,17 @@ fn uninstall_staged_with_remove_private_data_wipes_kv_and_preserves_subscribes()
         )
         .unwrap();
     assert_eq!(store.list_all_subscribes().unwrap().len(), 1);
+    let reinstalled = install_kv_plugin(&store, "org.example.wipe", "h2", "1.1.0");
+    let re_enabled = enable_dev(&store, &reinstalled);
+    let re_auth = store
+        .issue_plugin_state_authority(&re_enabled, None)
+        .unwrap();
+    assert!(
+        store
+            .plugin_state_get(&re_auth, PluginStateKind::Kv, "cursor")
+            .unwrap()
+            .is_none()
+    );
 }
 
 fn kv_grant() -> PluginGrant {
@@ -320,7 +355,7 @@ fn upgrade_preserve_keeps_kv_and_reset_enforces_schema_policy_atomically() {
     // Same state_schema "1" -> Preserve keeps KV while switching active_package_hash
     let dis = store
         .register_plugin_version(
-            &make_version("org.example.upg", "h1b", "1.1.0", "1", None, "development"),
+            &make_version("org.example.upg", "h1b", "1.1.0", "1", "development"),
             dis.revision,
         )
         .unwrap();
@@ -352,7 +387,7 @@ fn upgrade_preserve_keeps_kv_and_reset_enforces_schema_policy_atomically() {
     // Different state_schema "s2" -> Preserve fails, leaving KV intact
     let dis = store
         .register_plugin_version(
-            &make_version("org.example.upg", "h2", "2.0.0", "s2", None, "development"),
+            &make_version("org.example.upg", "h2", "2.0.0", "s2", "development"),
             dis.revision,
         )
         .unwrap();
@@ -380,13 +415,18 @@ fn upgrade_preserve_keeps_kv_and_reset_enforces_schema_policy_atomically() {
             target_config: Some(PluginUpgradeConfig {
                 schema_revision: "2".into(),
                 values: serde_json::json!({"mode":"v2"}),
-                secret_scope_updates: vec![],
             }),
             target_grants: vec![grant],
         })
         .unwrap();
     assert_eq!(switched.package_hash, "h2");
     assert_eq!(switched.config_revision, 1);
+    let config = store
+        .get_plugin_config(&switched.plugin_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.schema_revision, "2");
+    assert_eq!(config.values, serde_json::json!({"mode":"v2"}));
     let en2 = enable_dev(&store, &switched);
     let auth2 = store.issue_plugin_state_authority(&en2, None).unwrap();
     assert_eq!(
@@ -405,11 +445,10 @@ fn upgrade_preserve_keeps_kv_and_reset_enforces_schema_policy_atomically() {
 }
 
 #[test]
-fn standalone_state_reset_and_rollback_enforce_trust_and_atomicity() {
+fn standalone_state_reset_rolls_back_atomically() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     store.set_plugin_developer_mode(true, 0, "admin").unwrap();
-    let grant = kv_grant();
     let p = install_kv_plugin(&store, "org.example.rst", "h1", "1.0.0");
     let en = enable_dev(&store, &p);
     let auth = store.issue_plugin_state_authority(&en, None).unwrap();
@@ -450,50 +489,10 @@ fn standalone_state_reset_and_rollback_enforce_trust_and_atomicity() {
             .plugin_kv_bytes,
         0
     );
-
-    // Rollback to signed older version is blocked if its signing key was revoked
-    let dis2 = disable_dev(&store, &en2);
-    store
-        .pin_plugin_trust_key(&PinPluginTrustKey {
-            key_id: "old-key".into(),
-            label: "Old".into(),
-            public_key: "pk-old".into(),
-            fingerprint: "fp-old".into(),
-            actor: "admin".into(),
-        })
-        .unwrap();
-    let dis2 = store
-        .register_plugin_version(
-            &make_version(
-                "org.example.rst",
-                "h0",
-                "0.9.0",
-                "1",
-                Some("old-key"),
-                "signed",
-            ),
-            dis2.revision,
-        )
-        .unwrap();
-    store
-        .revoke_plugin_trust_key("old-key", Some(1), "revoked", "admin")
-        .unwrap();
-    assert!(matches!(
-        store.apply_plugin_package_switch(&ApplyPluginPackageSwitch {
-            plugin_id: dis2.plugin_id.clone(),
-            expected_revision: dis2.revision,
-            operation_id: None,
-            target_package_hash: "h0".into(),
-            state_policy: PluginStatePolicy::Preserve,
-            target_config: None,
-            target_grants: vec![grant],
-        }),
-        Err(StoreError::Plugin(PluginError::Denied))
-    ));
 }
 
 #[test]
-fn replace_dev_plugin_version_validates_grants_schema_drain_signing_key_and_fences_tasks() {
+fn replace_dev_plugin_version_validates_source_grants_schema_drain_and_fences_tasks() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     store.set_plugin_developer_mode(true, 0, "admin").unwrap();
@@ -514,13 +513,13 @@ fn replace_dev_plugin_version_validates_grants_schema_drain_signing_key_and_fenc
         .unwrap();
     let disabled = disable_dev(&store, &enabled);
 
-    let signed_dev = make_version(pid, "h-dev-key", "1.0.1", "1", Some("k1"), "development");
+    let local = make_version(pid, "h-local", "1.0.1", "1", "local");
     assert!(matches!(
-        store.replace_dev_plugin_version(&signed_dev, &[]),
+        store.replace_dev_plugin_version(&local, &[]),
         Err(StoreError::Plugin(PluginError::Invalid(_)))
     ));
 
-    let valid_v2 = make_version(pid, "h-dev-2", "1.0.1", "1", None, "development");
+    let valid_v2 = make_version(pid, "h-dev-2", "1.0.1", "1", "development");
     assert!(matches!(
         store.replace_dev_plugin_version(
             &valid_v2,
@@ -533,7 +532,7 @@ fn replace_dev_plugin_version_validates_grants_schema_drain_signing_key_and_fenc
         Err(StoreError::Plugin(PluginError::Invalid(_)))
     ));
 
-    let mismatch_schema = make_version(pid, "h-dev-schema", "1.0.1", "2", None, "development");
+    let mismatch_schema = make_version(pid, "h-dev-schema", "1.0.1", "2", "development");
     assert!(matches!(
         store.replace_dev_plugin_version(&mismatch_schema, &[]),
         Err(StoreError::Plugin(PluginError::StateSchemaMismatch))
@@ -630,10 +629,7 @@ fn uninstall_with_remove_private_data_purges_command_payloads_and_operation_resu
     store.set_plugin_developer_mode(true, 0, "admin").unwrap();
     let pid = "org.example.purge-ops";
     let p = store
-        .register_plugin_version(
-            &make_version(pid, "h1", "1.0.0", "1", None, "development"),
-            0,
-        )
+        .register_plugin_version(&make_version(pid, "h1", "1.0.0", "1", "development"), 0)
         .unwrap();
     let p = store
         .grant_plugin_permissions(

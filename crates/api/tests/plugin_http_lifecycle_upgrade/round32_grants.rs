@@ -73,13 +73,11 @@ async fn upgrade_keeps_scope_ceiling_before_draining_the_active_package() {
         grant("read:sites", json!({ "Site": b })),
         grant("read:downloads", json!("Global")),
     ];
-    let old = env
-        .install_pkg(&package("1.0.0"), None, json!(grants))
-        .await;
+    let old = env.install_pkg(&package("1.0.0"), json!(grants)).await;
     env.enable_plugin(PID, old["revision"].as_i64().unwrap(), "enable")
         .await;
     let revision = env.get_plugin_rev(PID).await;
-    let upload = env.upload_pkg(&package("1.1.0"), None, "upload").await;
+    let upload = env.upload_pkg(&package("1.1.0"), "upload").await;
     let source = json!({ "upload_id": upload["upload_id"], "version": "1.1.0" });
     for (key, scope) in [
         ("other-site", json!({ "Site": c })),
@@ -118,13 +116,11 @@ async fn duplicate_scope_aliases_leave_the_running_package_enabled() {
     let env = HttpEnv::new().await;
     let site = env.insert_site("Selected");
     let current = grant("read:sites", json!({ "Site": site }));
-    let old = env
-        .install_pkg(&package("1.0.0"), None, json!([current]))
-        .await;
+    let old = env.install_pkg(&package("1.0.0"), json!([current])).await;
     env.enable_plugin(PID, old["revision"].as_i64().unwrap(), "enable")
         .await;
     let revision = env.get_plugin_rev(PID).await;
-    let upload = env.upload_pkg(&package("1.1.0"), None, "upload").await;
+    let upload = env.upload_pkg(&package("1.1.0"), "upload").await;
     let source = json!({ "upload_id": upload["upload_id"], "version": "1.1.0" });
     let alias = grant(
         "read:sites",
@@ -166,9 +162,8 @@ async fn distinct_object_kind_and_id_pairs_survive_a_package_switch() {
             json!({ "Object": { "kind": "device:group", "id": "west" } }),
         ),
     ];
-    env.install_pkg(&package("1.0.0"), None, json!(grants))
-        .await;
-    let upload = env.upload_pkg(&package("1.1.0"), None, "upload").await;
+    env.install_pkg(&package("1.0.0"), json!(grants)).await;
+    let upload = env.upload_pkg(&package("1.1.0"), "upload").await;
     let source = json!({ "upload_id": upload["upload_id"], "version": "1.1.0" });
     let (status, body) = switch(&env, "both", source, &grants).await;
     assert_eq!(
@@ -185,15 +180,13 @@ async fn distinct_object_kind_and_id_pairs_survive_a_package_switch() {
 async fn rollback_uses_current_scopes_not_historical_package_grants() {
     let env = HttpEnv::new().await;
     let old_grant = grant("read:downloads", json!("Global"));
-    let old = env
-        .install_pkg(&package("1.0.0"), None, json!([old_grant]))
-        .await;
+    let old = env.install_pkg(&package("1.0.0"), json!([old_grant])).await;
     let dl = env.insert_downloader("Only");
     let narrowed = grant(
         "read:downloads",
         json!({ "Object": { "kind": "downloader", "id": dl } }),
     );
-    let upload = env.upload_pkg(&package("1.1.0"), None, "upload").await;
+    let upload = env.upload_pkg(&package("1.1.0"), "upload").await;
     let source = json!({ "upload_id": upload["upload_id"], "version": "1.1.0" });
     let (status, body) = switch(&env, "narrow", source, &[narrowed]).await;
     assert_eq!(

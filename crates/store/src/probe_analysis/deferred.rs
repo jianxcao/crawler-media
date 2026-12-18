@@ -46,6 +46,35 @@ pub(crate) fn cleared_plan(raw: &str) -> Result<Option<String>, StoreError> {
     }
 }
 
+/// Transfer the budget once, in the transaction that creates a new owner.
+pub(super) fn inherit_prior_attempts(
+    conn: &Connection,
+    previous_job: &str,
+    file: &str,
+    raw: &str,
+) -> Result<String, StoreError> {
+    let Ok(mut plan) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Ok(raw.into());
+    };
+    let Some(searches) = plan.get_mut("searches").and_then(|v| v.as_array_mut()) else {
+        return Ok(raw.into());
+    };
+    let mut stmt = conn.prepare_cached(
+        "SELECT COUNT(*) FROM fingerprint_attempts WHERE job_id=?1 AND file_id=?2 AND kind=?3",
+    )?;
+    for search in searches {
+        let Some(kind @ ("intro" | "outro")) = search["kind"].as_str() else {
+            continue;
+        };
+        let count: u64 = stmt.query_row(params![previous_job, file, kind], |r| r.get(0))?;
+        if count != 0 {
+            let carried = search["prior_attempts"].as_u64().unwrap_or_default();
+            search["prior_attempts"] = serde_json::json!(carried.saturating_add(count));
+        }
+    }
+    Ok(serde_json::to_string(&plan)?)
+}
+
 /// Distinguish an obsolete plan from temporarily blocked work (a missing file,
 /// disabled root or library, or an active probe). Only the former may be dropped.
 fn current(conn: &Connection, file: &str) -> Result<Option<Pending>, StoreError> {
@@ -325,10 +354,11 @@ impl crate::LibraryConnection<'_> {
         )? {
             return Ok(false);
         }
+        let plan = inherit_prior_attempts(tx, &p.job, file, &p.plan)?;
         let changed = tx.execute(
             "UPDATE probe_job_units SET stage='analysis',analysis_context_json=?3,file_revision=?4,
                 source_version=?5,sampling_plan_json=?6 WHERE job_id=?1 AND file_id=?2",
-            params![job_id, file, p.context, p.revision, p.source, p.plan],
+            params![job_id, file, p.context, p.revision, p.source, plan],
         )?;
         if changed != 1 {
             return Err(StoreError::Invalid(

@@ -51,8 +51,7 @@ pub struct PluginVersionMetadata {
     pub config_schema_json: String,
     pub state_schema: String,
     pub artifact_path: String,
-    pub signing_key_id: Option<String>,
-    pub signature_status: String,
+    pub package_source: String,
     pub ui_metadata_ref: Option<String>,
     pub credential_bound: bool,
 }
@@ -102,7 +101,6 @@ pub struct PluginActivationSnapshot {
     pub config: Option<PluginConfig>,
     pub grants: Vec<PluginGrant>,
     pub developer_mode_enabled: bool,
-    pub signing_key_active: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -58,7 +58,7 @@ async fn slice_d_r4_item4_run_task_effective_input_default_object_and_stale_over
 
     let pid = "org.example.r4-task-in";
     let zip = build_req_and_opt_task_zip(pid);
-    let installed = env.install_pkg(&zip, None, json!([])).await;
+    let installed = env.install_pkg(&zip, json!([])).await;
     env.enable_plugin(pid, installed["revision"].as_i64().unwrap(), "r4-ti-en")
         .await;
 

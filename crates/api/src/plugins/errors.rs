@@ -139,16 +139,6 @@ pub(crate) fn map_package_err(err: PackageError) -> PluginServiceError {
             code: "plugin.ui_asset_limit_exceeded",
             message: msg,
         },
-        PackageError::SignatureRequired => {
-            PluginServiceError::forbidden("plugin.signature_required", "package signature required")
-        }
-        PackageError::UntrustedKey(msg) => {
-            PluginServiceError::forbidden("plugin.untrusted_key", msg)
-        }
-        PackageError::KeyRevoked(msg) => PluginServiceError::forbidden("plugin.key_revoked", msg),
-        PackageError::InvalidSignature(msg) => {
-            PluginServiceError::forbidden("plugin.invalid_signature", msg)
-        }
         PackageError::InvalidConfig { fields } => {
             PluginServiceError::config_invalid("configuration validation failed", fields)
         }

@@ -1,46 +1,21 @@
 use domain::UserId;
-use plugin_package::{PluginManifest, parse_minisign_public_key};
-use store::plugins::{PinPluginTrustKey, PluginGrant, PluginLifecycle, PluginSubject};
+use plugin_package::PluginManifest;
+use store::plugins::{PluginGrant, PluginLifecycle, PluginSubject};
 use uuid::Uuid;
 
 use super::config_ops::run_app_write_tx;
-use super::idempotency::{
-    check_idempotent_replay, check_idempotent_replay_after_write, is_consent_stale_err,
-    is_reauth_invalid_err, validate_idempotency_input,
-};
+use super::idempotency::{check_idempotent_replay, validate_idempotency_input};
 use super::install_ops::{
     manifest_required_capabilities, validate_grant_targets, validate_grants_within_manifest,
 };
 use super::reauth::{ConsentPayload, digest_grants};
 use super::service::{PluginService, run_app_read};
 use super::types::{
-    CreateTrustKeyInput, EnableDeveloperModeInput, GrantDiffView, GrantView, PagedView,
-    PermissionsPreparationView, PermissionsView, PluginDetailView, PluginServiceError,
-    PluginSettingsView, PluginSummaryView, PreparationImpactView, PreparePermissionsInput,
-    PrepareTrustKeyInput, ReauthPurpose, TrustKeyPreparationView, TrustKeyView, format_rfc3339,
-    map_package_err,
+    EnableDeveloperModeInput, GrantDiffView, GrantView, PagedView, PermissionsPreparationView,
+    PermissionsView, PluginDetailView, PluginServiceError, PluginSettingsView, PluginSummaryView,
+    PreparationImpactView, PreparePermissionsInput, ReauthPurpose, format_rfc3339,
 };
 use crate::management::ApiState;
-
-fn trust_key_view(
-    k: &store::plugins::PluginTrustKey,
-    associated_package_count: i64,
-) -> TrustKeyView {
-    TrustKeyView {
-        key_id: k.key_id.clone(),
-        label: k.label.clone(),
-        public_key: k.public_key.clone(),
-        fingerprint: k.fingerprint.clone(),
-        status: k.status,
-        revision: k.revision,
-        associated_package_count,
-        created_at: format_rfc3339(k.created_at),
-        created_by: k.created_by.clone(),
-        revoked_at: k.revoked_at.map(format_rfc3339),
-        revoked_by: k.revoked_by.clone(),
-        revoked_reason: k.revoked_reason.clone(),
-    }
-}
 
 fn manifest_from_version(
     version: &store::plugins::PluginVersionMetadata,
@@ -62,277 +37,7 @@ fn health_label(p: &store::plugins::PluginRecord) -> String {
     }
 }
 
-struct VerifiedTrustKeyConsent {
-    key_id: String,
-    fingerprint: String,
-    public_key: String,
-    final_label: String,
-}
-
-async fn verify_trust_key_consent_and_reauth(
-    service: &PluginService,
-    state: &ApiState,
-    actor_user_id: UserId,
-    input: &CreateTrustKeyInput,
-) -> Result<Result<VerifiedTrustKeyConsent, TrustKeyView>, PluginServiceError> {
-    if let Err(err) = service
-        .peek_reauth_token(
-            state,
-            actor_user_id,
-            ReauthPurpose::TrustKeyCreate,
-            &input.reauth_token,
-        )
-        .await
-    {
-        if is_reauth_invalid_err(&err)
-            && let Some(replayed) = check_idempotent_replay_after_write::<TrustKeyView>(
-                state,
-                actor_user_id,
-                "trust-key-create",
-                &input.idempotency_key,
-                &input.request,
-            )
-            .await?
-        {
-            return Ok(Err(replayed));
-        }
-        return Err(err);
-    }
-
-    let pk_trim = input.public_key.trim().to_string();
-    let fp_trim = input.fingerprint.trim().to_ascii_lowercase();
-    let payload = match service
-        .consent()
-        .peek(actor_user_id, None, &input.consent_token, |p| match p {
-            ConsentPayload::TrustKey {
-                public_key,
-                fingerprint,
-                ..
-            } if public_key == &pk_trim && fingerprint == &fp_trim => Ok(p.clone()),
-            _ => Err(PluginServiceError::conflict(
-                "plugin.consent_stale",
-                "trust key consent_token mismatch",
-            )),
-        }) {
-        Ok(p) => p,
-        Err(err) => {
-            if is_consent_stale_err(&err)
-                && let Some(replayed) = check_idempotent_replay_after_write::<TrustKeyView>(
-                    state,
-                    actor_user_id,
-                    "trust-key-create",
-                    &input.idempotency_key,
-                    &input.request,
-                )
-                .await?
-            {
-                return Ok(Err(replayed));
-            }
-            return Err(err);
-        }
-    };
-    let ConsentPayload::TrustKey {
-        key_id,
-        fingerprint,
-        public_key,
-        label: prepared_label,
-    } = payload
-    else {
-        return Err(PluginServiceError::conflict(
-            "plugin.consent_stale",
-            "invalid trust key consent",
-        ));
-    };
-    let final_label = input
-        .label
-        .clone()
-        .filter(|l| !l.trim().is_empty())
-        .unwrap_or(prepared_label);
-    Ok(Ok(VerifiedTrustKeyConsent {
-        key_id,
-        fingerprint,
-        public_key,
-        final_label,
-    }))
-}
-
 impl PluginService {
-    pub async fn list_trust_keys(
-        &self,
-        state: &ApiState,
-        cursor: Option<String>,
-        limit: Option<usize>,
-    ) -> Result<PagedView<TrustKeyView>, PluginServiceError> {
-        run_app_read(state, move |store| {
-            let page = store.list_plugin_trust_keys(cursor.as_deref(), limit)?;
-            Ok(PagedView {
-                items: page
-                    .items
-                    .iter()
-                    .map(|s| trust_key_view(&s.key, s.associated_package_count))
-                    .collect(),
-                next_cursor: page.next_cursor,
-            })
-        })
-        .await
-    }
-
-    pub async fn prepare_trust_key(
-        &self,
-        _state: &ApiState,
-        actor_user_id: UserId,
-        input: PrepareTrustKeyInput,
-    ) -> Result<TrustKeyPreparationView, PluginServiceError> {
-        if input.label.trim().is_empty() || input.label.len() > 256 {
-            return Err(PluginServiceError::invalid(
-                "plugin.invalid_input",
-                "trust key label must be 1..=256 characters",
-            ));
-        }
-        let parsed = parse_minisign_public_key(&input.public_key).map_err(map_package_err)?;
-        let preparation_id = Uuid::new_v4();
-        let label = input.label.trim().to_string();
-        let (consent_token, expires_at) = self.consent().mint(
-            actor_user_id,
-            preparation_id,
-            ConsentPayload::TrustKey {
-                key_id: parsed.key_id.clone(),
-                fingerprint: parsed.fingerprint.clone(),
-                public_key: input.public_key.trim().to_string(),
-                label: label.clone(),
-            },
-        );
-        Ok(TrustKeyPreparationView {
-            preparation_id,
-            key_id: parsed.key_id,
-            label,
-            public_key: input.public_key.trim().to_string(),
-            fingerprint: parsed.fingerprint,
-            consent_token,
-            expires_at,
-        })
-    }
-
-    pub async fn create_trust_key(
-        &self,
-        state: &ApiState,
-        actor_user_id: UserId,
-        input: CreateTrustKeyInput,
-    ) -> Result<TrustKeyView, PluginServiceError> {
-        validate_idempotency_input(&input.idempotency_key, &input.request)?;
-        if let Some(replayed) = check_idempotent_replay::<TrustKeyView>(
-            state,
-            actor_user_id,
-            "trust-key-create",
-            &input.idempotency_key,
-            &input.request,
-        )
-        .await?
-        {
-            return Ok(replayed);
-        }
-        if input.expected_revision != 0 {
-            return Err(PluginServiceError::conflict(
-                "plugin.revision_conflict",
-                "creating a trust key requires expected_revision 0",
-            ));
-        }
-        let verified =
-            match verify_trust_key_consent_and_reauth(self, state, actor_user_id, &input).await? {
-                Ok(v) => v,
-                Err(replayed) => return Ok(replayed),
-            };
-        let consent = self.consent().clone();
-        let consent_tok = input.consent_token;
-        let reauth = self.reauth().clone();
-        let reauth_tok = input.reauth_token;
-        let pk_exp = input.public_key.trim().to_string();
-        let fp_exp = input.fingerprint.trim().to_ascii_lowercase();
-        let idem_retry = input.idempotency_key.clone();
-        let req_retry = input.request.clone();
-        let idem = input.idempotency_key;
-        let req = input.request;
-        let write_res = run_app_write_tx(state, move |app| {
-            if let Some(val) = app.get_plugin_idempotency_envelope(
-                &PluginSubject::User(actor_user_id),
-                "trust-key-create",
-                &idem,
-                &req,
-            )? {
-                return serde_json::from_value(val)
-                    .map_err(|e| PluginServiceError::Io(e.to_string()));
-            }
-            let check = |p: &ConsentPayload| match p {
-                ConsentPayload::TrustKey {
-                    public_key,
-                    fingerprint,
-                    ..
-                } if public_key == &pk_exp && fingerprint == &fp_exp => Ok(()),
-                _ => Err(PluginServiceError::conflict(
-                    "plugin.consent_stale",
-                    "trust key consent_token mismatch",
-                )),
-            };
-            reauth.peek_in_app_tx(
-                app,
-                actor_user_id,
-                ReauthPurpose::TrustKeyCreate,
-                &reauth_tok,
-            )?;
-            consent.peek(actor_user_id, None, &consent_tok, check)?;
-            let created = app.pin_plugin_trust_key(&PinPluginTrustKey {
-                key_id: verified.key_id.clone(),
-                label: verified.final_label,
-                public_key: verified.public_key,
-                fingerprint: verified.fingerprint,
-                actor: actor_user_id.to_string(),
-            })?;
-            reauth.consume_in_app_tx(
-                app,
-                actor_user_id,
-                ReauthPurpose::TrustKeyCreate,
-                &reauth_tok,
-            )?;
-            let _ = consent.peek_consume(actor_user_id, None, &consent_tok, check)?;
-            let count = app.count_plugin_versions_for_key(&verified.key_id)?;
-            let view = trust_key_view(&created, count);
-            let json =
-                serde_json::to_value(&view).map_err(|e| PluginServiceError::Io(e.to_string()))?;
-            app.put_plugin_idempotency_envelope(
-                &PluginSubject::User(actor_user_id),
-                "trust-key-create",
-                &idem,
-                &req,
-                &json,
-            )?;
-            Ok(view)
-        })
-        .await;
-        match write_res {
-            Ok(view) => Ok(view),
-            Err(err) => {
-                if (is_reauth_invalid_err(&err)
-                    || is_consent_stale_err(&err)
-                    || matches!(
-                        err,
-                        PluginServiceError::Conflict { .. } | PluginServiceError::Store(_)
-                    ))
-                    && let Some(replayed) = check_idempotent_replay_after_write::<TrustKeyView>(
-                        state,
-                        actor_user_id,
-                        "trust-key-create",
-                        &idem_retry,
-                        &req_retry,
-                    )
-                    .await?
-                {
-                    return Ok(replayed);
-                }
-                Err(err)
-            }
-        }
-    }
-
     pub async fn get_plugin_settings(
         &self,
         state: &ApiState,
@@ -442,7 +147,7 @@ impl PluginService {
                     package_hash: p.package_hash.clone(),
                     source: ver
                         .as_ref()
-                        .map(|v| v.signature_status.clone())
+                        .map(|v| v.package_source.clone())
                         .unwrap_or_else(|| "unknown".into()),
                     revision: p.revision,
                     config_revision: p.config_revision,
@@ -494,8 +199,7 @@ impl PluginService {
                     .unwrap_or_else(|| p.plugin_id.clone()),
                 version: ver.version,
                 package_hash: p.package_hash.clone(),
-                source: ver.signature_status,
-                signing_key_id: ver.signing_key_id,
+                source: ver.package_source,
                 revision: p.revision,
                 config_revision: p.config_revision,
                 generation: p.generation,

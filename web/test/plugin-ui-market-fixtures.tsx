@@ -45,7 +45,6 @@ export function makeCatalogEntry(overrides: Partial<PluginCatalogEntryView> = {}
     authors: ["crawler-media"],
     license: "MIT",
     package_url: "https://plugins.example.test/dist/cm.checkin-1.0.0.cmplugin",
-    signature_url: "https://plugins.example.test/dist/cm.checkin-1.0.0.cmplugin.minisig",
     sha256: "521652819eef6e35b0ab63206ae66dd30fdad3e472868d58d5c03ca748a58d08",
     capabilities: ["read:sites", "command:site.maintenance"],
     homepage: "https://plugins.example.test/cm.checkin",

@@ -8,7 +8,7 @@ fn purge_prior_dev_versions(
     active_package_hash: &str,
 ) -> Result<(), StoreError> {
     let mut stmt = tx.prepare(
-        "SELECT package_hash, signature_status FROM plugin_versions \
+        "SELECT package_hash, package_source FROM plugin_versions \
          WHERE plugin_id=?1 AND (package_hash=?2 OR version=?3 OR package_hash=?4)",
     )?;
     let mut dev_hashes = Vec::new();
@@ -51,16 +51,10 @@ impl App<'_> {
         version: &PluginVersionMetadata,
         grants: &[PluginGrant],
     ) -> Result<PluginRecord, StoreError> {
-        if version.signature_status != "development" || version.plugin_id.is_empty() {
+        if version.package_source != "development" || version.plugin_id.is_empty() {
             return Err(
-                PluginError::Invalid("dev reload requires development signature_status").into(),
+                PluginError::Invalid("dev reload requires development package_source").into(),
             );
-        }
-        if version.signing_key_id.is_some() {
-            return Err(PluginError::Invalid(
-                "development package cannot reference signing_key_id",
-            )
-            .into());
         }
         super::grants::validate_grants(grants)?;
 
@@ -84,7 +78,7 @@ impl App<'_> {
         let active_ver = self
             .get_plugin_version(&version.plugin_id, &plugin.package_hash)?
             .ok_or(PluginError::NotFound)?;
-        if active_ver.signature_status != "development" {
+        if active_ver.package_source != "development" {
             return Err(PluginError::Conflict.into());
         }
         if active_ver.state_schema != version.state_schema
@@ -100,7 +94,7 @@ impl App<'_> {
         purge_prior_dev_versions(&tx, version, &plugin.package_hash)?;
 
         tx.execute(
-            "INSERT INTO plugin_versions VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO plugin_versions VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 version.plugin_id,
                 version.package_hash,
@@ -109,8 +103,7 @@ impl App<'_> {
                 version.config_schema_json,
                 version.state_schema,
                 version.artifact_path,
-                version.signing_key_id,
-                version.signature_status,
+                version.package_source,
                 version.ui_metadata_ref,
                 version.credential_bound
             ],

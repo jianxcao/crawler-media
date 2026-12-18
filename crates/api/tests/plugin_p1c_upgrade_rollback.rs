@@ -1,19 +1,14 @@
 #[path = "plugin_p1c_support/mod.rs"]
 mod plugin_p1c_support;
 
-use std::collections::BTreeMap;
-
 use api::plugins::*;
-use plugin_p1c_support::pkg::{
-    TestSigningKey, build_task_package, build_task_package_custom, schema_rev,
-};
+use plugin_p1c_support::pkg::{build_task_package, build_task_package_custom, schema_rev};
 use plugin_p1c_support::{
-    admin_id, build_state, create_trust_key_req, disable_plugin_ok, enable_dev_mode,
-    enable_plugin_ok, exec_rollback_req, exec_state_reset_req, exec_upgrade_req, issue_reauth,
-    pin_trust_key, prepare_state_reset_ok, prepare_upgrade_ok, reconcile_schedule_cmd, req_ctx,
-    stage_upload_req, upload_and_install, upload_pkg,
+    admin_id, build_state, disable_plugin_ok, enable_dev_mode, enable_plugin_ok, exec_rollback_req,
+    exec_state_reset_req, exec_upgrade_req, issue_reauth, prepare_state_reset_ok,
+    prepare_upgrade_ok, reconcile_schedule_cmd, req_ctx, stage_upload_req, upload_and_install,
+    upload_pkg,
 };
-use plugin_package::SecretWriteAction;
 use store::plugins::{
     PluginGrant, PluginGrantScope, PluginLifecycle, PluginOperationState, PluginStateKind,
 };
@@ -35,23 +30,19 @@ fn put_global_kv(state: &api::ApiState, plugin_id: &str, key: &str, val: &[u8]) 
 async fn upgrade_preserve_rejects_state_schema_mismatch_and_reset_clears_kv() {
     let tmp = tempfile::tempdir().unwrap();
     let state = build_state(tmp.path());
-    let key = TestSigningKey::generate(99);
-    pin_trust_key(&state, &key).await;
 
     let pkg1 = build_task_package("org.example.upg", "1.0.0", 1, false);
-    let sig1 = key.sign_package(&pkg1);
     let grants = vec![PluginGrant {
         capability: "kv".into(),
         scope: PluginGrantScope::Global,
         sensitive: false,
     }];
-    let p1 = upload_and_install(&state, pkg1, Some(sig1), grants.clone()).await;
+    let p1 = upload_and_install(&state, pkg1, grants.clone()).await;
     enable_plugin_ok(&state, "org.example.upg", p1.revision, "en-upg").await;
     let p1_rev = put_global_kv(&state, "org.example.upg", "persist", b"v1");
 
     let pkg2 = build_task_package("org.example.upg", "1.1.0", 2, false);
-    let sig2 = key.sign_package(&pkg2);
-    let u2 = upload_pkg(&state, pkg2, Some(sig2)).await.unwrap();
+    let u2 = upload_pkg(&state, pkg2).await.unwrap();
     let schema = state
         .plugins()
         .get_config_schema(&state, "org.example.upg")
@@ -78,9 +69,7 @@ async fn upgrade_preserve_rejects_state_schema_mismatch_and_reset_clears_kv() {
                     use_schema_defaults: false,
                     schema_revision: schema.schema_revision,
                     values: serde_json::json!({"mode": "v2"}),
-                    secrets: BTreeMap::new(),
                 },
-                site_id: None,
                 state_policy: "preserve".into(),
                 reset_scopes: None,
                 expected_revision: p1_rev,
@@ -151,21 +140,17 @@ async fn upgrade_preserve_rejects_state_schema_mismatch_and_reset_clears_kv() {
 async fn rollback_restores_historical_package_and_rejects_upload_source() {
     let tmp = tempfile::tempdir().unwrap();
     let state = build_state(tmp.path());
-    let key = TestSigningKey::generate(101);
-    pin_trust_key(&state, &key).await;
 
     let pkg1 = build_task_package("org.example.rb", "1.0.0", 1, false);
-    let sig1 = key.sign_package(&pkg1);
     let grants = vec![PluginGrant {
         capability: "kv".into(),
         scope: PluginGrantScope::Global,
         sensitive: false,
     }];
-    let p1 = upload_and_install(&state, pkg1, Some(sig1), grants.clone()).await;
+    let p1 = upload_and_install(&state, pkg1, grants.clone()).await;
 
     let pkg2 = build_task_package("org.example.rb", "1.1.0", 1, false);
-    let sig2 = key.sign_package(&pkg2);
-    let u2 = upload_pkg(&state, pkg2, Some(sig2)).await.unwrap();
+    let u2 = upload_pkg(&state, pkg2).await.unwrap();
     let up_prep = prepare_upgrade_ok(
         &state,
         "org.example.rb",
@@ -190,8 +175,7 @@ async fn rollback_restores_historical_package_and_rejects_upload_source() {
         .unwrap();
 
     let pkg3 = build_task_package("org.example.rb", "1.2.0", 1, false);
-    let sig3 = key.sign_package(&pkg3);
-    let u3 = upload_pkg(&state, pkg3, Some(sig3)).await.unwrap();
+    let u3 = upload_pkg(&state, pkg3).await.unwrap();
     let upload_prep = prepare_upgrade_ok(
         &state,
         "org.example.rb",
@@ -247,7 +231,7 @@ async fn failed_upgrade_at_lifecycle_validate_settles_failed_and_clears_active_o
     enable_dev_mode(&state).await;
 
     let pkg1 = build_task_package("org.example.upfail", "1.0.0", 1, false);
-    let p1 = upload_and_install(&state, pkg1, None, vec![]).await;
+    let p1 = upload_and_install(&state, pkg1, vec![]).await;
     enable_plugin_ok(&state, "org.example.upfail", p1.revision, "en-upfail-1").await;
     let p1_en = state
         .plugins()
@@ -264,7 +248,7 @@ async fn failed_upgrade_at_lifecycle_validate_settles_failed_and_clears_active_o
         false,
         &["kv"],
     );
-    let u2 = upload_pkg(&state, pkg2, None).await.unwrap();
+    let u2 = upload_pkg(&state, pkg2).await.unwrap();
     let (pk, pr) = req_ctx(
         "POST",
         "/plugins/org.example.upfail/upgrades/prepare",
@@ -286,9 +270,7 @@ async fn failed_upgrade_at_lifecycle_validate_settles_failed_and_clears_active_o
                     use_schema_defaults: false,
                     schema_revision: schema_rev(false, Some("reject")),
                     values: serde_json::json!({"mode": "ok"}),
-                    secrets: BTreeMap::new(),
                 },
-                site_id: None,
                 state_policy: "preserve".into(),
                 reset_scopes: None,
                 expected_revision: p1_en.revision,
@@ -334,7 +316,7 @@ async fn failed_upgrade_at_lifecycle_validate_settles_failed_and_clears_active_o
 }
 
 #[tokio::test]
-async fn prepare_upgrade_preserve_defaults_credential_bound_site_and_grant_diff_added() {
+async fn prepare_upgrade_preserve_defaults_and_credential_bound_grant_diff() {
     let tmp = tempfile::tempdir().unwrap();
     let state = build_state(tmp.path());
     enable_dev_mode(&state).await;
@@ -343,7 +325,7 @@ async fn prepare_upgrade_preserve_defaults_credential_bound_site_and_grant_diff_
     state.store().insert_site(&site).unwrap();
     let pkg1 =
         build_task_package_custom("org.example.cbupg", "1.0.0", 1, false, None, true, &["kv"]);
-    let p1 = upload_and_install(&state, pkg1, None, vec![]).await;
+    let p1 = upload_and_install(&state, pkg1, vec![]).await;
     let pkg2 = build_task_package_custom(
         "org.example.cbupg",
         "1.1.0",
@@ -353,46 +335,12 @@ async fn prepare_upgrade_preserve_defaults_credential_bound_site_and_grant_diff_
         true,
         &["kv", "blob"],
     );
-    let u2 = upload_pkg(&state, pkg2, None).await.unwrap();
+    let u2 = upload_pkg(&state, pkg2).await.unwrap();
     let target_config = UpgradeTargetConfigInput {
         use_schema_defaults: false,
         schema_revision: schema_rev(true, None),
-        values: serde_json::json!({"mode": "ok"}),
-        secrets: BTreeMap::from([(
-            "api_secret".into(),
-            SecretWriteAction::Replace("secret-site-val".into()),
-        )]),
+        values: serde_json::json!({"mode": "ok", "profile": "main"}),
     };
-
-    let (pk_bad, pr_bad) = req_ctx(
-        "POST",
-        "/plugins/org.example.cbupg/upgrades/prepare",
-        "cb-bad",
-        5,
-    );
-    let bad_site = state
-        .plugins()
-        .prepare_upgrade(
-            &state,
-            "org.example.cbupg",
-            PrepareUpgradeInput {
-                actor_user_id: admin_id(),
-                version: "1.1.0".into(),
-                upload_id: Some(u2.upload_id),
-                package_hash: None,
-                repo_id: None,
-                target_config: target_config.clone(),
-                site_id: Some(domain::SiteId::new()),
-                state_policy: "reset".into(),
-                reset_scopes: None,
-                expected_revision: p1.revision,
-                idempotency_key: pk_bad,
-                request: pr_bad,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(bad_site.status_and_code(), (400, "plugin.scope_invalid"));
 
     let (pk_ok, pr_ok) = req_ctx(
         "POST",
@@ -412,7 +360,6 @@ async fn prepare_upgrade_preserve_defaults_credential_bound_site_and_grant_diff_
                 package_hash: None,
                 repo_id: None,
                 target_config,
-                site_id: Some(site.id),
                 state_policy: "reset".into(),
                 reset_scopes: None,
                 expected_revision: p1.revision,
@@ -426,9 +373,9 @@ async fn prepare_upgrade_preserve_defaults_credential_bound_site_and_grant_diff_
     assert_eq!(prep.grant_diff.added.len(), 2);
 
     let pkg1b = build_task_package("org.example.presdef", "1.0.0", 1, false);
-    let pb = upload_and_install(&state, pkg1b, None, vec![]).await;
+    let pb = upload_and_install(&state, pkg1b, vec![]).await;
     let pkg2b = build_task_package("org.example.presdef", "1.1.0", 1, false);
-    let u2b = upload_pkg(&state, pkg2b, None).await.unwrap();
+    let u2b = upload_pkg(&state, pkg2b).await.unwrap();
     let pres_prep = prepare_upgrade_ok(
         &state,
         "org.example.presdef",
@@ -442,47 +389,14 @@ async fn prepare_upgrade_preserve_defaults_credential_bound_site_and_grant_diff_
 }
 
 #[tokio::test]
-async fn stale_consent_preserves_reauth_on_trust_key_and_upload() {
+async fn stale_consent_preserves_reauth_on_upload() {
     let tmp = tempfile::tempdir().unwrap();
     let state = build_state(tmp.path());
     enable_dev_mode(&state).await;
 
-    let key = TestSigningKey::generate(303);
-    let prep_tk = state
-        .plugins()
-        .prepare_trust_key(
-            &state,
-            admin_id(),
-            PrepareTrustKeyInput {
-                public_key: key.public_key_str.clone(),
-                label: "Peek Key".into(),
-            },
-        )
-        .await
-        .unwrap();
-    let reauth_tk = issue_reauth(&state, ReauthPurpose::TrustKeyCreate).await;
-    let err = create_trust_key_req(
-        &state,
-        &prep_tk,
-        "wrong-consent".into(),
-        reauth_tk.clone(),
-        "peek-tk-bad",
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status_and_code(), (409, "plugin.consent_stale"));
-    create_trust_key_req(
-        &state,
-        &prep_tk,
-        prep_tk.consent_token.clone(),
-        reauth_tk,
-        "peek-tk-ok",
-    )
-    .await
-    .unwrap();
-
+    let pkg = build_task_package("org.example.peek", "1.0.0", 1, false);
     let up_reauth = issue_reauth(&state, ReauthPurpose::PluginUpload).await;
-    let bad_up = stage_upload_req(
+    let bad = stage_upload_req(
         &state,
         b"not-a-zip".to_vec(),
         up_reauth.clone(),
@@ -490,8 +404,7 @@ async fn stale_consent_preserves_reauth_on_trust_key_and_upload() {
     )
     .await
     .unwrap_err();
-    assert_eq!(bad_up.status_and_code().0, 400);
-    let pkg = build_task_package("org.example.peek", "1.0.0", 1, false);
+    assert_eq!(bad.status_and_code().0, 400);
     stage_upload_req(&state, pkg, up_reauth, "peek-up-ok")
         .await
         .unwrap();
@@ -504,7 +417,7 @@ async fn stale_consent_preserves_reauth_on_state_reset_and_upgrade() {
     enable_dev_mode(&state).await;
 
     let pkg1 = build_task_package("org.example.peek2", "1.0.0", 1, false);
-    let detail = upload_and_install(&state, pkg1, None, vec![]).await;
+    let detail = upload_and_install(&state, pkg1, vec![]).await;
     let sr_prep = prepare_state_reset_ok(&state, &detail.id).await;
     let sr_reauth = issue_reauth(&state, ReauthPurpose::PluginStateReset).await;
     let sr_err = exec_state_reset_req(
@@ -544,7 +457,7 @@ async fn execute_upgrade_blocked_drain_reconciles_to_disabled_without_wedging() 
         scope: PluginGrantScope::Global,
         sensitive: false,
     }];
-    let p1 = upload_and_install(&state, pkg1, None, grants.clone()).await;
+    let p1 = upload_and_install(&state, pkg1, grants.clone()).await;
     enable_plugin_ok(&state, "org.example.updrain", p1.revision, "en-updrain-1").await;
     let p1_en = state
         .plugins()
@@ -553,7 +466,7 @@ async fn execute_upgrade_blocked_drain_reconciles_to_disabled_without_wedging() 
         .unwrap();
 
     let pkg2 = build_task_package("org.example.updrain", "1.1.0", 1, false);
-    let u2 = upload_pkg(&state, pkg2, None).await.unwrap();
+    let u2 = upload_pkg(&state, pkg2).await.unwrap();
     let prep = prepare_upgrade_ok(
         &state,
         "org.example.updrain",
@@ -621,12 +534,12 @@ async fn pre_drain_blocked_execute_upgrade_reset_retries_with_preserved_tokens()
         sensitive: false,
     }];
     let pkg1 = build_task_package("org.example.pdreset", "1.0.0", 1, false);
-    let p1 = upload_and_install(&state, pkg1, None, grants.clone()).await;
+    let p1 = upload_and_install(&state, pkg1, grants.clone()).await;
     enable_plugin_ok(&state, &p1.id, p1.revision, "en-pdreset-1").await;
     let p1_en = state.plugins().get_plugin(&state, &p1.id).await.unwrap();
 
     let pkg2 = build_task_package("org.example.pdreset", "1.1.0", 2, false);
-    let u2 = upload_pkg(&state, pkg2, None).await.unwrap();
+    let u2 = upload_pkg(&state, pkg2).await.unwrap();
     let prep = prepare_upgrade_ok(
         &state,
         &p1.id,
@@ -699,9 +612,9 @@ async fn pre_drain_blocked_rollback_retries_with_preserved_tokens() {
         sensitive: false,
     }];
     let pkg1 = build_task_package("org.example.pdrb", "1.0.0", 1, false);
-    let p1 = upload_and_install(&state, pkg1, None, grants.clone()).await;
+    let p1 = upload_and_install(&state, pkg1, grants.clone()).await;
     let pkg2 = build_task_package("org.example.pdrb", "1.1.0", 2, false);
-    let u2 = upload_pkg(&state, pkg2, None).await.unwrap();
+    let u2 = upload_pkg(&state, pkg2).await.unwrap();
     let up_prep = prepare_upgrade_ok(
         &state,
         &p1.id,
@@ -771,7 +684,7 @@ async fn pre_drain_blocked_rollback_retries_with_preserved_tokens() {
     enable_plugin_ok(&state, &p1.id, after.revision, "en-pdrb-stale").await;
     let p_en2 = state.plugins().get_plugin(&state, &p1.id).await.unwrap();
     let pkg3 = build_task_package("org.example.pdrb", "1.2.0", 1, false);
-    let u3 = upload_pkg(&state, pkg3, None).await.unwrap();
+    let u3 = upload_pkg(&state, pkg3).await.unwrap();
     let stale_prep = prepare_upgrade_ok(
         &state,
         &p1.id,

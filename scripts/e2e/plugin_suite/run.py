@@ -57,7 +57,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--target-url",
-        help="Base URL of an already running crawler-media instance (e.g. http://127.0.0.1:18765)",
+        help="Base URL of an already running, disposable crawler-media test instance",
+    )
+    parser.add_argument(
+        "--confirm-disposable-target",
+        action="store_true",
+        help="Acknowledge that --target-url will mutate a disposable test instance",
     )
     parser.add_argument(
         "--spawn-backend",
@@ -110,6 +115,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error("Specify one execution target: --self-test, --spawn-backend, or --target-url <url>")
     if modes > 1:
         parser.error("--self-test, --spawn-backend, and --target-url are mutually exclusive")
+    if args.target_url and not args.confirm_disposable_target:
+        parser.error("--target-url requires --confirm-disposable-target; tests mutate global settings")
+    if args.confirm_disposable_target and not args.target_url:
+        parser.error("--confirm-disposable-target requires --target-url")
     if args.all and args.tier:
         parser.error("--all and --tier are mutually exclusive")
 
@@ -164,6 +173,8 @@ def run_suite(
     args: argparse.Namespace,
     registry: Optional[SuiteRegistry] = None,
 ) -> Dict[str, Any]:
+    if args.target_url and not getattr(args, "confirm_disposable_target", False):
+        raise ValueError("--target-url requires --confirm-disposable-target before network access")
     reg = registry or build_default_registry()
     if args.self_test and registry is None:
         validate_registry_thresholds(reg)

@@ -1,4 +1,3 @@
-import type { SecretConfiguredStatus } from "@/lib/api/plugins";
 export {
   ARRAY_PARSE_ERROR_SYM,
   formatArrayInputText,
@@ -25,12 +24,11 @@ export interface JsonSchemaProperty {
   uniqueItems?: boolean;
   enum?: unknown[];
   format?: string;
-  writeOnly?: boolean;
   required?: unknown[];
   additionalProperties?: boolean | JsonSchemaProperty;
   properties?: Record<string, JsonSchemaProperty>;
   items?: JsonSchemaProperty;
-  "x-ui"?: { widget?: string; secret?: boolean };
+  "x-ui"?: { widget?: string };
 }
 
 export const MAX_SCHEMA_DEPTH = 16;
@@ -63,16 +61,6 @@ export function extractSchemaDefs(
     return {};
   }
   return raw as Record<string, JsonSchemaProperty>;
-}
-
-export function hasOwnSecretFlag(prop: JsonSchemaProperty): boolean {
-  return (
-    prop.writeOnly === true ||
-    prop.format === "password" ||
-    prop["x-ui"]?.widget === "password" ||
-    prop["x-ui"]?.widget === "secret" ||
-    prop["x-ui"]?.secret === true
-  );
 }
 
 export function mergeSchemaNode(
@@ -161,9 +149,6 @@ export function mergeSchemaNode(
       }
     }
     if (node.format !== undefined) merged.format = node.format;
-    if (node.writeOnly !== undefined) {
-      merged.writeOnly = Boolean(merged.writeOnly || node.writeOnly);
-    }
     if (node.additionalProperties !== undefined) {
       merged.additionalProperties =
         merged.additionalProperties === false || node.additionalProperties === false
@@ -172,9 +157,6 @@ export function mergeSchemaNode(
     }
     if (node["x-ui"] && typeof node["x-ui"] === "object") {
       merged["x-ui"] = { ...merged["x-ui"], ...node["x-ui"] };
-    }
-    if (hasOwnSecretFlag(node)) {
-      merged["x-ui"] = { ...merged["x-ui"], secret: true };
     }
     if (node.items && typeof node.items === "object") {
       merged.items = mergeSchemaNode(node.items, defs, depth + 1);
@@ -196,16 +178,14 @@ export function mergeSchemaNode(
 
 export function isObjectSchemaNode(node: JsonSchemaProperty): boolean {
   return (
-    !hasOwnSecretFlag(node) &&
     (node.type === "object" || (node.type === undefined && isPlainObject(node.properties)))
   );
 }
 
-export function hasVisibleNonSecretLeaf(
+export function hasVisibleLeaf(
   objNode: JsonSchemaProperty,
   parentSegs: readonly string[],
   defs: Record<string, JsonSchemaProperty>,
-  secretKeySet: ReadonlySet<string>,
   depth = 0,
 ): boolean {
   if (depth > MAX_SCHEMA_DEPTH) return false;
@@ -215,11 +195,9 @@ export function hasVisibleNonSecretLeaf(
   for (const [key, rawProp] of Object.entries(props)) {
     if (!rawProp || typeof rawProp !== "object") continue;
     const segs = [...parentSegs, key];
-    if (secretKeySet.has(segs.join("."))) continue;
     const merged = mergeSchemaNode(rawProp, defs, depth + 1);
-    if (hasOwnSecretFlag(merged)) continue;
     if (isObjectSchemaNode(merged)) {
-      if (hasVisibleNonSecretLeaf(merged, segs, defs, secretKeySet, depth + 1)) {
+      if (hasVisibleLeaf(merged, segs, defs, depth + 1)) {
         return true;
       }
       continue;
@@ -227,109 +205,6 @@ export function hasVisibleNonSecretLeaf(
     return true;
   }
   return false;
-}
-
-function collectSecretPathsFromNode(
-  node: JsonSchemaProperty,
-  defs: Record<string, JsonSchemaProperty>,
-  parentSegs: readonly string[],
-  depth: number,
-  out: Map<string, string[]>,
-): void {
-  if (depth > MAX_SCHEMA_DEPTH) return;
-  const props = isPlainObject(node.properties)
-    ? (node.properties as Record<string, JsonSchemaProperty>)
-    : {};
-  for (const [key, rawProp] of Object.entries(props)) {
-    if (!rawProp || typeof rawProp !== "object") continue;
-    const merged = mergeSchemaNode(rawProp, defs, depth + 1);
-    const segs = [...parentSegs, key];
-    const dotted = segs.join(".");
-    if (hasOwnSecretFlag(merged)) {
-      out.set(dotted, segs);
-    } else if (isObjectSchemaNode(merged)) {
-      collectSecretPathsFromNode(merged, defs, segs, depth + 1, out);
-    }
-  }
-}
-
-export function schemaHasSecrets(
-  schema: Record<string, unknown>,
-  secrets: Record<string, SecretConfiguredStatus> = {},
-): boolean {
-  if (Object.keys(secrets).length > 0) return true;
-  const defs = extractSchemaDefs(schema);
-  const mergedRoot = mergeSchemaNode(schema as JsonSchemaProperty, defs);
-  const found = new Map<string, string[]>();
-  collectSecretPathsFromNode(mergedRoot, defs, [], 0, found);
-  return found.size > 0;
-}
-
-export function computeSecretPaths(
-  mergedRoot: JsonSchemaProperty,
-  defs: Record<string, JsonSchemaProperty>,
-  secrets: Record<string, SecretConfiguredStatus>,
-): Map<string, string[]> {
-  const map = new Map<string, string[]>();
-  collectSecretPathsFromNode(mergedRoot, defs, [], 0, map);
-  for (const key of Object.keys(secrets)) {
-    if (!map.has(key)) {
-      map.set(key, key.split("."));
-    }
-  }
-  return map;
-}
-
-function deleteAtPath(
-  cur: Record<string, unknown>,
-  segs: readonly string[],
-): Record<string, unknown> {
-  if (segs.length === 0) return cur;
-  const [head, ...rest] = segs;
-  if (!(head in cur)) return cur;
-  if (rest.length === 0) {
-    const copy = { ...cur };
-    delete copy[head];
-    return copy;
-  }
-  if (!isPlainObject(cur[head])) return cur;
-  return {
-    ...cur,
-    [head]: deleteAtPath(cur[head] as Record<string, unknown>, rest),
-  };
-}
-
-export function stripSecretPaths(
-  raw: Record<string, unknown>,
-  secretPaths: ReadonlyMap<string, string[]>,
-): Record<string, unknown> {
-  let next: Record<string, unknown> = { ...raw };
-  for (const [literalKey, segs] of secretPaths.entries()) {
-    if (literalKey in next) {
-      const copy = { ...next };
-      delete copy[literalKey];
-      next = copy;
-    }
-    next = deleteAtPath(next, segs);
-  }
-  return next;
-}
-
-export function setValueAtPath(
-  root: Record<string, unknown>,
-  segs: readonly string[],
-  value: unknown,
-): Record<string, unknown> {
-  if (segs.length === 0) return root;
-  const [head, ...rest] = segs;
-  if (rest.length === 0) {
-    return { ...root, [head]: value };
-  }
-  const child = isPlainObject(root[head]) ? (root[head] as Record<string, unknown>) : {};
-  return {
-    ...root,
-    [head]: setValueAtPath(child, rest, value),
-  };
 }
 
 export function resolveSchemaPropAtPath(
@@ -352,11 +227,8 @@ export function resolveSchemaPropAtPath(
 function buildInitialObjectValues(
   objNode: JsonSchemaProperty,
   rawValues: Record<string, unknown>,
-  parentSegs: readonly string[],
   defs: Record<string, JsonSchemaProperty>,
-  secretKeySet: ReadonlySet<string>,
   depth = 0,
-  hideNonSecrets = false,
 ): Record<string, unknown> {
   if (depth > MAX_SCHEMA_DEPTH) return {};
   const props = isPlainObject(objNode.properties)
@@ -364,7 +236,6 @@ function buildInitialObjectValues(
     : {};
   const next: Record<string, unknown> = {};
   if (
-    !hideNonSecrets &&
     objNode.additionalProperties !== true &&
     !isPlainObject(objNode.additionalProperties)
   ) {
@@ -379,11 +250,6 @@ function buildInitialObjectValues(
   const reqSet = new Set(Array.isArray(objNode.required) ? objNode.required.map(String) : []);
 
   for (const [key, rawProp] of Object.entries(props)) {
-    const childSegs = [...parentSegs, key];
-    if (secretKeySet.has(childSegs.join("."))) {
-      delete next[key];
-      continue;
-    }
     const prop = mergeSchemaNode(rawProp, defs, depth + 1);
     if (isObjectSchemaNode(prop)) {
       const existingChild = isPlainObject(next[key])
@@ -395,11 +261,8 @@ function buildInitialObjectValues(
         next[key] = buildInitialObjectValues(
           prop,
           existingChild ?? {},
-          childSegs,
           defs,
-          secretKeySet,
           depth + 1,
-          hideNonSecrets,
         );
       } else {
         delete next[key];
@@ -419,10 +282,8 @@ export function setSchemaValueAtPath(
   root: Record<string, unknown>,
   objNode: JsonSchemaProperty,
   defs: Record<string, JsonSchemaProperty>,
-  secretKeySet: ReadonlySet<string>,
   segs: readonly string[],
   value: unknown,
-  parentSegs: readonly string[] = [],
   depth = 0,
 ): Record<string, unknown> {
   if (segs.length === 0 || depth > MAX_SCHEMA_DEPTH) return root;
@@ -434,7 +295,6 @@ export function setSchemaValueAtPath(
     ? (objNode.properties as Record<string, JsonSchemaProperty>)
     : {};
   const childProp = mergeSchemaNode(props[head], defs, depth + 1);
-  const childSegs = [...parentSegs, head];
   let baseChild: Record<string, unknown>;
   if (isPlainObject(root[head])) {
     baseChild = root[head] as Record<string, unknown>;
@@ -450,7 +310,7 @@ export function setSchemaValueAtPath(
     return root;
   } else {
     baseChild = isObjectSchemaNode(childProp)
-      ? buildInitialObjectValues(childProp, {}, childSegs, defs, secretKeySet, depth + 1, false)
+      ? buildInitialObjectValues(childProp, {}, defs, depth + 1)
       : {};
   }
   return {
@@ -459,10 +319,8 @@ export function setSchemaValueAtPath(
       baseChild,
       childProp,
       defs,
-      secretKeySet,
       rest,
       value,
-      childSegs,
       depth + 1,
     ),
   };
@@ -472,10 +330,6 @@ export function buildInitialValues(
   mergedRoot: JsonSchemaProperty,
   defs: Record<string, JsonSchemaProperty>,
   values: Record<string, unknown>,
-  secretPaths: ReadonlyMap<string, string[]>,
-  secretKeySet: ReadonlySet<string>,
-  hideNonSecrets = false,
 ): Record<string, unknown> {
-  const stripped = stripSecretPaths(values, secretPaths);
-  return buildInitialObjectValues(mergedRoot, stripped, [], defs, secretKeySet, 0, hideNonSecrets);
+  return buildInitialObjectValues(mergedRoot, values, defs);
 }

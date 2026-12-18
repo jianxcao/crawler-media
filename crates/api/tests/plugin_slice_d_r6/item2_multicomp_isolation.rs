@@ -96,7 +96,7 @@ async fn slice_d_r6_item2a_provider_subdeclaration_precedes_comp_id_and_fails_cl
         { "capability": "maintenance:provide", "scope": { "Site": site_id }, "sensitive": false },
         { "capability": "kv", "scope": { "Site": site_id }, "sensitive": false }
     ]);
-    let inst = env.install_pkg(&zip, None, grants).await;
+    let inst = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r6-pi-en")
         .await;
 
@@ -286,7 +286,7 @@ async fn slice_d_r6_item2b_endpoint_path_matches_before_id_fallback_and_rejects_
     let pid = "org.example.r6-ep-iso";
     let zip = build_ep_collision_zip(pid);
     let grants = json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]);
-    let inst = env.install_pkg(&zip, None, grants).await;
+    let inst = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r6-ep-en")
         .await;
 
@@ -422,7 +422,7 @@ async fn slice_d_r6_item2c_outbox_delivers_all_sorted_hook_components_and_retrie
         { "capability": "events:site.checkin.after", "scope": "Global", "sensitive": false },
         { "capability": "http", "scope": "Global", "sensitive": false }
     ]);
-    let inst = env.install_pkg(&zip, None, grants).await;
+    let inst = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r6-me-en")
         .await;
 

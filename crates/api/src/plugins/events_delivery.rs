@@ -132,7 +132,7 @@ fn resolve_delivery_targets(
         .map_err(|e| ResolutionError::Failed(format!("wasm host unavailable: {e}")))?;
     let trust = resolve_plugin_trust(
         &plugin.plugin_id,
-        &version.signature_status,
+        &version.package_source,
         &ctx.deps.admin_trusted_plugins,
     );
     let hook_cap = format!("hooks:{event_kind}");

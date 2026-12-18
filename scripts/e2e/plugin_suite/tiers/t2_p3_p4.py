@@ -27,7 +27,7 @@ from ._helpers import (
     ensure_site,
     poll_operation,
     restart_and_relogin,
-    setup_signed_plugin_ready,
+    setup_local_plugin_ready,
     uniq,
     unwrap_items,
     unwrap_list,
@@ -108,7 +108,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 "filter_id": rs["id"],
             },
         )
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('nores')}",
             kind="hook",
@@ -148,7 +148,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         ensure_site(ctx, pt.url, profile_id="demo")
         lib = ensure_library(ctx)
         sub = create_subscribe(ctx, lib["id"], title="T2 Subscribe")
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('rcap')}",
             kind="hook",
@@ -178,7 +178,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         pt = ctx.new_pt_site()
         qb = ctx.new_qbit()
         dl = ensure_downloader(ctx, qb.url)
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('dlrej')}",
             kind="hook",
@@ -585,7 +585,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         ensure_downloader(ctx, qb.url)
         ensure_site(ctx, pt.url, profile_id="demo")
         lib = ensure_library(ctx)
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('defb')}",
             kind="hook",

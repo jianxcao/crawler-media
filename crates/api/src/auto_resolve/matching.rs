@@ -185,7 +185,7 @@ fn candidate_richness(hit: &media::CatalogHit) -> (u64, u8) {
 /// Conservative disambiguation for exact same-name + same-year collisions:
 /// only succeeds when exactly one candidate is a clear mainstream release
 /// (real votes, positive rating, full poster+backdrop artwork) and every
-/// competing candidate has zero votes and lacks backdrop or has < 1/5 popularity.
+/// competing candidate has zero votes and lacks backdrop or has at most 1/5 of its measured popularity.
 fn select_dominant_primary(candidates: &[media::CatalogHit]) -> Option<media::CatalogHit> {
     const MIN_PRIMARY_VOTES: u64 = 5;
     const MIN_POPULARITY_RATIO: f32 = 5.0;
@@ -200,16 +200,23 @@ fn select_dominant_primary(candidates: &[media::CatalogHit]) -> Option<media::Ca
     if primaries.next().is_some() {
         return None;
     }
-    let primary_pop = primary.popularity.unwrap_or(0.0);
     let dominates_all = candidates
         .iter()
         .enumerate()
         .filter(|(idx, _)| *idx != primary_idx)
         .all(|(_, other)| {
-            other.vote_count.unwrap_or(0) == 0
+            other.vote_count == Some(0)
                 && (other.backdrop_path.is_none()
-                    || (primary_pop > 0.0
-                        && primary_pop >= other.popularity.unwrap_or(0.0) * MIN_POPULARITY_RATIO))
+                    || primary
+                        .popularity
+                        .zip(other.popularity)
+                        .is_some_and(|(primary, other)| {
+                            primary.is_finite()
+                                && other.is_finite()
+                                && primary > 0.0
+                                && other >= 0.0
+                                && primary >= other * MIN_POPULARITY_RATIO
+                        }))
         });
     dominates_all.then(|| primary.clone())
 }

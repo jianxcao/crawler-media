@@ -76,7 +76,6 @@ function makeSummary(overrides: Partial<PluginSummaryView> = {}): PluginSummaryV
 function makeDetail(overrides: Record<string, unknown> = {}) {
   return {
     ...makeSummary(),
-    signing_key_id: null,
     state_schema: 1,
     credential_bound: false,
     task_count: 0,
@@ -94,7 +93,6 @@ function makeCatalogEntry(overrides: Partial<PluginCatalogEntryView> = {}): Plug
     authors: ["crawler-media"],
     license: "MIT",
     package_url: "https://plugins.example.test/cm.checkin-2.0.0.cmplugin",
-    signature_url: "https://plugins.example.test/cm.checkin-2.0.0.cmplugin.minisig",
     sha256: "b".repeat(64),
     capabilities: ["read:sites"],
     homepage: null,
@@ -172,8 +170,6 @@ function makeUpgradePrepResult(requiresReauth: boolean) {
     target_version: "2.0.0",
     version: "2.0.0",
     package_hash: "b".repeat(64),
-    signature_status: "signed",
-    signing_key_id: "KEY-1",
     state_policy: "preserve",
     target_config_digest: "d".repeat(64),
     consent_token: "consent-up-rem-1",
@@ -317,7 +313,7 @@ test("P2 #11a: PluginManagerView and PluginDetailView open password confirmation
     if (pathname === "/api/v1/plugins" && method === "GET") return jsonResp([makeSummary()]);
     if (pathname === "/api/v1/plugins/cm.checkin" && method === "GET") return jsonResp(makeDetail());
     if (pathname === "/api/v1/plugins/cm.checkin/config" && method === "GET") {
-      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 2, config_revision: 1, values: {}, secrets: {} });
+      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 2, config_revision: 1, values: {} });
     }
     if (pathname === "/api/v1/plugins/cm.checkin/ui" && method === "GET") {
       return new Response(JSON.stringify({ ok: false, error: { code: "plugin.no_ui", message: "none" } }), {
@@ -541,8 +537,17 @@ test("P2 #11b & P3: PluginDetailView supports ?view=:surfaceId, registerAction/r
 
     // 3. Uninstall modal includes "同时删除插件私有数据" checkbox wired to remove_private_data
     fireEvent.click(screen.getByRole("button", { name: "卸载" }));
-    const uninstallDialog = await screen.findByRole("dialog");
+    let uninstallDialog = await screen.findByRole("dialog");
+    assert.match(uninstallDialog.textContent ?? "", /定时任务和配置将被删除/);
+    fireEvent.click(within(uninstallDialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+    assert.equal(uninstallPayloads.length, 0);
+
+    fireEvent.click(screen.getByRole("button", { name: "卸载" }));
+    uninstallDialog = await screen.findByRole("dialog");
     const checkbox = within(uninstallDialog).getByRole("checkbox");
+    assert.match(uninstallDialog.textContent ?? "", /定时任务和配置将被删除/);
+    assert.equal((checkbox as HTMLInputElement).checked, false);
     assert.ok(within(uninstallDialog).getByText("同时删除插件私有数据"));
     fireEvent.click(checkbox);
     fireEvent.click(within(uninstallDialog).getByRole("button", { name: "卸载" }));

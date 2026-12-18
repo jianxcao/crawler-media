@@ -6,7 +6,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "@/components/feedback";
 import {
   PluginSchemaForm,
-  schemaHasSecrets,
   type SchemaOptionItem,
 } from "@/components/plugins/PluginSchemaForm";
 import { PluginSurfaceHost, type PluginSurfaceHostDeps } from "@/components/plugins/PluginSurfaceHost";
@@ -20,7 +19,6 @@ import {
   type PluginConfigView,
   type PluginDetailView,
   savePluginConfigLive,
-  type SecretWriteAction,
   type UiDescriptorView,
 } from "@/lib/api/plugins";
 import { isPluginConfigConflict, PluginConfigRestartError } from "@/lib/api/plugin-workflows";
@@ -264,7 +262,6 @@ export function PluginConfigHost({
     setDraftValues,
   } = data;
 
-  const isCredentialBound = credentialBound ?? detailView?.credential_bound ?? false;
   const configSurface = uiDesc?.surfaces.find((s) => s.kind === "config");
   const editable = computeConfigEditable(pluginEditable, detailView, uiDesc, configSurface);
   const canUseFederatedConfig = isFederatedConfigAvailable(uiDesc);
@@ -295,29 +292,9 @@ export function PluginConfigHost({
   const saveFullConfig = useCallback(
     async (
       values: Record<string, unknown>,
-      secrets: Record<string, SecretWriteAction> = {},
-      opts?: { siteId?: string; attachAttribution?: boolean; toastOnRestartError?: boolean },
+      opts?: { attachAttribution?: boolean; toastOnRestartError?: boolean },
     ) => {
       if (!configView || !schemaView || savingRef.current) return;
-      const hasSecretWrite = Object.values(secrets).some(
-        (s) => s.action === "replace" || s.action === "clear",
-      );
-      const singleSitesEntry = Array.isArray(values.sites)
-        ? values.sites
-            .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-            .map((s) => s.trim())
-        : [];
-      const fallbackValueSite =
-        typeof values.site_id === "string" && values.site_id.trim()
-          ? values.site_id.trim()
-          : singleSitesEntry.length === 1
-            ? singleSitesEntry[0]
-            : "";
-      const rawSiteId = opts?.siteId?.trim() || fallbackValueSite;
-      const resolvedSiteId = rawSiteId.replace(/^site:/i, "").trim();
-      if (isCredentialBound && hasSecretWrite && !resolvedSiteId) {
-        throw new Error("凭证绑定插件更新密钥时必须选择绑定站点 (site_id)");
-      }
       savingRef.current = true;
       setSaving(true);
       let refresh = isRunning;
@@ -327,8 +304,6 @@ export function PluginConfigHost({
           {
             schema_revision: configView.schema_revision || schemaView.schema_revision,
             values,
-            secrets,
-            ...(isCredentialBound && resolvedSiteId ? { site_id: resolvedSiteId } : {}),
           },
           {
             expectedRevision: configView.revision,
@@ -364,7 +339,6 @@ export function PluginConfigHost({
     [
       configView,
       schemaView,
-      isCredentialBound,
       isRunning,
       pluginId,
       usingFederatedConfig,
@@ -384,7 +358,7 @@ export function PluginConfigHost({
       editable: editable && !saving,
       onDraftChange: (next) => setDraftValues(next),
       save: async (next) => {
-        await saveFullConfig(next, {}, { attachAttribution: true, toastOnRestartError: true });
+        await saveFullConfig(next, { attachAttribution: true, toastOnRestartError: true });
       },
     };
   }, [configView, schemaView, draftValues, editable, saving, setDraftValues, saveFullConfig]);
@@ -409,9 +383,6 @@ export function PluginConfigHost({
       </div>
     );
   }
-
-  const safeSecrets = configView.secrets && typeof configView.secrets === "object" ? configView.secrets : {};
-  const hasSecrets = schemaHasSecrets(schemaView.schema, safeSecrets);
 
   return (
     <div className="space-y-5">
@@ -444,30 +415,15 @@ export function PluginConfigHost({
               ...surfaceDeps,
             }}
           />
-          {hasSecrets && (
-            <PluginSchemaForm
-              schema={schemaView.schema}
-              values={draftValues}
-              secrets={safeSecrets}
-              editable={editable && !saving}
-              sites={data.sites}
-              downloaders={data.downloaders}
-              hideNonSecrets
-              credentialBound={isCredentialBound}
-              onSave={(mergedValues, secrets, siteId) => saveFullConfig(mergedValues, secrets, { siteId })}
-            />
-          )}
         </>
       ) : (
         <PluginSchemaForm
           schema={schemaView.schema}
           values={draftValues}
-          secrets={safeSecrets}
           editable={editable && !saving}
           sites={data.sites}
           downloaders={data.downloaders}
-          credentialBound={isCredentialBound}
-          onSave={(values, secrets, siteId) => saveFullConfig(values, secrets, { siteId })}
+          onSave={saveFullConfig}
         />
       )}
     </div>

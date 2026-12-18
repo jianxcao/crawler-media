@@ -23,10 +23,10 @@ use crate::management::ApiState;
 
 pub(crate) fn resolve_plugin_trust(
     plugin_id: &str,
-    signature_status: &str,
+    package_source: &str,
     admin_trusted: &HashSet<String>,
 ) -> PluginTrust {
-    if signature_status == "builtin" {
+    if package_source == "builtin" {
         PluginTrust::BuiltIn
     } else if admin_trusted.contains(plugin_id) {
         PluginTrust::AdminTrusted
@@ -241,7 +241,7 @@ impl PluginTaskRunner for WasmTaskRunner {
         };
         let trust = resolve_plugin_trust(
             &invocation.plugin.plugin_id,
-            version.as_ref().map_or("", |v| v.signature_status.as_str()),
+            version.as_ref().map_or("", |v| v.package_source.as_str()),
             &state.admin_trusted_plugins,
         );
         let mut guest_inv = build_invocation(
@@ -453,7 +453,7 @@ pub(super) fn invoke_endpoint(
         resolve_endpoint_authority_and_epoch(state, plugin, version.as_ref(), authority, &request)?;
     let trust = resolve_plugin_trust(
         &plugin.plugin_id,
-        version.as_ref().map_or("", |v| v.signature_status.as_str()),
+        version.as_ref().map_or("", |v| v.package_source.as_str()),
         &state.admin_trusted_plugins,
     );
     let mut guest_inv = build_invocation(

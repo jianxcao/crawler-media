@@ -30,14 +30,6 @@ use store::plugins::PluginError;
 
 fn admin_plugin_package_routes() -> Router<ApiState> {
     Router::new()
-        .route(
-            "/plugin-trust-keys",
-            get(trust_and_settings::list_trust_keys).post(trust_and_settings::create_trust_key),
-        )
-        .route(
-            "/plugin-trust-keys/{key_id}/revoke",
-            post(trust_and_settings::revoke_trust_key),
-        )
         .route("/settings/plugins", get(trust_and_settings::get_settings))
         .route(
             "/settings/plugins/developer/enable",
@@ -211,10 +203,6 @@ pub(crate) fn admin_plugin_readonly_post_routes() -> Router<ApiState> {
     Router::new()
         .route("/plugin-reauth", post(trust_and_settings::plugin_reauth))
         .route(
-            "/plugin-trust-keys/prepare",
-            post(trust_and_settings::prepare_trust_key),
-        )
-        .route(
             "/plugins/{id}/config/validate",
             post(config_and_perms::validate_config),
         )
@@ -247,18 +235,6 @@ pub(super) fn ok_json<T: Serialize>(status: StatusCode, value: &T) -> Response {
 pub(crate) fn ok_with_etag<T: Serialize>(status: StatusCode, revision: i64, value: &T) -> Response {
     let mut resp = ok_json(status, value);
     attach_etag(resp.headers_mut(), revision);
-    resp
-}
-
-pub(super) fn created_with_etag_location<T: Serialize>(
-    revision: i64,
-    location: &str,
-    value: &T,
-) -> Response {
-    let mut resp = ok_with_etag(StatusCode::CREATED, revision, value);
-    if let Ok(val) = HeaderValue::from_str(location) {
-        resp.headers_mut().insert(header::LOCATION, val);
-    }
     resp
 }
 

@@ -16,8 +16,6 @@ from .mocks import _parse_cookies, _parse_multipart_form
 
 VALID_REAUTH_PURPOSES = frozenset(
     {
-        "trust-key:create",
-        "trust-key:revoke",
         "developer-mode:enable",
         "plugin:upgrade",
         "plugin:rollback",
@@ -62,7 +60,6 @@ class SelfTestStubServer:
             }
         }
         self.tokens: Dict[str, str] = {cli_token: "admin"}
-        self.trust_keys: List[Dict[str, Any]] = []
         self.uploads: Dict[str, Dict[str, Any]] = {}
         self.dev_mode: bool = False
         self.dev_rev: int = 1
@@ -265,14 +262,6 @@ class SelfTestStubServer:
                         )
                     return
 
-                if path == "/api/v1/plugin-trust-keys":
-                    if self._require_admin() is None:
-                        return
-                    with parent._lock:
-                        keys = list(parent.trust_keys)
-                    self._send_ok(keys)
-                    return
-
                 if path == "/api/v1/plugin-hook-catalog":
                     if self._require_admin() is None:
                         return
@@ -332,7 +321,6 @@ class SelfTestStubServer:
                 if (
                     path.startswith("/api/v1/plugin-repos")
                     or path.startswith("/api/v1/list-subscriptions")
-                    or "/endpoint-keys" in path
                     or "/endpoint-operations" in path
                     or path.endswith("/widgets")
                     or path.endswith("/state/exports")
@@ -437,50 +425,6 @@ class SelfTestStubServer:
                     )
                     return
 
-                if path == "/api/v1/plugin-trust-keys/prepare":
-                    if self._require_admin() is None:
-                        return
-                    req = json.loads(raw_body.decode("utf-8") or "{}")
-                    pub_key = str(req.get("public_key", ""))
-                    if not pub_key.strip():
-                        self._send_err(400, "trust_key.invalid", "Missing public_key")
-                        return
-                    fp = hashlib.sha256(pub_key.encode("utf-8")).hexdigest()
-                    self._send_ok(
-                        {
-                            "public_key": pub_key,
-                            "fingerprint": fp,
-                            "consent_token": f"consent-{uuid.uuid4().hex}",
-                        }
-                    )
-                    return
-
-                if path == "/api/v1/plugin-trust-keys":
-                    if self._require_admin() is None:
-                        return
-                    req = json.loads(raw_body.decode("utf-8") or "{}")
-                    if not req.get("reauth_token"):
-                        self._send_err(401, "auth.reauth_required", "Missing reauth_token")
-                        return
-                    pub_key = str(req.get("public_key", ""))
-                    fp = str(req.get("fingerprint") or hashlib.sha256(pub_key.encode("utf-8")).hexdigest())
-                    label = str(req.get("label") or "stub-key")
-                    key_id = fp[:16].upper()
-                    with parent._lock:
-                        entry = {
-                            "id": str(uuid.uuid4()),
-                            "key_id": key_id,
-                            "fingerprint": fp,
-                            "public_key": pub_key,
-                            "label": label,
-                            "status": "trusted",
-                            "revision": 1,
-                            "associated_package_count": 0,
-                        }
-                        parent.trust_keys.append(entry)
-                    self._send_ok(entry, status=201)
-                    return
-
                 if path == "/api/v1/plugin-reauth":
                     if self._require_admin() is None:
                         return
@@ -540,15 +484,17 @@ class SelfTestStubServer:
                         return
                     ct = self.headers.get("Content-Type", "")
                     fields, files = _parse_multipart_form(ct, raw_body)
+                    if set(files) - {"file"} or set(fields) - {"upload_id", "reauth_token"}:
+                        self._send_err(400, "request.invalid", "Unknown multipart field")
+                        return
                     upload_id = fields.get("upload_id") or str(uuid.uuid4())
                     pkg_bytes = files.get("file", ("", b""))[1]
                     pkg_hash = hashlib.sha256(pkg_bytes).hexdigest()
-                    sig_status = "verified" if "signature" in files else "unsigned"
                     self._send_ok(
                         {
                             "upload_id": upload_id,
                             "hash": pkg_hash,
-                            "signature_status": sig_status,
+
                             "expires_at": "2099-01-01T00:00:00Z",
                         },
                         status=201,

@@ -116,7 +116,7 @@ async fn slice_d_r5_item2a_undeclared_endpoint_and_task_fail_closed() {
         { "capability": "hooks:search.site.after", "scope": "Global", "sensitive": false },
         { "capability": "read:sites", "scope": "Global", "sensitive": false }
     ]);
-    let installed = env.install_pkg(&zip, None, grants).await;
+    let installed = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, installed["revision"].as_i64().unwrap(), "r5-mc-en")
         .await;
 
@@ -233,7 +233,7 @@ async fn slice_d_r5_item2b_ports_manifest_filter_fails_closed_on_ambiguous_world
         { "capability": "hooks:search.site.after", "scope": "Global", "sensitive": false },
         { "capability": "read:sites", "scope": "Global", "sensitive": false }
     ]);
-    let installed = env.install_pkg(&zip, None, grants).await;
+    let installed = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, installed["revision"].as_i64().unwrap(), "r5-pi-en")
         .await;
     let enabled = store.get_plugin(pid).unwrap().unwrap();

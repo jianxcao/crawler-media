@@ -43,7 +43,7 @@ fn check_browser_trust_and_grant(
                 .ok()
                 .flatten()
         })
-        .map(|v| v.signature_status)
+        .map(|v| v.package_source)
         .unwrap_or_default();
     let trust = resolve_plugin_trust(&inv.plugin_id, &sig_status, &ctx.deps.admin_trusted_plugins);
     if !matches!(trust, PluginTrust::BuiltIn | PluginTrust::AdminTrusted) {

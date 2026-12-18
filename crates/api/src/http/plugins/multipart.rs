@@ -5,15 +5,13 @@ use crate::http::err;
 use plugin_package::ArchiveLimits;
 
 /// Route-level body limit (66 MiB) overriding the router's global 20 MiB cap
-/// so up to 64 MiB `.cmplugin` archives plus multipart framing & `.minisig` fit.
+/// so up to 64 MiB `.cmplugin` archives plus multipart framing fit.
 pub(super) const MAX_UPLOAD_BODY_BYTES: usize = 66 * 1024 * 1024;
-const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 const MAX_SMALL_FIELD_BYTES: usize = 8 * 1024;
 
 pub(super) struct ParsedUploadMultipart {
     pub upload_id: Option<String>,
     pub file: Vec<u8>,
-    pub signature: Option<String>,
     pub expected_sha256: Option<String>,
     pub reauth_token: Option<String>,
 }
@@ -28,7 +26,6 @@ pub(super) fn parse_upload_multipart(
 
     let mut upload_id: Option<String> = None;
     let mut file: Option<Vec<u8>> = None;
-    let mut signature: Option<String> = None;
     let mut expected_sha256: Option<String> = None;
     let mut reauth_token: Option<String> = None;
 
@@ -53,30 +50,6 @@ pub(super) fn parse_upload_multipart(
                     data,
                     MAX_SMALL_FIELD_BYTES,
                 )?;
-            }
-            "signature" => {
-                if signature.is_some() {
-                    return Err(err(
-                        StatusCode::BAD_REQUEST,
-                        "request.invalid",
-                        "duplicate signature field",
-                    ));
-                }
-                if data.len() > MAX_SIGNATURE_BYTES {
-                    return Err(err(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "plugin.signature_too_large",
-                        "signature exceeds 64 KiB limit",
-                    ));
-                }
-                let text = std::str::from_utf8(data).map_err(|_| {
-                    err(
-                        StatusCode::BAD_REQUEST,
-                        "plugin.invalid_package",
-                        "signature must be valid UTF-8",
-                    )
-                })?;
-                signature = Some(text.to_string());
             }
             "file" => {
                 if file.is_some() {
@@ -116,7 +89,6 @@ pub(super) fn parse_upload_multipart(
     Ok(ParsedUploadMultipart {
         upload_id,
         file,
-        signature,
         expected_sha256,
         reauth_token,
     })

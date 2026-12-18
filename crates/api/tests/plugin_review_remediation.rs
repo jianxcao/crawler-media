@@ -130,7 +130,7 @@ priority = 10
         ("config.schema.json", schema.as_bytes()),
         ("policy.wasm", POLICY_WASM),
     ]);
-    let inst = env.install_pkg(&pkg_bytes, None, grants).await;
+    let inst = env.install_pkg(&pkg_bytes, grants).await;
     let rev = inst["revision"].as_i64().unwrap();
     env.enable_plugin(plugin_id, rev, &format!("en-{plugin_id}"))
         .await;
@@ -376,8 +376,7 @@ async fn p2_hooks_and_events_enumerate_plugins_beyond_first_100_page() {
             config_schema_json: "{}".into(),
             state_schema: "1".into(),
             artifact_path: String::new(),
-            signing_key_id: None,
-            signature_status: "builtin".into(),
+            package_source: "builtin".into(),
             ui_metadata_ref: None,
             credential_bound: false,
         };

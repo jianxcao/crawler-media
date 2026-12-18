@@ -133,7 +133,7 @@ pub(crate) fn build_hook_pipeline_excluding(
         };
         let trust = resolve_plugin_trust(
             &plugin.plugin_id,
-            &version.signature_status,
+            &version.package_source,
             &state.admin_trusted_plugins,
         );
         for comp in &manifest.components {

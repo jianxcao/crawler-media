@@ -128,7 +128,6 @@ test("R12-F1: disabled plugin retains federation cache when config surface is mo
                 schema_revision: "r1",
                 revision: 1,
                 values: {},
-                secrets: {},
               },
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
@@ -159,7 +158,6 @@ test("R12-F1: disabled plugin retains federation cache when config surface is mo
                 generation: 1,
                 revision: 1,
                 package_hash: disabledWithConfig.package_hash,
-                signature_status: "trusted",
                 credential_bound: false,
                 description: "desc",
                 authors: ["Test"],
@@ -269,7 +267,7 @@ test("R12-F1: disabled plugin retains federation cache when config surface is mo
   }
 });
 
-test("R12-F2: schema-validation preserves optional nested defaults, validates active-secret parents strictly, and strips blank constrained strings under hideNonSecrets", () => {
+test("R12-F2: schema-validation preserves optional nested defaults, validates required objects strictly, and omits optional blank strings", () => {
   const schema = {
     type: "object",
     required: ["auth"],
@@ -285,7 +283,7 @@ test("R12-F2: schema-validation preserves optional nested defaults, validates ac
       auth: {
         type: "object",
         properties: {
-          token: { type: "string", "x-ui": { secret: true } },
+          label: { type: "string" },
         },
       },
       tag: { type: "string", minLength: 2, pattern: "^[a-z]+$", default: "v1" },
@@ -293,8 +291,6 @@ test("R12-F2: schema-validation preserves optional nested defaults, validates ac
   };
   const defs = extractSchemaDefs(schema);
   const merged = mergeSchemaNode(schema, defs);
-  const secretSet = new Set(["auth.token"]);
-  const activeSecrets = new Set(["auth.token"]);
 
   // 1) Activating optional nested object with default values when initialObj === undefined must preserve opts
   const resNewOpts = validateAndNormalizeObject(
@@ -302,12 +298,7 @@ test("R12-F2: schema-validation preserves optional nested defaults, validates ac
     { opts: { verify_tls: true, timeout: 30 }, auth: {} },
     {},
     [],
-    defs,
-    secretSet,
-    false,
-    0,
-    false,
-    activeSecrets,
+    defs, 0, false,
   );
   assert.equal(resNewOpts.ok, true);
   if (resNewOpts.ok) {
@@ -320,60 +311,40 @@ test("R12-F2: schema-validation preserves optional nested defaults, validates ac
     { opts: { label: "", timeout: 30, verify_tls: true }, auth: {} },
     { opts: { label: "prod", timeout: 30, verify_tls: true }, auth: {} },
     [],
-    defs,
-    secretSet,
-    false,
-    0,
-    false,
-    activeSecrets,
+    defs, 0, false,
   );
   assert.equal(resSavedOpts.ok, true);
   if (resSavedOpts.ok) {
     assert.deepEqual(resSavedOpts.value.opts, { timeout: 30, verify_tls: true });
   }
 
-  // 3) fromJsonLiteral with missing required parent of active secret must fail 为必填项
+  // 3) fromJsonLiteral with missing required parent must fail 为必填项
   const resJsonMissing = validateAndNormalizeObject(
     merged,
     {},
     undefined,
     [],
-    defs,
-    secretSet,
-    false,
-    0,
-    true,
-    activeSecrets,
+    defs, 0, true,
   );
   assert.equal(resJsonMissing.ok, false, "missing required auth in JSON literal must fail");
 
-  // 4) Non-object value ("bad") on parent of active secret must fail 必须是对象 even in form mode
+  // 4) Non-object value ("bad") on parent must fail 必须是对象 even in form mode
   const resBadAuth = validateAndNormalizeObject(
     merged,
     { auth: "bad" },
     undefined,
     [],
-    defs,
-    secretSet,
-    false,
-    0,
-    false,
-    activeSecrets,
+    defs, 0, false,
   );
   assert.equal(resBadAuth.ok, false, "non-object auth must fail 必须是对象");
 
-  // 5) hideNonSecrets save must strip blank optional constrained/default string `tag: ""`
+  // 5) Ordinary save must strip blank optional constrained/default string `tag: ""`
   const resHidden = validateAndNormalizeObject(
     merged,
-    { tag: "" },
+    { tag: "", auth: {} },
     {},
     [],
-    defs,
-    secretSet,
-    true,
-    0,
-    false,
-    activeSecrets,
+    defs, 0, false,
   );
   assert.equal(resHidden.ok, true);
   if (resHidden.ok) {
@@ -404,7 +375,6 @@ test("R12-F3: PluginSchemaForm, BoostConfig, and CheckinConfig render stale save
       <PluginSchemaForm
         schema={schema}
         values={{ sites: ["deleted-site-1"], downloader_id: "deleted-dl-1" }}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}

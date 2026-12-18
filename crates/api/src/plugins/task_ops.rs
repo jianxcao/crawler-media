@@ -676,7 +676,7 @@ fn validate_task_declared_and_input_sync(
     if allow_null && input.is_null() {
         return Ok(());
     }
-    if version.signature_status == "builtin" || version.artifact_path.trim().is_empty() {
+    if version.package_source == "builtin" || version.artifact_path.trim().is_empty() {
         let json_val: serde_json::Value =
             serde_json::from_str(&task_decl.input_schema).map_err(|e| {
                 PluginServiceError::invalid(

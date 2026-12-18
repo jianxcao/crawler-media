@@ -8,7 +8,6 @@ pub mod pkg;
 #[allow(unused_imports)]
 pub use helpers::*;
 
-use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -17,7 +16,6 @@ use api::{ApiState, Store};
 use domain::UserId;
 use downloader::MemoryDownloader;
 use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
-use pkg::TestSigningKey;
 use store::plugins::{CanonicalPluginRequest, PluginGrant, PluginOperationState};
 
 #[allow(unused_imports)]
@@ -105,51 +103,9 @@ pub async fn enable_dev_mode(state: &ApiState) {
     assert!(settings.developer_mode);
 }
 
-pub async fn pin_trust_key(state: &ApiState, key: &TestSigningKey) -> TrustKeyView {
-    let actor = admin_id();
-    let prep = state
-        .plugins()
-        .prepare_trust_key(
-            state,
-            actor,
-            PrepareTrustKeyInput {
-                public_key: key.public_key_str.clone(),
-                label: "CI Key".into(),
-            },
-        )
-        .await
-        .unwrap();
-    let reauth = issue_reauth(state, ReauthPurpose::TrustKeyCreate).await;
-    let (k, r) = req_ctx(
-        "POST",
-        "/plugin-trust-keys",
-        &format!("tk-{}", prep.key_id),
-        98,
-    );
-    state
-        .plugins()
-        .create_trust_key(
-            state,
-            actor,
-            CreateTrustKeyInput {
-                label: Some("CI Key".into()),
-                public_key: prep.public_key,
-                fingerprint: prep.fingerprint,
-                consent_token: prep.consent_token,
-                reauth_token: reauth,
-                expected_revision: 0,
-                idempotency_key: k,
-                request: r,
-            },
-        )
-        .await
-        .unwrap()
-}
-
 pub async fn upload_pkg(
     state: &ApiState,
     pkg_bytes: Vec<u8>,
-    sig: Option<String>,
 ) -> Result<StagedUploadView, PluginServiceError> {
     let upload_id = uuid::Uuid::new_v4();
     let reauth = issue_reauth(state, ReauthPurpose::PluginUpload).await;
@@ -162,7 +118,6 @@ pub async fn upload_pkg(
                 actor_user_id: admin_id(),
                 upload_id,
                 cmplugin_bytes: pkg_bytes,
-                signature_text: sig,
                 expected_sha256: None,
                 reauth_token: reauth,
                 idempotency_key: k,
@@ -175,11 +130,10 @@ pub async fn upload_pkg(
 pub async fn upload_and_install(
     state: &ApiState,
     pkg_bytes: Vec<u8>,
-    sig: Option<String>,
     grants: Vec<PluginGrant>,
 ) -> PluginDetailView {
     let actor = admin_id();
-    let upload = upload_pkg(state, pkg_bytes, sig).await.unwrap();
+    let upload = upload_pkg(state, pkg_bytes).await.unwrap();
     let (k1, r1) = req_ctx(
         "POST",
         "/plugin-installations/prepare",
@@ -220,7 +174,6 @@ pub async fn upload_and_install(
                 preparation_id: prep.preparation_id,
                 consent_token: prep.consent_token,
                 grants,
-                trust_ui: false,
                 expected_revision: 0,
                 idempotency_key: k2,
                 request: r2,
@@ -296,9 +249,7 @@ pub async fn prepare_upgrade_ok(
                     use_schema_defaults: false,
                     schema_revision: schema.schema_revision,
                     values: serde_json::json!({"mode": mode}),
-                    secrets: BTreeMap::new(),
                 },
-                site_id: None,
                 state_policy: state_policy.into(),
                 reset_scopes: None,
                 expected_revision,
@@ -416,7 +367,6 @@ pub async fn exec_upgrade_req(
                 state_policy: state_policy.into(),
                 target_config_digest: prep.config_diff.target_config_digest,
                 reauth_token: reauth,
-                trust_ui: false,
                 expected_revision: rev,
                 idempotency_key: uk,
                 request: ur,
@@ -609,32 +559,6 @@ pub async fn exec_state_reset_req(
         .await
 }
 
-pub async fn revoke_trust_key_req(
-    state: &ApiState,
-    key_id: &str,
-    reason: &str,
-    reauth_token: String,
-    expected_revision: i64,
-    key: &str,
-) -> Result<OperationAdminView, PluginServiceError> {
-    let (rk, rr) = req_ctx("POST", "/plugin-trust-keys/revoke", key, 94);
-    state
-        .plugins()
-        .revoke_trust_key(
-            state,
-            admin_id(),
-            RevokeTrustKeyInput {
-                key_id: key_id.into(),
-                reason: reason.into(),
-                reauth_token,
-                expected_revision,
-                idempotency_key: rk,
-                request: rr,
-            },
-        )
-        .await
-}
-
 pub async fn install_from_upload(
     state: &ApiState,
     upload_id: uuid::Uuid,
@@ -675,7 +599,6 @@ pub async fn install_from_upload(
                 preparation_id: prep.preparation_id,
                 consent_token: prep.consent_token,
                 grants,
-                trust_ui: false,
                 expected_revision: 0,
                 idempotency_key: ik,
                 request: ir,

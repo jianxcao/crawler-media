@@ -1,4 +1,4 @@
-use crate::minisign::hex_lower;
+use crate::digest::hex_lower;
 use crate::{ArchiveLimits, PackageError};
 use crc32fast::Hasher as Crc32;
 use flate2::read::DeflateDecoder;

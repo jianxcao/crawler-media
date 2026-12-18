@@ -42,7 +42,7 @@ async fn seed_queued_claimed_install(
     claim_body: &Value,
 ) -> (Uuid, i64, i64) {
     let zip = pkg::build_task_package_custom(pid, "1.0.0", 1, false, None, false, &["kv"]);
-    let up = env.upload_pkg(&zip, None, &format!("up-{pid}")).await;
+    let up = env.upload_pkg(&zip, &format!("up-{pid}")).await;
     let body_digest = body_sha256(claim_body);
     env.state
         .store()
@@ -182,7 +182,6 @@ async fn install_and_prepare_upgrade_v2(
     let inst = env
         .install_pkg(
             &zip1,
-            None,
             json!([{"capability": "kv", "scope": "Global", "sensitive": false}]),
         )
         .await;
@@ -216,7 +215,7 @@ async fn install_and_prepare_upgrade_v2(
     env.enable_plugin(pid, rev_en, "r8-cr-en").await;
 
     let zip2 = pkg::build_task_package_custom(pid, "1.1.0", 1, false, None, false, &["kv"]);
-    let up2 = env.upload_pkg(&zip2, None, "r8-cr-up2").await;
+    let up2 = env.upload_pkg(&zip2, "r8-cr-up2").await;
     let cur = env.state.store().get_plugin(pid).unwrap().unwrap();
     let (st_prep, _, b_prep) = env
         .send(req_json(
@@ -231,7 +230,7 @@ async fn install_and_prepare_upgrade_v2(
                 "version": "1.1.0",
                 "upload_id": up2["upload_id"],
                 "state_policy": "preserve",
-                "target_config": { "schema_revision": srev, "values": { "mode": "fast" }, "secrets": {} }
+                "target_config": { "schema_revision": srev, "values": { "mode": "fast" } }
             })),
         ))
         .await;

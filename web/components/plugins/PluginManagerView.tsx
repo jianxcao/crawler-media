@@ -1,4 +1,5 @@
 "use client";
+import { uninstallPrompt } from "./plugin-uninstall";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
@@ -164,13 +165,7 @@ export function PluginManagerView() {
 
   async function handleUninstall(plugin: PluginSummaryView) {
     if (busyIds.has(plugin.id)) return;
-    const res = await confirm({
-      title: `卸载插件「${plugin.name}」？`,
-      description: "卸载后将移除插件版本与授权。",
-      confirmLabel: "卸载",
-      tone: "danger",
-      checkbox: { label: "同时删除插件私有数据", description: "一并清除该插件保存的配置、密钥和状态数据" },
-    });
+    const res = await confirm(uninstallPrompt(plugin.name));
     if (!res.ok) return;
     markBusy(plugin.id);
     let reloading = false;

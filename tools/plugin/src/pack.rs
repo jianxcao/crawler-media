@@ -111,11 +111,7 @@ pub fn pack_project_to_bytes(dir: &Path) -> Result<(PluginManifest, Vec<u8>), Cl
     }
 
     let zip_bytes = build_deterministic_cmplugin_zip(&entries)?;
-    let dev_policy = PackagePolicy {
-        dev_mode: true,
-        ..PackagePolicy::default()
-    };
-    validate_cmplugin_bytes(&zip_bytes, &dev_policy)?;
+    validate_cmplugin_bytes(&zip_bytes, PackagePolicy::default())?;
 
     Ok((manifest, zip_bytes))
 }

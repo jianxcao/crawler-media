@@ -293,7 +293,7 @@ permissions = {permissions}
             ("policy.wasm", WASM),
         ]);
         self.env.enable_dev_mode().await;
-        let installed = self.env.install_pkg(&package, None, json!(grants)).await;
+        let installed = self.env.install_pkg(&package, json!(grants)).await;
         self.env
             .enable_plugin(
                 plugin_id,
@@ -483,11 +483,8 @@ site_schema = "site.schema.json"
         ("site.schema.json", schema.as_bytes()),
         ("indexer.wasm", WASM),
     ]);
-    let key = pkg::TestSigningKey::generate(29041);
-    f.env.pin_trust_key(&key, "round31-wasm-affinity").await;
     let installed = f.env.install_pkg(
         &package,
-        Some(&key.sign_package(&package)),
         json!([{"capability": "indexer:provide", "scope": {"Site": f.site}, "sensitive": true}]),
     ).await;
     f.env

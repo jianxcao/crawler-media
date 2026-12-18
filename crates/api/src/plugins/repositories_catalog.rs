@@ -13,7 +13,6 @@ use crate::plugins::types::PluginServiceError;
 
 pub(super) const MAX_INDEX_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const MAX_PACKAGE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SIGNATURE_BYTES: u64 = 16 * 1024;
 
 #[derive(Deserialize)]
 struct RawCatalogDocument {
@@ -23,6 +22,7 @@ struct RawCatalogDocument {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCatalogPlugin {
     id: String,
     name: String,
@@ -34,8 +34,6 @@ struct RawCatalogPlugin {
     #[serde(default)]
     license: String,
     package_url: String,
-    #[serde(default)]
-    signature_url: Option<String>,
     sha256: String,
     #[serde(default)]
     capabilities: Vec<String>,
@@ -52,7 +50,6 @@ pub(super) struct DownloadedArtifacts {
     pub version: String,
     pub sha256: String,
     pub package_bytes: Vec<u8>,
-    pub signature_text: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -92,28 +89,10 @@ pub(super) fn download_repo_artifacts_sync(
         ));
     }
 
-    let signature_text = match &entry.item.signature_url {
-        Some(sig_url) => {
-            let sig_bytes = fetch_url_bounded_sync(
-                policy,
-                sig_url,
-                "text/plain",
-                MAX_SIGNATURE_BYTES,
-                "plugin.signature_too_large",
-            )?;
-            let text = String::from_utf8(sig_bytes).map_err(|_| {
-                PluginServiceError::invalid("plugin.invalid_package", "signature must be UTF-8")
-            })?;
-            Some(text)
-        }
-        None => None,
-    };
-
     Ok(DownloadedArtifacts {
         version: entry.item.version,
         sha256: entry.item.sha256,
         package_bytes,
-        signature_text,
     })
 }
 
@@ -301,12 +280,6 @@ fn validate_catalog_entry(
         return Err(invalid_cat(format!("invalid sha256 digest for `{id}`")));
     }
     let package_url = validate_remote_url(&raw.package_url, allow_loopback, UrlErrMode::Catalog)?;
-    let signature_url = match raw.signature_url.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => {
-            Some(validate_remote_url(s, allow_loopback, UrlErrMode::Catalog)?)
-        }
-        _ => None,
-    };
     let homepage = raw
         .homepage
         .map(|h| h.trim().to_string())
@@ -322,7 +295,6 @@ fn validate_catalog_entry(
             authors: raw.authors,
             license: raw.license,
             package_url,
-            signature_url,
             sha256,
             capabilities: raw.capabilities,
             homepage,

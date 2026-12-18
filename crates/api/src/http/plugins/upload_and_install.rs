@@ -88,7 +88,6 @@ pub(super) async fn stage_upload(
     let digest = canonical_upload_digest(
         upload_id,
         &parsed.file,
-        parsed.signature.as_deref(),
         expected_sha256.as_deref(),
         &reauth_token,
     );
@@ -97,7 +96,6 @@ pub(super) async fn stage_upload(
         actor_user_id: user_id,
         upload_id,
         cmplugin_bytes: parsed.file,
-        signature_text: parsed.signature,
         expected_sha256,
         reauth_token,
         idempotency_key,
@@ -211,7 +209,6 @@ fn resolve_upload_reauth(headers: &HeaderMap, field: Option<String>) -> Result<S
 fn canonical_upload_digest(
     upload_id: Uuid,
     file_bytes: &[u8],
-    sig: Option<&str>,
     expected_sha256: Option<&str>,
     reauth_token: &str,
 ) -> [u8; 32] {
@@ -219,7 +216,6 @@ fn canonical_upload_digest(
     let mut h = Sha256::new();
     h.update(upload_id.as_bytes());
     h.update(file_hash);
-    update_opt_str(&mut h, sig);
     update_opt_str(&mut h, expected_sha256);
     h.update((reauth_token.len() as u64).to_le_bytes());
     h.update(reauth_token.as_bytes());
@@ -284,7 +280,7 @@ pub(super) async fn execute_install(
                 preparation_id: w.body.preparation_id,
                 consent_token: w.body.consent_token,
                 grants: w.body.grants,
-                trust_ui: w.body.trust_ui,
+
                 expected_revision: w.expected_revision,
                 idempotency_key: w.idempotency_key,
                 request: w.request,

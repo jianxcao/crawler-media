@@ -288,20 +288,10 @@ pub fn details_meta_for(
         .runtime
         .or_else(|| episode_run_time.first().copied())
         .map(|runtime| runtime.to_string());
-    let overview = clean_opt_text(parsed.overview.clone()).or_else(|| {
-        clean_opt_text(translated_text(
-            &parsed,
-            metadata_languages,
-            TranslationField::Overview,
-        ))
-    });
-    let tagline = clean_opt_text(parsed.tagline.clone()).or_else(|| {
-        clean_opt_text(translated_text(
-            &parsed,
-            metadata_languages,
-            TranslationField::Tagline,
-        ))
-    });
+    let overview = clean_opt_text(parsed.overview.clone())
+        .or_else(|| translated_text(&parsed, metadata_languages, TranslationField::Overview));
+    let tagline = clean_opt_text(parsed.tagline.clone())
+        .or_else(|| translated_text(&parsed, metadata_languages, TranslationField::Tagline));
     let content_rating = selected_content_rating(&parsed, rating_countries);
     let parsed_genres = parsed.genres.unwrap_or_default();
     let genres: Vec<String> = parsed_genres
@@ -408,29 +398,27 @@ fn translated_text(
     field: TranslationField,
 ) -> Option<String> {
     let translations = &details.translations.as_ref()?.translations;
+    let cleaned = |row: &TranslationItem| {
+        clean_opt_text(translation_value(&row.data, field).map(str::to_owned))
+    };
     for priority in priorities
         .iter()
         .filter(|language| !language.trim().is_empty())
     {
         let (language, region) = priority.split_once('-').unwrap_or((priority, ""));
-        let exact = translations.iter().find(|row| {
-            row.iso_639_1.as_deref() == Some(language)
-                && !region.is_empty()
-                && row.iso_3166_1.as_deref() == Some(region)
-        });
-        if let Some(value) = exact
-            .and_then(|row| translation_value(&row.data, field))
-            .filter(|value| !value.trim().is_empty())
-        {
-            return Some(value.trim().to_string());
-        }
-        if let Some(value) = translations
+        let mut same_language = translations
             .iter()
-            .filter(|row| row.iso_639_1.as_deref() == Some(language))
-            .find_map(|row| translation_value(&row.data, field))
-            .filter(|value| !value.trim().is_empty())
+            .filter(|row| row.iso_639_1.as_deref() == Some(language));
+        if !region.is_empty()
+            && let Some(value) = same_language
+                .clone()
+                .filter(|row| row.iso_3166_1.as_deref() == Some(region))
+                .find_map(cleaned)
         {
-            return Some(value.trim().to_string());
+            return Some(value);
+        }
+        if let Some(value) = same_language.find_map(cleaned) {
+            return Some(value);
         }
     }
     None

@@ -182,7 +182,6 @@ priority = 10
     let installed = env
         .install_pkg(
             &pkg_bytes,
-            None,
             json!([
                 { "capability": "hooks:site.checkin.after", "scope": "Global", "sensitive": false },
                 { "capability": "events:site.checkin.after", "scope": "Global", "sensitive": false }

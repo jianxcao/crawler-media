@@ -38,9 +38,6 @@ test("R9-F2: closed objects strip and reject undeclared keys even when additiona
     schema,
     {},
     { note: "ok", legacy_flag: true },
-    new Map(),
-    new Set(),
-    false,
   );
   assert.deepEqual(init, { note: "ok" });
 
@@ -50,8 +47,6 @@ test("R9-F2: closed objects strip and reject undeclared keys even when additiona
     undefined,
     [],
     {},
-    new Set(),
-    false,
   );
   assert.equal(badArr.ok, false);
 });
@@ -95,7 +90,6 @@ test("R9-F3 & R9-F5: saved optional nested objects with default-bearing siblings
           sep: "",
           proxy: { host: "10.0.0.1", protocol: "socks5", verify_tls: true },
         }}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}
@@ -111,89 +105,6 @@ test("R9-F3 & R9-F5: saved optional nested objects with default-bearing siblings
 
     await waitFor(() => assert.equal(saved.length, 1));
     assert.deepEqual(saved[0], { sep: "" });
-  } finally {
-    cleanup();
-  }
-});
-
-test("R9-F4: secretSiteId preserves explicit blank on unchanged values re-render, strips site: prefix, and rejects missing secrets entry", async () => {
-  const calls: Array<{ values: Record<string, unknown>; siteId?: string }> = [];
-  try {
-    const schema = {
-      type: "object",
-      required: ["api_token"],
-      properties: {
-        site_id: { type: "string", title: "Bound Site", "x-ui": { widget: "site" } },
-        sites: { type: "array", items: { type: "string" } },
-        api_token: { type: "string", "x-ui": { secret: true } },
-      },
-    };
-
-    // 4.4: Missing entry in `secrets` (`secrets = {}`) for non-credential-bound required secret rejects `keep`
-    const nonCb = render(
-      <PluginSchemaForm
-        schema={schema}
-        values={{}}
-        secrets={{}}
-        editable
-        sites={[]}
-        downloaders={[]}
-        onSave={async (v, _s, sid) => {
-          calls.push({ values: v, siteId: sid });
-        }}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
-    assert.ok(await screen.findByRole("alert"));
-    assert.equal(calls.length, 0);
-    nonCb.unmount();
-
-    // 4.1 & 4.3: Explicit `""` in `#plugin-cfg-secret-site-id` survives re-render & `"site:<uuid>"` is stripped
-    const uuidA = "11111111-2222-3333-4444-555555555555";
-    const cb = render(
-      <PluginSchemaForm
-        schema={schema}
-        values={{ site_id: "", sites: [`site:${uuidA}`] }}
-        secrets={{ api_token: { configured: true } }}
-        editable
-        credentialBound
-        sites={[{ id: `site:${uuidA}`, name: "Site A" }]}
-        downloaders={[]}
-        onSave={async (v, _s, sid) => {
-          calls.push({ values: v, siteId: sid });
-        }}
-      />,
-    );
-
-    fireEvent.change(screen.getByLabelText("api_token 操作"), { target: { value: "replace" } });
-    fireEvent.change(screen.getByLabelText("api_token 新密钥"), { target: { value: "tok-123" } });
-
-    const secretSiteSel = screen.getByLabelText("凭证绑定站点 (site_id)") as HTMLSelectElement;
-    assert.equal(secretSiteSel.value, `site:${uuidA}`);
-
-    // User explicitly selects `""` ("请选择站点"), then parent re-renders with new `values` reference of same bound site
-    fireEvent.change(secretSiteSel, { target: { value: "" } });
-    cb.rerender(
-      <PluginSchemaForm
-        schema={schema}
-        values={{ site_id: "", sites: [`site:${uuidA}`] }}
-        secrets={{ api_token: { configured: true } }}
-        editable
-        credentialBound
-        sites={[{ id: `site:${uuidA}`, name: "Site A" }]}
-        downloaders={[]}
-        onSave={async (v, _s, sid) => {
-          calls.push({ values: v, siteId: sid });
-        }}
-      />,
-    );
-    assert.equal(secretSiteSel.value, "");
-
-    // Now select `site:${uuidA}` and submit -> `siteId` passed to `onSave` must be bare `uuidA`!
-    fireEvent.change(secretSiteSel, { target: { value: `site:${uuidA}` } });
-    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
-    await waitFor(() => assert.equal(calls.length, 1));
-    assert.equal(calls[0].siteId, uuidA);
   } finally {
     cleanup();
   }
@@ -234,7 +145,6 @@ test("R9-F6: PluginDetailView evicts federation stylesheet/container cache when 
               config_revision: 1,
               generation: 1,
               credential_bound: false,
-              signature_status: "unsigned_dev",
               description: "d",
               authors: ["t"],
               license: "MIT",
@@ -330,7 +240,6 @@ test("PluginPermissionsTab disables grant-all while enabled and only revokes gra
               effective_grants: [],
               active_operation_id: null,
               failure_reason: null,
-              signing_key_id: null,
               state_schema: 1,
               credential_bound: false,
               task_count: 0,
@@ -450,7 +359,6 @@ test("PluginConfigHost refuses federation remote and stays read-only while drain
               effective_grants: [],
               active_operation_id: "op-drain-1",
               failure_reason: null,
-              signing_key_id: null,
               state_schema: 1,
               credential_bound: false,
               task_count: 0,
@@ -487,7 +395,6 @@ test("PluginConfigHost refuses federation remote and stays read-only while drain
               config_revision: 1,
               schema_revision: "s1",
               values: { note: "hello" },
-              secrets: {},
             },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
@@ -660,7 +567,6 @@ test("PluginConfigHost preserves federation stylesheet when Config unmounts due 
         return jsonOk({
           plugin_id: pid,
           values: { title: "ok" },
-          secrets: {},
           revision: 1,
           config_revision: 1,
           schema_revision: "s1",

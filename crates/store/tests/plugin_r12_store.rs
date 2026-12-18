@@ -36,29 +36,16 @@ fn version_meta(id: &str, ver: &str, hash: &str, bound: bool) -> PluginVersionMe
 }
 
 #[test]
-fn switch_and_dev_reload_enforce_credential_bound_domain_and_purge_cross_domain_secrets() {
+fn switch_and_dev_reload_enforce_credential_bound_domain_and_clear_cross_domain_state() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     store.set_plugin_developer_mode(true, 0, "test").unwrap();
     let s = site();
     store.insert_site(&s).unwrap();
 
-    // Install v1 (`credential_bound = false`), save Global secret, exhaust KV quota, then disable.
+    // Install v1 (`credential_bound = false`), exhaust Global KV quota, then disable.
     let p_init = install(&store, "org.example.domain-flip", &[]);
-    let cfg_global = store.issue_plugin_config_authority(&p_init, None).unwrap();
-    let p_cfg = store
-        .save_plugin_config_with_secrets(
-            &cfg_global,
-            p_init.revision,
-            "1",
-            &serde_json::json!({}),
-            &[PluginSecretUpdate {
-                key: "token".into(),
-                change: PluginSecretChange::Replace(b"global-sec".to_vec()),
-            }],
-        )
-        .unwrap();
-    let p_en = enable(&store, &p_cfg);
+    let p_en = enable(&store, &p_init);
     let state_global = store.issue_plugin_state_authority(&p_en, None).unwrap();
     fill_kv_to_limit(&store, &state_global);
     let p_dis = disable(&store, &p_en);
@@ -98,7 +85,7 @@ fn switch_and_dev_reload_enforce_credential_bound_domain_and_purge_cross_domain_
         ));
     }
 
-    // Full reset succeeds, clears KV quota, and purges old Global secret so v3 (`false`) sees none.
+    // Full reset succeeds and clears KV quota for the new credential domain.
     let p_v2 = store
         .apply_plugin_package_switch(&ApplyPluginPackageSwitch {
             plugin_id: p_reg.plugin_id.clone(),
@@ -123,7 +110,7 @@ fn switch_and_dev_reload_enforce_credential_bound_domain_and_purge_cross_domain_
     let p_v3_reg = store
         .register_plugin_version(&v3, p_v2_dis.revision)
         .unwrap();
-    let _p_v3 = store
+    let p_v3 = store
         .apply_plugin_package_switch(&ApplyPluginPackageSwitch {
             plugin_id: p_v3_reg.plugin_id.clone(),
             expected_revision: p_v3_reg.revision,
@@ -131,16 +118,29 @@ fn switch_and_dev_reload_enforce_credential_bound_domain_and_purge_cross_domain_
             target_package_hash: v3.package_hash.clone(),
             state_policy: PluginStatePolicy::Reset { scopes: None },
             target_config: None,
-            target_grants: vec![],
+            target_grants: vec![PluginGrant {
+                capability: "kv".into(),
+                scope: PluginGrantScope::Global,
+                sensitive: false,
+            }],
         })
         .unwrap();
+
+    let p_v3_enabled = enable(&store, &p_v3);
+    let global_v3 = store
+        .issue_plugin_state_authority(&p_v3_enabled, None)
+        .unwrap();
+    assert_eq!(
+        store
+            .plugin_state_quota(&global_v3, PluginStateKind::Kv)
+            .unwrap()
+            .plugin_kv_bytes,
+        0,
+    );
     assert!(
         store
-            .get_plugin_config_summary("org.example.domain-flip")
-            .unwrap()
-            .secrets
-            .is_empty(),
-        "prior Global secret must not resurrect after flipping false -> true -> false"
+            .issue_plugin_state_authority(&p_v3_enabled, store.observe_site(s.id).unwrap().as_ref())
+            .is_err()
     );
 }
 
@@ -245,104 +245,4 @@ fn reinstall_after_keeping_private_data_purges_incompatible_domain_quota() {
     store
         .plugin_state_put(&g_auth_v3, PluginStateKind::Kv, "global-ok", b"1", 0)
         .expect("global KV write must succeed after staged reinstall flipping true -> false");
-}
-
-#[test]
-fn switch_validates_secret_scopes_and_cross_entry_duplicates() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
-    store.set_plugin_developer_mode(true, 0, "test").unwrap();
-    let s = site();
-    store.insert_site(&s).unwrap();
-    let obs1 = store.observe_site(s.id).unwrap().unwrap();
-    let stale_scope = PluginSecurityScope::for_site(&obs1);
-    store
-        .save_site(&s, store::ManualCredentialWrite::Replace)
-        .unwrap();
-    let live_scope = PluginSecurityScope::for_site(&store.observe_site(s.id).unwrap().unwrap());
-
-    let p_v1 = install(&store, "org.example.switch-sec", std::slice::from_ref(&s));
-    let v2 = version_meta("org.example.switch-sec", "2.0.0", "sec-v2", true);
-    let p_reg = store.register_plugin_version(&v2, p_v1.revision).unwrap();
-
-    // 1. Duplicate `(scope, key)` across separate entries in `secret_scope_updates` -> Invalid.
-    assert!(matches!(
-        store.apply_plugin_package_switch(&ApplyPluginPackageSwitch {
-            plugin_id: p_reg.plugin_id.clone(),
-            expected_revision: p_reg.revision,
-            operation_id: None,
-            target_package_hash: v2.package_hash.clone(),
-            state_policy: PluginStatePolicy::Preserve,
-            target_config: Some(PluginUpgradeConfig {
-                schema_revision: "1".into(),
-                values: serde_json::json!({}),
-                secret_scope_updates: vec![
-                    (
-                        live_scope.clone(),
-                        vec![PluginSecretUpdate {
-                            key: "api_key".into(),
-                            change: PluginSecretChange::Replace(b"a".to_vec()),
-                        }],
-                    ),
-                    (
-                        live_scope.clone(),
-                        vec![PluginSecretUpdate {
-                            key: "api_key".into(),
-                            change: PluginSecretChange::Clear,
-                        }],
-                    ),
-                ],
-            }),
-            target_grants: vec![],
-        }),
-        Err(StoreError::Plugin(PluginError::Invalid(_)))
-    ));
-
-    // 2. Wrong domain (`Global` on `credential_bound = true`) -> Denied.
-    assert!(matches!(
-        store.apply_plugin_package_switch(&ApplyPluginPackageSwitch {
-            plugin_id: p_reg.plugin_id.clone(),
-            expected_revision: p_reg.revision,
-            operation_id: None,
-            target_package_hash: v2.package_hash.clone(),
-            state_policy: PluginStatePolicy::Preserve,
-            target_config: Some(PluginUpgradeConfig {
-                schema_revision: "1".into(),
-                values: serde_json::json!({}),
-                secret_scope_updates: vec![(
-                    PluginSecurityScope::global(),
-                    vec![PluginSecretUpdate {
-                        key: "api_key".into(),
-                        change: PluginSecretChange::Replace(b"a".to_vec()),
-                    }],
-                )],
-            }),
-            target_grants: vec![],
-        }),
-        Err(StoreError::Plugin(PluginError::Denied))
-    ));
-
-    // 3. Retired site credential_epoch -> StaleAuthority.
-    assert!(matches!(
-        store.apply_plugin_package_switch(&ApplyPluginPackageSwitch {
-            plugin_id: p_reg.plugin_id.clone(),
-            expected_revision: p_reg.revision,
-            operation_id: None,
-            target_package_hash: v2.package_hash.clone(),
-            state_policy: PluginStatePolicy::Preserve,
-            target_config: Some(PluginUpgradeConfig {
-                schema_revision: "1".into(),
-                values: serde_json::json!({}),
-                secret_scope_updates: vec![(
-                    stale_scope,
-                    vec![PluginSecretUpdate {
-                        key: "api_key".into(),
-                        change: PluginSecretChange::Replace(b"a".to_vec()),
-                    }],
-                )],
-            }),
-            target_grants: vec![],
-        }),
-        Err(StoreError::Plugin(PluginError::StaleAuthority))
-    ));
 }

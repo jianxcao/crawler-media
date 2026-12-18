@@ -17,31 +17,24 @@ impl ProbeManager {
         let now_ms = self.clock.lock().now_ms();
         self.assessments.fetch_add(1, Ordering::SeqCst);
         let source_version = crate::fingerprint_job::current_source_version(&row.file.path);
-        let need = {
-            let store = self.store.as_ref();
-            policy::assess_probe_need(&store, row, origin, now_ms, source_version)
-        };
-        let allow_when_paused = matches!(
-            origin,
-            policy::ProbeRequestOrigin::Playback
-                | policy::ProbeRequestOrigin::ManualRetry
-                | policy::ProbeRequestOrigin::ManualRefresh
-        );
         // Playback (Web & Jellyfin/Emby) strictly probes media stream info only —
         // never triggers or promotes intro/outro fingerprint capture.
         if origin == policy::ProbeRequestOrigin::Playback {
-            if matches!(need.retry, policy::ProbeRequestResult::AlreadyRunning) {
-                if self.background_is_paused() {
-                    let promoted = self.promote_paused_queued_unit(row, true)?;
+            let (metadata_valid, retry) =
+                policy::assess_playback_metadata(&self.store, row, now_ms, &source_version);
+            let kind = row.file.kind;
+            if matches!(retry, policy::ProbeRequestResult::AlreadyRunning) {
+                if !metadata_valid {
+                    let promoted = self.promote_queued_unit(row, true)?;
                     if !matches!(promoted, policy::ProbeRequestResult::AlreadyRunning) {
                         return Ok(promoted);
                     }
                 }
-                if !need.metadata_valid
+                if !metadata_valid
                     && self.fingerprint_dispatch_paused()
                     && let Some(job_id) = self.try_supersede_paused_auto_fingerprint_for_metadata(
                         row,
-                        need.kind,
+                        kind,
                         true,
                         "superseded_by_playback_probe",
                     )?
@@ -50,15 +43,15 @@ impl ProbeManager {
                 }
                 return Ok(policy::ProbeRequestResult::AlreadyRunning);
             }
-            if !matches!(need.retry, policy::ProbeRequestResult::Complete) {
-                return Ok(need.retry);
+            if !matches!(retry, policy::ProbeRequestResult::Complete) {
+                return Ok(retry);
             }
-            if need.metadata_valid {
+            if metadata_valid {
                 return Ok(policy::ProbeRequestResult::Complete);
             }
             let unit = ProbeUnit {
                 row: row.clone(),
-                kind: need.kind,
+                kind,
                 force_fingerprint: false,
                 reuse_fingerprint_cache: true,
                 overwrite_markers: false,
@@ -66,16 +59,23 @@ impl ProbeManager {
                 marker_refresh_id: None,
                 job_id: None,
             };
-            return Ok(match self.try_enqueue_inner(unit, true, "media_probe")? {
-                Some(job_id) => policy::ProbeRequestResult::Queued { job_id },
-                None => policy::ProbeRequestResult::AlreadyRunning,
-            });
+            return Ok(
+                match self.try_enqueue_inner(unit, true, "media_probe", true)? {
+                    Some(job_id) => policy::ProbeRequestResult::Queued { job_id },
+                    None => policy::ProbeRequestResult::AlreadyRunning,
+                },
+            );
         }
+        let need = policy::assess_probe_need(&self.store, row, origin, now_ms, source_version);
+        let allow_when_paused = matches!(
+            origin,
+            policy::ProbeRequestOrigin::ManualRetry | policy::ProbeRequestOrigin::ManualRefresh
+        );
         if matches!(need.retry, policy::ProbeRequestResult::AlreadyRunning) {
             if allow_when_paused
                 && (self.background_is_paused() || self.fingerprint_dispatch_paused())
             {
-                let promoted = self.promote_paused_queued_unit(row, false)?;
+                let promoted = self.promote_queued_unit(row, false)?;
                 if !matches!(promoted, policy::ProbeRequestResult::AlreadyRunning) {
                     return Ok(promoted);
                 }
@@ -136,7 +136,7 @@ impl ProbeManager {
             return Ok(policy::ProbeRequestResult::Waiting { next_retry_at_ms });
         }
         Ok(
-            match self.try_enqueue_inner(unit, allow_when_paused, "media_probe")? {
+            match self.try_enqueue_inner(unit, allow_when_paused, "media_probe", false)? {
                 Some(job_id) => policy::ProbeRequestResult::Queued { job_id },
                 None => policy::ProbeRequestResult::AlreadyRunning,
             },
@@ -313,7 +313,7 @@ impl ProbeManager {
     /// 窗口满只限制内存派发：单元已经持久化，保持数据库排队，等窗口空出后由
     /// [`Self::fill_dispatch_windows`] 重新投递。取消单元会把 durable 积压变成永久丢失。
     pub fn enqueue(&self, unit: ProbeUnit) -> bool {
-        match self.try_enqueue_inner(unit, false, "media_probe") {
+        match self.try_enqueue_inner(unit, false, "media_probe", false) {
             Ok(job) => job.is_some(),
             Err(error) => {
                 tracing::warn!(%error, "媒体信息请求暂不可入队，保留探测义务等待重试");
@@ -327,6 +327,7 @@ impl ProbeManager {
         mut unit: ProbeUnit,
         allow_when_paused: bool,
         job_kind: &str,
+        prefer_playback: bool,
     ) -> Result<Option<String>, store::StoreError> {
         unit.reuse_fingerprint_cache = true;
         unit.reuse_media_info_cache = true;
@@ -377,6 +378,14 @@ impl ProbeManager {
                 job_kind,
                 "对应后台探测队列或远程读取已暂停，任务保持数据库排队"
             );
+        } else if prefer_playback
+            && self.prefer_playback_metadata(store::ProbeDispatchId {
+                job_id: job_id.clone(),
+                ledger_id: ledger_id.clone(),
+                stage: store::ProbeDispatchStage::Metadata,
+            })
+        {
+            // The preferred lane wakes the receiver itself.
         } else if self.try_insert_seen(ledger_id.clone(), job_id.clone())
             && self.queue_metadata(unit).is_err()
         {
@@ -454,7 +463,7 @@ impl ProbeManager {
         true
     }
 
-    fn promote_paused_queued_unit(
+    fn promote_queued_unit(
         &self,
         row: &domain::FileCoverage,
         metadata_only: bool,
@@ -480,7 +489,7 @@ impl ProbeManager {
         } else {
             self.fingerprint_dispatch_paused()
         };
-        if !own_queue_paused {
+        if !own_queue_paused && !metadata_only {
             return Ok(policy::ProbeRequestResult::AlreadyRunning);
         }
         let queue = if is_metadata_unit {
@@ -528,7 +537,15 @@ impl ProbeManager {
         if current.status == "running" {
             return Ok(policy::ProbeRequestResult::AlreadyRunning);
         }
-        if current.status == "queued" && !self.should_defer_remote_dispatch(&row.file.path) {
+        if current.status == "queued"
+            && !self.should_defer_remote_dispatch(&row.file.path)
+            && (!metadata_only
+                || !self.prefer_playback_metadata(store::ProbeDispatchId {
+                    job_id: current.job_id.clone(),
+                    ledger_id: ledger_id.clone(),
+                    stage: current.stage,
+                }))
+        {
             self.dispatch_promoted_unit(&current.job_id, &ledger_id, current.stage);
         }
         if !already_exempt {

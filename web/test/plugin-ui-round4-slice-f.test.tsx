@@ -347,7 +347,7 @@ test("R4-F2 & R4-F4: PluginSurfaceHost enforces exact surfaceId + expectedKind, 
   cleanup();
 });
 
-test("R4-F3 & R4-F4b: PluginSchemaForm omits empty optional site_id/number in hideNonSecrets mode and PluginConfigHost ignores stale load responses", async () => {
+test("R4-F3 & R4-F4b: PluginSchemaForm omits empty optional site_id/number and PluginConfigHost ignores stale load responses", async () => {
   const savedCaptures: Array<Record<string, unknown>> = [];
   render(
     <PluginSchemaForm
@@ -357,13 +357,11 @@ test("R4-F3 & R4-F4b: PluginSchemaForm omits empty optional site_id/number in hi
           site_id: { type: "string", "x-ui": { widget: "site" } },
           downloader_id: { type: "string", "x-ui": { widget: "downloader" } },
           max_retries: { type: "integer" },
-          api_token: { type: "string", format: "secret", title: "API Token" },
+          keep_flag: { type: "boolean" },
         },
       }}
       values={{ site_id: "", downloader_id: "", max_retries: "", keep_flag: true }}
-      secrets={{ api_token: { configured: false } }}
       editable
-      hideNonSecrets
       sites={[{ id: "site-1", name: "Site 1" }]}
       downloaders={[]}
       onSave={async (vals) => {
@@ -415,7 +413,6 @@ test("R4-F3 & R4-F4b: PluginSchemaForm omits empty optional site_id/number in hi
                 schema_revision: "1",
                 revision: 2,
                 values: { label: "VALUE-FROM-B" },
-                secrets: {},
               },
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
@@ -458,7 +455,6 @@ test("R4-F3 & R4-F4b: PluginSchemaForm omits empty optional site_id/number in hi
               schema_revision: "1",
               revision: 1,
               values: { label: "STALE-FROM-A" },
-              secrets: {},
             },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },

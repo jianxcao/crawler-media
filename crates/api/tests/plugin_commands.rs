@@ -24,10 +24,7 @@ fn idempotency_conflict_and_subject_scope_isolation() {
         .store()
         .issue_plugin_state_authority(&p, None)
         .unwrap();
-    let subject = PluginSubject::EndpointKey {
-        key_id: uuid::Uuid::new_v4(),
-        issuer_user_id: domain::UserId::new(),
-    };
+    let subject = PluginSubject::User(domain::UserId::new());
     let req = SubmitPluginCommand {
         role: PluginInvocationRole::Endpoint,
         authority: auth.clone(),
@@ -112,8 +109,7 @@ fn granted_unsupported_command_returns_unsupported_command() {
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "/unused/pkg".into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: false,
     };

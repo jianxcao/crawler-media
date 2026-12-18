@@ -35,7 +35,7 @@ async fn exhausted_read_pool_is_busy_within_the_deadline() {
 
     assert!(
         matches!(outcome, Err(StoreCallError::Busy)),
-        "a contended lock must surface as Busy"
+        "a contended lock must surface as Busy, got {outcome:?} after {waited:?}"
     );
     assert!(
         waited < Duration::from_millis(600),
@@ -220,6 +220,72 @@ async fn pool_wait_expires_with_busy_within_the_request_deadline() {
         })
     })
     .await;
-    assert!(matches!(outcome, Err(StoreCallError::Busy)));
+    assert!(
+        matches!(outcome, Err(StoreCallError::Busy)),
+        "expected Busy, got {outcome:?} after {:?}",
+        started.elapsed()
+    );
     assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn a_request_that_cannot_reach_reader_admission_returns_busy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handle = store(tmp.path());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = ran.clone();
+    let outcome = runtime.block_on(async {
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            parked_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        parked_rx.await.unwrap();
+        let outcome = store_read_handle(
+            handle,
+            &[store::Db::Library],
+            Duration::from_millis(100),
+            move |_| observed.store(true, std::sync::atomic::Ordering::Release),
+        )
+        .await;
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        outcome
+    });
+    drop(runtime);
+    assert!(
+        matches!(outcome, Err(StoreCallError::Busy)),
+        "work that never reached reader admission reported {outcome:?}"
+    );
+    assert!(!ran.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn an_admitted_read_still_uses_the_request_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handle = store(tmp.path());
+    let (entered_tx, mut entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let outcome = store_read_handle(
+        handle,
+        &[store::Db::Library],
+        Duration::from_secs(1),
+        move |_| {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        },
+    )
+    .await;
+    drop(release_tx);
+    assert_eq!(entered_rx.try_recv(), Ok(()));
+    assert!(
+        matches!(outcome, Err(StoreCallError::Deadline)),
+        "an admitted read that did not finish reported {outcome:?}"
+    );
 }

@@ -725,3 +725,25 @@ test("NetflixSubscriptionsPage ComingSoonCard key includes statusLabel and episo
     /key=\{`\$\{group\.subscriptionId\}-\$\{group\.presentation\.statusLabel\}-\$\{group\.episodeLabel\}`\}/,
   );
 });
+
+test("ActiveJobFeedItem leads plugin schedules to their owner and still cancels ordinary jobs", async () => {
+  const { ActiveJobFeedItem } = loadTsModule("../components/task-center/job-feed-items.tsx", {
+    "react-router-dom": {
+      Link: ({ to, children, ...rest }) => React.createElement("a", { href: to, ...rest }, children),
+    },
+    "@/components/job-center": { JOB_TYPE_LABELS: {}, JOB_STATUS_LABELS: {} },
+    "@/components/overflow-text": { OverflowText: ({ children }) => React.createElement("span", null, children) },
+  });
+  let renderer; let cancellations = 0;
+  const job = { id: "def", kind: "plugin_task", last_status: "queued", plugin_id: "org.example.test", payload: {} };
+  const render = (data) => React.createElement(ActiveJobFeedItem, {
+    job: data, cancelling: false, onCancel: () => { cancellations++; },
+  });
+  await act(async () => { renderer = create(render(job)); });
+  assert.doesNotMatch(collectText(renderer.toJSON()), /取消任务/);
+  assert.equal(renderer.root.findByType("a").props.href, "/settings/plugins/org.example.test?tab=tasks");
+  await act(async () => { renderer.update(render({ ...job, kind: "library.scan" })); });
+  await act(async () => { renderer.root.findByType("button").props.onClick(); });
+  assert.equal(cancellations, 1);
+  await act(async () => { renderer.unmount(); });
+});

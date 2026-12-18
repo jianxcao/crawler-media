@@ -10,7 +10,7 @@ async fn failed_task_and_grant_ops_leave_zero_unresolved_and_allow_uninstall() {
     enable_dev_mode(&state).await;
 
     let pkg = build_task_package("org.example.atomops", "1.0.0", 1, false);
-    let detail = upload_and_install(&state, pkg, None, vec![]).await;
+    let detail = upload_and_install(&state, pkg, vec![]).await;
     enable_plugin_ok(&state, &detail.id, detail.revision, "en-atom").await;
     let p_en = state
         .plugins()

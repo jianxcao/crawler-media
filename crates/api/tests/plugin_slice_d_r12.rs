@@ -102,14 +102,13 @@ async fn upgrade_prepare_rejects_preserve_when_credential_bound_flips() {
     let inst = env
         .install_pkg(
             &zip_v1,
-            None,
             json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]),
         )
         .await;
     let if_match = format!("\"{}\"", inst["revision"].as_i64().unwrap());
 
     let zip_v2 = build_r12_cred_zip(pid, "2.0.0", true);
-    let up_v2 = env.upload_pkg(&zip_v2, None, "r12-up-v2").await;
+    let up_v2 = env.upload_pkg(&zip_v2, "r12-up-v2").await;
     let upload_id = up_v2["upload_id"].as_str().unwrap();
 
     let (st, _, body) = env
@@ -142,14 +141,13 @@ async fn reconcile_draining_rolls_forward_blocked_staged_uninstall_and_settles_c
     let inst_u = env
         .install_pkg(
             &zip_u,
-            None,
             json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]),
         )
         .await;
     env.enable_plugin(pid_u, inst_u["revision"].as_i64().unwrap(), "r12-en-u")
         .await;
     let zip_u2 = build_r12_cred_zip(pid_u, "1.1.0", false);
-    let up_u2 = env.upload_pkg(&zip_u2, None, "r12-up-u2").await;
+    let up_u2 = env.upload_pkg(&zip_u2, "r12-up-u2").await;
     let cur_u = env.state.store().get_plugin(pid_u).unwrap().unwrap();
     let if_match_u = format!("\"{}\"", cur_u.revision);
     let (st_prep, _, prep_body) = env
@@ -253,7 +251,6 @@ async fn reconcile_draining_respects_active_resume_claim_until_released() {
     let inst_c = env
         .install_pkg(
             &zip_c,
-            None,
             json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]),
         )
         .await;
@@ -354,7 +351,6 @@ async fn endpoint_rejects_disabled_site_when_unbound_and_read_only_skips_reconci
     let inst = env
         .install_pkg(
             &zip,
-            None,
             json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]),
         )
         .await;
@@ -421,7 +417,6 @@ async fn endpoint_rejects_disabled_site_when_unbound_and_read_only_skips_reconci
     let _ = env
         .install_pkg(
             &zip_ro,
-            None,
             json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]),
         )
         .await;

@@ -116,7 +116,6 @@ test("R10-F1a: optional nested objects with populated sibling edits fail require
       <PluginSchemaForm
         schema={schema}
         values={{}}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}
@@ -139,7 +138,6 @@ test("R10-F1a: optional nested objects with populated sibling edits fail require
       <PluginSchemaForm
         schema={schema}
         values={{}}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}
@@ -163,7 +161,6 @@ test("R10-F1a: optional nested objects with populated sibling edits fail require
       <PluginSchemaForm
         schema={schema}
         values={{ proxy: { host: "10.0.0.1", protocol: "http", verify_tls: false } }}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}
@@ -205,7 +202,6 @@ test("R10-F1b: saved optional nested object with default-bearing required field 
       <PluginSchemaForm
         schema={schema}
         values={{ tls: { port: 8443, verify: true } }}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}
@@ -225,7 +221,6 @@ test("R10-F1b: saved optional nested object with default-bearing required field 
       <PluginSchemaForm
         schema={schema}
         values={{ tls: { port: 8443, verify: true } }}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}
@@ -284,7 +279,6 @@ test("R10-F2: required empty-string enum on initial values={} shows placeholder 
       <PluginSchemaForm
         schema={schema}
         values={{}}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}
@@ -320,7 +314,6 @@ test("R10-F2: required empty-string enum on initial values={} shows placeholder 
       <PluginSchemaForm
         schema={schema}
         values={{ sep: ",", prefix: "", retries: 2 }}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}

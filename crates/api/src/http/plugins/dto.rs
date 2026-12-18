@@ -1,6 +1,3 @@
-use std::collections::BTreeMap;
-
-use plugin_package::SecretWriteAction;
 use serde::Deserialize;
 use store::plugins::PluginGrant;
 use uuid::Uuid;
@@ -12,31 +9,6 @@ use crate::plugins::{PluginTaskRestorePrecondition, PluginTaskRevision, ReauthPu
 pub(super) struct ReauthRequest {
     pub password: String,
     pub purpose: ReauthPurpose,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PrepareTrustKeyRequest {
-    pub public_key: String,
-    pub label: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct CreateTrustKeyRequest {
-    #[serde(default)]
-    pub label: Option<String>,
-    pub public_key: String,
-    pub fingerprint: String,
-    pub consent_token: String,
-    pub reauth_token: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RevokeTrustKeyRequest {
-    pub reason: String,
-    pub reauth_token: String,
 }
 
 #[derive(Deserialize)]
@@ -68,8 +40,6 @@ pub(super) struct ExecuteInstallRequest {
     pub preparation_id: Uuid,
     pub consent_token: String,
     pub grants: Vec<PluginGrant>,
-    #[serde(default)]
-    pub trust_ui: bool,
 }
 
 #[derive(Deserialize)]
@@ -77,8 +47,6 @@ pub(super) struct ExecuteInstallRequest {
 pub(super) struct ValidateConfigRequest {
     pub schema_revision: String,
     pub values: serde_json::Value,
-    #[serde(default)]
-    pub secrets: BTreeMap<String, SecretWriteAction>,
 }
 
 #[derive(Deserialize)]
@@ -86,10 +54,6 @@ pub(super) struct ValidateConfigRequest {
 pub(super) struct UpdateConfigRequest {
     pub schema_revision: String,
     pub values: serde_json::Value,
-    #[serde(default)]
-    pub secrets: BTreeMap<String, SecretWriteAction>,
-    #[serde(default)]
-    pub site_id: Option<domain::SiteId>,
 }
 
 #[derive(Deserialize)]
@@ -139,8 +103,6 @@ pub(super) struct UpgradeTargetConfigRequest {
     pub schema_revision: String,
     #[serde(default = "default_empty_json_obj")]
     pub values: serde_json::Value,
-    #[serde(default)]
-    pub secrets: BTreeMap<String, SecretWriteAction>,
 }
 
 impl Default for UpgradeTargetConfigRequest {
@@ -149,7 +111,6 @@ impl Default for UpgradeTargetConfigRequest {
             use_schema_defaults: false,
             schema_revision: String::new(),
             values: default_empty_json_obj(),
-            secrets: BTreeMap::new(),
         }
     }
 }
@@ -195,8 +156,7 @@ pub(super) struct PrepareUpgradeRequest {
     pub repo_id: Option<String>,
     #[serde(default)]
     pub target_config: UpgradeTargetConfigRequest,
-    #[serde(default)]
-    pub site_id: Option<domain::SiteId>,
+
     pub state_policy: String,
     #[serde(default)]
     pub reset_scopes: Option<Vec<HttpSecurityScope>>,
@@ -213,8 +173,6 @@ pub(super) struct ExecuteUpgradeRequest {
     pub target_config_digest: String,
     #[serde(default)]
     pub reauth_token: Option<String>,
-    #[serde(default)]
-    pub trust_ui: bool,
 }
 
 #[derive(Deserialize)]

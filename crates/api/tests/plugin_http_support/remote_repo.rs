@@ -8,7 +8,7 @@ use plugin_package::build_deterministic_cmplugin_zip;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub fn build_signed_ui_fixture(plugin_id: &str, version: &str, remote_name: &str) -> Vec<u8> {
+pub fn build_ui_fixture(plugin_id: &str, version: &str, remote_name: &str) -> Vec<u8> {
     let remote_js = format!("export const ver = '{version}';\n");
     let manifest_bytes = serde_json::to_vec_pretty(&json!({
         "version": 1,
@@ -73,10 +73,6 @@ pub struct StubRepoServer {
 
 pub fn pkg_route(path: &str, b: &[u8]) -> (String, &'static str, Vec<u8>) {
     (path.into(), "application/octet-stream", b.to_vec())
-}
-
-pub fn sig_route(path: &str, s: String) -> (String, &'static str, Vec<u8>) {
-    (path.into(), "text/plain", s.into_bytes())
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -164,22 +160,13 @@ impl StubRepoServer {
         );
     }
 
-    pub fn entry(
-        &self,
-        id: &str,
-        name: &str,
-        ver: &str,
-        pkg: &str,
-        sig: Option<&str>,
-        sha: String,
-    ) -> Value {
+    pub fn entry(&self, id: &str, name: &str, ver: &str, pkg: &str, sha: String) -> Value {
         let a = self.addr;
         json!({
             "id": id, "name": name, "version": ver, "description": "Integration test plugin",
             "authors": ["RepoTester"], "license": "MIT",
             "package_url": format!("http://{a}{pkg}"),
-            "signature_url": sig.map(|s| format!("http://{a}{s}")),
-            "sha256": sha, "capabilities": if sig.is_some() { json!(["kv"]) } else { json!([]) },
+            "sha256": sha, "capabilities": json!([]),
             "homepage": "https://example.com/plugin"
         })
     }

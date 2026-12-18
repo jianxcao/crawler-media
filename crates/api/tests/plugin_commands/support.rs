@@ -296,8 +296,7 @@ pub fn install_and_enable(store: &Store, id: &str, sites: &[Site]) -> PluginReco
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "/unused/pkg".into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: !sites.is_empty(),
     };

@@ -246,7 +246,7 @@ async fn install_cm_checkin_task_plugin(env: &HttpEnv) -> String {
         ),
     ]);
     let grants = json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]);
-    let inst = env.install_pkg(&pkg, None, grants).await;
+    let inst = env.install_pkg(&pkg, grants).await;
     let rev = inst["revision"].as_i64().unwrap();
     env.enable_plugin(pid, rev, "en-cm-checkin-task").await;
     pid.to_string()

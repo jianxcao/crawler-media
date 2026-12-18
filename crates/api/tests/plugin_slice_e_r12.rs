@@ -24,9 +24,7 @@ use store::{
     UpsertBoostTaskFactInput,
 };
 use support::plugin_http_support::{
-    ADMIN_PASS, HttpEnv, TOKEN, assert_err, assert_ok,
-    pkg::{TestSigningKey, build_stored_zip},
-    req_json,
+    ADMIN_PASS, HttpEnv, TOKEN, assert_err, assert_ok, pkg::build_stored_zip, req_json,
 };
 use uuid::Uuid;
 
@@ -115,11 +113,8 @@ fn insert_site(store: &Store, name: &str, url: &str, profile: &str, enabled: boo
 #[tokio::test]
 async fn live_browser_session_fences_site_disable_epoch_rotation_and_prefixed_xhtml_dom() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(1201);
-    env.pin_trust_key(&key, "r12-bkey").await;
     let pid = "org.example.r12-browser-live-fence";
     let pkg_bytes = build_r12_indexer_pkg(pid);
-    let sig = key.sign_package(&pkg_bytes);
     let store = env.state.store();
     store.put_setting("cdp.enabled", "true").unwrap();
     let site_id = insert_site(
@@ -136,7 +131,7 @@ async fn live_browser_session_fences_site_disable_epoch_rotation_and_prefixed_xh
         {"capability": "browser:search", "scope": {"Site": site_id.to_string()}, "sensitive": true},
         {"capability": "indexer:provide", "scope": {"Site": site_id.to_string()}, "sensitive": true}
     ]);
-    let inst = env.install_pkg(&pkg_bytes, Some(&sig), grants).await;
+    let inst = env.install_pkg(&pkg_bytes, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r12-bf-en")
         .await;
 
@@ -683,8 +678,6 @@ fn seed_ui_owned_task(store: &Store, pid: &str, dl_id: DownloaderId, site_id: Si
 async fn ui_attributed_commands_forbid_raw_targets_and_shadow_fields_and_infer_downloader_from_task_handles()
  {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(1203);
-    env.pin_trust_key(&key, "k-1203").await;
     let store = env.state.store();
     let dl_id = env.insert_downloader("ScopedDL");
     let site_id = env.insert_site("ScopedSite");
@@ -694,7 +687,6 @@ async fn ui_attributed_commands_forbid_raw_targets_and_shadow_fields_and_infer_d
     let pkg_hash = sha256_hex(&pkg);
     env.install_pkg(
         &pkg,
-        Some(&key.sign_package(&pkg)),
         json!([
             { "capability": "read:boost", "scope": "Global", "sensitive": false },
             { "capability": "command:downloader.delete-task", "scope": { "Object": { "kind": "downloader", "id": dl_id.to_string() } }, "sensitive": false },

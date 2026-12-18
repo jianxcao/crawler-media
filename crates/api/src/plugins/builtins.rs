@@ -129,8 +129,8 @@ pub(crate) fn bootstrap_builtin_plugins(state: &ApiState) {
             .into(),
         state_schema: "1".into(),
         artifact_path: String::new(),
-        signing_key_id: None,
-        signature_status: "builtin".into(),
+
+        package_source: "builtin".into(),
         ui_metadata_ref: None,
         credential_bound: true,
     };

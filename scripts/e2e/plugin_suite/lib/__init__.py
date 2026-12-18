@@ -2,34 +2,7 @@
 from __future__ import annotations
 
 from .client import ApiClient, ApiError, HttpResponse
-from .fixtures import (
-    BencodeError,
-    CmpluginPackage,
-    MinisignError,
-    MinisignKeypair,
-    MinisignVerification,
-    NEGATIVE_CMPLUGIN_KINDS,
-    TorrentFixture,
-    bencode_decode,
-    bencode_encode,
-    build_cmplugin,
-    build_dishonest_torrent,
-    build_malformed_torrent,
-    build_negative_cmplugin,
-    build_negative_length_torrent,
-    build_overflow_torrent,
-    build_plugin_toml,
-    build_torrent_bytes,
-    build_ui_asset_bundle,
-    ed25519_public_key,
-    ed25519_sign,
-    ed25519_verify,
-    generate_minisign_keypair,
-    load_fixture_wasm,
-    sign_cmplugin_sha256,
-    sign_minisign,
-    verify_minisign,
-)
+from .fixtures import BencodeError, CmpluginPackage, NEGATIVE_CMPLUGIN_KINDS, TorrentFixture, bencode_decode, bencode_encode, build_cmplugin, build_dishonest_torrent, build_malformed_torrent, build_negative_cmplugin, build_negative_length_torrent, build_overflow_torrent, build_plugin_toml, build_torrent_bytes, build_ui_asset_bundle, load_fixture_wasm
 from .instance import InstanceSupervisor, allocate_free_port, default_binary_path, find_repo_root
 from .mocks import MockObscuraCdpServer, MockPtSiteServer, MockQbitServer
 from .stub_server import SelfTestStubServer
@@ -41,9 +14,6 @@ __all__ = [
     "CmpluginPackage",
     "HttpResponse",
     "InstanceSupervisor",
-    "MinisignError",
-    "MinisignKeypair",
-    "MinisignVerification",
     "MockObscuraCdpServer",
     "MockPtSiteServer",
     "MockQbitServer",
@@ -63,13 +33,6 @@ __all__ = [
     "build_torrent_bytes",
     "build_ui_asset_bundle",
     "default_binary_path",
-    "ed25519_public_key",
-    "ed25519_sign",
-    "ed25519_verify",
     "find_repo_root",
-    "generate_minisign_keypair",
     "load_fixture_wasm",
-    "sign_cmplugin_sha256",
-    "sign_minisign",
-    "verify_minisign",
 ]

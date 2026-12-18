@@ -8,9 +8,7 @@ use store::plugins::{
 use uuid::Uuid;
 
 use super::config_ops::run_app_write_tx;
-use super::idempotency::{
-    OpBegin, is_consent_stale_err, is_reauth_invalid_err, load_app_operation_admin_view,
-};
+use super::idempotency::{OpBegin, is_consent_stale_err, load_app_operation_admin_view};
 use super::install_ops::{
     manifest_required_capabilities, validate_grant_targets, validate_grants_within_manifest,
 };
@@ -26,7 +24,7 @@ use super::service::{
 };
 use super::types::{
     DisableDeveloperModeInput, GrantPermissionsInput, OperationAdminView, PluginServiceError,
-    ReauthPurpose, RevokePermissionsInput, RevokeTrustKeyInput,
+    RevokePermissionsInput,
 };
 use crate::management::ApiState;
 
@@ -243,74 +241,6 @@ impl PluginService {
         run_app_read(state, move |store| load_operation_admin_view(store, op_id)).await
     }
 
-    pub async fn revoke_trust_key(
-        &self,
-        state: &ApiState,
-        actor_user_id: UserId,
-        input: RevokeTrustKeyInput,
-    ) -> Result<OperationAdminView, PluginServiceError> {
-        if let Some(replayed) = check_management_replay(
-            state,
-            actor_user_id,
-            None,
-            &input.idempotency_key,
-            &input.request,
-            "revoke-trust-key",
-        )
-        .await?
-        {
-            return Ok(replayed);
-        }
-        if input.reason.len() > 1024 {
-            return Err(PluginServiceError::Store(
-                PluginError::Invalid("revoked reason exceeds limit").into(),
-            ));
-        }
-        let idem_retry = input.idempotency_key.clone();
-        let req_retry = input.request.clone();
-        let (active_plugins, claim) =
-            match commit_revoke_trust_key_tx(state, self.reauth().clone(), actor_user_id, input)
-                .await
-            {
-                Ok(OpBegin::Replayed(view)) => return Ok(*view),
-                Ok(OpBegin::Proceed(pair)) => pair,
-                Err(err) => {
-                    if (is_reauth_invalid_err(&err)
-                        || matches!(
-                            err,
-                            PluginServiceError::Conflict { .. }
-                                | PluginServiceError::Store(StoreError::Plugin(
-                                    PluginError::Conflict
-                                ))
-                        ))
-                        && let Some(replayed) = check_management_replay_after_write(
-                            state,
-                            actor_user_id,
-                            None,
-                            &idem_retry,
-                            &req_retry,
-                            "revoke-trust-key",
-                        )
-                        .await?
-                    {
-                        return Ok(replayed);
-                    }
-                    return Err(err);
-                }
-            };
-
-        cascade_drain_plugins(
-            self,
-            state,
-            actor_user_id,
-            active_plugins,
-            claim,
-            "signing-key-revoked",
-            "revoked",
-        )
-        .await
-    }
-
     pub async fn disable_developer_mode(
         &self,
         state: &ApiState,
@@ -353,7 +283,7 @@ impl PluginService {
             let claim =
                 app.claim_plugin_command(op_id, accepted.operation.revision, None, 0, now_unix())?;
             app.set_plugin_developer_mode(false, expected_rev, &actor_user_id.to_string())?;
-            let active = app.list_active_unsigned_plugins()?;
+            let active = app.list_active_development_plugins()?;
             Ok(OpBegin::Proceed((active, claim)))
         })
         .await?
@@ -651,77 +581,6 @@ async fn commit_grant_permissions_tx(
                 .close_dispatch(&pid, updated.generation.saturating_add(1));
         }
         load_app_operation_admin_view(app, op_id)
-    })
-    .await
-}
-
-async fn commit_revoke_trust_key_tx(
-    state: &ApiState,
-    reauth: std::sync::Arc<super::reauth::ReauthService>,
-    actor_user_id: UserId,
-    input: RevokeTrustKeyInput,
-) -> Result<OpBegin<(Vec<PluginRecord>, store::plugins::PluginCommandClaim)>, PluginServiceError> {
-    let key_id = input.key_id;
-    let reason = input.reason;
-    let expected_rev = input.expected_revision;
-    let idem = input.idempotency_key;
-    let req = input.request;
-    let reauth_tok = input.reauth_token;
-    run_app_write_tx(state, move |app| {
-        if let Some(op) = app.get_plugin_operation_by_idempotency(
-            &PluginSubject::User(actor_user_id),
-            None,
-            &idem,
-            &req,
-            "revoke-trust-key",
-        )? {
-            return Ok(OpBegin::Replayed(Box::new(load_app_operation_admin_view(
-                app,
-                op.operation_id,
-            )?)));
-        }
-        reauth.peek_in_app_tx(
-            app,
-            actor_user_id,
-            ReauthPurpose::TrustKeyRevoke,
-            &reauth_tok,
-        )?;
-        let key = app.get_plugin_trust_key(&key_id)?.ok_or_else(|| {
-            PluginServiceError::not_found("plugin.missing", "trust key not found")
-        })?;
-        if key.revision != expected_rev {
-            return Err(PluginServiceError::conflict(
-                "plugin.revision_conflict",
-                "trust key revision mismatch",
-            ));
-        }
-        let accepted = app.accept_plugin_operation(&AcceptPluginOperation {
-            plugin_id: None,
-            subject: PluginSubject::User(actor_user_id),
-            idempotency_key: idem,
-            request: req,
-            kind: "revoke-trust-key".into(),
-            expected_revision: None,
-            expected_generation: None,
-            cause: PluginCommandCause::root(format!("revoke-key:{key_id}")),
-        })?;
-        let op_id = accepted.operation.operation_id;
-        let claim =
-            app.claim_plugin_command(op_id, accepted.operation.revision, None, 0, now_unix())?;
-        app.revoke_plugin_trust_key(
-            &key_id,
-            Some(expected_rev),
-            &reason,
-            &actor_user_id.to_string(),
-        )?;
-        let active = app.list_active_plugins_for_trust_key(&key_id)?;
-        reauth.consume_in_app_tx(
-            app,
-            actor_user_id,
-            ReauthPurpose::TrustKeyRevoke,
-            &reauth_tok,
-        )?;
-        Ok(OpBegin::Proceed((active, claim)))
     })
     .await
 }

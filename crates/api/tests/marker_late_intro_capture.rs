@@ -387,6 +387,15 @@ async fn early_outro_clipped_at_default_180s_tail_expands_to_300s_and_publishes(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_sibling_initial_captures_defer_premature_late_intro_expansion() {
+    finish_pending_sibling_captures(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round34_still_change_does_not_block_deferred_analysis() {
+    finish_pending_sibling_captures(true).await;
+}
+
+async fn finish_pending_sibling_captures(change_artwork: bool) {
     use api::probe_manager::clock::ProbeClock;
     let (s, engine) = scenario(4, -1, 0, None).await;
     engine
@@ -437,6 +446,22 @@ async fn pending_sibling_initial_captures_defer_premature_late_intro_expansion()
     })
     .await
     .unwrap();
+
+    if change_artwork {
+        let file = &s.ledgers[1].file;
+        assert!(
+            s.store
+                .record_file_artwork(
+                    file.file_id,
+                    &file.version,
+                    &store::library_write::FileArtwork {
+                        still: Some(std::path::Path::new("new-still.jpg")),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        );
+    }
 
     // Release E04 so the 3 matching episodes (E02, E03, E04) form the stable [30s, 110s] template.
     gate.store(true, std::sync::atomic::Ordering::Release);

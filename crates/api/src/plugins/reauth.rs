@@ -395,12 +395,6 @@ impl UpgradeGrantCeiling {
 
 #[derive(Clone)]
 pub(crate) enum ConsentPayload {
-    TrustKey {
-        key_id: String,
-        fingerprint: String,
-        public_key: String,
-        label: String,
-    },
     Permissions {
         plugin_id: String,
         package_hash: String,

@@ -83,7 +83,7 @@ async fn pre_uninstall_generation_remains_fenced_after_uninstall_and_reinstall()
     let pid = "org.example.r8-d-fence";
     let zip = build_empty_cfg_ep_zip(pid, &["kv"]);
     let grants = json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]);
-    let inst1 = env.install_pkg(&zip, None, grants.clone()).await;
+    let inst1 = env.install_pkg(&zip, grants.clone()).await;
     env.enable_plugin(pid, inst1["revision"].as_i64().unwrap(), "r8-df-en1")
         .await;
     let stale_gen = env
@@ -127,7 +127,7 @@ async fn pre_uninstall_generation_remains_fenced_after_uninstall_and_reinstall()
         "pre-uninstall generation {stale_gen} must remain fenced after uninstall"
     );
 
-    let inst2 = env.install_pkg(&zip, None, grants).await;
+    let inst2 = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, inst2["revision"].as_i64().unwrap(), "r8-df-en2")
         .await;
     let cur2 = env.state.store().get_plugin(pid).unwrap().unwrap();
@@ -166,7 +166,7 @@ async fn rss_site_grant_covers_download_site() {
         { "capability": "command:indexer.rss", "scope": { "Site": site_id }, "sensitive": false },
         { "capability": "command:downloader.add", "scope": "Global", "sensitive": false }
     ]);
-    let inst_rss = env.install_pkg(&zip_rss, None, grants_rss).await;
+    let inst_rss = env.install_pkg(&zip_rss, grants_rss).await;
     env.enable_plugin(pid_rss, inst_rss["revision"].as_i64().unwrap(), "r8-rss-en")
         .await;
 
@@ -244,7 +244,7 @@ async fn task_with_empty_site_id_runs_cleanly() {
 
     let fb_pid = "cm.checkin.fallback";
     support::plugin_http_support::plugins_fixture::install_cm_checkin_with_id(
-        &env, fb_pid, 9103, false, false, false, false,
+        &env, fb_pid, false, false, false, false,
     )
     .await;
     let (_, _, tasks_fb) = env
@@ -453,7 +453,7 @@ priority = 20
         { "capability": "events:download.after", "scope": "Global", "sensitive": false },
         { "capability": "http", "scope": "Global", "sensitive": false }
     ]);
-    let inst = env.install_pkg(&zip, None, grants).await;
+    let inst = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r8-mx-en")
         .await;
 }

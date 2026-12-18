@@ -194,29 +194,14 @@ fn object_key_and_etag_limits_reject_without_partial_changes_and_reads_are_bound
 }
 
 #[test]
-fn site_deletion_and_credential_epoch_rotation_purge_retired_quota_state_and_secrets() {
+fn site_deletion_and_credential_epoch_rotation_purge_retired_quota_state() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let (a, b) = (site(), site());
     store.insert_site(&a).unwrap();
     store.insert_site(&b).unwrap();
     let p_disabled = install(&store, "org.example.retired-scope", &[a.clone(), b.clone()]);
-    let cfg_a = store
-        .issue_plugin_config_authority(&p_disabled, store.observe_site(a.id).unwrap().as_ref())
-        .unwrap();
-    let p_configured = store
-        .save_plugin_config_with_secrets(
-            &cfg_a,
-            p_disabled.revision,
-            "1",
-            &serde_json::json!({}),
-            &[PluginSecretUpdate {
-                key: "password".into(),
-                change: PluginSecretChange::Replace(b"sec-a".to_vec()),
-            }],
-        )
-        .unwrap();
-    let p = enable(&store, &p_configured);
+    let p = enable(&store, &p_disabled);
 
     // 1. Exhaust 5 MiB KV quota on site `a` (epoch 1), then rotate `a`'s credentials.
     let kv_limit = 5 * 1024 * 1024;
@@ -233,12 +218,6 @@ fn site_deletion_and_credential_epoch_rotation_purge_retired_quota_state_and_sec
         .save_site(&a, store::ManualCredentialWrite::Replace)
         .unwrap();
 
-    let summary_after_rotate = store.get_plugin_config_summary(&p.plugin_id).unwrap();
-    assert!(
-        summary_after_rotate.secrets.is_empty(),
-        "retired epoch secrets must be purged on credential rotation: {:?}",
-        summary_after_rotate.secrets
-    );
     let aa2 = store
         .issue_plugin_state_authority(&p, store.observe_site(a.id).unwrap().as_ref())
         .unwrap();

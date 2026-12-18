@@ -287,7 +287,6 @@ test("PluginConfigHost offers fallback button to PluginSchemaForm when Federated
             config_revision: 1,
             schema_revision: "s1",
             values: { greeting: "fallback-ok" },
-            secrets: {},
           },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
@@ -371,7 +370,6 @@ test("PluginDetailView prompts Cookie re-login on 401 and reloads document when 
             version: "1.0.0",
             package_hash: "pkg-1",
             source: "external",
-            signing_key_id: null,
             revision: 2,
             config_revision: 1,
             generation: 1,
@@ -483,8 +481,6 @@ test("PluginTasksTab toggles task enable/run and PluginAppPage renders shell act
             ownership_summary: "plugin",
           },
         ]}
-        receiptsByTask={{}}
-        onReceiptsLoaded={() => {}}
         busyAction={null}
         onTasksChanged={() => setEnabled(true)}
       />
@@ -571,9 +567,9 @@ test("PluginTasksTab toggles task enable/run and PluginAppPage renders shell act
   }
 });
 
-test("PluginSchemaForm renders declarative JSON schema + secret keep/replace/clear and accessiblePathFor guards admin routes", async () => {
+test("PluginSchemaForm renders declarative JSON schema and accessiblePathFor guards admin routes", async () => {
   try {
-    const savedCalls: Array<{ values: Record<string, unknown>; secrets: Record<string, unknown> }> = [];
+    const savedCalls: Array<{ values: Record<string, unknown> }> = [];
     render(
       <PluginSchemaForm
         schema={{
@@ -582,16 +578,14 @@ test("PluginSchemaForm renders declarative JSON schema + secret keep/replace/cle
           properties: {
             interval_secs: { type: "integer", minimum: 3600, maximum: 86400, default: 86400 },
             dry_run: { type: "boolean", default: false },
-            api_token: { type: "string", "x-ui": { widget: "secret" } },
           },
         }}
         values={{ interval_secs: 7200, dry_run: true }}
-        secrets={{ api_token: { configured: true } }}
         editable={true}
         sites={[]}
         downloaders={[]}
-        onSave={async (values, secrets) => {
-          savedCalls.push({ values, secrets });
+        onSave={async (values) => {
+          savedCalls.push({ values });
         }}
       />,
     );
@@ -600,15 +594,9 @@ test("PluginSchemaForm renders declarative JSON schema + secret keep/replace/cle
     assert.equal(intervalInput.value, "7200");
     fireEvent.change(intervalInput, { target: { value: "10800" } });
 
-    const select = screen.getByLabelText(/api_token 操作/) as HTMLSelectElement;
-    fireEvent.change(select, { target: { value: "replace" } });
-    const secretInput = screen.getByLabelText(/api_token 新密钥/) as HTMLInputElement;
-    fireEvent.change(secretInput, { target: { value: "new-sec-123" } });
-
     fireEvent.click(screen.getByRole("button", { name: /保存配置/ }));
     await waitFor(() => assert.equal(savedCalls.length, 1));
     assert.deepEqual(savedCalls[0].values, { interval_secs: 10800, dry_run: true });
-    assert.deepEqual(savedCalls[0].secrets, { api_token: { action: "replace", value: "new-sec-123" } });
 
     const member: SessionView = { ...ADMIN_SESSION, id: "user-member-1", role: "member" };
     assert.equal(accessiblePathFor(member, "/settings/plugins"), "/library");
@@ -637,7 +625,6 @@ test("PluginConfigHost refreshes editable/revision on reloadKey flip and marks e
             version: "1.0.0",
             package_hash: "pkg-h",
             source: "external",
-            signing_key_id: null,
             revision: configRev,
             config_revision: 1,
             generation: 1,
@@ -689,7 +676,6 @@ test("PluginConfigHost refreshes editable/revision on reloadKey flip and marks e
             config_revision: 1,
             schema_revision: "s1",
             values: { label: "v1" },
-            secrets: {},
           },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },

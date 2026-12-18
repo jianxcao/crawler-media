@@ -67,13 +67,8 @@ impl crate::LibraryConnection<'_> {
         let Some(current) = self.file_coverage_by_id(expected.file.file_id)? else {
             return Ok(false);
         };
-        if current.file.version != expected.file.version
-            || current.file.library_id != expected.file.library_id
-            || current.file.root_id != expected.file.root_id
-            || current.path_key != expected.path_key
-            || current.file.path != expected.file.path
-            || current.file.media_id != expected.file.media_id
-            || current.units != expected.units
+        let current = super::read::analysis_target(current);
+        if &current != expected
             || current.file.presence != domain::FilePresence::Present
             || current.file.publication != domain::FilePublication::Published
         {

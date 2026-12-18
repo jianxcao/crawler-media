@@ -17,7 +17,7 @@ import {
 import { FeedbackProvider } from "../components/feedback";
 import { PluginDashboardSlot } from "../components/plugins/PluginDashboardSlot";
 import { PluginDetailView } from "../components/plugins/PluginDetailView";
-import { PluginSchemaForm, schemaHasSecrets } from "../components/plugins/PluginSchemaForm";
+import { PluginSchemaForm } from "../components/plugins/PluginSchemaForm";
 import { PluginSurfaceHost } from "../components/plugins/PluginSurfaceHost";
 import type { SessionView } from "../lib/api/auth";
 import type { PluginUiContract, UiDescriptorView } from "../lib/api/plugins";
@@ -128,29 +128,7 @@ function jsonOk(data: unknown): Response {
   });
 }
 
-test("R6-F1: PluginSchemaForm & schemaHasSecrets merge #/$defs chains on root/properties and support nested object fields + dotted secrets", async () => {
-  assert.equal(
-    schemaHasSecrets({
-      $defs: {
-        root_obj: {
-          type: "object",
-          properties: { auth: { type: "object", properties: { api_token: { $ref: "#/$defs/sec" } } } },
-        },
-        sec: { type: "string", format: "password" },
-      },
-      $ref: "#/$defs/root_obj",
-    }),
-    true,
-  );
-  assert.equal(
-    schemaHasSecrets({
-      type: "object",
-      $defs: { cyc: { type: "object", properties: { child: { $ref: "#/$defs/cyc" } } } },
-      properties: { loop: { $ref: "#/$defs/cyc" } },
-    }),
-    false,
-  );
-
+test("R6-F1: PluginSchemaForm merge #/$defs chains on root/properties and support nested object fields", async () => {
   const schema = {
     $defs: {
       root_cfg: {
@@ -177,7 +155,6 @@ test("R6-F1: PluginSchemaForm & schemaHasSecrets merge #/$defs chains on root/pr
         properties: {
           username: { type: "string", title: "Auth Username" },
           retries: { $ref: "#/$defs/retries_int", title: "Auth Retries" },
-          api_token: { type: "string", format: "password", title: "Auth Token" },
         },
       },
       retries_int: { type: "integer", minimum: 0, maximum: 10, default: 3 },
@@ -185,7 +162,7 @@ test("R6-F1: PluginSchemaForm & schemaHasSecrets merge #/$defs chains on root/pr
     $ref: "#/$defs/root_cfg",
   };
 
-  const savedCalls: Array<{ values: Record<string, unknown>; secrets: Record<string, unknown> }> = [];
+  const savedCalls: Array<{ values: Record<string, unknown> }> = [];
   try {
     render(
       <PluginSchemaForm
@@ -193,14 +170,13 @@ test("R6-F1: PluginSchemaForm & schemaHasSecrets merge #/$defs chains on root/pr
         values={{
           ratio: 1.5,
           target_site: "mteam",
-          auth: { username: "alice", api_token: "leaked-nested-plaintext" },
+          auth: { username: "alice" },
         }}
-        secrets={{ "auth.api_token": { configured: true } }}
         editable
         sites={[{ id: "mteam", name: "M-Team" }]}
         downloaders={[]}
-        onSave={async (values, secrets) => {
-          savedCalls.push({ values, secrets });
+        onSave={async (values) => {
+          savedCalls.push({ values });
         }}
       />,
     );
@@ -233,18 +209,12 @@ test("R6-F1: PluginSchemaForm & schemaHasSecrets merge #/$defs chains on root/pr
     const authRetries = screen.getByLabelText("Auth Retries") as HTMLInputElement;
     assert.equal(authRetries.type, "number");
     assert.equal(authRetries.value, "3");
-    assert.equal(screen.queryByLabelText("Auth Token"), null);
 
-    const secretAct = screen.getByLabelText("auth.api_token 操作") as HTMLSelectElement;
     fireEvent.change(portInput, { target: { value: "9090" } });
     fireEvent.change(ratioInput, { target: { value: "" } });
     fireEvent.change(siteSelect, { target: { value: "" } });
     fireEvent.change(modeSelect, { target: { value: "fast" } });
     fireEvent.change(authRetries, { target: { value: "5" } });
-    fireEvent.change(secretAct, { target: { value: "replace" } });
-    fireEvent.change(screen.getByLabelText("auth.api_token 新密钥"), {
-      target: { value: "rotated-secret-99" },
-    });
 
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     await waitFor(() => assert.equal(savedCalls.length, 1));
@@ -253,36 +223,6 @@ test("R6-F1: PluginSchemaForm & schemaHasSecrets merge #/$defs chains on root/pr
       enabled_flag: true,
       mode: "fast",
       auth: { username: "alice", retries: 5 },
-    });
-    assert.deepEqual(savedCalls[0].secrets, {
-      "auth.api_token": { action: "replace", value: "rotated-secret-99" },
-    });
-
-    cleanup();
-
-    const hiddenSaves: Array<Record<string, unknown>> = [];
-    render(
-      <PluginSchemaForm
-        schema={schema}
-        values={{ port: 8080, auth: { username: "bob", api_token: "must-strip-in-hidden-mode" } }}
-        secrets={{ "auth.api_token": { configured: true } }}
-        editable
-        hideNonSecrets
-        sites={[]}
-        downloaders={[]}
-        onSave={async (vals) => {
-          hiddenSaves.push(vals);
-        }}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
-    await waitFor(() => assert.equal(hiddenSaves.length, 1));
-    assert.deepEqual(hiddenSaves[0], {
-      port: 8080,
-      ratio: 2.5,
-      enabled_flag: true,
-      mode: "safe",
-      auth: { username: "bob", retries: 3 },
     });
   } finally {
     cleanup();
@@ -569,7 +509,6 @@ function makePluginDetailPayload(id: string, name: string, revision: number) {
     effective_grants: [],
     active_operation_id: null,
     failure_reason: null,
-    signing_key_id: null,
     state_schema: 1,
     credential_bound: false,
     task_count: 0,

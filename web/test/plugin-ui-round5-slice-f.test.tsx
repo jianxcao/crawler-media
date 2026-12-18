@@ -13,7 +13,6 @@ import {
   type PluginHostSDK,
   type PluginSurfaceProps,
 } from "@crawler-media/plugin-ui-sdk";
-import { PluginSchemaForm, schemaHasSecrets } from "../components/plugins/PluginSchemaForm";
 import { PluginSurfaceHost } from "../components/plugins/PluginSurfaceHost";
 import type { SessionView } from "../lib/api/auth";
 import type { PluginUiContract, UiDescriptorView } from "../lib/api/plugins";
@@ -105,121 +104,6 @@ function makeDescriptor(overrides: Partial<UiDescriptorView> = {}): UiDescriptor
     ...overrides,
   };
 }
-
-test("R5-F1: PluginSchemaForm & schemaHasSecrets recognize password/x-ui.secret/$ref secrets, handle $ref cycles, and strip all secretKeys from values", async () => {
-  assert.equal(
-    schemaHasSecrets({
-      type: "object",
-      properties: { pw: { type: "string", "x-ui": { widget: "password" } } },
-    }),
-    true,
-  );
-  assert.equal(
-    schemaHasSecrets({
-      type: "object",
-      properties: { sec: { type: "string", "x-ui": { secret: true } } },
-    }),
-    true,
-  );
-  assert.equal(
-    schemaHasSecrets({
-      type: "object",
-      $defs: {
-        hop: { $ref: "#/$defs/secret_leaf" },
-        secret_leaf: { type: "string", "x-ui": { widget: "password" } },
-      },
-      properties: { token: { $ref: "#/$defs/hop" } },
-    }),
-    true,
-  );
-  assert.equal(
-    schemaHasSecrets({
-      type: "object",
-      $defs: {
-        a: { $ref: "#/$defs/b" },
-        b: { $ref: "#/$defs/a" },
-      },
-      properties: { cyc: { $ref: "#/$defs/a" } },
-    }),
-    false,
-  );
-
-  const savedCalls: Array<{
-    values: Record<string, unknown>;
-    secrets: Record<string, unknown>;
-  }> = [];
-
-  try {
-    render(
-      <PluginSchemaForm
-        schema={{
-          type: "object",
-          required: ["label", "map_only_secret"],
-          $defs: {
-            indirect_secret: { $ref: "#/$defs/leaf_secret" },
-            leaf_secret: { type: "string", "x-ui": { secret: true } },
-            cycle_a: { $ref: "#/$defs/cycle_b" },
-            cycle_b: { $ref: "#/$defs/cycle_a" },
-          },
-          properties: {
-            label: { type: "string", title: "Regular Label" },
-            pw_key: {
-              type: "string",
-              title: "Password Input",
-              "x-ui": { widget: "password" },
-              default: "plaintext-default",
-            },
-            flag_secret: {
-              type: "string",
-              title: "Flag Secret Input",
-              "x-ui": { secret: true },
-            },
-            ref_secret: {
-              $ref: "#/$defs/indirect_secret",
-              title: "Ref Secret Input",
-            },
-            map_only_secret: {
-              type: "string",
-              title: "Map Only Secret Input",
-            },
-          },
-        }}
-        values={{
-          label: "clean-value",
-          pw_key: "leaked-pw",
-          flag_secret: "leaked-flag",
-          ref_secret: "leaked-ref",
-          map_only_secret: "leaked-map",
-        }}
-        secrets={{ map_only_secret: { configured: true } }}
-        editable
-        sites={[]}
-        downloaders={[]}
-        onSave={async (values, secrets) => {
-          savedCalls.push({ values, secrets });
-        }}
-      />,
-    );
-
-    assert.ok(screen.getByLabelText("Regular Label"));
-    assert.equal(screen.queryByLabelText("Password Input"), null);
-    assert.equal(screen.queryByLabelText("Flag Secret Input"), null);
-    assert.equal(screen.queryByLabelText("Ref Secret Input"), null);
-    assert.equal(screen.queryByLabelText("Map Only Secret Input"), null);
-
-    assert.ok(screen.getByLabelText("pw_key 操作"));
-    assert.ok(screen.getByLabelText("flag_secret 操作"));
-    assert.ok(screen.getByLabelText("ref_secret 操作"));
-    assert.ok(screen.getByLabelText("map_only_secret 操作"));
-
-    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
-    await waitFor(() => assert.equal(savedCalls.length, 1));
-    assert.deepEqual(savedCalls[0].values, { label: "clean-value" });
-    assert.deepEqual(savedCalls[0].secrets, {});
-  } finally {
-    cleanup();
-  }
-});
 
 test("R5-F2: boost Config avoids setState-in-updater under StrictMode and preserves temporary empty/fractional edits across config.values echoes", async () => {
   const origFetch = globalThis.fetch;

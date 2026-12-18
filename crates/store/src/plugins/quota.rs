@@ -72,7 +72,6 @@ pub(crate) fn purge_retired_site_scopes(
     for table in [
         "plugin_kv",
         "plugin_blobs",
-        "plugin_config_secrets",
         "plugin_command_payloads",
         "plugin_operation_results",
     ] {
@@ -103,16 +102,13 @@ pub(super) fn purge_incompatible_domain_state(
 ) -> Result<(), StoreError> {
     let global_key = super::authority::PluginSecurityScope::global().key()?;
     let mut deleted_any_state = 0usize;
-    for table in ["plugin_kv", "plugin_blobs", "plugin_config_secrets"] {
+    for table in ["plugin_kv", "plugin_blobs"] {
         let sql = if credential_bound {
             format!("DELETE FROM {table} WHERE plugin_id=?1 AND security_scope=?2")
         } else {
             format!("DELETE FROM {table} WHERE plugin_id=?1 AND security_scope!=?2")
         };
-        let n = tx.execute(&sql, params![plugin_id, global_key])?;
-        if table != "plugin_config_secrets" {
-            deleted_any_state += n;
-        }
+        deleted_any_state += tx.execute(&sql, params![plugin_id, global_key])?;
     }
     let deleted_quota = if credential_bound {
         tx.execute(

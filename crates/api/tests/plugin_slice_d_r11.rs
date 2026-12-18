@@ -62,7 +62,7 @@ async fn prepare_install_rejects_mismatched_plugin_id_or_version_hints() {
     env.enable_dev_mode().await;
     let pid = "org.example.r11-hints";
     let zip = build_r11_yaml_site_zip(pid, "r11hints");
-    let up = env.upload_pkg(&zip, None, "r11-up-hints").await;
+    let up = env.upload_pkg(&zip, "r11-up-hints").await;
     let upload_id = up["upload_id"].as_str().unwrap();
 
     let (st_id, _, body_id) = env
@@ -111,7 +111,7 @@ async fn reconcile_recovers_orphaned_running_draining_op_and_evicts_draining_yam
     let grants =
         json!([{ "capability": "command:schedule.set", "scope": "Global", "sensitive": false }]);
     let inst = env
-        .install_pkg(&build_r11_yaml_site_zip(pid, "r11site"), None, grants)
+        .install_pkg(&build_r11_yaml_site_zip(pid, "r11site"), grants)
         .await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r11-en")
         .await;
@@ -198,7 +198,7 @@ async fn reconcile_aborts_orphaned_running_enabling_operation() {
     let grants =
         json!([{ "capability": "command:schedule.set", "scope": "Global", "sensitive": false }]);
     let _inst = env
-        .install_pkg(&build_r11_yaml_site_zip(pid, "r11enabling"), None, grants)
+        .install_pkg(&build_r11_yaml_site_zip(pid, "r11enabling"), grants)
         .await;
     let installed = env.state.store().get_plugin(pid).unwrap().unwrap();
 

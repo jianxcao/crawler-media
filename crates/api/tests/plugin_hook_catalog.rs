@@ -202,7 +202,6 @@ async fn setup_search_policy_env(items: Vec<(String, String)>, site_names: &[&st
     let installed = env
         .install_pkg(
             &pkg,
-            None,
             json!([
                 { "capability": "hooks:search.before", "scope": "Global", "sensitive": false },
                 { "capability": "hooks:search.site.after", "scope": "Global", "sensitive": false },

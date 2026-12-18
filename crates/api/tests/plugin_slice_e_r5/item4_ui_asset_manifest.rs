@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use crate::support::plugin_http_support::{
-    ADMIN_PASS, HttpEnv, TOKEN, assert_err, assert_ok, pkg::TestSigningKey, req_json,
+    ADMIN_PASS, HttpEnv, TOKEN, assert_err, assert_ok, req_json,
 };
 use crate::{build_ui_package, sha256_hex};
 
@@ -49,14 +49,11 @@ fn resolve_pkg_root(env: &HttpEnv, pid: &str, pkg_hash: &str) -> PathBuf {
 #[tokio::test]
 async fn slice_e_r5_item4_ui_asset_manifest_enforces_containment_no_symlinks_and_metadata_sha256() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(541);
-    env.pin_trust_key(&key, "k-541").await;
 
     let pid = "org.example.r5ui";
     let pkg = build_ui_package(pid, "r5UiRemote", &["read:sites"]);
     let pkg_hash = sha256_hex(&pkg);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-        .await;
+    env.install_pkg(&pkg, json!([])).await;
 
     let pkg_root = resolve_pkg_root(&env, pid, &pkg_hash);
     let manifest_path = pkg_root.join("ui/asset-manifest.json");

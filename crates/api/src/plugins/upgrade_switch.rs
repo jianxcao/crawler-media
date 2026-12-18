@@ -33,7 +33,6 @@ pub(super) struct SwitchRequest {
     pub target_config_digest: String,
     pub reauth_token: Option<String>,
     pub reauth_purpose: ReauthPurpose,
-    pub trust_ui: bool,
     pub expected_revision: i64,
     pub idempotency_key: String,
     pub request: store::plugins::CanonicalPluginRequest,
@@ -113,7 +112,6 @@ impl PluginService {
         let pid = plugin_id.to_string();
         let actor = req_in.actor_user_id;
         let grants_exec = req_in.grants;
-        let trust_ui = req_in.trust_ui;
         let state_policy_exec = if req_in.state_policy == "reset" {
             PluginStatePolicy::Reset {
                 scopes: consent.reset_scopes,
@@ -143,7 +141,6 @@ impl PluginService {
                 state_policy_exec,
                 consent.target_config,
                 grants_exec,
-                trust_ui,
             );
             drop(pin);
             if res
@@ -609,7 +606,7 @@ async fn begin_and_claim_switch(
             target_config_digest: digest,
             reauth_token: reset_token.clone(),
             reauth_purpose,
-            trust_ui: false,
+
             expected_revision: exp_rev,
             idempotency_key: idem,
             request: req,

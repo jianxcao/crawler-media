@@ -95,7 +95,7 @@ async fn slice_d_r6_item4_object_kind_trimmed_in_install_validation_ports_regist
 
     let pid = "org.example.r6-kind-trim";
     let zip = build_padded_kind_zip(pid);
-    let up = env.upload_pkg(&zip, None, "r6-kt-up").await;
+    let up = env.upload_pkg(&zip, "r6-kt-up").await;
     let upload_id = up["upload_id"].as_str().unwrap();
     let (st_p, b_p) = send_write(
         &env,

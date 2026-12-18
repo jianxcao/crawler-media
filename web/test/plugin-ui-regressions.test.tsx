@@ -227,7 +227,6 @@ test("ensureOperationSucceeded, PluginManagerView, and PluginDetailView surface 
             version: "1.0.0",
             package_hash: "pkg-ext-1",
             source: "external",
-            signing_key_id: null,
             revision: 1,
             config_revision: 1,
             generation: 1,
@@ -452,7 +451,6 @@ test("PluginSurfaceHost evicts stylesheet link when ui_trusted becomes false and
               version: "1.0.0",
               package_hash: "pkg-ext-1",
               source: "external",
-              signing_key_id: null,
               revision: 1,
               config_revision: 1,
               generation: 1,
@@ -562,7 +560,6 @@ test("PluginDetailView refreshes PluginConfigHost editable & revision when disab
             version: "1.0.0",
             package_hash: "pkg-ext-1",
             source: "external",
-            signing_key_id: null,
             revision: rev,
             config_revision: 1,
             generation: 1,
@@ -611,7 +608,6 @@ test("PluginDetailView refreshes PluginConfigHost editable & revision when disab
             config_revision: 1,
             schema_revision: "s1",
             values: { endpoint: "https://example.test" },
-            secrets: {},
           },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
@@ -678,5 +674,85 @@ test("PluginDetailView refreshes PluginConfigHost editable & revision when disab
   } finally {
     globalThis.fetch = origFetch;
     cleanup();
+  }
+});
+
+test("round 34 task detail retries pagination, manages item 52, and pages recent receipts", async () => {
+  const original = globalThis.fetch;
+  const pluginId = "org.example.r34-tasks";
+  const tasks = Array.from({ length: 52 }, (_, i) => ({
+    id: `task-${String(i + 1).padStart(2, "0")}`,
+    plugin_id: pluginId, binding_id: `binding-${i + 1}`, definition_revision: 1,
+    enabled: true, schedule: { interval_secs: 600 }, config: {},
+  }));
+  const receipt = (n: number) => ({ operation_id: `op-${n}`, state: "succeeded", phase: `receipt-${n}`, observed_at: "" });
+  let pageUnavailable = true;
+  let firstPages = 0;
+  let newest = 9;
+  const respond = (data: unknown, next_cursor: string | null = null, status = 200) =>
+    new Response(JSON.stringify({ ok: true, data, next_cursor }), {
+      status, headers: { "Content-Type": "application/json" },
+    });
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, "http://localhost");
+    const base = `/api/v1/plugins/${pluginId}`;
+    const cursor = url.searchParams.get("cursor");
+    if (url.pathname === base) return respond({
+      id: pluginId, name: "Round 34 tasks", version: "1.0.0", package_hash: "pkg",
+      lifecycle: "enabled", enabled: true, revision: 1, config_revision: 0, generation: 1, task_count: 52,
+    });
+    if (url.pathname === `${base}/ui`) return respond({ surfaces: [] });
+    if (url.pathname === `${base}/tasks`) {
+      if (cursor === null) { firstPages++; return respond(tasks.slice(0, 50), "task-50"); }
+      assert.equal(cursor, "task-50");
+      if (pageUnavailable) throw new Error("第 2 页暂不可用");
+      return respond(tasks.slice(50));
+    }
+    if (url.pathname === `${base}/tasks/task-52/receipts`) {
+      assert.equal(url.searchParams.get("limit"), "5");
+      if (cursor === null) return respond(Array.from({ length: 5 }, (_, i) => receipt(newest - i)), `op-${newest - 4}`);
+      return respond([receipt(4), receipt(3), receipt(2), receipt(1)]);
+    }
+    if (url.pathname === `${base}/tasks/task-52/run`) {
+      newest = 10;
+      return respond({ operation_id: "op-10", phase: "dispatched", state: "succeeded" }, null, 202);
+    }
+    if (url.pathname === `${base}/tasks/task-52/update`) {
+      const body = JSON.parse(String(init?.body));
+      tasks[51].enabled = body.enabled;
+      return respond({ operation_id: "op-update", state: "succeeded" }, null, 202);
+    }
+    if (url.pathname.endsWith("/plugin-repositories")) return respond({ repositories: [] });
+    return respond([]);
+  }) as typeof fetch;
+
+  try {
+    render(<MemoryRouter initialEntries={[`/settings/plugins/${pluginId}?tab=tasks`]}>
+      <FeedbackProvider><PluginDetailView pluginId={pluginId} /></FeedbackProvider>
+    </MemoryRouter>);
+    await screen.findByRole("heading", { name: "Round 34 tasks" });
+    await screen.findByRole("button", { name: "重试读取任务" });
+    assert.equal(screen.queryByRole("heading", { name: "task-50" }), null, "partial list must not be treated as complete");
+    pageUnavailable = false;
+    fireEvent.click(screen.getByRole("button", { name: "重试读取任务" }));
+    await screen.findByRole("heading", { name: "task-52" });
+    assert.equal(firstPages, 2);
+
+    fireEvent.click(screen.getAllByRole("button", { name: "查看回执" }).at(-1)!);
+    await screen.findByText(/receipt-9/);
+    assert.equal(screen.queryByText(/receipt-4/), null);
+    fireEvent.click(screen.getByRole("button", { name: "加载更早回执" }));
+    await screen.findByText(/receipt-4/);
+    assert.equal(screen.getAllByText(/receipt-9/).length, 1);
+    fireEvent.click(screen.getAllByRole("button", { name: "立即运行" }).at(-1)!);
+    await screen.findByText(/receipt-10/);
+    assert.equal(screen.queryByText(/receipt-4/), null);
+
+    fireEvent.click(screen.getAllByRole("button", { name: "停用" }).at(-1)!);
+    await waitFor(() => assert.equal(tasks[51].enabled, false));
+    await waitFor(() => assert.equal((screen.getAllByRole("button", { name: "立即运行" }).at(-1) as HTMLButtonElement).disabled, true));
+  } finally {
+    cleanup();
+    globalThis.fetch = original;
   }
 });

@@ -1,12 +1,11 @@
-use std::collections::BTreeMap;
 use std::fmt;
 
 use domain::UserId;
-use plugin_package::{SchemaFieldError, SecretConfiguredStatus, SecretWriteAction};
+use plugin_package::SchemaFieldError;
 use serde::{Deserialize, Serialize};
 use store::plugins::{
     CanonicalPluginRequest, PluginGrant, PluginGrantScope, PluginGrantStatus, PluginLifecycle,
-    PluginOperationState, PluginSecurityScope, PluginTrustKeyStatus,
+    PluginOperationState, PluginSecurityScope,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -24,10 +23,6 @@ pub(crate) fn format_rfc3339(ts: i64) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReauthPurpose {
-    #[serde(rename = "trust-key:create")]
-    TrustKeyCreate,
-    #[serde(rename = "trust-key:revoke")]
-    TrustKeyRevoke,
     #[serde(rename = "developer-mode:enable")]
     DeveloperModeEnable,
     #[serde(rename = "plugin:upgrade")]
@@ -45,8 +40,6 @@ pub enum ReauthPurpose {
 impl ReauthPurpose {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::TrustKeyCreate => "trust-key:create",
-            Self::TrustKeyRevoke => "trust-key:revoke",
             Self::DeveloperModeEnable => "developer-mode:enable",
             Self::PluginUpgrade => "plugin:upgrade",
             Self::PluginRollback => "plugin:rollback",
@@ -58,8 +51,6 @@ impl ReauthPurpose {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
-            "trust-key:create" => Some(Self::TrustKeyCreate),
-            "trust-key:revoke" => Some(Self::TrustKeyRevoke),
             "developer-mode:enable" => Some(Self::DeveloperModeEnable),
             "plugin:upgrade" => Some(Self::PluginUpgrade),
             "plugin:rollback" => Some(Self::PluginRollback),
@@ -99,7 +90,6 @@ pub struct StageUploadInput {
     pub actor_user_id: UserId,
     pub upload_id: Uuid,
     pub cmplugin_bytes: Vec<u8>,
-    pub signature_text: Option<String>,
     pub expected_sha256: Option<String>,
     pub reauth_token: String,
     pub idempotency_key: String,
@@ -112,7 +102,6 @@ impl fmt::Debug for StageUploadInput {
             .field("actor_user_id", &self.actor_user_id)
             .field("upload_id", &self.upload_id)
             .field("cmplugin_bytes_len", &self.cmplugin_bytes.len())
-            .field("has_signature", &self.signature_text.is_some())
             .field("expected_sha256", &self.expected_sha256)
             .field("reauth_token", &"[REDACTED]")
             .field("idempotency_key", &self.idempotency_key)
@@ -124,78 +113,7 @@ impl fmt::Debug for StageUploadInput {
 pub struct StagedUploadView {
     pub upload_id: Uuid,
     pub hash: String,
-    pub signature_status: String,
-    pub signing_key_id: Option<String>,
-    pub fingerprint: Option<String>,
     pub expires_at: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct PrepareTrustKeyInput {
-    pub public_key: String,
-    pub label: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct TrustKeyPreparationView {
-    pub preparation_id: Uuid,
-    pub key_id: String,
-    pub label: String,
-    pub public_key: String,
-    pub fingerprint: String,
-    pub consent_token: String,
-    pub expires_at: String,
-}
-
-impl fmt::Debug for TrustKeyPreparationView {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TrustKeyPreparationView")
-            .field("preparation_id", &self.preparation_id)
-            .field("key_id", &self.key_id)
-            .field("label", &self.label)
-            .field("fingerprint", &self.fingerprint)
-            .field("consent_token", &"[REDACTED]")
-            .field("expires_at", &self.expires_at)
-            .finish()
-    }
-}
-
-#[derive(Clone)]
-pub struct CreateTrustKeyInput {
-    pub label: Option<String>,
-    pub public_key: String,
-    pub fingerprint: String,
-    pub consent_token: String,
-    pub reauth_token: String,
-    pub expected_revision: i64,
-    pub idempotency_key: String,
-    pub request: CanonicalPluginRequest,
-}
-
-#[derive(Clone)]
-pub struct RevokeTrustKeyInput {
-    pub key_id: String,
-    pub reason: String,
-    pub reauth_token: String,
-    pub expected_revision: i64,
-    pub idempotency_key: String,
-    pub request: CanonicalPluginRequest,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrustKeyView {
-    pub key_id: String,
-    pub label: String,
-    pub public_key: String,
-    pub fingerprint: String,
-    pub status: PluginTrustKeyStatus,
-    pub revision: i64,
-    pub associated_package_count: i64,
-    pub created_at: String,
-    pub created_by: String,
-    pub revoked_at: Option<String>,
-    pub revoked_by: Option<String>,
-    pub revoked_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,7 +173,6 @@ pub struct PluginDetailView {
     pub version: String,
     pub package_hash: String,
     pub source: String,
-    pub signing_key_id: Option<String>,
     pub revision: i64,
     pub config_revision: i64,
     pub generation: i64,
@@ -286,7 +203,6 @@ pub struct PluginConfigView {
     pub config_revision: i64,
     pub schema_revision: String,
     pub values: serde_json::Value,
-    pub secrets: BTreeMap<String, SecretConfiguredStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_revision_change: Option<PluginConfigTaskChange>,
 }
@@ -319,7 +235,6 @@ pub(crate) struct PluginTaskRestorePrecondition {
 pub struct ValidateConfigInput {
     pub schema_revision: String,
     pub values: serde_json::Value,
-    pub secrets: BTreeMap<String, SecretWriteAction>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -334,9 +249,7 @@ pub struct UpdateConfigInput {
     pub actor_user_id: UserId,
     pub schema_revision: String,
     pub values: serde_json::Value,
-    pub secrets: BTreeMap<String, SecretWriteAction>,
     pub expected_revision: i64,
-    pub site_id: Option<domain::SiteId>,
     pub idempotency_key: String,
     pub request: CanonicalPluginRequest,
 }
@@ -460,9 +373,6 @@ pub struct InstallationPreparationView {
     pub version: String,
     pub package_hash: String,
     pub base_revision: i64,
-    pub signature_status: String,
-    pub signing_key_id: Option<String>,
-    pub fingerprint: Option<String>,
     pub required_capabilities: Vec<String>,
     pub grant_diff: GrantDiffView,
     pub config_schema: serde_json::Value,
@@ -492,7 +402,6 @@ pub struct ExecuteInstallInput {
     pub preparation_id: Uuid,
     pub consent_token: String,
     pub grants: Vec<PluginGrant>,
-    pub trust_ui: bool,
     pub expected_revision: i64,
     pub idempotency_key: String,
     pub request: CanonicalPluginRequest,
@@ -503,7 +412,6 @@ pub struct UpgradeTargetConfigInput {
     pub use_schema_defaults: bool,
     pub schema_revision: String,
     pub values: serde_json::Value,
-    pub secrets: BTreeMap<String, SecretWriteAction>,
 }
 
 #[derive(Clone)]
@@ -514,7 +422,6 @@ pub struct PrepareUpgradeInput {
     pub package_hash: Option<String>,
     pub repo_id: Option<String>,
     pub target_config: UpgradeTargetConfigInput,
-    pub site_id: Option<domain::SiteId>,
     pub state_policy: String,
     pub reset_scopes: Option<Vec<PluginSecurityScope>>,
     pub expected_revision: i64,
@@ -556,8 +463,6 @@ pub struct UpgradePreparationView {
     pub version: String,
     pub package_hash: String,
     pub base_revision: i64,
-    pub signature_status: String,
-    pub signing_key_id: Option<String>,
     pub state_policy: String,
     #[serde(default)]
     pub target_config_digest: String,
@@ -593,7 +498,6 @@ pub struct ExecuteUpgradeInput {
     pub state_policy: String,
     pub target_config_digest: String,
     pub reauth_token: Option<String>,
-    pub trust_ui: bool,
     pub expected_revision: i64,
     pub idempotency_key: String,
     pub request: CanonicalPluginRequest,

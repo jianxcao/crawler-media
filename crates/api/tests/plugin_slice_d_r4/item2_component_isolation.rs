@@ -118,7 +118,7 @@ async fn slice_d_r4_item2a_multi_component_endpoint_and_task_cache_and_permissio
         { "capability": "blob", "scope": "Global", "sensitive": false },
         { "capability": "command:site.check-in", "scope": "Global", "sensitive": false }
     ]);
-    let installed = env.install_pkg(&zip, None, grants).await;
+    let installed = env.install_pkg(&zip, grants).await;
     let pkg_hash = installed["package_hash"].as_str().unwrap().to_string();
     env.enable_plugin(pid, installed["revision"].as_i64().unwrap(), "r4-mc-en")
         .await;
@@ -322,7 +322,7 @@ async fn slice_d_r4_item2b_ports_provider_component_isolation_and_blob_role_rest
         { "capability": "blob", "scope": { "Site": site_id }, "sensitive": false },
         { "capability": "hooks:search.site.after", "scope": { "Site": site_id }, "sensitive": false }
     ]);
-    let installed = env.install_pkg(&zip, None, grants).await;
+    let installed = env.install_pkg(&zip, grants).await;
     env.enable_plugin(pid, installed["revision"].as_i64().unwrap(), "r4-idx-en")
         .await;
 

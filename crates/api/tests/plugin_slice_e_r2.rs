@@ -21,7 +21,7 @@ use store::plugins::{
 use store::{AcceptDownloadOperationInput, BoostTaskState, Db};
 use support::plugin_http_support::{
     ADMIN_PASS, HttpEnv, TOKEN, admin_id, assert_err, assert_ok,
-    pkg::{self, TestSigningKey},
+    pkg::{self},
     plugins_fixture::{install_cm_boost, save_plugin_config_direct, seed_cm_boost_task},
     req_json,
 };
@@ -176,14 +176,11 @@ fn queue_cmd_direct(
 #[tokio::test]
 async fn slice_e_r2_item6_ui_trust_atomic_tokens_package_conflict_and_consent_stale() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(806);
-    env.pin_trust_key(&key, "k-806").await;
 
     let (pid_a, pid_b) = ("org.example.uitrust.a", "org.example.uitrust.b");
     for (pid, rem) in [(pid_a, "uitrustARemote"), (pid_b, "uitrustBRemote")] {
         let pkg = build_ui_pkg_ver(pid, "1.0.0", rem, &[], &[]);
-        env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-            .await;
+        env.install_pkg(&pkg, json!([])).await;
     }
     let (prep_a, prep_b) = (
         prepare_trust_http(&env, pid_a).await,
@@ -279,8 +276,6 @@ fn insert_dl(store: &Store) -> DownloaderId {
 #[tokio::test]
 async fn slice_e_r2_item7_downloader_add_requires_covering_site_grant() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(807);
-    env.pin_trust_key(&key, "k-807").await;
     let (site_a, site_b) = (env.insert_site("PT-A"), env.insert_site("PT-B"));
     let dl_id = insert_dl(env.state.store().as_ref());
 
@@ -294,7 +289,6 @@ async fn slice_e_r2_item7_downloader_add_requires_covering_site_grant() {
     );
     env.install_pkg(
         &pkg_bytes,
-        Some(&key.sign_package(&pkg_bytes)),
         json!([
             { "capability": "command:downloader.add", "scope": "Global", "sensitive": false },
             { "capability": "read:sites", "scope": { "Site": site_a.to_string() }, "sensitive": false }
@@ -514,8 +508,6 @@ async fn slice_e_r2_item8_boost_cycle_uses_downloader_wide_snapshot() {
 #[tokio::test]
 async fn slice_e_r2_item9_indexer_search_targets_fence_and_sites_validation() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(809);
-    env.pin_trust_key(&key, "k-809").await;
     let (site_a, site_b) = (env.insert_site("Idx-A"), env.insert_site("Idx-B"));
 
     let pid = "org.example.idxsearch.r2";
@@ -528,7 +520,6 @@ async fn slice_e_r2_item9_indexer_search_targets_fence_and_sites_validation() {
     );
     env.install_pkg(
         &pkg_bytes,
-        Some(&key.sign_package(&pkg_bytes)),
         json!([{ "capability": "command:indexer.search", "scope": "Global", "sensitive": false }]),
     )
     .await;
@@ -688,8 +679,6 @@ fn seed_item10_data(env: &HttpEnv) -> (SiteId, DownloaderId, MediaId) {
 #[tokio::test]
 async fn slice_e_r2_item10_ui_queries_bundle_sha_fail_closed_and_brush_attribution() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(810);
-    env.pin_trust_key(&key, "k-810").await;
     let (site_a, dl_a, media_a) = seed_item10_data(&env);
 
     let pid = "org.example.uiq.r2";
@@ -700,8 +689,7 @@ async fn slice_e_r2_item10_ui_queries_bundle_sha_fail_closed_and_brush_attributi
         &["read:sites", "read:downloads", "read:subscribes"],
         &[],
     );
-    env.install_pkg(&pkg_bytes, Some(&key.sign_package(&pkg_bytes)), json!([]))
-        .await;
+    env.install_pkg(&pkg_bytes, json!([])).await;
     let rev = env.get_plugin_rev(pid).await;
     env.enable_plugin(pid, rev, "en-uiq").await;
     let pkg_hash = trust_ui_http(&env, pid).await;

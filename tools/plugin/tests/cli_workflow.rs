@@ -1,13 +1,5 @@
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
-use blake2::Blake2bVar;
-use blake2::digest::{Update, VariableOutput};
 use plugin_cli::run;
-use plugin_package::{
-    PackagePolicy, SignatureStatus, TrustedKey, parse_signing_key, validate_cmplugin_bytes,
-    verify_minisign,
-};
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use plugin_package::{PackagePolicy, validate_cmplugin_bytes};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
@@ -19,38 +11,10 @@ fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
 
-fn build_unencrypted_minisign_secret(seed: [u8; 32], key_id: [u8; 8]) -> String {
-    let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("kp");
-    let mut sk_pk = [0u8; 64];
-    sk_pk[..32].copy_from_slice(&seed);
-    sk_pk[32..].copy_from_slice(kp.public_key().as_ref());
-
-    let mut hasher = Blake2bVar::new(32).expect("blake2b");
-    hasher.update(b"Ed");
-    hasher.update(&key_id);
-    hasher.update(&sk_pk);
-    let mut cksum = [0u8; 32];
-    hasher.finalize_variable(&mut cksum).expect("cksum");
-
-    let mut raw = Vec::with_capacity(158);
-    raw.extend_from_slice(b"Ed");
-    raw.extend_from_slice(&[0u8, 0u8]);
-    raw.extend_from_slice(b"B2");
-    raw.extend_from_slice(&[0u8; 32]);
-    raw.extend_from_slice(&[0u8; 8]);
-    raw.extend_from_slice(&[0u8; 8]);
-    raw.extend_from_slice(&key_id);
-    raw.extend_from_slice(&sk_pk);
-    raw.extend_from_slice(&cksum);
-    format!("untrusted comment: minisign key\n{}\n", B64.encode(raw))
-}
-
 #[test]
 fn help_commands_succeed() {
     assert!(run(&args(&["--help"])).is_ok());
-    for sub in [
-        "scaffold", "validate", "test", "build", "pack", "sign", "dev",
-    ] {
+    for sub in ["scaffold", "validate", "test", "build", "pack", "dev"] {
         assert!(run(&args(&[sub, "--help"])).is_ok(), "{sub} --help failed");
     }
 }
@@ -175,24 +139,7 @@ fn pack_rejects_forbidden_ui_assets_without_writing_output() {
     assert!(!out_pkg.exists());
 }
 
-#[test]
-fn sign_missing_inputs_does_not_leave_partial_minisig() {
-    let tmp = TempDir::new().expect("tmp");
-    let missing_pkg = tmp.path().join("missing.cmplugin");
-    let missing_key = tmp.path().join("missing.key");
-    assert!(
-        run(&args(&[
-            "sign",
-            &missing_pkg.to_string_lossy(),
-            "--key",
-            &missing_key.to_string_lossy(),
-        ]))
-        .is_err()
-    );
-    assert!(!tmp.path().join("missing.cmplugin.minisig").exists());
-}
-
-fn scaffold_build_and_pack_hook_ui(proj: &Path, out_pkg: &Path) -> Vec<u8> {
+fn scaffold_build_and_pack_hook_ui(proj: &Path, out_pkg: &Path) {
     run(&args(&[
         "scaffold",
         "--world",
@@ -223,103 +170,19 @@ fn scaffold_build_and_pack_hook_ui(proj: &Path, out_pkg: &Path) -> Vec<u8> {
     ]))
     .expect("pack");
     assert!(out_pkg.is_file());
-    run(&args(&["validate", &out_pkg.to_string_lossy()])).expect("validate unsigned archive");
-
+    let output = run(&args(&["validate", &out_pkg.to_string_lossy()])).expect("validate archive");
     let pkg_bytes = fs::read(out_pkg).expect("read pkg");
-    let dev_validated = validate_cmplugin_bytes(
-        &pkg_bytes,
-        &PackagePolicy {
-            dev_mode: true,
-            ..PackagePolicy::default()
-        },
-    )
-    .expect("server policy dev validate");
-    assert_eq!(dev_validated.manifest.id, "org.example.full-hook-ui");
-    assert!(dev_validated.ui.is_some());
-    pkg_bytes
-}
-
-fn verify_signing_and_post_sign_validate(work_dir: &Path, out_pkg: &Path, pkg_bytes: &[u8]) {
-    let seed = [0x73u8; 32];
-    let hex_key_path = work_dir.join("hex.key");
-    let hex_seed_str: String = seed.iter().map(|b| format!("{b:02x}")).collect();
-    fs::write(&hex_key_path, &hex_seed_str).expect("write hex key");
-    run(&args(&[
-        "sign",
-        &out_pkg.to_string_lossy(),
-        "--key",
-        &hex_key_path.to_string_lossy(),
-    ]))
-    .expect("sign hex");
-
-    let sig_path = Path::new(&format!("{}.minisig", out_pkg.display())).to_path_buf();
-    assert!(sig_path.is_file());
-    let parsed = parse_signing_key(&hex_seed_str).expect("parse");
-
-    // Offline validate AFTER sign without --trust-key validates minisig syntax + reports key_id
-    let offline_out =
-        run(&args(&["validate", &out_pkg.to_string_lossy()])).expect("validate signed offline");
-    assert!(offline_out.contains(&parsed.key_id_hex()));
-
-    // Validate AFTER sign WITH --trust-key (inline pubkey & pubkey file) verifies Ed25519 signature
-    let pubkey_file = work_dir.join("trusted.pub");
-    fs::write(&pubkey_file, parsed.public_key_text()).expect("write pubkey");
-    let signed_out = run(&args(&[
-        "validate",
-        &out_pkg.to_string_lossy(),
-        "--trust-key",
-        &pubkey_file.to_string_lossy(),
-    ]))
-    .expect("validate signed with --trust-key");
-    assert!(signed_out.contains(&parsed.key_id_hex()));
-
-    // Wrong trust key must reject
-    let wrong_parsed = parse_signing_key(
-        &[0x21u8; 32]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>(),
-    )
-    .expect("wrong key");
-    assert!(
-        run(&args(&[
-            "validate",
-            &out_pkg.to_string_lossy(),
-            "--trust-key",
-            &wrong_parsed.public_key_text(),
-        ]))
-        .is_err()
+    assert_eq!(
+        output,
+        format!(
+            "Valid plugin package: org.example.full-hook-ui@1.0.0 (sha256: {:x})\n",
+            Sha256::digest(&pkg_bytes)
+        )
     );
-
-    // Sign with unencrypted minisign secret key file & verify
-    let ms_key_path = work_dir.join("minisign.key");
-    let ms_text = build_unencrypted_minisign_secret(seed, [1, 2, 3, 4, 5, 6, 7, 8]);
-    fs::write(&ms_key_path, &ms_text).expect("write ms key");
-    run(&args(&[
-        "sign",
-        &out_pkg.to_string_lossy(),
-        "--key",
-        &ms_key_path.to_string_lossy(),
-    ]))
-    .expect("sign minisign");
-    let ms_sig_text = fs::read_to_string(&sig_path).expect("read ms sig");
-    let parsed_ms = parse_signing_key(&ms_text).expect("parse ms");
-    let digest: [u8; 32] = Sha256::digest(pkg_bytes).into();
-    let ver = verify_minisign(
-        &digest,
-        &ms_sig_text,
-        &[TrustedKey {
-            key_id: parsed_ms.key_id_hex(),
-            public_key: parsed_ms.public_key_text(),
-            revoked: false,
-        }],
-    )
-    .expect("verify minisign");
-    assert!(matches!(ver.status, SignatureStatus::Trusted { .. }));
-
-    // Corrupt minisig syntax must fail even without --trust-key
-    fs::write(&sig_path, "corrupt minisig\n").expect("corrupt sig");
-    assert!(run(&args(&["validate", &out_pkg.to_string_lossy()])).is_err());
+    let validated = validate_cmplugin_bytes(&pkg_bytes, PackagePolicy::default())
+        .expect("server archive validation");
+    assert_eq!(validated.manifest.id, "org.example.full-hook-ui");
+    assert!(validated.ui.is_some());
 }
 
 fn verify_dev_sideload_against_mock_server(proj: &Path) {
@@ -360,14 +223,8 @@ fn verify_dev_sideload_against_mock_server(proj: &Path) {
         let hdr_str = String::from_utf8_lossy(&buf[..he]);
         assert!(hdr_str.starts_with("POST /api/v1/plugins/dev "));
         assert!(hdr_str.contains("test-dev-tok"));
-        let v = validate_cmplugin_bytes(
-            &buf[he..],
-            &PackagePolicy {
-                dev_mode: true,
-                ..PackagePolicy::default()
-            },
-        )
-        .expect("dev body valid cmplugin");
+        let v = validate_cmplugin_bytes(&buf[he..], PackagePolicy::default())
+            .expect("dev body valid cmplugin");
         assert_eq!(v.manifest.id, "org.example.full-hook-ui");
         let resp_body = format!(
             "{{\"ok\":true,\"data\":{{\"plugin_id\":\"{}\",\"hash\":\"{}\"}}}}",
@@ -394,13 +251,12 @@ fn verify_dev_sideload_against_mock_server(proj: &Path) {
 }
 
 #[test]
-fn full_offline_workflow_scaffold_test_build_pack_sign_and_dev_upload() {
+fn full_offline_workflow_scaffold_test_build_pack_validate_and_dev_upload() {
     let tmp = TempDir::new().expect("tmp");
     let proj = tmp.path().join("full_hook_ui");
     let out_pkg = tmp.path().join("full_hook_ui.cmplugin");
 
-    let pkg_bytes = scaffold_build_and_pack_hook_ui(&proj, &out_pkg);
-    verify_signing_and_post_sign_validate(tmp.path(), &out_pkg, &pkg_bytes);
+    scaffold_build_and_pack_hook_ui(&proj, &out_pkg);
     verify_dev_sideload_against_mock_server(&proj);
 }
 

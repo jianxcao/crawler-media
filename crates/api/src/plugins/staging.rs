@@ -6,20 +6,18 @@ use std::sync::Arc;
 use domain::UserId;
 use parking_lot::Mutex;
 use plugin_package::{
-    ArchiveLimits, PackageError, PackagePolicy, SignatureStatus, TrustedKey, ValidatedPackage,
-    validate_cmplugin_bytes,
+    ArchiveLimits, PackageError, PackagePolicy, ValidatedPackage, validate_cmplugin_bytes,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use store::Store;
-use store::plugins::{PluginTrustKeyStatus, PluginVersionMetadata};
+use store::plugins::PluginVersionMetadata;
 use uuid::Uuid;
 
 use super::reauth::now_unix;
 use super::types::{PluginServiceError, StagedUploadView, format_rfc3339, map_package_err};
 
 const UPLOAD_TTL_SECS: i64 = 3600;
-const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(crate) struct ActiveStagingPins {
@@ -62,60 +60,48 @@ impl Drop for StagingPinGuard {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PackageTrustSource {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PackageSource {
+    Builtin,
     Development,
     Local,
     Repository,
 }
 
-impl PackageTrustSource {
-    pub(crate) fn from_signature_status(status: &str) -> Self {
-        match status {
-            "repository" => Self::Repository,
-            "local" => Self::Local,
-            _ => Self::Development,
+impl PackageSource {
+    pub(crate) fn from_label(source: &str) -> Result<Self, PluginServiceError> {
+        match source {
+            "builtin" => Ok(Self::Builtin),
+            "development" => Ok(Self::Development),
+            "local" => Ok(Self::Local),
+            "repository" => Ok(Self::Repository),
+            _ => Err(PluginServiceError::invalid(
+                "plugin.invalid_package",
+                "unknown package source",
+            )),
         }
     }
 
-    pub(crate) fn allows_unsigned_without_dev_mode(self) -> bool {
-        matches!(self, Self::Local | Self::Repository)
-    }
-
-    pub(crate) fn unsigned_status_label(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Repository => "repository",
-            Self::Local => "local",
+            Self::Builtin => "builtin",
             Self::Development => "development",
+            Self::Local => "local",
+            Self::Repository => "repository",
         }
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StagedUploadMeta {
     pub upload_id: Uuid,
     pub actor_user_id: UserId,
     pub package_hash: String,
-    pub signature_status: String,
-    pub signing_key_id: Option<String>,
-    pub fingerprint: Option<String>,
-    pub has_sig: bool,
-    #[serde(default)]
-    pub trusted_repo: bool,
+    pub source: PackageSource,
     pub created_at: i64,
     pub expires_at: i64,
-}
-
-impl StagedUploadMeta {
-    pub(crate) fn trust_source(&self) -> PackageTrustSource {
-        if self.trusted_repo {
-            PackageTrustSource::Repository
-        } else if matches!(self.signature_status.as_str(), "development" | "unsigned") {
-            PackageTrustSource::Development
-        } else {
-            PackageTrustSource::Local
-        }
-    }
 }
 
 pub(crate) fn plugins_root(data_dir: &Path) -> PathBuf {
@@ -130,62 +116,27 @@ pub(crate) fn packages_root(data_dir: &Path) -> PathBuf {
     plugins_root(data_dir).join("packages")
 }
 
-pub(crate) fn map_signature_status_for_source(
-    status: &SignatureStatus,
-    source: PackageTrustSource,
-) -> (&'static str, Option<String>) {
-    match status {
-        SignatureStatus::Trusted { key_id, .. } => ("signed", Some(key_id.clone())),
-        SignatureStatus::UnsignedDevMode => (source.unsigned_status_label(), None),
+pub(crate) fn check_package_source_enabled(
+    source: PackageSource,
+    developer_mode: bool,
+) -> Result<(), PluginServiceError> {
+    if source == PackageSource::Development && !developer_mode {
+        return Err(PluginServiceError::forbidden(
+            "plugin.developer_mode_required",
+            "developer mode is disabled",
+        ));
     }
+    Ok(())
 }
 
-pub(crate) fn signature_fingerprint(status: &SignatureStatus) -> Option<String> {
-    match status {
-        SignatureStatus::Trusted { fingerprint, .. } => Some(fingerprint.clone()),
-        SignatureStatus::UnsignedDevMode => None,
-    }
-}
-
-pub(crate) fn build_package_policy_from_store(
+pub(crate) fn package_policy(
     store: &Store,
-    detached_signature: Option<String>,
+    source: PackageSource,
 ) -> Result<PackagePolicy, PluginServiceError> {
-    let dev_mode = store.plugin_developer_mode()?.enabled;
-    let mut trust_keys = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let page = store.list_plugin_trust_keys(after.as_deref(), Some(200))?;
-        for item in &page.items {
-            trust_keys.push(TrustedKey {
-                key_id: item.key.key_id.clone(),
-                public_key: item.key.public_key.clone(),
-                revoked: item.key.status == PluginTrustKeyStatus::Revoked,
-            });
-        }
-        match page.next_cursor {
-            Some(next) if Some(&next) != after.as_ref() => after = Some(next),
-            _ => break,
-        }
+    if source == PackageSource::Development {
+        check_package_source_enabled(source, store.plugin_developer_mode()?.enabled)?;
     }
-    Ok(PackagePolicy {
-        dev_mode,
-        detached_signature,
-        trust_keys,
-        ..PackagePolicy::default()
-    })
-}
-
-pub(crate) fn build_package_policy_for_source(
-    store: &Store,
-    detached_signature: Option<String>,
-    source: PackageTrustSource,
-) -> Result<PackagePolicy, PluginServiceError> {
-    let mut policy = build_package_policy_from_store(store, detached_signature)?;
-    if source.allows_unsigned_without_dev_mode() && policy.detached_signature.is_none() {
-        policy.dev_mode = true;
-    }
-    Ok(policy)
+    Ok(PackagePolicy::default())
 }
 
 pub(crate) fn safe_rel_path(root: &Path, rel: &str) -> Result<PathBuf, PluginServiceError> {
@@ -246,43 +197,28 @@ pub(crate) fn stage_upload_sync(
     actor_user_id: UserId,
     upload_id: Uuid,
     cmplugin_bytes: &[u8],
-    signature_text: Option<&str>,
     expected_sha256: Option<&str>,
-    policy: &PackagePolicy,
 ) -> Result<StagedUploadView, PluginServiceError> {
     stage_upload_with_source_sync(
         data_dir,
         actor_user_id,
         upload_id,
         cmplugin_bytes,
-        signature_text,
         expected_sha256,
-        policy,
-        PackageTrustSource::Local,
+        PackageSource::Local,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_upload_with_source_sync(
     data_dir: &Path,
     actor_user_id: UserId,
     upload_id: Uuid,
     cmplugin_bytes: &[u8],
-    signature_text: Option<&str>,
     expected_sha256: Option<&str>,
-    policy: &PackagePolicy,
-    source: PackageTrustSource,
+    source: PackageSource,
 ) -> Result<StagedUploadView, PluginServiceError> {
     cleanup_expired_uploads_sync(data_dir, now_unix());
 
-    if let Some(sig) = signature_text
-        && sig.len() > MAX_SIGNATURE_BYTES
-    {
-        return Err(PluginServiceError::PayloadTooLarge {
-            code: "plugin.signature_too_large",
-            message: "signature exceeds 64 KiB limit".into(),
-        });
-    }
     let limits = ArchiveLimits::default();
     if (cmplugin_bytes.len() as u64) > limits.max_package_bytes {
         return Err(map_package_err(PackageError::LimitExceeded(
@@ -298,7 +234,8 @@ pub(crate) fn stage_upload_with_source_sync(
             ));
         }
     }
-    let validated = validate_cmplugin_bytes(cmplugin_bytes, policy).map_err(map_package_err)?;
+    let validated = validate_cmplugin_bytes(cmplugin_bytes, PackagePolicy::default())
+        .map_err(map_package_err)?;
 
     let upload_dir = uploads_root(data_dir).join(upload_id.to_string());
     if upload_dir.exists() {
@@ -314,18 +251,11 @@ pub(crate) fn stage_upload_with_source_sync(
 
     let now = now_unix();
     let expires_at = now.saturating_add(UPLOAD_TTL_SECS);
-    let (sig_status, signing_key_id) =
-        map_signature_status_for_source(&validated.signature.status, source);
-    let fingerprint = signature_fingerprint(&validated.signature.status);
     let meta = StagedUploadMeta {
         upload_id,
         actor_user_id,
         package_hash: validated.package_sha256_hex.clone(),
-        signature_status: sig_status.to_string(),
-        signing_key_id: signing_key_id.clone(),
-        fingerprint: fingerprint.clone(),
-        has_sig: signature_text.is_some(),
-        trusted_repo: source == PackageTrustSource::Repository,
+        source,
         created_at: now,
         expires_at,
     };
@@ -333,10 +263,6 @@ pub(crate) fn stage_upload_with_source_sync(
     let write_res = (|| -> Result<(), PluginServiceError> {
         fs::write(tmp_dir.join("package.cmplugin"), cmplugin_bytes)
             .map_err(|e| PluginServiceError::Io(e.to_string()))?;
-        if let Some(sig) = signature_text {
-            fs::write(tmp_dir.join("package.minisig"), sig.as_bytes())
-                .map_err(|e| PluginServiceError::Io(e.to_string()))?;
-        }
         let meta_bytes =
             serde_json::to_vec(&meta).map_err(|e| PluginServiceError::Io(e.to_string()))?;
         fs::write(tmp_dir.join("meta.json"), meta_bytes)
@@ -368,9 +294,6 @@ pub(crate) fn stage_upload_with_source_sync(
     Ok(StagedUploadView {
         upload_id,
         hash: validated.package_sha256_hex,
-        signature_status: sig_status.to_string(),
-        signing_key_id,
-        fingerprint,
         expires_at: format_rfc3339(expires_at),
     })
 }
@@ -378,7 +301,7 @@ pub(crate) fn stage_upload_with_source_sync(
 pub(crate) fn read_staged_upload_sync(
     data_dir: &Path,
     upload_id: Uuid,
-) -> Result<(Vec<u8>, Option<String>, StagedUploadMeta), PluginServiceError> {
+) -> Result<(Vec<u8>, StagedUploadMeta), PluginServiceError> {
     let dir = uploads_root(data_dir).join(upload_id.to_string());
     if !dir.exists() {
         return Err(PluginServiceError::not_found(
@@ -402,27 +325,16 @@ pub(crate) fn read_staged_upload_sync(
     let pkg_bytes = fs::read(dir.join("package.cmplugin")).map_err(|_| {
         PluginServiceError::not_found("plugin.upload_missing", "staged package archive missing")
     })?;
-    let sig_path = dir.join("package.minisig");
-    let sig_text = if sig_path.exists() {
-        Some(fs::read_to_string(&sig_path).map_err(|e| PluginServiceError::Io(e.to_string()))?)
-    } else {
-        None
-    };
-    if (meta.has_sig || meta.signature_status == "signed") && sig_text.is_none() {
-        return Err(PluginServiceError::not_found(
-            "plugin.upload_missing",
-            "staged signature missing",
-        ));
-    }
-    Ok((pkg_bytes, sig_text, meta))
+    verify_package_digest(&pkg_bytes, &meta.package_hash)?;
+    Ok((pkg_bytes, meta))
 }
 
 pub(crate) fn read_staged_upload_for_actor_sync(
     data_dir: &Path,
     upload_id: Uuid,
     expected_actor: Option<UserId>,
-) -> Result<(Vec<u8>, Option<String>, StagedUploadMeta), PluginServiceError> {
-    let (pkg_bytes, sig_text, meta) = read_staged_upload_sync(data_dir, upload_id)?;
+) -> Result<(Vec<u8>, StagedUploadMeta), PluginServiceError> {
+    let (pkg_bytes, meta) = read_staged_upload_sync(data_dir, upload_id)?;
     if let Some(actor) = expected_actor
         && meta.actor_user_id != actor
     {
@@ -431,13 +343,12 @@ pub(crate) fn read_staged_upload_for_actor_sync(
             "staged upload belongs to a different user",
         ));
     }
-    Ok((pkg_bytes, sig_text, meta))
+    Ok((pkg_bytes, meta))
 }
 
 pub(crate) fn materialize_immutable_package_sync(
     data_dir: &Path,
     raw_cmplugin: &[u8],
-    detached_sig: Option<&str>,
     validated: &ValidatedPackage,
 ) -> Result<String, PluginServiceError> {
     let hash = &validated.package_sha256_hex;
@@ -472,10 +383,6 @@ pub(crate) fn materialize_immutable_package_sync(
         write_entries(&tmp_dir, &task_schemas)?;
         fs::write(tmp_dir.join("package.cmplugin"), raw_cmplugin)
             .map_err(|e| PluginServiceError::Io(e.to_string()))?;
-        if let Some(sig) = detached_sig {
-            fs::write(tmp_dir.join("package.minisig"), sig.as_bytes())
-                .map_err(|e| PluginServiceError::Io(e.to_string()))?;
-        }
         fs::write(
             tmp_dir.join("manifest.json"),
             validated.manifest_json.as_bytes(),
@@ -532,12 +439,7 @@ fn collect_task_schema_entries(
     out
 }
 
-const RESERVED_ROOT_FILES: &[&str] = &[
-    "package.cmplugin",
-    "package.minisig",
-    "manifest.json",
-    "config.schema.json",
-];
+const RESERVED_ROOT_FILES: &[&str] = &["package.cmplugin", "manifest.json", "config.schema.json"];
 
 fn write_entries(
     root: &Path,
@@ -583,7 +485,7 @@ fn verify_existing_package_dir(dir: &Path, expected_hash: &str) -> Result<(), Pl
 pub(crate) fn read_packaged_archive_for_version(
     data_dir: &Path,
     version: &PluginVersionMetadata,
-) -> Result<(Vec<u8>, Option<String>), PluginServiceError> {
+) -> Result<Vec<u8>, PluginServiceError> {
     let artifact = Path::new(&version.artifact_path);
     let full = if artifact.is_absolute() {
         artifact.to_path_buf()
@@ -605,39 +507,35 @@ pub(crate) fn read_packaged_archive_for_version(
         );
         PluginServiceError::not_found("plugin.artifact_missing", "package archive unavailable")
     })?;
-    let sig_path = if full.is_dir() {
-        full.join("package.minisig")
-    } else {
-        full.with_extension("minisig")
-    };
-    let sig = if sig_path.exists() {
-        Some(fs::read_to_string(&sig_path).map_err(|e| PluginServiceError::Io(e.to_string()))?)
-    } else {
-        None
-    };
-    if version.signature_status == "signed" && sig.is_none() {
-        return Err(PluginServiceError::not_found(
-            "plugin.artifact_missing",
-            "package signature unavailable",
+    verify_package_digest(&bytes, &version.package_hash)?;
+    Ok(bytes)
+}
+
+pub(crate) fn verify_package_digest(
+    bytes: &[u8],
+    expected_hash: &str,
+) -> Result<(), PluginServiceError> {
+    if hex_lower(&Sha256::digest(bytes)) != expected_hash {
+        return Err(PluginServiceError::invalid(
+            "plugin.invalid_package",
+            "package sha256 mismatch",
         ));
     }
-    Ok((bytes, sig))
+    Ok(())
 }
 
 pub(crate) fn version_metadata_from_validated(
     validated: &ValidatedPackage,
     artifact_rel: String,
 ) -> PluginVersionMetadata {
-    version_metadata_from_validated_source(validated, artifact_rel, PackageTrustSource::Development)
+    version_metadata_from_validated_source(validated, artifact_rel, PackageSource::Development)
 }
 
 pub(crate) fn version_metadata_from_validated_source(
     validated: &ValidatedPackage,
     artifact_rel: String,
-    source: PackageTrustSource,
+    source: PackageSource,
 ) -> PluginVersionMetadata {
-    let (sig_status, signing_key_id) =
-        map_signature_status_for_source(&validated.signature.status, source);
     PluginVersionMetadata {
         plugin_id: validated.manifest.id.clone(),
         package_hash: validated.package_sha256_hex.clone(),
@@ -646,8 +544,7 @@ pub(crate) fn version_metadata_from_validated_source(
         config_schema_json: validated.config_schema_json.clone(),
         state_schema: validated.state_schema.to_string(),
         artifact_path: artifact_rel,
-        signing_key_id,
-        signature_status: sig_status.to_string(),
+        package_source: source.as_str().to_string(),
         ui_metadata_ref: validated.ui.as_ref().map(|u| u.ui_metadata_ref.clone()),
         credential_bound: validated.credential_bound,
     }

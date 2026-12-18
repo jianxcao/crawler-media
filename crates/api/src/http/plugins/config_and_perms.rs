@@ -46,7 +46,6 @@ pub(super) async fn validate_config(
             ValidateConfigInput {
                 schema_revision: body.schema_revision,
                 values: body.values,
-                secrets: body.secrets,
             },
         )
         .await
@@ -79,9 +78,9 @@ pub(super) async fn update_config(
                 actor_user_id: user_id,
                 schema_revision: w.body.schema_revision,
                 values: w.body.values,
-                secrets: w.body.secrets,
+
                 expected_revision: w.expected_revision,
-                site_id: w.body.site_id,
+
                 idempotency_key: w.idempotency_key,
                 request: w.request,
             },

@@ -4,12 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import time
 
-from ..lib.fixtures import (
-    build_cmplugin,
-    generate_minisign_keypair,
-    load_fixture_wasm,
-    sign_cmplugin_sha256,
-)
+from ..lib.fixtures import build_cmplugin, load_fixture_wasm
 from . import SuiteRegistry, TestContext
 from ._helpers import (
     disable_plugin,
@@ -20,7 +15,7 @@ from ._helpers import (
     grant_site_browser_permission,
     poll_operation,
     put_browser_settings,
-    setup_signed_plugin_ready,
+    setup_local_plugin_ready,
     uniq,
     upload_cmplugin,
 )
@@ -40,7 +35,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     )
     def test_f09_yaml_catalog(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('yamlcat')}"
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx, plugin_id=pid, kind="yaml-only", site_id="e2e-demo", enable=True
         )
         catalog = ctx.call_phase1("GET", "/api/v1/sites/catalog")
@@ -59,7 +54,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f09_yaml_site_search(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         pid = f"org.example.{uniq('yamlsrc')}"
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx, plugin_id=pid, kind="yaml-only", site_id="e2e-demo", enable=True
         )
         ensure_site(ctx, pt.url, profile_id=f"plugin:{pid}/e2e-demo")
@@ -77,7 +72,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     )
     def test_f09_dynamic_catalog(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('idxcat')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
         catalog = ctx.call_phase1("GET", "/api/v1/sites/catalog")
         assert any(c.get("profile_id") == "mteam" for c in catalog)
         assert any(c.get("profile_id") == f"plugin:{pid}/fixture" for c in catalog)
@@ -92,14 +87,13 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f09_upgrade_snapshot(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         pid = f"org.example.{uniq('yamlup')}"
-        pkg1, kp, p1 = setup_signed_plugin_ready(
+        pkg1,  p1 = setup_local_plugin_ready(
             ctx, plugin_id=pid, version="1.0.0", kind="yaml-only", site_id="e2e-demo", enable=True
         )
         site = ensure_site(ctx, pt.url, profile_id=f"plugin:{pid}/e2e-demo")
         p1 = disable_plugin(ctx, pid)
         pkg2 = build_cmplugin(plugin_id=pid, version="1.1.0", kind="yaml-only", site_id="e2e-demo")
-        sig2 = sign_cmplugin_sha256(pkg2.bytes, kp, hashed=True)
-        up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sig2)
+        up2 = upload_cmplugin(ctx, pkg2.bytes)
         prep_op = ctx.call_phase1(
             "POST",
             f"/api/v1/plugins/{pid}/upgrades/prepare",
@@ -141,7 +135,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         pid_a = f"org.example.{uniq('conca')}"
         pid_b = f"org.example.{uniq('concb')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid_a, kind="yaml-only", site_id="e2e-demo", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid_a, kind="yaml-only", site_id="e2e-demo", enable=True)
         ensure_site(ctx, pt.url, profile_id=f"plugin:{pid_a}/e2e-demo")
 
         def run_search() -> int:
@@ -151,7 +145,7 @@ def register_cases(registry: SuiteRegistry) -> None:
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
             swap_fut = pool.submit(
-                setup_signed_plugin_ready,
+                setup_local_plugin_ready,
                 ctx,
                 plugin_id=pid_b,
                 kind="yaml-only",
@@ -181,7 +175,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f10_credential_slot(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         pid = f"org.example.{uniq('ng1')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
         ensure_site(ctx, pt.url, profile_id=f"plugin:{pid}/fixture", cookie="uid=42; pass=valid")
         res = ctx.call_phase1("GET", "/api/v1/search/torrents?keyword=site-auth-http")
         items = res.get("items") if isinstance(res, dict) else res
@@ -199,7 +193,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f10_fetch_many(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         pid = f"org.example.{uniq('ngmany')}"
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=pid,
             kind="indexer",
@@ -260,7 +254,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f10_manifest_http_rule(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         pid = f"org.example.{uniq('ngpub')}"
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=pid,
             kind="hook",
@@ -326,7 +320,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f11_indexer_search(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         pid = f"org.example.{uniq('idxp')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
         ensure_site(ctx, pt.url, profile_id=f"plugin:{pid}/fixture")
         res = ctx.call_phase1("GET", "/api/v1/search/torrents?keyword=site-auth-http")
         items = res.get("items") if isinstance(res, dict) else res
@@ -344,7 +338,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         qb = ctx.new_qbit()
         pid = f"org.example.{uniq('idxdl')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="indexer", enable=True)
         site = ensure_site(ctx, pt.url, profile_id=f"plugin:{pid}/fixture")
         dl = ensure_downloader(ctx, qb.url)
         search_res = ctx.call_phase1("GET", "/api/v1/search/torrents?keyword=site-auth-http")
@@ -377,7 +371,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f11_maintenance_actions(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         pid = f"org.example.{uniq('maintp')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="maintenance", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="maintenance", enable=True)
         site = ensure_site(ctx, pt.url, profile_id="demo")
         prov_id = f"plugin:{pid}/e2e-maint"
         v_act = ctx.call_phase1(
@@ -441,7 +435,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f11_site_view_redaction(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=supersecretcookie")
         pid = f"org.example.{uniq('redsite')}"
-        setup_signed_plugin_ready(ctx, plugin_id=pid, kind="maintenance", enable=True)
+        setup_local_plugin_ready(ctx, plugin_id=pid, kind="maintenance", enable=True)
         put_browser_settings(ctx, True, "http://127.0.0.1:9222/secret-cdp")
         site = ensure_site(ctx, pt.url, profile_id="pterclub", cookie="uid=42; pass=supersecretcookie")
         sites = ctx.call_phase1("GET", "/api/v1/sites")
@@ -720,7 +714,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f13_api_site_not_skipped(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_api_key="mteam-key")
         pid = f"org.example.{uniq('apimaint')}"
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=pid,
             kind="yaml-only",

@@ -10,7 +10,7 @@ use store::Db;
 use store::plugins::{GrantPluginUiTrust, PluginSubject};
 
 use crate::support::plugin_http_support::{
-    HttpEnv, TOKEN, admin_id, assert_err, assert_ok, build_state, pkg::TestSigningKey, req_json,
+    HttpEnv, TOKEN, admin_id, assert_err, assert_ok, build_state, req_json,
 };
 use crate::{build_ui_package, http_canon_req, sha256_hex};
 
@@ -60,13 +60,10 @@ fn make_counting_browser() -> (Arc<Browser>, Arc<AtomicUsize>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slice_e_r5_item2a_ui_trust_wal_replay_and_in_tx_auth_precheck() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(521);
-    env.pin_trust_key(&key, "k-521").await;
     let pid = "org.example.r5uitrust";
     let pkg = build_ui_package(pid, "r5UiTrustRemote", &["read:sites"]);
     let pkg_hash = sha256_hex(&pkg);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-        .await;
+    env.install_pkg(&pkg, json!([])).await;
 
     let (st_p, _, b_p) = env
         .send(req_json(

@@ -18,8 +18,8 @@ use super::service::{
     PluginService, require_foreground_write_admitted, run_app_read, run_blocking,
 };
 use super::staging::{
-    StagingPinGuard, build_package_policy_from_store, gc_unreferenced_artifacts_with_store,
-    materialize_immutable_package_sync, version_metadata_from_validated,
+    PackageSource, StagingPinGuard, gc_unreferenced_artifacts_with_store,
+    materialize_immutable_package_sync, package_policy, version_metadata_from_validated,
 };
 use super::types::{DisablePluginInput, PluginDetailView, PluginServiceError, map_package_err};
 use super::wasm_runner::compile_validated_package_components;
@@ -42,7 +42,7 @@ impl PluginService {
         if let Some((_, ref active_ver)) = existing
             && active_ver
                 .as_ref()
-                .is_some_and(|v| v.signature_status != "development")
+                .is_some_and(|v| v.package_source != "development")
         {
             return Err(PluginServiceError::conflict(
                 "plugin.conflict",
@@ -137,8 +137,7 @@ impl PluginService {
         let s = state.clone();
         let raw = cmplugin_bytes.to_vec();
         run_blocking(move || {
-            let mut policy = build_package_policy_from_store(&s.store, None)?;
-            policy.dev_mode = true;
+            let policy = package_policy(&s.store, PackageSource::Development)?;
             let validated = validate_cmplugin_bytes(&raw, &policy).map_err(map_package_err)?;
             compile_validated_package_components(&host, &validated).map_err(|e| {
                 PluginServiceError::invalid("plugin.invalid_component", e.to_string())
@@ -163,7 +162,7 @@ impl PluginService {
     ) -> Result<(), PluginServiceError> {
         if active_ver
             .as_ref()
-            .is_some_and(|v| v.signature_status != "development")
+            .is_some_and(|v| v.package_source != "development")
         {
             return Err(PluginServiceError::conflict(
                 "plugin.conflict",
@@ -218,7 +217,7 @@ async fn stage_dev_package_artifact(
     run_blocking(move || {
         let _pin = pin;
         let artifact_rel =
-            materialize_immutable_package_sync(s.store.data_dir(), &cmplugin_bytes, None, &val)?;
+            materialize_immutable_package_sync(s.store.data_dir(), &cmplugin_bytes, &val)?;
         Ok(version_metadata_from_validated(&val, artifact_rel))
     })
     .await

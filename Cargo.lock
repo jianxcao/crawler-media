@@ -61,7 +61,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "blake2",
  "cover-generator",
  "crc32fast",
  "domain",
@@ -91,7 +90,6 @@ dependencies = [
  "plugin-package",
  "regex-automata",
  "release",
- "ring",
  "rusqlite",
  "semver",
  "serde",
@@ -1941,11 +1939,8 @@ dependencies = [
 name = "plugin-cli"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "blake2",
  "plugin-api",
  "plugin-package",
- "ring",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1976,13 +1971,10 @@ dependencies = [
 name = "plugin-package"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "blake2",
  "crc32fast",
  "flate2",
  "plugin-api",
  "regex-automata",
- "ring",
  "semver",
  "serde",
  "serde_json",

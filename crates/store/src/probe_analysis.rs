@@ -305,29 +305,7 @@ impl Store {
         request: &ProbeAnalysisRequest,
     ) -> Result<ProbeAnalysisParticipant, StoreError> {
         let guards = self.with_library_read(|db| db.analysis_evidence(request))?;
-        let mut context = ProbeAnalysisContext {
-            context_key: String::new(),
-            media_id: request.target.file.media_id,
-            target: request.target.clone(),
-            season: request.season,
-            sampling_mode: request.sampling_mode.clone(),
-            analysis_policy_key: request.analysis_policy_key.clone(),
-            analysis_policy_json: request.analysis_policy_json.clone(),
-            capture_context_key: request.capture_context_key.clone(),
-            required_kinds: request.required_kinds.clone(),
-            evidence: guards
-                .iter()
-                .map(|guard| Ok((guard.id.clone(), guard.identity()?)))
-                .collect::<Result<_, StoreError>>()?,
-        };
-        context.context_key = digest(&context)?;
-        let encoded = serde_json::to_string(&context)?;
-        Ok(ProbeAnalysisParticipant {
-            dispatch: request.dispatch.clone(),
-            context,
-            encoded,
-            guards,
-        })
+        read::prepare_participant(request, guards)
     }
 
     pub fn advance_probe_unit_to_analysis(

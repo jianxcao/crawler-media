@@ -104,29 +104,13 @@ export function parseArrayInputText(
     .map((tok) => parsePrimitiveArrayToken(tok, items));
 }
 
-const EMPTY_SECRET_SET: ReadonlySet<string> = new Set();
-
-function hasActiveDescendantSecret(
-  parentSegs: readonly string[],
-  activeSecretKeySet: ReadonlySet<string>,
-): boolean {
-  if (activeSecretKeySet.size === 0 || parentSegs.length === 0) return false;
-  const prefix = `${parentSegs.join(".")}.`;
-  for (const sk of activeSecretKeySet) {
-    if (sk.startsWith(prefix)) return true;
-  }
-  return false;
-}
-
 function isChildFieldEmpty(
   cv: unknown,
   cp: JsonSchemaProperty,
   initialChild: unknown,
   childSegs: readonly string[],
   defs: Record<string, JsonSchemaProperty>,
-  secretKeySet: ReadonlySet<string>,
   depth: number,
-  activeSecretKeySet: ReadonlySet<string> = EMPTY_SECRET_SET,
 ): boolean {
   if (cv === undefined || cv === null) return true;
   if (cv === "") {
@@ -141,9 +125,7 @@ function isChildFieldEmpty(
         isPlainObject(initialChild) ? (initialChild as Record<string, unknown>) : undefined,
         childSegs,
         defs,
-        secretKeySet,
         depth + 1,
-        activeSecretKeySet,
       )
     );
   }
@@ -164,14 +146,9 @@ function isEffectivelyEmptyOptionalObject(
   initialObj: Record<string, unknown> | undefined,
   parentSegs: readonly string[],
   defs: Record<string, JsonSchemaProperty>,
-  secretKeySet: ReadonlySet<string>,
   depth: number,
-  activeSecretKeySet: ReadonlySet<string> = EMPTY_SECRET_SET,
 ): boolean {
   if (depth > MAX_SCHEMA_DEPTH) return true;
-  if (hasActiveDescendantSecret(parentSegs, activeSecretKeySet)) {
-    return false;
-  }
   const props = isPlainObject(objSchema.properties)
     ? (objSchema.properties as Record<string, JsonSchemaProperty>)
     : {};
@@ -185,8 +162,6 @@ function isEffectivelyEmptyOptionalObject(
   const nonBoolReqKeys: string[] = [];
   for (const [ck, rawChildProp] of Object.entries(props)) {
     if (!childReqSet.has(ck)) continue;
-    const childSegs = [...parentSegs, ck];
-    if (secretKeySet.has(childSegs.join("."))) continue;
     const cp = mergeSchemaNode(rawChildProp, defs, depth + 1);
     if (cp.type !== "boolean") {
       nonBoolReqKeys.push(ck);
@@ -200,9 +175,7 @@ function isEffectivelyEmptyOptionalObject(
       undefined,
       [...parentSegs, rk],
       defs,
-      secretKeySet,
       depth,
-      activeSecretKeySet,
     ),
   );
 
@@ -222,9 +195,7 @@ function isEffectivelyEmptyOptionalObject(
           undefined,
           childSegs,
           defs,
-          secretKeySet,
           depth,
-          activeSecretKeySet,
         );
         const nowEmpty = isChildFieldEmpty(
           cv,
@@ -232,9 +203,7 @@ function isEffectivelyEmptyOptionalObject(
           initVal,
           childSegs,
           defs,
-          secretKeySet,
           depth,
-          activeSecretKeySet,
         );
         if (!wasEmpty && nowEmpty) {
           clearedRequiredAnchor = true;
@@ -252,7 +221,6 @@ function isEffectivelyEmptyOptionalObject(
       let allNonBoolEmpty = true;
       for (const [ck, rawChildProp] of Object.entries(props)) {
         const childSegs = [...parentSegs, ck];
-        if (secretKeySet.has(childSegs.join("."))) continue;
         const cp = mergeSchemaNode(rawChildProp, defs, depth + 1);
         if (cp.type === "boolean") continue;
         const cv = obj[ck];
@@ -263,9 +231,7 @@ function isEffectivelyEmptyOptionalObject(
           undefined,
           childSegs,
           defs,
-          secretKeySet,
           depth,
-          activeSecretKeySet,
         );
         const nowEmpty = isChildFieldEmpty(
           cv,
@@ -273,9 +239,7 @@ function isEffectivelyEmptyOptionalObject(
           initVal,
           childSegs,
           defs,
-          secretKeySet,
           depth,
-          activeSecretKeySet,
         );
         if (!wasEmpty && nowEmpty) {
           clearedAnyValue = true;
@@ -290,7 +254,6 @@ function isEffectivelyEmptyOptionalObject(
 
   for (const [ck, rawChildProp] of Object.entries(props)) {
     const childSegs = [...parentSegs, ck];
-    if (secretKeySet.has(childSegs.join("."))) continue;
     const cp = mergeSchemaNode(rawChildProp, defs, depth + 1);
     const cv = obj[ck];
     const initVal = initialObj?.[ck];
@@ -301,9 +264,7 @@ function isEffectivelyEmptyOptionalObject(
         initVal,
         childSegs,
         defs,
-        secretKeySet,
         depth,
-        activeSecretKeySet,
       )
     ) {
       continue;
@@ -386,8 +347,6 @@ function validateAndNormalizeItem(
   rawItem: unknown,
   itemPath: string,
   defs: Record<string, JsonSchemaProperty>,
-  secretKeySet: ReadonlySet<string>,
-  hideNonSecrets: boolean,
   depth: number,
 ): { ok: true; value: unknown } | { ok: false; error: string } {
   if (depth > MAX_SCHEMA_DEPTH) {
@@ -409,8 +368,6 @@ function validateAndNormalizeItem(
       undefined,
       [itemPath],
       defs,
-      secretKeySet,
-      hideNonSecrets,
       depth + 1,
       true,
     );
@@ -421,8 +378,6 @@ function validateAndNormalizeItem(
       rawItem,
       itemPath,
       defs,
-      secretKeySet,
-      hideNonSecrets,
       depth + 1,
     );
   }
@@ -472,8 +427,6 @@ function validateAndNormalizeArrayValue(
   val: unknown,
   fieldPath: string,
   defs: Record<string, JsonSchemaProperty>,
-  secretKeySet: ReadonlySet<string>,
-  hideNonSecrets: boolean,
   depth: number,
 ): { ok: true; value: unknown[] } | { ok: false; error: string } {
   const parseErr =
@@ -501,8 +454,6 @@ function validateAndNormalizeArrayValue(
         val[i],
         `${fieldPath}[${i}]`,
         defs,
-        secretKeySet,
-        hideNonSecrets,
         depth + 1,
       );
       if (!itemRes.ok) return itemRes;
@@ -533,11 +484,8 @@ export function validateAndNormalizeObject(
   initialObj: Record<string, unknown> | undefined,
   parentSegs: readonly string[],
   defs: Record<string, JsonSchemaProperty>,
-  secretKeySet: ReadonlySet<string>,
-  hideNonSecrets: boolean,
   depth = 0,
   fromJsonLiteral = false,
-  activeSecretKeySet: ReadonlySet<string> = EMPTY_SECRET_SET,
 ): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
   if (depth > MAX_SCHEMA_DEPTH) {
     return { ok: true, value: {} };
@@ -547,13 +495,12 @@ export function validateAndNormalizeObject(
     ? (objNode.properties as Record<string, JsonSchemaProperty>)
     : {};
   if (
-    !hideNonSecrets &&
     objNode.additionalProperties !== true &&
     !isPlainObject(objNode.additionalProperties)
   ) {
     for (const extraKey of Object.keys(draftObj)) {
       const extraPath = [...parentSegs, extraKey].join(".");
-      if (!(extraKey in props) && !secretKeySet.has(extraPath)) {
+      if (!(extraKey in props)) {
         return { ok: false, error: `字段 "${extraPath}" 包含未声明的未知属性` };
       }
     }
@@ -563,10 +510,6 @@ export function validateAndNormalizeObject(
   for (const [key, rawProp] of Object.entries(props)) {
     const childSegs = [...parentSegs, key];
     const fieldPath = childSegs.join(".");
-    if (secretKeySet.has(fieldPath)) {
-      delete out[key];
-      continue;
-    }
     const prop = mergeSchemaNode(rawProp, defs, depth + 1);
     const isReq = reqSet.has(key);
     const val = out[key];
@@ -577,17 +520,12 @@ export function validateAndNormalizeObject(
         : undefined;
       if (
         !isReq &&
-        !hasActiveDescendantSecret(childSegs, activeSecretKeySet) &&
         (val === undefined || (!fromJsonLiteral && !isPlainObject(val)))
       ) {
         delete out[key];
         continue;
       }
-      const canSynthesizeForSecret =
-        !fromJsonLiteral &&
-        val === undefined &&
-        hasActiveDescendantSecret(childSegs, activeSecretKeySet);
-      if (!hideNonSecrets && !isPlainObject(val) && !canSynthesizeForSecret) {
+      if (!isPlainObject(val)) {
         return {
           ok: false,
           error: val === undefined ? `字段 "${fieldPath}" 为必填项` : `字段 "${fieldPath}" 必须是对象`,
@@ -604,9 +542,7 @@ export function validateAndNormalizeObject(
           initChild,
           childSegs,
           defs,
-          secretKeySet,
           depth + 1,
-          activeSecretKeySet,
         )
       ) {
         delete out[key];
@@ -618,11 +554,8 @@ export function validateAndNormalizeObject(
         initChild,
         childSegs,
         defs,
-        secretKeySet,
-        hideNonSecrets,
         depth + 1,
         fromJsonLiteral,
-        activeSecretKeySet,
       );
       if (!sub.ok) return sub;
       if (
@@ -644,20 +577,18 @@ export function validateAndNormalizeObject(
         delete out[key];
         continue;
       }
-      if (!hideNonSecrets && isReq && (val === undefined || val === null)) {
+      if (isReq && (val === undefined || val === null)) {
         return { ok: false, error: `字段 "${fieldPath}" 为必填项` };
       }
-      if (!hideNonSecrets && fromJsonLiteral && val === null) {
+      if (fromJsonLiteral && val === null) {
         return { ok: false, error: `字段 "${fieldPath}" 必须是数组` };
       }
-      if (!hideNonSecrets && val !== undefined && val !== null) {
+      if (val !== undefined && val !== null) {
         const arrRes = validateAndNormalizeArrayValue(
           prop,
           val,
           fieldPath,
           defs,
-          secretKeySet,
-          hideNonSecrets,
           depth + 1,
         );
         if (!arrRes.ok) return arrRes;
@@ -680,7 +611,6 @@ export function validateAndNormalizeObject(
           (prop.minLength ?? 0) === 0 &&
           (fromJsonLiteral || prop.default === "" || initialObj?.[key] === "")));
     if (
-      !hideNonSecrets &&
       isReq &&
       (val === undefined || val === null || (val === "" && !emptyStringAllowed))
     ) {
@@ -739,17 +669,17 @@ export function validateAndNormalizeObject(
       delete out[key];
       continue;
     }
-    if (!hideNonSecrets && Array.isArray(prop.enum) && val !== undefined) {
+    if (Array.isArray(prop.enum) && val !== undefined) {
       if (!prop.enum.some((ev) => jsonValuesEqual(ev, val))) {
         return { ok: false, error: `字段 "${fieldPath}" 的值不在允许的枚举范围内` };
       }
     }
-    if (!hideNonSecrets && prop.type === "boolean" && val !== undefined) {
+    if (prop.type === "boolean" && val !== undefined) {
       if (typeof val !== "boolean") {
         return { ok: false, error: `字段 "${fieldPath}" 必须是布尔值 (true/false)` };
       }
     }
-    if (!hideNonSecrets && prop.type === "string" && val !== undefined) {
+    if (prop.type === "string" && val !== undefined) {
       if (typeof val !== "string") {
         return { ok: false, error: `字段 "${fieldPath}" 必须是字符串` };
       }
@@ -757,7 +687,6 @@ export function validateAndNormalizeObject(
       if (strErr) return { ok: false, error: strErr };
     }
     if (
-      !hideNonSecrets &&
       (prop.type === "integer" || prop.type === "number") &&
       val !== undefined &&
       (val !== "" || fromJsonLiteral)

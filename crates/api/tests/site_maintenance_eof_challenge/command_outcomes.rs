@@ -32,8 +32,7 @@ fn enable_guest_maint_plugin_for_sites(env: &HttpEnv, site_ids: &[SiteId]) -> Pl
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: rel.into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: true,
     };
@@ -618,7 +617,7 @@ async fn plugin_status_reports_credential_epoch_and_indexer_availability() {
         ("config.schema.json", schema.as_bytes()),
         ("sites/statdemo.yaml", yaml.as_bytes()),
     ]);
-    let installed = env.install_pkg(&pkg, None, json!([])).await;
+    let installed = env.install_pkg(&pkg, json!([])).await;
     env.enable_plugin(pid, installed["revision"].as_i64().unwrap(), "en-stat")
         .await;
 

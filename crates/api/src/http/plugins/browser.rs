@@ -138,7 +138,7 @@ fn read_browser_availability(
     let settings = BrowserSettings::load(store)
         .map_err(|e| PluginServiceError::invalid("plugin.invalid_input", e.to_string()))?;
 
-    let sig_status = version.as_ref().map_or("", |v| v.signature_status.as_str());
+    let sig_status = version.as_ref().map_or("", |v| v.package_source.as_str());
     let trust = resolve_plugin_trust(&plugin.plugin_id, sig_status, admin_trusted);
     let trust_ok = matches!(trust, PluginTrust::BuiltIn | PluginTrust::AdminTrusted);
     let cdp_enabled = settings.cdp_enabled() && browser_cdp_enabled;

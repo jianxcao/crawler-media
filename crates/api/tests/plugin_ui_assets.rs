@@ -5,9 +5,7 @@ use std::collections::BTreeMap;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use plugin_http_support::{
-    ADMIN_PASS, HttpEnv, TOKEN, assert_err, assert_ok, pkg::TestSigningKey, req_json,
-};
+use plugin_http_support::{ADMIN_PASS, HttpEnv, TOKEN, assert_err, assert_ok, req_json};
 use plugin_package::build_deterministic_cmplugin_zip;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -207,8 +205,6 @@ async fn cookie_auth_login_logout_rbac_and_public_images_remain_unchanged() {
         .unwrap();
     assert!(sc_https.contains("Secure"));
 
-    let key = TestSigningKey::generate(501);
-    env.pin_trust_key(&key, "k-501").await;
     let pid = "org.example.cookieauth";
     let pkg = build_ui_package(
         pid,
@@ -219,8 +215,7 @@ async fn cookie_auth_login_logout_rbac_and_public_images_remain_unchanged() {
         &[],
     );
     let hash = sha256_hex(&pkg);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-        .await;
+    env.install_pkg(&pkg, json!([])).await;
     let rev = env.get_plugin_rev(pid).await;
     env.enable_plugin(pid, rev, "en-ca").await;
     grant_ui_trust_via_http(&env, pid, Some(&hash)).await;
@@ -382,8 +377,6 @@ async fn assert_admin_cookie_assets_and_logout(env: &HttpEnv, admin_cookie: &str
 #[tokio::test]
 async fn trust_prepare_grant_revoke_cas_navigation_and_builtins() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(502);
-    env.pin_trust_key(&key, "k-502").await;
     let pid = "org.example.trustflow";
     let pkg = build_ui_package(
         pid,
@@ -394,8 +387,7 @@ async fn trust_prepare_grant_revoke_cas_navigation_and_builtins() {
         &[],
     );
     let hash = sha256_hex(&pkg);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-        .await;
+    env.install_pkg(&pkg, json!([])).await;
     let rev = env.get_plugin_rev(pid).await;
     env.enable_plugin(pid, rev, "en-tf").await;
 
@@ -607,8 +599,6 @@ async fn assert_nav_builtins_and_revoke(
 async fn traversal_undeclared_stale_hash_upgrade_reset_disabled_remote_conflict_and_422_limit() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
-    let key = TestSigningKey::generate(503);
-    env.pin_trust_key(&key, "k-503").await;
     let (admin_cookie, _) = login_cookie(&env, "admin", ADMIN_PASS, false).await;
 
     let pid = "org.example.hardenedui";
@@ -621,8 +611,7 @@ async fn traversal_undeclared_stale_hash_upgrade_reset_disabled_remote_conflict_
         &[],
     );
     let h1 = sha256_hex(&pkg1);
-    env.install_pkg(&pkg1, Some(&key.sign_package(&pkg1)), json!([]))
-        .await;
+    env.install_pkg(&pkg1, json!([])).await;
     let rev = env.get_plugin_rev(pid).await;
     env.enable_plugin(pid, rev, "en-h1").await;
     grant_ui_trust_via_http(&env, pid, Some(&h1)).await;
@@ -695,10 +684,10 @@ async fn traversal_undeclared_stale_hash_upgrade_reset_disabled_remote_conflict_
     .await;
     assert_eq!(st_asset_dis, StatusCode::OK);
 
-    assert_dev_reload_and_asset_limit_422(&env, &key).await;
+    assert_dev_reload_and_asset_limit_422(&env).await;
 }
 
-async fn assert_dev_reload_and_asset_limit_422(env: &HttpEnv, key: &TestSigningKey) {
+async fn assert_dev_reload_and_asset_limit_422(env: &HttpEnv) {
     let dev_pid = "org.example.devui";
     let dev_v1 = build_ui_package(
         dev_pid,
@@ -775,7 +764,6 @@ async fn assert_dev_reload_and_asset_limit_422(env: &HttpEnv, key: &TestSigningK
     );
     let reauth = env.reauth("plugin:upload").await;
     let uid = Uuid::new_v4().to_string();
-    let sig = key.sign_package(&big_zip);
     let req = plugin_http_support::req_multipart(
         "/api/v1/plugin-uploads",
         Some(TOKEN),
@@ -784,7 +772,6 @@ async fn assert_dev_reload_and_asset_limit_422(env: &HttpEnv, key: &TestSigningK
         &[
             ("upload_id", None, uid.as_bytes()),
             ("file", Some("plugin.cmplugin"), &big_zip),
-            ("signature", Some("plugin.minisig"), sig.as_bytes()),
             ("reauth_token", None, reauth.as_bytes()),
         ],
     );

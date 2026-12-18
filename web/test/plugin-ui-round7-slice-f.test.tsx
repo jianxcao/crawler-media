@@ -3,7 +3,7 @@ import "./plugin-ui-env";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import React, { useState } from "react";
+import React from "react";
 import { MemoryRouter } from "react-router-dom";
 
 import { FeedbackProvider } from "../components/feedback";
@@ -11,11 +11,10 @@ import { PluginConfigHost } from "../components/plugins/PluginConfigHost";
 import { PluginSchemaForm } from "../components/plugins/PluginSchemaForm";
 import { PluginSurfaceHost } from "../components/plugins/PluginSurfaceHost";
 import type { SessionView } from "../lib/api/auth";
-import type { PluginUiContract, SecretWriteAction, UiDescriptorView } from "../lib/api/plugins";
+import type { PluginUiContract, UiDescriptorView } from "../lib/api/plugins";
 import { clearFederationCache, loadFederatedSurface } from "../lib/plugins/federation-loader";
 import {
   buildInitialValues,
-  computeSecretPaths,
   extractSchemaDefs,
   type JsonSchemaProperty,
   mergeSchemaNode,
@@ -108,7 +107,7 @@ function jsonOk(data: unknown): Response {
   });
 }
 
-test("R7-F1: optional nested objects do not eagerly materialize from child defaults, can be cleared after save, and multi-level secret-only objects render no empty fieldset", async () => {
+test("R7-F1: optional nested objects do not eagerly materialize from child defaults, can be cleared after save, and multi-level empty objects render no empty fieldset", async () => {
   const schema = {
     type: "object",
     properties: {
@@ -138,9 +137,7 @@ test("R7-F1: optional nested objects do not eagerly materialize from child defau
           oauth: {
             type: "object",
             title: "OAuth Nested",
-            properties: {
-              client_secret: { type: "string", writeOnly: true, title: "Client Secret" },
-            },
+            properties: {},
           },
         },
       },
@@ -149,15 +146,13 @@ test("R7-F1: optional nested objects do not eagerly materialize from child defau
 
   const defs = extractSchemaDefs(schema);
   const mergedRoot = mergeSchemaNode(schema as JsonSchemaProperty, defs);
-  const secretPaths = computeSecretPaths(mergedRoot, defs, {});
-  const secretKeySet = new Set(secretPaths.keys());
 
   // 1a: Absent or null optional nested object without object-level default must NOT materialize
-  const initEmpty = buildInitialValues(mergedRoot, defs, {}, secretPaths, secretKeySet);
+  const initEmpty = buildInitialValues(mergedRoot, defs, {});
   assert.equal("proxy" in initEmpty, false);
   assert.deepEqual(initEmpty.preset_box, { mode: "auto", retries: 2 });
 
-  const initNull = buildInitialValues(mergedRoot, defs, { proxy: null }, secretPaths, secretKeySet);
+  const initNull = buildInitialValues(mergedRoot, defs, { proxy: null });
   assert.equal("proxy" in initNull, false);
 
   const savedCalls: Array<Record<string, unknown>> = [];
@@ -166,7 +161,6 @@ test("R7-F1: optional nested objects do not eagerly materialize from child defau
       <PluginSchemaForm
         schema={schema}
         values={{}}
-        secrets={{ "auth.oauth.client_secret": { configured: false } }}
         editable
         sites={[]}
         downloaders={[]}
@@ -176,10 +170,9 @@ test("R7-F1: optional nested objects do not eagerly materialize from child defau
       />,
     );
 
-    // 1c: Multi-level secret-only object `auth` -> `oauth` -> `client_secret` must NOT render empty fieldset/legend
+    // 1c: Multi-level empty object `auth` -> `oauth` must NOT render empty fieldset/legend
     assert.equal(screen.queryByText("Auth Root"), null);
     assert.equal(screen.queryByText("OAuth Nested"), null);
-    assert.ok(screen.getByLabelText("auth.oauth.client_secret 操作"));
 
     // 1a: Saving without touching unset optional `proxy` omits `proxy` and does not fail `proxy.host` required
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
@@ -199,7 +192,6 @@ test("R7-F1: optional nested objects do not eagerly materialize from child defau
       <PluginSchemaForm
         schema={schema}
         values={{ label: "main", proxy: { host: "10.0.0.8", port: 8080 } }}
-        secrets={{ "auth.oauth.client_secret": { configured: false } }}
         editable
         sites={[]}
         downloaders={[]}
@@ -295,8 +287,6 @@ test("R7-F2: PluginSchemaForm & schema-helpers support non-site arrays, fraction
     undefined,
     [],
     defs,
-    new Set(),
-    false,
   );
   assert.equal(badEnumCheck.ok, false);
 
@@ -314,7 +304,6 @@ test("R7-F2: PluginSchemaForm & schema-helpers support non-site arrays, fraction
           codecs: ["hevc"],
           rules: [{ name: "r1", prio: 2 }],
         }}
-        secrets={{}}
         editable
         sites={[]}
         downloaders={[]}
@@ -403,104 +392,6 @@ test("R7-F2: PluginSchemaForm & schema-helpers support non-site arrays, fraction
     assert.deepEqual(savedCalls[1].codecs, ["hevc", "av1"]);
     assert.deepEqual(savedCalls[1].ports, [443, 8443]);
     assert.deepEqual(savedCalls[1].rules, [{ name: "hd", prio: 3 }]);
-  } finally {
-    cleanup();
-  }
-});
-
-test("R7-F3: credential-bound secretSiteId stays synchronized with draft.site_id in full mode and values.site_id in hideNonSecrets mode", async () => {
-  const schema = {
-    type: "object",
-    properties: {
-      site_id: { type: "string", title: "目标站点", "x-ui": { widget: "site" } },
-      api_key: { type: "string", writeOnly: true, title: "API Key" },
-    },
-  };
-  const sites = [
-    { id: "site-old", name: "Old Site" },
-    { id: "site-new", name: "New Site" },
-  ];
-
-  const saves: Array<{
-    values: Record<string, unknown>;
-    secrets: Record<string, SecretWriteAction>;
-    siteId?: string;
-  }> = [];
-
-  try {
-    // 1. Full schema mode: changing draft.site_id from "site-old" to "site-new" updates secretSiteId & submit siteId
-    render(
-      <PluginSchemaForm
-        schema={schema}
-        values={{ site_id: "site-old" }}
-        secrets={{ api_key: { configured: true } }}
-        editable
-        credentialBound
-        sites={sites}
-        downloaders={[]}
-        onSave={async (values, secrets, siteId) => {
-          saves.push({ values, secrets, siteId });
-        }}
-      />,
-    );
-
-    fireEvent.change(screen.getByLabelText("目标站点"), { target: { value: "site-new" } });
-    fireEvent.change(screen.getByLabelText("api_key 操作"), { target: { value: "replace" } });
-    fireEvent.change(screen.getByLabelText("api_key 新密钥"), { target: { value: "sec-new-1" } });
-
-    const boundSelect = screen.getByLabelText("凭证绑定站点 (site_id)") as HTMLSelectElement;
-    assert.equal(boundSelect.value, "site-new");
-
-    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
-    await waitFor(() => assert.equal(saves.length, 1));
-    assert.equal(saves[0].values.site_id, "site-new");
-    assert.equal(saves[0].siteId, "site-new");
-    cleanup();
-
-    // 2. Federated hideNonSecrets mode: updating values.site_id from "site-old" to "site-new" updates secretSiteId & submit siteId
-    let updateFedSite!: (nextSite: string) => void;
-    function FederatedSecretHarness() {
-      const [fedSite, setFedSite] = useState("site-old");
-      updateFedSite = setFedSite;
-      return (
-        <PluginSchemaForm
-          schema={schema}
-          values={{ site_id: fedSite }}
-          secrets={{ api_key: { configured: true } }}
-          editable
-          hideNonSecrets
-          credentialBound
-          sites={sites}
-          downloaders={[]}
-          onSave={async (values, secrets, siteId) => {
-            saves.push({ values, secrets, siteId });
-          }}
-        />
-      );
-    }
-
-    render(<FederatedSecretHarness />);
-    fireEvent.change(screen.getByLabelText("api_key 操作"), { target: { value: "replace" } });
-    fireEvent.change(screen.getByLabelText("api_key 新密钥"), { target: { value: "sec-new-2" } });
-    assert.equal(
-      (screen.getByLabelText("凭证绑定站点 (site_id)") as HTMLSelectElement).value,
-      "site-old",
-    );
-
-    fireEvent.click(document.body);
-    React.act(() => {
-      updateFedSite("site-new");
-    });
-    await waitFor(() =>
-      assert.equal(
-        (screen.getByLabelText("凭证绑定站点 (site_id)") as HTMLSelectElement).value,
-        "site-new",
-      ),
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
-    await waitFor(() => assert.equal(saves.length, 2));
-    assert.equal(saves[1].siteId, "site-new");
   } finally {
     cleanup();
   }
@@ -617,7 +508,6 @@ test("R7-F4b: PluginConfigHost evicts federation cache and stylesheets when UI t
             schema_revision: "rev-1",
             revision: 1,
             values: { note: "hello" },
-            secrets: {},
           }),
         );
       }

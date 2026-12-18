@@ -5,29 +5,10 @@ use std::path::PathBuf;
 pub enum CliCommand {
     Help(String),
     Scaffold(ScaffoldArgs),
-    Validate {
-        path: PathBuf,
-        trust_key: Option<String>,
-    },
-    Test {
-        dir: PathBuf,
-        offline: bool,
-    },
-    Build {
-        dir: PathBuf,
-    },
-    Pack {
-        dir: PathBuf,
-        output: PathBuf,
-    },
-    Sign {
-        package: PathBuf,
-        key: PathBuf,
-    },
-    Keygen {
-        key: PathBuf,
-        pubkey: PathBuf,
-    },
+    Validate { path: PathBuf },
+    Test { dir: PathBuf, offline: bool },
+    Build { dir: PathBuf },
+    Pack { dir: PathBuf, output: PathBuf },
     Dev(DevArgs),
 }
 
@@ -58,8 +39,6 @@ Subcommands:
   test       Run offline contract and unit tests for a plugin project
   build      Build WASM component and React federation UI assets
   pack       Package a built plugin project into a .cmplugin archive
-  sign       Sign a .cmplugin package using an Ed25519 seed or minisign key
-  keygen     Generate an Ed25519 signing seed and minisign public key
   dev        Build and sideload a development package onto a running instance";
 
 pub fn parse_args(args: &[String]) -> Result<CliCommand, CliError> {
@@ -76,8 +55,6 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, CliError> {
         "test" => parse_test(rest),
         "build" => parse_build(rest),
         "pack" => parse_pack(rest),
-        "sign" => parse_sign(rest),
-        "keygen" => parse_keygen(rest),
         "dev" => parse_dev(rest),
         other => Err(CliError::Usage(format!(
             "unknown plugin subcommand `{other}`\n\n{MAIN_USAGE}"
@@ -148,24 +125,14 @@ fn parse_scaffold(args: &[String]) -> Result<CliCommand, CliError> {
 }
 
 fn parse_validate(args: &[String]) -> Result<CliCommand, CliError> {
-    const HELP: &str = "Usage: crawler-media plugin validate <path> [--trust-key <pubkey_or_file>]";
+    const HELP: &str = "Usage: crawler-media plugin validate <path>";
     if has_help_flag(args) {
         return Ok(CliCommand::Help(HELP.to_string()));
     }
     let mut path: Option<PathBuf> = None;
-    let mut trust_key: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--trust-key" => {
-                let val = next_val(args, &mut i, "--trust-key")?;
-                if trust_key.is_some() {
-                    return Err(CliError::Usage(format!(
-                        "duplicate --trust-key flag\n{HELP}"
-                    )));
-                }
-                trust_key = Some(val.to_string());
-            }
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag `{other}`\n{HELP}")));
             }
@@ -181,7 +148,7 @@ fn parse_validate(args: &[String]) -> Result<CliCommand, CliError> {
         i += 1;
     }
     let path = path.ok_or_else(|| CliError::Usage(HELP.to_string()))?;
-    Ok(CliCommand::Validate { path, trust_key })
+    Ok(CliCommand::Validate { path })
 }
 
 fn parse_test(args: &[String]) -> Result<CliCommand, CliError> {
@@ -254,81 +221,6 @@ fn parse_pack(args: &[String]) -> Result<CliCommand, CliError> {
     }
     match (dir, output) {
         (Some(d), Some(o)) => Ok(CliCommand::Pack { dir: d, output: o }),
-        _ => Err(CliError::Usage(HELP.to_string())),
-    }
-}
-
-fn parse_sign(args: &[String]) -> Result<CliCommand, CliError> {
-    const HELP: &str = "Usage: crawler-media plugin sign <pkg.cmplugin> --key <key_file>";
-    if has_help_flag(args) {
-        return Ok(CliCommand::Help(HELP.to_string()));
-    }
-    let mut package: Option<PathBuf> = None;
-    let mut key: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        match arg.as_str() {
-            "--key" | "-k" => {
-                key = Some(PathBuf::from(next_val(args, &mut i, "--key")?));
-            }
-            other if other.starts_with('-') => {
-                return Err(CliError::Usage(format!("unknown flag `{other}`\n{HELP}")));
-            }
-            positional => {
-                if package.is_some() {
-                    return Err(CliError::Usage(format!(
-                        "unexpected extra argument `{positional}`\n{HELP}"
-                    )));
-                }
-                package = Some(PathBuf::from(positional));
-            }
-        }
-        i += 1;
-    }
-    match (package, key) {
-        (Some(p), Some(k)) => Ok(CliCommand::Sign { package: p, key: k }),
-        _ => Err(CliError::Usage(HELP.to_string())),
-    }
-}
-
-fn parse_keygen(args: &[String]) -> Result<CliCommand, CliError> {
-    const HELP: &str =
-        "Usage: crawler-media plugin keygen --key <secret_path> --pubkey <pubkey_path>";
-    if has_help_flag(args) {
-        return Ok(CliCommand::Help(HELP.to_string()));
-    }
-    let mut key: Option<PathBuf> = None;
-    let mut pubkey: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        match arg.as_str() {
-            "--key" | "-k" => {
-                if key.is_some() {
-                    return Err(CliError::Usage(format!("duplicate --key flag\n{HELP}")));
-                }
-                key = Some(PathBuf::from(next_val(args, &mut i, "--key")?));
-            }
-            "--pubkey" => {
-                if pubkey.is_some() {
-                    return Err(CliError::Usage(format!("duplicate --pubkey flag\n{HELP}")));
-                }
-                pubkey = Some(PathBuf::from(next_val(args, &mut i, "--pubkey")?));
-            }
-            other if other.starts_with('-') => {
-                return Err(CliError::Usage(format!("unknown flag `{other}`\n{HELP}")));
-            }
-            positional => {
-                return Err(CliError::Usage(format!(
-                    "unexpected argument `{positional}`\n{HELP}"
-                )));
-            }
-        }
-        i += 1;
-    }
-    match (key, pubkey) {
-        (Some(k), Some(p)) => Ok(CliCommand::Keygen { key: k, pubkey: p }),
         _ => Err(CliError::Usage(HELP.to_string())),
     }
 }

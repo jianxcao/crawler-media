@@ -5,14 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginSubject {
     User(domain::UserId),
-    EndpointKey {
-        key_id: uuid::Uuid,
-        issuer_user_id: domain::UserId,
-    },
-    Task {
-        plugin_id: String,
-        task_id: String,
-    },
+    Task { plugin_id: String, task_id: String },
 }
 
 /// Method/path normalization and body canonicalization are the host's responsibility.

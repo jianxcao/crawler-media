@@ -4,10 +4,10 @@ mod plugin_p1c_support;
 use std::sync::Arc;
 
 use api::plugins::*;
-use plugin_p1c_support::pkg::{TestSigningKey, build_task_package, build_task_package_custom};
+use plugin_p1c_support::pkg::{build_task_package, build_task_package_custom};
 use plugin_p1c_support::{
     admin_id, build_state, disable_plugin_ok, enable_dev_mode, enable_plugin_ok,
-    exec_state_reset_req, grant_kv_req, grant_permissions_req, issue_reauth, pin_trust_key,
+    exec_state_reset_req, grant_kv_req, grant_permissions_req, issue_reauth,
     plant_disabled_guard_op, prepare_permissions_ok, prepare_state_reset_ok,
     reconcile_schedule_cmd, req_ctx, run_task_req, tick, uninstall_plugin_ok, update_task_req,
     upload_and_install,
@@ -32,7 +32,7 @@ async fn state_reset_clears_kv_and_preserves_config_audit() {
         scope: PluginGrantScope::Global,
         sensitive: false,
     };
-    let detail = upload_and_install(&state, pkg, None, vec![kv_grant]).await;
+    let detail = upload_and_install(&state, pkg, vec![kv_grant]).await;
     enable_plugin_ok(&state, &detail.id, detail.revision, "en-sr").await;
 
     let p_en = state.store().get_plugin(&detail.id).unwrap().unwrap();
@@ -115,7 +115,7 @@ async fn production_effect_adapter_executes_schedule_commands_and_queries() {
         false,
         &["kv", "command:schedule.set", "command:notify.send"],
     );
-    let detail = upload_and_install(&state, pkg, None, grants).await;
+    let detail = upload_and_install(&state, pkg, grants).await;
     enable_plugin_ok(&state, "org.example.sched", detail.revision, "en-sched").await;
     let enabled = state
         .plugins()
@@ -229,7 +229,7 @@ async fn submit_admin_command_replay_preserves_http_envelope_body_digest() {
         sensitive: false,
     }];
     let pkg = build_task_package("org.example.cmdidem", "1.0.0", 1, false);
-    let detail = upload_and_install(&state, pkg, None, grants).await;
+    let detail = upload_and_install(&state, pkg, grants).await;
     enable_plugin_ok(&state, &detail.id, detail.revision, "en-cmdidem").await;
     let enabled = state
         .plugins()
@@ -273,21 +273,11 @@ async fn submit_admin_command_replay_preserves_http_envelope_body_digest() {
 }
 
 #[tokio::test]
-async fn task_update_run_receipts_and_trust_key_list_queries() {
+async fn task_update_run_and_receipt_queries() {
     let tmp = tempfile::tempdir().unwrap();
     let state = build_state(tmp.path());
     let actor = admin_id();
-    let key = TestSigningKey::generate(700);
-    let created = pin_trust_key(&state, &key).await;
-    let keys = state
-        .plugins()
-        .list_trust_keys(&state, None, Some(20))
-        .await
-        .unwrap();
-    assert!(keys.items.iter().any(|k| k.key_id == created.key_id));
-
     let pkg = build_task_package("org.example.tasks", "1.0.0", 1, false);
-    let sig = key.sign_package(&pkg);
     let grants = vec![
         PluginGrant {
             capability: "kv".into(),
@@ -300,7 +290,7 @@ async fn task_update_run_receipts_and_trust_key_list_queries() {
             sensitive: false,
         },
     ];
-    let detail = upload_and_install(&state, pkg, Some(sig), grants).await;
+    let detail = upload_and_install(&state, pkg, grants).await;
     enable_plugin_ok(&state, "org.example.tasks", detail.revision, "en-tasks").await;
     let tasks = state
         .plugins()
@@ -416,7 +406,7 @@ async fn run_task_cas_disabled_guard_input_override_job_id_and_list_tasks_next_r
         scope: PluginGrantScope::Global,
         sensitive: false,
     }];
-    let detail = upload_and_install(&state, pkg, None, grants).await;
+    let detail = upload_and_install(&state, pkg, grants).await;
     enable_plugin_ok(&state, &detail.id, detail.revision, "en-rtpol").await;
     let p_en = state
         .plugins()
@@ -509,7 +499,7 @@ async fn concurrent_duplicate_accepts_replay_cleanly_and_cancel_resume_idempoten
     enable_dev_mode(&state).await;
 
     let pkg = build_task_package("org.example.conc", "1.0.0", 1, false);
-    let detail = upload_and_install(&state, pkg, None, vec![]).await;
+    let detail = upload_and_install(&state, pkg, vec![]).await;
 
     // Concurrent enable_plugin with identical idempotency_key -> all succeed with same operation_id
     let barrier = Arc::new(Barrier::new(4));
@@ -603,7 +593,7 @@ async fn state_reset_and_grant_not_drained_preserve_tokens() {
     enable_dev_mode(&state).await;
 
     let pkg = build_task_package("org.example.tokpres", "1.0.0", 1, false);
-    let detail = upload_and_install(&state, pkg, None, vec![]).await;
+    let detail = upload_and_install(&state, pkg, vec![]).await;
     enable_plugin_ok(&state, &detail.id, detail.revision, "en-tp").await;
     let p_en = state
         .plugins()
@@ -677,7 +667,7 @@ async fn state_reset_unresolved_cmd_preserves_consent_and_missing_schema_fails_c
     enable_dev_mode(&state).await;
 
     let pkg = build_task_package("org.example.srcons", "1.0.0", 1, false);
-    let p_dis = upload_and_install(&state, pkg, None, vec![]).await;
+    let p_dis = upload_and_install(&state, pkg, vec![]).await;
     let unk = plant_disabled_guard_op(&state, &p_dis.id, p_dis.revision, "src-dis-unk");
     let sr_prep = prepare_state_reset_ok(&state, &p_dis.id).await;
     let sr_reauth = issue_reauth(&state, ReauthPurpose::PluginStateReset).await;

@@ -71,25 +71,12 @@ fn concurrent_null_plugin_idempotency_is_atomic_and_request_identity_is_complete
 }
 
 #[test]
-fn canonical_subjects_isolate_endpoint_keys_issuer_and_plugin_tasks() {
+fn canonical_subjects_isolate_host_users_and_deny_task_management() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    let user = domain::UserId::new();
-    let key = uuid::Uuid::new_v4();
     let subjects = [
-        PluginSubject::User(user),
-        PluginSubject::EndpointKey {
-            key_id: key,
-            issuer_user_id: user,
-        },
-        PluginSubject::EndpointKey {
-            key_id: uuid::Uuid::new_v4(),
-            issuer_user_id: user,
-        },
-        PluginSubject::EndpointKey {
-            key_id: key,
-            issuer_user_id: domain::UserId::new(),
-        },
+        PluginSubject::User(domain::UserId::new()),
+        PluginSubject::User(domain::UserId::new()),
     ];
     for (index, subject) in subjects.iter().enumerate() {
         let accepted = store

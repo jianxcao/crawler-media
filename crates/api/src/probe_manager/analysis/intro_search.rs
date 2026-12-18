@@ -4,6 +4,9 @@ use marker::{SampleWindow, SegmentKind};
 pub(in crate::probe_manager) struct KindSearch {
     pub kind: SegmentKind,
     pub windows: Vec<SampleWindow>,
+    /// Physical attempts from previous jobs that owned this same search.
+    #[serde(default)]
+    pub prior_attempts: usize,
     pub pending: Option<SampleWindow>,
     #[serde(default)]
     pub pending_phase: Option<String>,
@@ -16,6 +19,7 @@ impl KindSearch {
         Self {
             kind,
             windows: vec![],
+            prior_attempts: 0,
             pending: Some(window),
             pending_phase: Some(phase.to_string()),
             terminal_reason: None,

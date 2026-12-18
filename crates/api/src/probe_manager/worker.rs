@@ -34,22 +34,28 @@ async fn next_metadata_work(
             _ = wait_for_shutdown(manager) => return None,
             guard = manager.metadata_receiver.lock() => guard,
         };
-        let mut rx = manager.metadata_rx.lock().take()?;
-        let id = tokio::select! {
-            _ = wait_for_shutdown(manager) => return None,
-            id = rx.recv() => id,
-        };
-        let id = id?;
-        *manager.metadata_rx.lock() = Some(rx);
-        let pending = MetadataStageGuard(manager.clone());
-        if manager.background_is_paused()
-            && manager.fingerprint_dispatch_paused()
-            && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id)
-        {
-            manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
-            continue;
+        let preferred = manager.playback_dispatch_ready.notified();
+        tokio::pin!(preferred);
+        preferred.as_mut().enable();
+        if manager.playback_dispatch.lock().is_empty() {
+            let mut rx = manager.metadata_rx.lock().take()?;
+            let ordinary = tokio::select! {
+                _ = wait_for_shutdown(manager) => return None,
+                _ = preferred => None,
+                id = rx.recv() => Some(id?),
+            };
+            *manager.metadata_rx.lock() = Some(rx);
+            if let Some(id) = ordinary {
+                manager.playback_dispatch.lock().ordinary_head = Some(id);
+            }
         }
+        // Do not commit to the buffered ordinary head before capacity opens.
+        // A playback request arriving while this worker waits gets the next slot.
         let permit = metadata_permit(manager).await?;
+        let Some(id) = manager.playback_dispatch.lock().pop() else {
+            continue;
+        };
+        let pending = MetadataStageGuard(manager.clone());
         if manager.background_is_paused()
             && manager.fingerprint_dispatch_paused()
             && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id)

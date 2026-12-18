@@ -22,10 +22,7 @@ fn runtime_payloads_and_results_preserve_domain_across_restart() {
         .unwrap();
     let global = enable(&store, &install(&store, "org.example.global", &[]));
     let global = store.issue_plugin_state_authority(&global, None).unwrap();
-    let subject = PluginSubject::EndpointKey {
-        key_id: uuid::Uuid::new_v4(),
-        issuer_user_id: domain::UserId::new(),
-    };
+    let subject = PluginSubject::User(domain::UserId::new());
     let input = request(&p, subject.clone(), "result");
     let command_a = fixture_command(&store, &aa, Some(a.id));
     let command_b = fixture_command(&store, &bb, Some(b.id));

@@ -21,9 +21,7 @@ use plugin_host::Invocation;
 use serde_json::{Value, json};
 use support::NoopFetcher;
 use support::plugin_http_support::{
-    ADMIN_PASS, HttpEnv, TOKEN, assert_ok,
-    pkg::{TestSigningKey, build_stored_zip},
-    req_json,
+    ADMIN_PASS, HttpEnv, TOKEN, assert_ok, pkg::build_stored_zip, req_json,
 };
 
 const INDEXER_WASM: &[u8] = include_bytes!("../../plugin-host/tests/fixtures/indexer_fixture.wasm");
@@ -238,28 +236,24 @@ fn seed_r9_site(store: &Store, name: &str, url: &str, pid: &str, enabled: bool) 
     site_id
 }
 
-fn build_r9_browser_pkg(pid: &str, key: &TestSigningKey) -> (Vec<u8>, String) {
+fn build_r9_browser_pkg(pid: &str) -> Vec<u8> {
     let manifest = format!(
         "manifest_version = 1\nid = \"{pid}\"\nname = \"R9B\"\nversion = \"1.0.0\"\napi = \"1.0.0\"\nlicense = \"MIT\"\nauthors = [\"t\"]\ndescription = \"d\"\nconfig_schema = \"config.schema.json\"\nstate_schema = 1\ncredential_binding = \"invocation-site\"\n[[components]]\nid = \"fixture\"\nentry = \"indexer.wasm\"\nworld = \"crawler:plugin/indexer-plugin@1.0.0\"\npermissions = [\"http\", \"http:site-auth\", \"read:sites\", \"browser:search\", \"indexer:provide\"]\n[[components.indexers]]\nid = \"fixture\"\nname = \"Fixture\"\nkind = \"pt\"\ncapabilities = [\"search\", \"rss\", \"detail\", \"resolve-download\", \"user-stats\", \"categories\"]\nsite_schema = \"site.schema.json\"\n"
     );
     let schema = r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
-    let pkg_bytes = build_stored_zip(&[
+    build_stored_zip(&[
         ("plugin.toml", manifest.as_bytes()),
         ("config.schema.json", schema.as_bytes()),
         ("site.schema.json", schema.as_bytes()),
         ("indexer.wasm", INDEXER_WASM),
-    ]);
-    let sig = key.sign_package(&pkg_bytes);
-    (pkg_bytes, sig)
+    ])
 }
 
 #[tokio::test]
 async fn browser_adapter_blocks_localhost_and_zero_self_api_and_disabled_sites() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(91);
-    env.pin_trust_key(&key, "r9-bkey-1").await;
     let pid = "org.example.r9-browser-gate";
-    let (pkg_bytes, sig) = build_r9_browser_pkg(pid, &key);
+    let pkg_bytes = build_r9_browser_pkg(pid);
 
     let self_port = 18765u16;
     let store = env.state.store();
@@ -291,9 +285,7 @@ async fn browser_adapter_blocks_localhost_and_zero_self_api_and_disabled_sites()
             );
         }
     }
-    let inst = env
-        .install_pkg(&pkg_bytes, Some(&sig), Value::Array(grants))
-        .await;
+    let inst = env.install_pkg(&pkg_bytes, Value::Array(grants)).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r9-bg-en")
         .await;
 
@@ -374,10 +366,8 @@ async fn browser_adapter_blocks_localhost_and_zero_self_api_and_disabled_sites()
 #[tokio::test]
 async fn browser_adapter_preserves_subpath_and_blocks_cross_origin_wait_fill_click() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(92);
-    env.pin_trust_key(&key, "r9-bkey-2").await;
     let pid = "org.example.r9-browser-nav";
-    let (pkg_bytes, sig) = build_r9_browser_pkg(pid, &key);
+    let pkg_bytes = build_r9_browser_pkg(pid);
 
     let store = env.state.store();
     let sub_site = seed_r9_site(&store, "SubSite", "https://pt.example/nexus", pid, true);
@@ -390,7 +380,7 @@ async fn browser_adapter_preserves_subpath_and_blocks_cross_origin_wait_fill_cli
         {"capability": "browser:search", "scope": {"Site": sub_site.to_string()}, "sensitive": true},
         {"capability": "indexer:provide", "scope": {"Site": sub_site.to_string()}, "sensitive": true}
     ]);
-    let inst = env.install_pkg(&pkg_bytes, Some(&sig), grants).await;
+    let inst = env.install_pkg(&pkg_bytes, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r9-bn-en")
         .await;
 

@@ -25,7 +25,6 @@ function makeDetail(overrides: Record<string, unknown> = {}) {
     effective_grants: [],
     active_operation_id: null,
     failure_reason: null,
-    signing_key_id: null,
     state_schema: 1,
     credential_bound: false,
     task_count: 2,
@@ -54,7 +53,6 @@ export function liveServer(t: TestContext) {
   const server = {
     detail: makeDetail(),
     values: { name: "original" },
-    secretConfigured: false,
     tasks: [task("check-in"), task("disabled", false)],
     pageSize: 50,
     truncateSnapshot: false,
@@ -85,7 +83,6 @@ export function liveServer(t: TestContext) {
     schema_revision: "schema-1",
     values: server.values,
     task_revision_change,
-    secrets: { api_key: { configured: server.secretConfigured } },
   });
   const error = (status: number, message: string) => Response.json(
     { ok: false, error: { code: "plugin.error", message } }, { status },
@@ -116,7 +113,6 @@ export function liveServer(t: TestContext) {
         schema_revision: "schema-1",
         schema: { type: "object", properties: {
           name: { type: "string", title: "名称" },
-          api_key: { type: "string", title: "API 密钥", writeOnly: true },
         } },
       });
       if (path === "/tasks") {
@@ -160,7 +156,6 @@ export function liveServer(t: TestContext) {
       if (detail.enabled) return error(409, "插件未停用");
       if (server.validationError) return error(400, server.validationError);
       server.values = body.values;
-      if (body.secrets?.api_key?.action === "replace") server.secretConfigured = true;
       detail.revision += 1;
       detail.config_revision += 1;
       const checkIn = server.tasks.find(({ id }) => id === "check-in");

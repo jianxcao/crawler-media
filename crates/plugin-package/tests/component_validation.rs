@@ -1,8 +1,6 @@
 mod common;
 
-use common::{
-    ZipEntrySpec, build_zip, dev_policy, minimal_config_schema_json, minimal_hook_manifest_toml,
-};
+use common::{ZipEntrySpec, build_zip, minimal_config_schema_json, minimal_hook_manifest_toml};
 use plugin_package::{PackageError, validate_cmplugin_bytes};
 
 const POLICY_WASM: &[u8] = include_bytes!("../../plugin-host/tests/fixtures/policy.wasm");
@@ -78,7 +76,7 @@ input_schema = "schemas/endpoint.schema.json"
         ZipEntrySpec::stored("components/endpoint_fixture.wasm", ENDPOINT_WASM),
     ]);
 
-    let pkg = validate_cmplugin_bytes(&zip, dev_policy())
+    let pkg = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default())
         .expect("real Component Model wasm fixtures must be accepted");
     assert_eq!(pkg.components.len(), 3);
     assert_eq!(pkg.components[0].wasm_bytes, POLICY_WASM);
@@ -97,7 +95,7 @@ fn comp_02_core_wasm_v1_rejected() {
         ZipEntrySpec::stored("components/policy.wasm", CORE_WASM_V1),
     ]);
 
-    let err = validate_cmplugin_bytes(&zip, dev_policy())
+    let err = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default())
         .expect_err("Core WASM v1 module must be rejected");
     assert!(
         matches!(err, PackageError::InvalidManifest(_)),

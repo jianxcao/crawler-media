@@ -139,7 +139,7 @@ fn build_site_cfg_task_zip(id: &str, version: &str) -> (Vec<u8>, String) {
 }
 
 async fn install_and_enable(env: &HttpEnv, pid: &str, zip: &[u8], grants: Value) {
-    let rev = env.install_pkg(zip, None, grants).await["revision"]
+    let rev = env.install_pkg(zip, grants).await["revision"]
         .as_i64()
         .unwrap();
     env.enable_plugin(pid, rev, &format!("en-{}", Uuid::new_v4().simple()))
@@ -194,7 +194,7 @@ async fn exec_up_http(
 
 async fn install_v1(env: &HttpEnv, pid: &str) -> i64 {
     let zip = pkg::build_task_package(pid, "1.0.0", 1, false);
-    env.install_pkg(&zip, None, json!([])).await["revision"]
+    env.install_pkg(&zip, json!([])).await["revision"]
         .as_i64()
         .unwrap()
 }
@@ -207,7 +207,7 @@ async fn build_item1_specs(env: &HttpEnv) -> (Vec<u8>, String, Vec<(String, i64,
         "org.example.r2u",
     );
     let zip_i = pkg::build_task_package(pi, "1.0.0", 1, false);
-    let uid_i = env.upload_pkg(&zip_i, None, "up-i").await["upload_id"]
+    let uid_i = env.upload_pkg(&zip_i, "up-i").await["upload_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -241,7 +241,7 @@ async fn build_item1_specs(env: &HttpEnv) -> (Vec<u8>, String, Vec<(String, i64,
 
     let rev_u = install_v1(env, pu).await;
     let zip_u2 = pkg::build_task_package(pu, "1.1.0", 2, false);
-    let uid_u2 = env.upload_pkg(&zip_u2, None, "up-u2").await["upload_id"]
+    let uid_u2 = env.upload_pkg(&zip_u2, "up-u2").await["upload_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -255,13 +255,6 @@ async fn build_item1_specs(env: &HttpEnv) -> (Vec<u8>, String, Vec<(String, i64,
     let prep_u = &assert_ok(st_pu, &b_pu, StatusCode::ACCEPTED)["result"];
     let reauth_u = env.reauth("plugin:upgrade").await;
 
-    let key = pkg::TestSigningKey::generate(901);
-    let pinned = env.pin_trust_key(&key, "r2-k").await;
-    let (kid, krev) = (
-        pinned["key_id"].as_str().unwrap(),
-        pinned["revision"].as_i64().unwrap(),
-    );
-    let reauth_k = env.reauth("trust-key:revoke").await;
     let reauth_up = env.reauth("plugin:upload").await;
 
     let specs = vec![
@@ -285,11 +278,6 @@ async fn build_item1_specs(env: &HttpEnv) -> (Vec<u8>, String, Vec<(String, i64,
             rev_u,
             json!({ "preparation_id": prep_u["preparation_id"], "consent_token": prep_u["consent_token"], "grants": [], "state_policy": "reset", "target_config_digest": prep_u["target_config_digest"], "reauth_token": reauth_u }),
         ),
-        (
-            format!("/api/v1/plugin-trust-keys/{kid}/revoke"),
-            krev,
-            json!({ "reason": "rotate", "reauth_token": reauth_k }),
-        ),
     ];
     (zip_i, reauth_up, specs)
 }
@@ -303,7 +291,6 @@ async fn slice_d_r2_item1_tokens_not_burned_before_app_write_commit() {
         actor_user_id: admin_id(),
         upload_id: Uuid::new_v4(),
         cmplugin_bytes: zip_i.clone(),
-        signature_text: None,
         expected_sha256: None,
         reauth_token: tok,
         idempotency_key: format!("up-busy-{tag}"),
@@ -335,9 +322,8 @@ async fn slice_d_r2_item1_tokens_not_burned_before_app_write_commit() {
             .unwrap();
     });
     entered_rx.recv().unwrap();
-    let [f0, f1, f2, f3, f4] =
-        std::array::from_fn(|i| env.send(post(&specs[i], format!("b1-{i}"))));
-    let (r_up, o0, o1, o2, o3, o4) = tokio::join!(
+    let [f0, f1, f2, f3] = std::array::from_fn(|i| env.send(post(&specs[i], format!("b1-{i}"))));
+    let (r_up, o0, o1, o2, o3) = tokio::join!(
         env.state
             .plugins()
             .stage_upload(&env.state, mk_up(reauth_up.clone(), 1)),
@@ -345,12 +331,11 @@ async fn slice_d_r2_item1_tokens_not_burned_before_app_write_commit() {
         f1,
         f2,
         f3,
-        f4,
     );
     let _ = release_tx.send(());
     holder.join().unwrap();
     assert_eq!(r_up.unwrap_err().status_and_code(), (503, "runtime.busy"));
-    for (st, _, b) in [o0, o1, o2, o3, o4] {
+    for (st, _, b) in [o0, o1, o2, o3] {
         assert_err(st, &b, StatusCode::SERVICE_UNAVAILABLE, "runtime.busy");
     }
 
@@ -678,7 +663,7 @@ async fn slice_d_r2_item4_upgrade_validate_before_register_and_failed_gc() {
     let rev1 = install_v1(&env, pid).await;
     let zip2 =
         pkg::build_task_package_custom(pid, "1.1.0", 1, false, Some("reject"), false, &["kv"]);
-    let up2 = env.upload_pkg(&zip2, None, "up-gc-v2").await;
+    let up2 = env.upload_pkg(&zip2, "up-gc-v2").await;
     let (v2_hash, u2) = (
         up2["hash"].as_str().unwrap().to_string(),
         up2["upload_id"].as_str().unwrap().to_string(),
@@ -751,10 +736,10 @@ async fn slice_d_r2_item5_upgrade_validates_config_object_grants() {
     let pid = "org.example.upcfg";
     let (zip1, sr) = build_site_cfg_task_zip(pid, "1.0.0");
     let (zip2, _) = build_site_cfg_task_zip(pid, "1.1.0");
-    let rev1 = env.install_pkg(&zip1, None, json!([])).await["revision"]
+    let rev1 = env.install_pkg(&zip1, json!([])).await["revision"]
         .as_i64()
         .unwrap();
-    let u2 = env.upload_pkg(&zip2, None, "up-cfg-v2").await["upload_id"]
+    let u2 = env.upload_pkg(&zip2, "up-cfg-v2").await["upload_id"]
         .as_str()
         .unwrap()
         .to_string();

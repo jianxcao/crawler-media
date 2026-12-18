@@ -4,7 +4,7 @@ mod plugin_http_support;
 use axum::http::StatusCode;
 use plugin_http_support::{
     ADMIN_PASS, HttpEnv, TOKEN, assert_err, assert_ok, assert_paged, build_21m_pkg, etag, location,
-    pkg::{TestSigningKey, build_task_package, build_task_package_custom},
+    pkg::{build_task_package, build_task_package_custom},
     req_json, req_multipart,
 };
 use serde_json::json;
@@ -56,161 +56,7 @@ async fn reauth_validates_password_and_purpose() {
 }
 
 #[tokio::test]
-async fn trust_keys_prepare_and_create_if_match() {
-    let env = HttpEnv::new().await;
-    let k1 = TestSigningKey::generate(101);
-    let (st_p, _, b_p) = env
-        .send(req_json(
-            "POST",
-            "/api/v1/plugin-trust-keys/prepare",
-            Some(TOKEN),
-            &[],
-            Some(json!({ "public_key": k1.public_key_str, "label": "Key One" })),
-        ))
-        .await;
-    let prep = assert_ok(st_p, &b_p, StatusCode::OK);
-    let reauth = env.reauth("trust-key:create").await;
-    let create_body = json!({
-        "label": "Key One", "public_key": prep["public_key"], "fingerprint": prep["fingerprint"],
-        "consent_token": prep["consent_token"], "reauth_token": reauth,
-    });
-    let (st_428, _, b_428) = env
-        .send(req_json(
-            "POST",
-            "/api/v1/plugin-trust-keys",
-            Some(TOKEN),
-            &[("idempotency-key", "tk-missing-im")],
-            Some(create_body.clone()),
-        ))
-        .await;
-    assert_err(
-        st_428,
-        &b_428,
-        StatusCode::PRECONDITION_REQUIRED,
-        "plugin.precondition_required",
-    );
-
-    let (st_409, _, b_409) = env
-        .send(req_json(
-            "POST",
-            "/api/v1/plugin-trust-keys",
-            Some(TOKEN),
-            &[("if-match", "\"1\""), ("idempotency-key", "tk-bad-im")],
-            Some(create_body.clone()),
-        ))
-        .await;
-    assert_err(
-        st_409,
-        &b_409,
-        StatusCode::CONFLICT,
-        "plugin.revision_conflict",
-    );
-
-    let (st_c, h_c, b_c) = env
-        .send(req_json(
-            "POST",
-            "/api/v1/plugin-trust-keys",
-            Some(TOKEN),
-            &[("if-match", "\"0\""), ("idempotency-key", "tk-ok-1")],
-            Some(create_body),
-        ))
-        .await;
-    assert_ok(st_c, &b_c, StatusCode::CREATED);
-    assert_eq!(etag(&h_c), "\"1\"");
-}
-
-#[tokio::test]
-async fn trust_keys_list_cursor_pagination_and_query_validation() {
-    let env = HttpEnv::new().await;
-    env.pin_trust_key(&TestSigningKey::generate(101), "Key One")
-        .await;
-    env.pin_trust_key(&TestSigningKey::generate(102), "Key Two")
-        .await;
-
-    let mut seen_labels = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let uri = match &cursor {
-            Some(c) => format!("/api/v1/plugin-trust-keys?limit=1&cursor={c}"),
-            None => "/api/v1/plugin-trust-keys?limit=1".to_string(),
-        };
-        let (st, _, body) = env
-            .send(req_json("GET", &uri, Some(TOKEN), &[], None))
-            .await;
-        let (items, next) = assert_paged(st, &body);
-        assert_eq!(items.len(), 1);
-        seen_labels.push(items[0]["label"].as_str().unwrap().to_string());
-        match next {
-            Some(c) => cursor = Some(c),
-            None => break,
-        }
-    }
-    assert!(seen_labels.contains(&"Key One".to_string()));
-    assert!(seen_labels.contains(&"Key Two".to_string()));
-    assert_eq!(seen_labels.len(), 2);
-
-    for bad_q in ["limit=0", "limit=201", "offset=0", "cursor="] {
-        let (st_b, _, b_b) = env
-            .send(req_json(
-                "GET",
-                &format!("/api/v1/plugin-trust-keys?{bad_q}"),
-                Some(TOKEN),
-                &[],
-                None,
-            ))
-            .await;
-        assert_err(st_b, &b_b, StatusCode::BAD_REQUEST, "plugin.invalid_input");
-    }
-}
-
-#[tokio::test]
-async fn trust_key_revoke_drains_signed_plugin() {
-    let env = HttpEnv::new().await;
-    let k1 = TestSigningKey::generate(103);
-    let key_view = env.pin_trust_key(&k1, "Revoke Key").await;
-    let key_id = key_view["key_id"].as_str().unwrap().to_string();
-
-    let pkg = build_task_package("org.example.tkrev", "1.0.0", 1, false);
-    let sig = k1.sign_package(&pkg);
-    let detail = env.install_pkg(&pkg, Some(&sig), json!([])).await;
-    env.enable_plugin(
-        "org.example.tkrev",
-        detail["revision"].as_i64().unwrap(),
-        "en-tk",
-    )
-    .await;
-
-    let rev_reauth = env.reauth("trust-key:revoke").await;
-    let (st_rev, h_rev, b_rev) = env
-        .send(req_json(
-            "POST",
-            &format!("/api/v1/plugin-trust-keys/{key_id}/revoke"),
-            Some(TOKEN),
-            &[("if-match", "\"1\""), ("idempotency-key", "tk-rev-1")],
-            Some(json!({ "reason": "compromised", "reauth_token": rev_reauth })),
-        ))
-        .await;
-    let op = assert_ok(st_rev, &b_rev, StatusCode::ACCEPTED);
-    assert!(location(&h_rev).starts_with("/api/v1/plugin-operations/"));
-    assert_eq!(op["state"], "succeeded");
-
-    let (st_pg, _, b_pg) = env
-        .send(req_json(
-            "GET",
-            "/api/v1/plugins/org.example.tkrev",
-            Some(TOKEN),
-            &[],
-            None,
-        ))
-        .await;
-    assert_eq!(
-        assert_ok(st_pg, &b_pg, StatusCode::OK)["lifecycle"],
-        "disabled"
-    );
-}
-
-#[tokio::test]
-async fn developer_mode_enable_and_disable_cascade_drains_unsigned() {
+async fn developer_mode_enable_and_disable_cascade_drains_development_packages() {
     let env = HttpEnv::new().await;
     let settings = env.enable_dev_mode().await;
     let s_rev = settings["revision"].as_i64().unwrap();
@@ -267,11 +113,11 @@ async fn developer_mode_enable_and_disable_cascade_drains_unsigned() {
 }
 
 #[tokio::test]
-async fn multipart_upload_signature_and_sha_checks() {
+async fn multipart_upload_rejects_legacy_fields_and_bad_sha() {
     let env = HttpEnv::new().await;
     let pkg = build_task_package("org.example.up", "1.0.0", 1, false);
 
-    // Unsigned local admin upload succeeds without developer mode as signature_status="local"
+    // Local admin upload succeeds without developer mode.
     let r1 = env.reauth("plugin:upload").await;
     let u1 = Uuid::new_v4().to_string();
     let (st_unsig, _, b_unsig) = env
@@ -288,57 +134,28 @@ async fn multipart_upload_signature_and_sha_checks() {
         ))
         .await;
     let up_local = assert_ok(st_unsig, &b_unsig, StatusCode::CREATED);
-    assert_eq!(up_local["signature_status"], "local");
+    assert_eq!(up_local["hash"], format!("{:x}", Sha256::digest(&pkg)));
 
-    // Explicit untrusted signature MUST still be rejected with 403
-    let untrusted = TestSigningKey::generate(199);
-    let bad_sig = untrusted.sign_package(&pkg);
-    let r_bad = env.reauth("plugin:upload").await;
-    let u_bad = Uuid::new_v4().to_string();
-    let (st_untr, _, b_untr) = env
+    let legacy_token = env.reauth("plugin:upload").await;
+    let legacy_upload = Uuid::new_v4().to_string();
+    let (st, _, _) = env
         .send(req_multipart(
             "/api/v1/plugin-uploads",
             Some(TOKEN),
-            &[("if-match", "\"0\""), ("idempotency-key", "up-untr-sig")],
-            "----B1B",
             &[
-                ("upload_id", None, u_bad.as_bytes()),
+                ("if-match", "\"0\""),
+                ("idempotency-key", "legacy-signature-field"),
+            ],
+            "----LegacyFieldBoundary",
+            &[
+                ("upload_id", None, legacy_upload.as_bytes()),
                 ("file", Some("p.cmplugin"), &pkg),
-                ("signature", Some("p.minisig"), bad_sig.as_bytes()),
-                ("reauth_token", None, r_bad.as_bytes()),
+                ("signature", Some("legacy.txt"), b"obsolete field"),
+                ("reauth_token", None, legacy_token.as_bytes()),
             ],
         ))
         .await;
-    assert_err(
-        st_untr,
-        &b_untr,
-        StatusCode::FORBIDDEN,
-        "plugin.untrusted_key",
-    );
-
-    let big_sig = vec![b'a'; 64 * 1024 + 1];
-    let r2 = env.reauth("plugin:upload").await;
-    let u2 = Uuid::new_v4().to_string();
-    let (st_sb, _, b_sb) = env
-        .send(req_multipart(
-            "/api/v1/plugin-uploads",
-            Some(TOKEN),
-            &[("if-match", "\"0\""), ("idempotency-key", "up-sigbig")],
-            "----B2",
-            &[
-                ("upload_id", None, u2.as_bytes()),
-                ("file", Some("p.cmplugin"), &pkg),
-                ("signature", Some("p.minisig"), &big_sig),
-                ("reauth_token", None, r2.as_bytes()),
-            ],
-        ))
-        .await;
-    assert_err(
-        st_sb,
-        &b_sb,
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "plugin.signature_too_large",
-    );
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 
     let r3 = env.reauth("plugin:upload").await;
     let u3 = Uuid::new_v4().to_string();
@@ -439,7 +256,7 @@ async fn round32_sensitive_diff_install_marks_only_sensitive_additions() {
             "read:sites",
         ],
     );
-    let upload = env.upload_pkg(&pkg, None, "install-review-upload").await;
+    let upload = env.upload_pkg(&pkg, "install-review-upload").await;
     let (status, _, body) = env
         .send(req_json(
             "POST",
@@ -520,9 +337,9 @@ async fn upload_replay_and_install_prepare_execute_and_list_plugins() {
         "plugin.invalid_input",
     );
 
-    env.install_pkg(&pkg, None, json!([])).await;
+    env.install_pkg(&pkg, json!([])).await;
     let pkg_b = build_task_package("org.example.inst2", "1.0.0", 1, false);
-    env.install_pkg(&pkg_b, None, json!([])).await;
+    env.install_pkg(&pkg_b, json!([])).await;
 
     let (st_lp, _, b_lp) = env
         .send(req_json(

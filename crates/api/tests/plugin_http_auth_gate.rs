@@ -12,7 +12,6 @@ async fn unauthenticated_requests_return_401_across_plugin_routes() {
     let env = HttpEnv::new().await;
     let routes = [
         ("GET", "/api/v1/plugins", None),
-        ("GET", "/api/v1/plugin-trust-keys", None),
         ("GET", "/api/v1/settings/plugins", None),
         (
             "POST",
@@ -49,18 +48,12 @@ async fn member_requests_return_403_across_plugin_routes() {
     let routes = [
         ("GET", "/api/v1/plugins", None),
         ("GET", "/api/v1/plugins/org.example.p", None),
-        ("GET", "/api/v1/plugin-trust-keys", None),
         ("GET", "/api/v1/settings/plugins", None),
         ("GET", &format!("/api/v1/plugin-operations/{op_id}"), None),
         (
             "POST",
             "/api/v1/plugin-reauth",
             Some(json!({ "password": ADMIN_PASS, "purpose": "plugin:upload" })),
-        ),
-        (
-            "POST",
-            "/api/v1/plugin-trust-keys/prepare",
-            Some(json!({ "public_key": "k", "label": "l" })),
         ),
         (
             "POST",
@@ -95,11 +88,11 @@ async fn member_requests_return_403_across_plugin_routes() {
 }
 
 #[tokio::test]
-async fn write_gate_read_only_allows_gets_and_five_readonly_posts() {
+async fn write_gate_read_only_allows_gets_and_readonly_posts() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.gate", "1.0.0", 1, false);
-    env.install_pkg(&pkg, None, json!([])).await;
+    env.install_pkg(&pkg, json!([])).await;
     let (st_sc, _, b_sc) = env
         .send(req_json(
             "GET",
@@ -119,10 +112,6 @@ async fn write_gate_read_only_allows_gets_and_five_readonly_posts() {
         (
             "/api/v1/plugin-reauth",
             json!({ "password": ADMIN_PASS, "purpose": "plugin:upload" }),
-        ),
-        (
-            "/api/v1/plugin-trust-keys/prepare",
-            json!({ "public_key": plugin_http_support::pkg::TestSigningKey::generate(7).public_key_str, "label": "k" }),
         ),
         (
             "/api/v1/plugins/org.example.gate/config/validate",
@@ -148,7 +137,6 @@ async fn write_gate_read_only_allows_gets_and_five_readonly_posts() {
         "/api/v1/plugins/org.example.gate",
         "/api/v1/plugins/org.example.gate/config",
         "/api/v1/settings/plugins",
-        "/api/v1/plugin-trust-keys",
     ] {
         let (st, _, resp) = env
             .send(req_json("GET", path, Some(TOKEN), &[], None))
@@ -163,7 +151,7 @@ async fn write_gate_read_only_blocks_mutating_routes_including_prepares() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.gatew", "1.0.0", 1, false);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
+    let detail = env.install_pkg(&pkg, json!([])).await;
     let if_match = format!("\"{}\"", detail["revision"].as_i64().unwrap());
     let (st_sc, _, b_sc) = env
         .send(req_json(
@@ -273,74 +261,8 @@ async fn write_gate_maintenance_busy_returns_503_retry_after_on_writes() {
 }
 
 #[tokio::test]
-async fn secrets_reauth_tokens_and_passwords_are_redacted_everywhere() {
+async fn failed_reauth_does_not_echo_password() {
     let env = HttpEnv::new().await;
-    env.enable_dev_mode().await;
-    let pkg = build_task_package("org.example.redact", "1.0.0", 1, true);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
-    let rev = detail["revision"].as_i64().unwrap();
-
-    let (st_sc, _, b_sc) = env
-        .send(req_json(
-            "GET",
-            "/api/v1/plugins/org.example.redact/config-schema",
-            Some(TOKEN),
-            &[],
-            None,
-        ))
-        .await;
-    let schema_rev = assert_ok(st_sc, &b_sc, StatusCode::OK)["schema_revision"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let secret_val = "super-secret-api-token-98765";
-    let (st_put, _, b_put) = env
-        .send(req_json(
-            "PUT",
-            "/api/v1/plugins/org.example.redact/config",
-            Some(TOKEN),
-            &[
-                ("if-match", &format!("\"{rev}\"")),
-                ("idempotency-key", "cfg-secret-put"),
-            ],
-            Some(json!({
-                "schema_revision": schema_rev,
-                "values": { "mode": "prod" },
-                "secrets": { "api_secret": { "action": "replace", "value": secret_val } }
-            })),
-        ))
-        .await;
-    let put_data = assert_ok(st_put, &b_put, StatusCode::OK);
-    assert!(!b_put.to_string().contains(secret_val));
-    assert_eq!(put_data["secrets"]["api_secret"]["configured"], true);
-
-    let (st_get, _, b_get) = env
-        .send(req_json(
-            "GET",
-            "/api/v1/plugins/org.example.redact/config",
-            Some(TOKEN),
-            &[],
-            None,
-        ))
-        .await;
-    assert_ok(st_get, &b_get, StatusCode::OK);
-    assert!(!b_get.to_string().contains(secret_val));
-
-    let (st_aud, _, b_aud) = env
-        .send(req_json(
-            "GET",
-            "/api/v1/plugins/org.example.redact/audit",
-            Some(TOKEN),
-            &[],
-            None,
-        ))
-        .await;
-    let aud_str = b_aud.to_string();
-    assert_eq!(st_aud, StatusCode::OK);
-    assert!(!aud_str.contains(secret_val));
-    assert!(!aud_str.contains(ADMIN_PASS));
-
     let wrong_pw = "wrong-secret-password-xyz";
     let (st_re, _, b_re) = env
         .send(req_json(

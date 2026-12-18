@@ -134,3 +134,37 @@ fn search_movie_year_passes_year_and_parses_popularity_votes_and_strips_zero_wid
     assert_eq!(episodes[0].name.as_deref(), Some("第一集"));
     assert_eq!(episodes[0].overview.as_deref(), Some("分集简介。"));
 }
+
+#[test]
+fn translation_fallback_skips_invisible_and_blank_candidates_per_field() {
+    struct DetailCatalog;
+    impl CatalogGet for DetailCatalog {
+        fn get(&self, path: &str) -> Result<String, TmdbError> {
+            let top = path.starts_with("/movie/2?");
+            let empty = path.starts_with("/movie/3?");
+            Ok(serde_json::json!({
+                "id": 1, "title": "Film",
+                "overview": if top { "Top overview" } else { " " },
+                "tagline": if top { "Top tagline" } else { "\u{200b}" },
+                "translations": { "translations": [
+                    {"iso_639_1":"zh","iso_3166_1":"CN","data":{"overview":"\u{200b}","tagline":""}},
+                    {"iso_639_1":"zh","iso_3166_1":"TW","data":{"overview":" ","tagline":if empty { " " } else { " 可用标语 " }}},
+                    {"iso_639_1":"en","iso_3166_1":"US","data":{"overview":if empty { "\u{feff}" } else { " English " },"tagline":" "}}
+                ]}
+            }).to_string())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let client = Tmdb::new_at(DetailCatalog, &tmp.path().join("catalog.db"), 100).unwrap();
+    for (id, overview, tagline) in [
+        ("1", Some("English"), Some("可用标语")),
+        ("2", Some("Top overview"), Some("Top tagline")),
+        ("3", None, None),
+    ] {
+        let result = client
+            .details_with_meta(domain::MediaKind::Movie, id)
+            .unwrap();
+        assert_eq!(result.overview.as_deref(), overview, "movie {id} overview");
+        assert_eq!(result.tagline.as_deref(), tagline, "movie {id} tagline");
+    }
+}

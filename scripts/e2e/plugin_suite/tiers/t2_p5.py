@@ -13,7 +13,7 @@ from ._helpers import (
     ensure_site,
     poll_library_operation,
     restart_and_relogin,
-    setup_signed_plugin_ready,
+    setup_local_plugin_ready,
     trigger_job,
     uniq,
     unwrap_list,
@@ -36,7 +36,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t2_f19_path_traversal_blocked(ctx: TestContext) -> None:
         lib = ensure_library(ctx)
         ctx.call_phase1("PUT", f"/api/v1/libraries/{lib['id']}/default")
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('t2tr1')}",
             kind="hook",
@@ -65,7 +65,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t2_f19_root_id_preserved(ctx: TestContext) -> None:
         lib = ensure_library(ctx)
         ctx.call_phase1("PUT", f"/api/v1/libraries/{lib['id']}/default")
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('t2tr2')}",
             kind="hook",
@@ -104,7 +104,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t2_f19_root_paths_race_cas(ctx: TestContext) -> None:
         lib = ensure_library(ctx)
         ctx.call_phase1("PUT", f"/api/v1/libraries/{lib['id']}/default")
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('t2tr3')}",
             kind="hook",
@@ -156,7 +156,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t2_f19_no_lease_deadlock_on_hook_error(ctx: TestContext) -> None:
         lib = ensure_library(ctx)
         ctx.call_phase1("PUT", f"/api/v1/libraries/{lib['id']}/default")
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('t2tr4')}",
             kind="hook",
@@ -189,7 +189,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f19_nested_library_deepest_root(ctx: TestContext) -> None:
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('t2tr5')}",
             kind="hook",
@@ -347,7 +347,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         pt = ctx.new_pt_site()
         qb = ctx.new_qbit()
         dl = ensure_downloader(ctx, qb.url)
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('evt0')}",
             kind="hook",
@@ -385,7 +385,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         qb = ctx.new_qbit()
         dl = ensure_downloader(ctx, qb.url)
         ensure_site(ctx, pt.url, profile_id="pterclub")
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('evtdedup')}",
             kind="hook",
@@ -421,7 +421,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         qb = ctx.new_qbit()
         dl = ensure_downloader(ctx, qb.url)
         ensure_site(ctx, pt.url, profile_id="pterclub")
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('evtwc')}",
             kind="hook",
@@ -455,7 +455,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         qb = ctx.new_qbit()
         dl = ensure_downloader(ctx, qb.url)
         ensure_site(ctx, pt.url, profile_id="pterclub")
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('evtung')}",
             kind="hook",
@@ -491,7 +491,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         qb = ctx.new_qbit()
         dl = ensure_downloader(ctx, qb.url)
         ensure_site(ctx, pt.url, profile_id="pterclub")
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('evtpoi')}",
             kind="hook",
@@ -500,7 +500,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             http_rules=[{"origin": pt.url, "path_prefix": "/", "methods": ["POST"]}],
             enable=True,
         )
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('evtok')}",
             kind="hook",

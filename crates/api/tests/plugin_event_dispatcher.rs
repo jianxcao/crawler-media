@@ -131,7 +131,7 @@ priority = 10
         .iter()
         .map(|cap| json!({ "capability": cap, "scope": "Global", "sensitive": false }))
         .collect();
-    let inst = env.install_pkg(&pkg_bytes, None, json!(grants)).await;
+    let inst = env.install_pkg(&pkg_bytes, json!(grants)).await;
     if enable {
         let rev = inst["revision"].as_i64().unwrap();
         env.enable_plugin(plugin_id, rev, &format!("en-{plugin_id}"))

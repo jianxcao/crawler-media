@@ -4,15 +4,7 @@ from __future__ import annotations
 import uuid
 
 from ..lib.client import ApiError
-from ..lib.fixtures import (
-    NEGATIVE_CMPLUGIN_KINDS,
-    build_negative_cmplugin,
-    build_overflow_torrent,
-    build_torrent_bytes,
-    generate_minisign_keypair,
-    sign_cmplugin_sha256,
-    verify_minisign,
-)
+from ..lib.fixtures import NEGATIVE_CMPLUGIN_KINDS, build_negative_cmplugin, build_overflow_torrent, build_torrent_bytes
 from . import (
     SuiteRegistry,
     TestContext,
@@ -92,7 +84,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         id="T2-F01-SMOKE-02",
         tier=2,
         feature_id=1,
-        name="Negative .cmplugin structural hazards, tampered minisign, and .torrent i64 overflow boundary",
+        name="Negative .cmplugin structural hazards, and .torrent i64 overflow boundary",
         self_test=True,
     )
     def test_t2_fixture_boundaries(ctx: TestContext) -> None:
@@ -104,11 +96,6 @@ def register_cases(registry: SuiteRegistry) -> None:
             bad_zip = build_negative_cmplugin(kind)
             assert len(bad_zip) > 22, f"Negative fixture {kind} produced invalid short bytes"
 
-        kp = generate_minisign_keypair(seed=b"\x22" * 32)
-        t = build_torrent_bytes(name="boundary-file", length=4096)
-        tampered_sig = sign_cmplugin_sha256(t.bytes, kp, hashed=True, tamper_sig=True)
-        ver = verify_minisign(bytes.fromhex(t.bytes_digest), tampered_sig, kp.public_key_text)
-        assert not ver.valid
 
         ov = build_overflow_torrent()
         assert ov.verified_total_bytes == 2 ** 63

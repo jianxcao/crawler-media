@@ -124,9 +124,8 @@ pub(super) async fn prepare_upgrade(
                     use_schema_defaults: w.body.target_config.use_schema_defaults,
                     schema_revision: w.body.target_config.schema_revision,
                     values: w.body.target_config.values,
-                    secrets: w.body.target_config.secrets,
                 },
-                site_id: w.body.site_id,
+
                 state_policy: w.body.state_policy,
                 reset_scopes,
                 expected_revision: w.expected_revision,
@@ -161,7 +160,7 @@ pub(super) async fn execute_upgrade(
                 state_policy: w.body.state_policy,
                 target_config_digest: w.body.target_config_digest,
                 reauth_token: w.body.reauth_token,
-                trust_ui: w.body.trust_ui,
+
                 expected_revision: w.expected_revision,
                 idempotency_key: w.idempotency_key,
                 request: w.request,

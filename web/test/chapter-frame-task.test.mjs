@@ -207,3 +207,26 @@ test('a marker clear supersedes a generation read already in flight, even when t
   assert.deepEqual(f.updates.chapters, [['kept']]);
   assert.equal(f.time.pending(), 0);
 });
+
+test('terminal generation rediscovers replacement after marker change', async () => {
+  for (const empty of [false, true]) {
+    const post = deferred(); let posts = 0;
+    const pendingReads = [];
+    const f = fixture(async (identity) => {
+      pendingReads.push(identity);
+      return { task: task({ task_id: 'b', state: identity ? 'completed' : 'queued' }), empty: false };
+    }, async () => [pendingReads.at(-1)?.task_id === 'b' ? 'new image' : 'old image']);
+    const generation = f.session.generate(() => { posts++; return post.promise; });
+    await f.session.discover({ storedOnly: true });
+    post.resolve({ task: empty ? null : task({ state: 'completed' }), empty });
+    await generation;
+    assert.equal(f.updates.tasks.at(-1)?.task_id, 'b');
+    assert.equal(f.time.pending(), 1);
+    await f.time.fire();
+    assert.deepEqual(f.updates.chapters.at(-1), ['new image']);
+    assert.deepEqual(pendingReads, [undefined, { task_id: 'b', generation: 'g' }]);
+    assert.equal(f.time.pending(), 0);
+    assert.equal(posts, 1);
+    f.session.stop();
+  }
+});

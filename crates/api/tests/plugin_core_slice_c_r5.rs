@@ -224,7 +224,7 @@ priority = 10
         ("policy.wasm", wasm_bytes),
     ]);
     let grants = json!([{ "capability": cap, "scope": "Global", "sensitive": false }]);
-    let inst = env.install_pkg(&zip, None, grants).await;
+    let inst = env.install_pkg(&zip, grants).await;
     env.enable_plugin(id, inst["revision"].as_i64().unwrap(), &format!("en-{id}"))
         .await;
 }

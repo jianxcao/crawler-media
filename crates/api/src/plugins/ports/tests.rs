@@ -213,8 +213,8 @@ fn begin_invocation_propagates_and_enforces_real_plugin_invocation_role() {
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "unused".into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: false,
     };
@@ -312,8 +312,8 @@ pub(super) fn setup_enabled_plugin(
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "unused".into(),
-        signing_key_id: None,
-        signature_status: "development".into(),
+
+        package_source: "development".into(),
         ui_metadata_ref: None,
         credential_bound: false,
     };
@@ -684,3 +684,103 @@ pub(super) fn seed_boost_fact(
 
 #[path = "tests_boost.rs"]
 mod tests_boost;
+
+#[test]
+fn runtime_config_get_materializes_defaults_without_overwriting_explicit_falsy_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(dir.path().join("data")).unwrap());
+    let state = crate::ApiState::new_arc(
+        store.clone(),
+        "fixture-token".into(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
+        Arc::new(NoopFetcher),
+        Arc::new(downloader::MemoryDownloader::new(dir.path().join("dl"))),
+    )
+    .unwrap();
+    let schema = serde_json::json!({
+        "type":"object", "additionalProperties":false,
+        "properties":{
+            "mode":{"type":"string","default":"ok"},
+            "option":{"type":"boolean","default":true},
+            "count":{"type":"integer","default":50}
+        },
+        "required":["mode","option","count"]
+    });
+    let schema_revision = plugin_package::validate_config_schema(&schema)
+        .unwrap()
+        .schema_revision()
+        .to_string();
+    let defaults = serde_json::json!({"mode":"ok","option":true,"count":50});
+    let explicit = serde_json::json!({"mode":"","option":false,"count":0});
+    for (suffix, saved, expected) in [
+        ("defaults", None, &defaults),
+        ("saved", Some(&explicit), &explicit),
+    ] {
+        let pid = format!("org.example.runtime-config.{suffix}");
+        let package = store::plugins::PluginVersionMetadata {
+            plugin_id: pid.clone(),
+            package_hash: format!("digest-{suffix}"),
+            version: "1.0.0".into(),
+            manifest_json: "{}".into(),
+            config_schema_json: schema.to_string(),
+            state_schema: "1".into(),
+            artifact_path: "unused".into(),
+            package_source: "local".into(),
+            ui_metadata_ref: None,
+            credential_bound: false,
+        };
+        let mut plugin = store.register_plugin_version(&package, 0).unwrap();
+        if let Some(values) = saved {
+            plugin = store
+                .save_plugin_config(&pid, plugin.revision, &schema_revision, values)
+                .unwrap();
+        }
+        let transition = store
+            .begin_plugin_lifecycle(&pid, plugin.revision, uuid::Uuid::new_v4(), true)
+            .unwrap();
+        let enabled = store
+            .finalize_plugin_lifecycle(&store::plugins::PluginLifecycleObservation {
+                plugin_id: pid.clone(),
+                operation_id: transition.active_operation_id.unwrap(),
+                revision: transition.revision,
+                generation: transition.generation,
+                workers_exited: true,
+                unknown_effects_reconciled: true,
+                validation_succeeded: true,
+            })
+            .unwrap();
+        let authority = store.issue_plugin_state_authority(&enabled, None).unwrap();
+        let ports = StoreHostPorts::default();
+        let mut inv = Invocation::new(&pid, Duration::from_secs(1));
+        inv.role = GuestRole::Task;
+        let _guard = ports.register(
+            inv.id().to_string(),
+            ActiveInvocation {
+                deps: HostDeps::from_state(&state),
+                auth: ActiveAuth::Runtime {
+                    authority,
+                    grants: vec![],
+                    invocation_site: None,
+                },
+                subject: PluginSubject::Task {
+                    plugin_id: pid.clone(),
+                    task_id: "test".into(),
+                },
+                cause: PluginCommandCause::root("fixture-read-config"),
+                role: PluginInvocationRole::Task,
+                manifest_http: Arc::new(Vec::new()),
+                max_response_bytes: None,
+            },
+        );
+        let read = ports.config_get(&inv).unwrap();
+        assert_eq!(read.revision, u64::from(saved.is_some()));
+        assert_eq!(
+            &serde_json::from_str::<serde_json::Value>(&read.validated_json).unwrap(),
+            expected
+        );
+        assert_eq!(
+            store.get_plugin_config(&pid).unwrap().is_some(),
+            saved.is_some()
+        );
+    }
+}

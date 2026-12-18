@@ -11,6 +11,9 @@ use tokio::sync::mpsc;
 
 #[path = "dispatch/pending.rs"]
 mod pending;
+mod playback;
+
+pub(super) use playback::PlaybackDispatch;
 
 use super::{ProbeManager, ProbeUnit, probe};
 use crate::scrape_store::ScrapeStoreExt;
@@ -131,6 +134,7 @@ impl ProbeManager {
         }
         self.shutdown_drain.lock().take();
         self.seen.lock().clear();
+        *self.playback_dispatch.lock() = PlaybackDispatch::default();
         self.clear_paused_exempt_jobs();
         if self.metadata_pending.swap(0, Ordering::SeqCst) > 0 {
             self.metadata_idle_generation.fetch_add(1, Ordering::AcqRel);
@@ -464,7 +468,7 @@ impl ProbeManager {
     /// Drain unstarted metadata items buffered in the in-memory channel without
     /// touching SQLite, active reads, or the independent fingerprint channel.
     pub(super) fn drain_metadata_dispatch(&self) {
-        let metadata_drained = {
+        let mut metadata_drained = {
             let mut guard = self.metadata_rx.lock();
             let mut ids = Vec::new();
             if let Some(rx) = guard.as_mut() {
@@ -474,6 +478,11 @@ impl ProbeManager {
             }
             ids
         };
+        {
+            let mut priority = self.playback_dispatch.lock();
+            metadata_drained.extend(priority.preferred.drain(..));
+            metadata_drained.extend(priority.ordinary_head.take());
+        }
         if !metadata_drained.is_empty() {
             let mut seen = self.seen.lock();
             for id in &metadata_drained {

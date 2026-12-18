@@ -2,11 +2,10 @@ mod common;
 
 use common::sha256_hex;
 use plugin_package::{
-    ArchiveEntryMeta, PackageError, SecretWriteAction, validate_config_schema,
-    validate_manifest_toml, validate_ui_manifest,
+    ArchiveEntryMeta, PackageError, validate_config_schema, validate_manifest_toml,
+    validate_ui_manifest,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
 
 fn base_hook_manifest(extra: &str) -> String {
     format!(
@@ -74,7 +73,7 @@ fn hard_01_ref_sibling_property_redeclaration_rejected() {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "token": { "type": "string", "writeOnly": true, "minLength": 16 }
+                    "label": { "type": "string", "minLength": 16 }
                 }
             }
         },
@@ -84,7 +83,7 @@ fn hard_01_ref_sibling_property_redeclaration_rejected() {
             "auth": {
                 "$ref": "#/$defs/AuthBase",
                 "properties": {
-                    "token": { "type": "string" }
+                    "label": { "type": "string" }
                 }
             }
         }
@@ -100,7 +99,7 @@ fn hard_01_ref_sibling_property_redeclaration_rejected() {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "token": { "type": "string", "writeOnly": true, "minLength": 16 }
+                    "label": { "type": "string", "minLength": 16 }
                 }
             }
         },
@@ -109,9 +108,9 @@ fn hard_01_ref_sibling_property_redeclaration_rejected() {
         "properties": {
             "auth": {
                 "$ref": "#/$defs/AuthBase",
-                "default": { "token": "leaked" },
+                "default": { "label": "example default label" },
                 "properties": {
-                    "token": { "type": "string" }
+                    "label": { "type": "string" }
                 }
             }
         }
@@ -127,13 +126,13 @@ fn hard_01_ref_sibling_property_redeclaration_rejected() {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "token": { "type": "string", "writeOnly": true }
+                    "label": { "type": "string" }
                 }
             }
         },
         "$ref": "#/$defs/RootBase",
         "properties": {
-            "token": { "type": "string" }
+            "label": { "type": "string" }
         }
     });
     assert!(matches!(
@@ -170,7 +169,7 @@ fn hard_02_ref_disjoint_sibling_properties_and_target_required() {
             "Base": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["token"],
+                "required": ["label"],
                 "properties": {
                     "host": { "type": "string" }
                 }
@@ -183,81 +182,45 @@ fn hard_02_ref_disjoint_sibling_properties_and_target_required() {
             "auth": {
                 "$ref": "#/$defs/Base",
                 "properties": {
-                    "token": { "type": "string", "writeOnly": true, "minLength": 16 }
+                    "label": { "type": "string", "minLength": 16 }
                 }
             }
         }
     });
     let nested = validate_config_schema(&nested_raw).expect("disjoint extension must pass");
-    assert_eq!(nested.secret_fields().len(), 1);
-    assert_eq!(nested.secret_fields()[0].key, "auth.token");
-    assert!(nested.secret_fields()[0].required);
-
-    let err_req = nested
-        .resolve_config_write(
-            &json!({ "auth": { "host": "https://a.test" } }),
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-        )
+    let err = nested
+        .validate_values(&json!({"auth": {"host": "https://a.test"}}), false)
         .unwrap_err();
     assert!(
-        err_req
-            .iter()
-            .any(|e| e.code == "required" && e.path == "/secrets/auth.token")
+        err.iter()
+            .any(|e| e.code == "required" && e.path == "/values/auth/label")
     );
-
-    let mut short_actions = BTreeMap::new();
-    short_actions.insert(
-        "auth.token".into(),
-        SecretWriteAction::Replace("short".into()),
-    );
-    let err_min = nested
-        .resolve_config_write(
-            &json!({ "auth": { "host": "https://a.test" } }),
-            &short_actions,
-            &BTreeSet::new(),
-        )
+    let err = nested
+        .validate_values(&json!({"auth": {"label": "short"}}), false)
         .unwrap_err();
     assert!(
-        err_min
-            .iter()
-            .any(|e| e.code == "minLength" && e.path == "/secrets/auth.token")
-    );
-
-    let mut ok_actions = BTreeMap::new();
-    ok_actions.insert(
-        "auth.token".into(),
-        SecretWriteAction::Replace("valid-16-char-tok".into()),
+        err.iter()
+            .any(|e| e.code == "minLength" && e.path == "/values/auth/label")
     );
     nested
-        .resolve_config_write(
-            &json!({ "auth": { "host": "https://a.test" } }),
-            &ok_actions,
-            &BTreeSet::new(),
-        )
-        .expect("valid secret length must pass");
+        .validate_values(&json!({"auth": {"label": "sample-long-label"}}), false)
+        .unwrap();
 
     let root_raw = json!({
         "$defs": {
             "RootBase": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["api_key"]
+                "required": ["profile"]
             }
         },
         "$ref": "#/$defs/RootBase",
         "properties": {
-            "api_key": { "type": "string", "writeOnly": true }
+            "profile": { "type": "string" }
         }
     });
     let root_schema = validate_config_schema(&root_raw).expect("root disjoint ref must pass");
-    assert_eq!(root_schema.secret_fields().len(), 1);
-    assert!(root_schema.secret_fields()[0].required);
-    assert!(
-        root_schema
-            .resolve_config_write(&json!({}), &BTreeMap::new(), &BTreeSet::new())
-            .is_err()
-    );
+    assert!(root_schema.validate_values(&json!({}), false).is_err());
 }
 
 #[test]
@@ -267,7 +230,7 @@ fn hard_02b_ref_multihop_target_required() {
             "Base": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["token"]
+                "required": ["label"]
             },
             "Mid": {
                 "$ref": "#/$defs/Base"
@@ -279,13 +242,20 @@ fn hard_02b_ref_multihop_target_required() {
             "auth": {
                 "$ref": "#/$defs/Mid",
                 "properties": {
-                    "token": { "type": "string", "writeOnly": true }
+                    "label": { "type": "string" }
                 }
             }
         }
     });
     let multihop = validate_config_schema(&multihop_raw).expect("multi-hop ref must pass");
-    assert!(multihop.secret_fields()[0].required);
+    let errors = multihop
+        .validate_values(&json!({"auth": {}}), false)
+        .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.code == "required" && e.path == "/values/auth/label")
+    );
 }
 
 #[test]

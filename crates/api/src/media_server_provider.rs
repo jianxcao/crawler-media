@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use media_server::provider::{
     AuthenticateError, MediaItemSnapshot, MediaPerson, MediaServerProvider, PlaybackClientInfo,
-    PlaybackEvent, QueryError, ServerItemPage, ServerItemQuery, ServerLibrary, ServerUser,
-    SubtitleDeliveryError, UserMarksError,
+    PlaybackEvent, QueryError, ResolvedVideoStream, ServerItemPage, ServerItemQuery, ServerLibrary,
+    ServerUser, SubtitleDeliveryError, UserMarksError,
 };
 
 use crate::subtitle_delivery::SubtitleServiceError;
@@ -674,20 +674,37 @@ impl MediaServerProvider for ApiServerProvider {
         play_session_id: Option<&str>,
         device_id: Option<&str>,
     ) -> Result<Option<(PathBuf, bool)>, String> {
+        self.prepare_video_stream(user_id, id, media_source_id, play_session_id, device_id)
+            .await
+            .map(|stream| stream.map(|source| (source.path, source.is_strm)))
+    }
+
+    async fn prepare_video_stream(
+        &self,
+        user_id: UserId,
+        id: &str,
+        media_source_id: Option<&str>,
+        play_session_id: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<Option<ResolvedVideoStream>, String> {
         let id = id.to_owned();
         let media_source_id = media_source_id.map(str::to_owned);
         let play_session_id = play_session_id.map(str::to_owned);
         let device_id = device_id.map(str::to_owned);
-        self.run_sync(move |provider| {
-            provider.resolve_stream_source_bound_sync(
-                user_id,
-                &id,
-                media_source_id.as_deref(),
-                play_session_id.as_deref(),
-                device_id.as_deref(),
-            )
-        })
-        .await?
+        let stream = self
+            .run_sync(move |provider| {
+                provider.resolve_stream_source_bound_sync(
+                    user_id,
+                    &id,
+                    media_source_id.as_deref(),
+                    play_session_id.as_deref(),
+                    device_id.as_deref(),
+                )
+            })
+            .await??;
+        Ok(stream.map(|(file, is_strm)| {
+            playback::resolved_video_stream(self.state.clone(), file, is_strm)
+        }))
     }
 
     async fn is_device_revoked(&self, user_id: UserId, device_id: &str) -> Result<bool, String> {

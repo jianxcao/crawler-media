@@ -14,7 +14,6 @@ pub enum PluginStatePolicy {
 pub struct PluginUpgradeConfig {
     pub schema_revision: String,
     pub values: serde_json::Value,
-    pub secret_scope_updates: Vec<(PluginSecurityScope, Vec<PluginSecretUpdate>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -79,34 +78,7 @@ fn validate_upgrade_config(cfg: &PluginUpgradeConfig) -> Result<String, StoreErr
     if cfg.schema_revision.is_empty() || cfg.schema_revision.len() > 128 {
         return Err(PluginError::Invalid("invalid config schema revision").into());
     }
-    let mut seen = std::collections::BTreeSet::new();
-    for (scope, updates) in &cfg.secret_scope_updates {
-        let scope_key = scope.key()?;
-        for update in updates {
-            super::state::valid_key(&update.key)?;
-            if !seen.insert((scope_key.clone(), update.key.as_str())) {
-                return Err(PluginError::Invalid("duplicate secret key").into());
-            }
-            if matches!(&update.change, PluginSecretChange::Replace(b) if b.len() > 65536) {
-                return Err(PluginError::Invalid("secret exceeds object limit").into());
-            }
-        }
-    }
     Ok(serde_json::to_string(&cfg.values)?)
-}
-
-fn validate_upgrade_secret_scopes(
-    app: &App<'_>,
-    cfg: &PluginUpgradeConfig,
-    credential_bound: bool,
-) -> Result<(), StoreError> {
-    for (scope, _) in &cfg.secret_scope_updates {
-        if scope.site_id().is_some() != credential_bound {
-            return Err(PluginError::Denied.into());
-        }
-        scope.validate(app, false)?;
-    }
-    Ok(())
 }
 
 fn clear_scopes(
@@ -177,26 +149,6 @@ fn apply_upgrade_config(
         "INSERT INTO plugin_configs VALUES (?1,?2,?3,?4) ON CONFLICT(plugin_id) DO UPDATE SET schema_revision=excluded.schema_revision,config_revision=excluded.config_revision,public_json=excluded.public_json",
         params![plugin_id, cfg.schema_revision, next_config_revision, json],
     )?;
-    for (scope, updates) in &cfg.secret_scope_updates {
-        let scope_key = scope.key()?;
-        for update in updates {
-            match &update.change {
-                PluginSecretChange::Keep => {}
-                PluginSecretChange::Replace(bytes) => {
-                    tx.execute(
-                        "INSERT INTO plugin_config_secrets VALUES (?1,?2,?3,?4) ON CONFLICT(plugin_id,security_scope,key) DO UPDATE SET value=excluded.value",
-                        params![plugin_id, scope_key, update.key, bytes],
-                    )?;
-                }
-                PluginSecretChange::Clear => {
-                    tx.execute(
-                        "DELETE FROM plugin_config_secrets WHERE plugin_id=?1 AND security_scope=?2 AND key=?3",
-                        params![plugin_id, scope_key, update.key],
-                    )?;
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -249,7 +201,6 @@ impl App<'_> {
         }
 
         let next_config_rev = if let (Some(cfg), Some(json)) = (&req.target_config, &config_json) {
-            validate_upgrade_secret_scopes(self, cfg, target_version.credential_bound)?;
             let next = p.config_revision + 1;
             apply_upgrade_config(&tx, &req.plugin_id, next, cfg, json)?;
             next

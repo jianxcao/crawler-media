@@ -15,49 +15,10 @@ import uuid
 import zipfile
 
 from ..lib.client import ApiClient, ApiError
-from ..lib.fixtures import (
-    build_cmplugin,
-    build_dishonest_torrent,
-    build_negative_cmplugin,
-    build_secret_config_schema,
-    build_torrent_bytes,
-    generate_minisign_keypair,
-    sign_cmplugin_sha256,
-    verify_minisign,
-)
+from ..lib.fixtures import build_cmplugin, build_dishonest_torrent, build_negative_cmplugin, build_standard_config_schema, build_torrent_bytes
 from ..lib.instance import InstanceSupervisor
 from . import SuiteRegistry, TestContext
-from ._helpers import (
-    assert_api_error,
-    create_member_client,
-    create_subscribe,
-    disable_plugin,
-    enable_plugin,
-    ensure_downloader,
-    ensure_library,
-    ensure_plugin_enabled,
-    ensure_site,
-    extract_prep_grants,
-    grant_site_browser_permission,
-    grant_ui_trust,
-    make_temp_web_dir,
-    obtain_reauth,
-    pin_trust_key,
-    poll_operation,
-    post_multipart_phase1,
-    prepare_and_install_plugin,
-    put_browser_settings,
-    resolve_bin_path,
-    restart_and_relogin,
-    run_plugin_cli,
-    set_developer_mode,
-    setup_signed_plugin_ready,
-    trigger_job,
-    uniq,
-    unwrap_items,
-    unwrap_list,
-    upload_cmplugin,
-)
+from ._helpers import assert_api_error, create_member_client, create_subscribe, disable_plugin, enable_plugin, ensure_downloader, ensure_library, ensure_plugin_enabled, ensure_site, extract_prep_grants, grant_site_browser_permission, grant_ui_trust, make_temp_web_dir, obtain_reauth, poll_operation, post_multipart_phase1, prepare_and_install_plugin, put_browser_settings, resolve_bin_path, restart_and_relogin, run_plugin_cli, set_developer_mode, setup_local_plugin_ready, trigger_job, uniq, unwrap_items, unwrap_list, upload_cmplugin
 from .t1_p5 import _set_watch_intake, _wait_for_webhooks, poll_operation_removal
 from .t1_p6 import _find_first_party_plugin
 
@@ -335,13 +296,11 @@ def register_cases(registry: SuiteRegistry) -> None:
         id="T3-P01",
         tier=3,
         feature_id=1,
-        name="Archive compression (Deflate+Store) + Minisign/DevMode policy + Schema/UI manifest validation",
+        name="Archive compression (Deflate+Store) + Upload SHA-256 + Schema/UI manifest validation",
         self_test=False,
         related_features=(1, 2, 3),
     )
-    def test_t3_p01_archive_minisign_devmode_manifest(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pin_trust_key(ctx, kp, label=uniq("t3p01"))
+    def test_t3_p01_archive_sha256_manifest(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('t3p01')}"
         pkg = build_cmplugin(
             plugin_id=pid,
@@ -349,12 +308,8 @@ def register_cases(registry: SuiteRegistry) -> None:
             include_ui=True,
             compress_overrides={"LICENSE": zipfile.ZIP_STORED},
         )
-        sig = sign_cmplugin_sha256(pkg.bytes, kp, hashed=True)
-        up = upload_cmplugin(ctx, pkg.bytes, sig_text=sig)
+        up = upload_cmplugin(ctx, pkg.bytes)
         assert up.get("hash") == pkg.sha256_hex, f"Upload hash mismatch: {up!r}"
-        assert up.get("signature_status") in ("signed", "trusted", "verified"), (
-            f"Expected verified signature_status, got {up!r}"
-        )
         prep_op = ctx.call_phase1(
             "POST",
             "/api/v1/plugin-installations/prepare",
@@ -367,23 +322,9 @@ def register_cases(registry: SuiteRegistry) -> None:
         prep = prep_done.get("result") or prep_done
         assert prep.get("package_hash") == pkg.sha256_hex, f"Expected package_hash match, got {prep!r}"
 
-        # Unsigned valid package must be rejected while developer_mode is disabled
-        _safe_restore_developer_mode(ctx, False)
-        unsigned_pkg = build_cmplugin(plugin_id=f"org.example.{uniq('t3p01u')}", kind="hook")
-        assert_api_error(
-            lambda: upload_cmplugin(ctx, unsigned_pkg.bytes, sig_text=None),
-            (401, 403),
-            label="unsigned upload when developer_mode=False",
-        )
-
-        # With developer_mode=True, valid unsigned succeeds, while archive/schema/UI hazards still fail
+        # Development mode does not bypass package validation.
         try:
             set_developer_mode(ctx, True)
-            up_dev = upload_cmplugin(ctx, unsigned_pkg.bytes, sig_text=None)
-            assert up_dev.get("hash") == unsigned_pkg.sha256_hex, f"Dev upload mismatch: {up_dev!r}"
-            assert up_dev.get("signature_status") in ("unsigned", "development"), (
-                f"Expected unsigned/development status, got {up_dev!r}"
-            )
             reauth = obtain_reauth(ctx, purpose="plugin:upload")
             for hazard in ("zip_bomb", "invalid_schema_recursive_ref", "invalid_ui_wrong_sha256"):
                 bad_bytes = build_negative_cmplugin(hazard)
@@ -403,85 +344,23 @@ def register_cases(registry: SuiteRegistry) -> None:
         finally:
             _safe_restore_developer_mode(ctx, False)
 
-    @registry.case(
-        id="T3-P02",
-        tier=3,
-        feature_id=2,
-        name="Minisign trust key revocation drains enabled plugin and blocks re-enable and new uploads",
-        self_test=False,
-        related_features=(2, 4, 6),
-    )
-    def test_t3_p02_revoke_key_drains_and_blocks(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pinned = pin_trust_key(ctx, kp, label=uniq("t3p02"))
-        key_id = _require_dict_key(pinned, "key_id", "pin_trust_key")
-        pid = f"org.example.{uniq('t3p02')}"
-        pkg = build_cmplugin(plugin_id=pid, kind="hook")
-        try:
-            p1, _ = prepare_and_install_plugin(ctx, pkg, kp=kp, pin_key=False)
-            enabled = enable_plugin(ctx, pid, revision=int(_require_dict_key(p1, "revision", "install")))
-            prev_gen = int(_require_dict_key(enabled, "generation", "enable"))
-
-            reauth_rev = obtain_reauth(ctx, purpose="trust-key:revoke")
-            rev_op = ctx.call_phase1(
-                "POST",
-                f"/api/v1/plugin-trust-keys/{key_id}/revoke",
-                json_body={"reason": "pairwise-revoke", "reauth_token": reauth_rev},
-                if_match=str(_require_dict_key(pinned, "revision", "pinned key")),
-                idempotency_key=uniq("t3p02rev"),
-            )
-            assert poll_operation(ctx, _require_dict_key(rev_op, "operation_id", "revoke key"))["state"] == "succeeded"
-
-            keys = _list_all_paginated(ctx, "/api/v1/plugin-trust-keys", "trust keys")
-            matched_keys = [k for k in keys if isinstance(k, dict) and k.get("key_id") == key_id]
-            assert len(matched_keys) == 1 and matched_keys[0].get("status") == "revoked", (
-                f"Expected revoked key {key_id}, got {matched_keys!r}"
-            )
-
-            drained = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}")
-            assert drained.get("lifecycle") == "disabled", f"Expected drained disabled, got {drained!r}"
-            assert int(drained.get("generation", 0)) > prev_gen, (
-                f"Expected generation bump after drain ({prev_gen} -> {drained!r})"
-            )
-
-            assert_api_error(
-                lambda: ctx.call_phase1(
-                    "POST",
-                    f"/api/v1/plugins/{pid}/enable",
-                    json_body={},
-                    if_match=str(drained["revision"]),
-                    idempotency_key=uniq("t3p02reen"),
-                ),
-                (403, 409),
-                label="re-enable plugin signed by revoked key",
-            )
-
-            pkg2 = build_cmplugin(plugin_id=f"org.example.{uniq('t3p02b')}", kind="hook")
-            sig2 = sign_cmplugin_sha256(pkg2.bytes, kp, hashed=True)
-            assert_api_error(
-                lambda: upload_cmplugin(ctx, pkg2.bytes, sig_text=sig2),
-                (401, 403),
-                label="upload signed by revoked key",
-            )
-        finally:
-            _safe_cleanup_plugin(ctx, pid)
 
     @registry.case(
         id="T3-P03",
         tier=3,
         feature_id=3,
-        name="Secret config schema (profile_label) + /config/validate & redaction + lifecycle edit lock",
+        name="Ordinary config schema + /config/validate + lifecycle edit lock",
         self_test=False,
         related_features=(3, 8, 6),
     )
-    def test_t3_p03_secret_config_validate_and_lifecycle_lock(ctx: TestContext) -> None:
+    def test_t3_p03_config_validate_and_lifecycle_lock(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('t3p03')}"
         try:
-            _, _, p0 = setup_signed_plugin_ready(
+            _,  p0 = setup_local_plugin_ready(
                 ctx,
                 plugin_id=pid,
                 kind="hook",
-                schema_override=build_secret_config_schema(),
+                schema_override=build_standard_config_schema(),
                 enable=False,
             )
             cfg0 = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}/config")
@@ -505,14 +384,13 @@ def register_cases(registry: SuiteRegistry) -> None:
                 f"/config/validate must not mutate config_revision: {cfg_after_val!r}"
             )
 
-            secret_val = "p3-secret-token-77"
             put_res = ctx.call_phase1(
                 "PUT",
                 f"/api/v1/plugins/{pid}/config",
                 json_body={
                     "schema_revision": schema_rev,
                     "values": {"profile_label": "prod-1", "dry_run": False, "threshold": 42},
-                    "secrets": {"api_token": {"action": "replace", "value": secret_val}},
+
                 },
                 if_match=str(rev0),
                 idempotency_key=uniq("t3p03put"),
@@ -520,22 +398,9 @@ def register_cases(registry: SuiteRegistry) -> None:
             assert int(put_res.get("config_revision", put_res.get("revision", 0))) > cfg_rev0, (
                 f"Expected config_revision increment, got {put_res!r}"
             )
-            put_secs = _require_dict_key(put_res, "secrets", "PUT /config")
-            put_tok = _require_dict_key(put_secs, "api_token", "PUT /config secrets")
-            assert isinstance(put_tok, dict) and put_tok.get("configured") is True, (
-                f"Expected configured api_token in {put_res!r}"
-            )
-            assert secret_val not in str(put_res), "Secret leaked in PUT /config response"
-
+            assert put_res.get("values") == {"profile_label": "prod-1", "dry_run": False, "threshold": 42}
             cfg1 = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}/config")
-            cfg1_secs = _require_dict_key(cfg1, "secrets", "GET /config")
-            cfg1_tok = _require_dict_key(cfg1_secs, "api_token", "GET /config secrets")
-            assert isinstance(cfg1_tok, dict) and cfg1_tok.get("configured") is True, (
-                f"Expected configured api_token in {cfg1!r}"
-            )
-            assert secret_val not in str(cfg1), "Secret leaked in GET /config response"
-            audit = unwrap_list(ctx.call_phase1("GET", f"/api/v1/plugins/{pid}/audit?limit=50"), "audit")
-            assert secret_val not in str(audit), "Secret leaked in plugin audit"
+            assert cfg1.get("values") == put_res.get("values")
 
             enable_plugin(ctx, pid)
             assert_api_error(
@@ -545,7 +410,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                     json_body={
                         "schema_revision": schema_rev,
                         "values": {"profile_label": "prod-2", "dry_run": True, "threshold": 10},
-                        "secrets": {},
+
                     },
                     if_match=str(cfg1["revision"]),
                     idempotency_key=uniq("t3p03lock"),
@@ -562,133 +427,15 @@ def register_cases(registry: SuiteRegistry) -> None:
                 json_body={
                     "schema_revision": schema_rev,
                     "values": {"profile_label": "prod-2", "dry_run": True, "threshold": 10},
-                    "secrets": {"api_token": {"action": "keep"}},
+
                 },
                 if_match=str(cfg2["revision"]),
                 idempotency_key=uniq("t3p03keep"),
             )
-            kept_secs = _require_dict_key(kept, "secrets", "PUT /config keep")
-            kept_tok = _require_dict_key(kept_secs, "api_token", "PUT /config keep secrets")
-            assert isinstance(kept_tok, dict) and kept_tok.get("configured") is True
-            assert secret_val not in str(kept)
+            assert kept.get("values") == {"profile_label": "prod-2", "dry_run": True, "threshold": 10}
         finally:
             _safe_cleanup_plugin(ctx, pid)
 
-    @registry.case(
-        id="T3-P04",
-        tier=3,
-        feature_id=4,
-        name="Publisher key rotation across upgrade keeps active plugin enabled and blocks stale-key rollback",
-        self_test=False,
-        related_features=(4, 2, 7),
-    )
-    def test_t3_p04_key_rotation_and_stale_rollback_block(ctx: TestContext) -> None:
-        pid = f"org.example.{uniq('t3p04')}"
-        kp1 = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        kp2 = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pinned1 = pin_trust_key(ctx, kp1, label=uniq("t3p04k1"))
-        pin_trust_key(ctx, kp2, label=uniq("t3p04k2"))
-        pkg1 = build_cmplugin(plugin_id=pid, version="1.0.0", state_schema=1, kind="hook")
-        try:
-            p1, _ = prepare_and_install_plugin(ctx, pkg1, kp=kp1, pin_key=False)
-            enable_plugin(ctx, pid, revision=int(p1["revision"]))
-            cfg0 = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}/config")
-            schema_rev = str(cfg0["schema_revision"])
-
-            pkg2 = build_cmplugin(plugin_id=pid, version="1.1.0", state_schema=1, kind="hook")
-            up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp2, hashed=True))
-            p_dis = disable_plugin(ctx, pid)
-            prep_op = ctx.call_phase1(
-                "POST",
-                f"/api/v1/plugins/{pid}/upgrades/prepare",
-                json_body={
-                    "upload_id": up2["upload_id"],
-                    "version": "1.1.0",
-                    "state_policy": "preserve",
-                    "target_config": {"schema_revision": schema_rev, "values": {}, "secrets": {}},
-                },
-                if_match=str(p_dis["revision"]),
-                idempotency_key=uniq("t3p04up"),
-            )
-            prep = (poll_operation(ctx, _require_dict_key(prep_op, "operation_id", "upgrades/prepare")).get("result")) or {}
-            digest = _extract_target_config_digest(prep)
-            up_op = ctx.call_phase1(
-                "POST",
-                f"/api/v1/plugins/{pid}/upgrade",
-                json_body={
-                    "preparation_id": _require_dict_key(prep, "preparation_id", "prep"),
-                    "consent_token": _require_dict_key(prep, "consent_token", "prep"),
-                    "grants": extract_prep_grants(prep),
-                    "state_policy": "preserve",
-                    "target_config_digest": digest,
-                },
-                if_match=str(p_dis["revision"]),
-                idempotency_key=uniq("t3p04exec"),
-            )
-            assert poll_operation(ctx, _require_dict_key(up_op, "operation_id", "upgrade"))["state"] == "succeeded"
-            p2 = enable_plugin(ctx, pid)
-            assert p2.get("version") == "1.1.0", f"Expected version 1.1.0, got {p2!r}"
-
-            keys = _list_all_paginated(ctx, "/api/v1/plugin-trust-keys", "trust keys")
-            assert any(int(k.get("associated_package_count", 0)) >= 1 for k in keys if isinstance(k, dict)), (
-                f"Expected associated_package_count >= 1 in {keys!r}"
-            )
-
-            reauth_rev = obtain_reauth(ctx, purpose="trust-key:revoke")
-            rev_op = ctx.call_phase1(
-                "POST",
-                f"/api/v1/plugin-trust-keys/{pinned1['key_id']}/revoke",
-                json_body={"reason": "rotate-out", "reauth_token": reauth_rev},
-                if_match=str(pinned1["revision"]),
-                idempotency_key=uniq("t3p04rev"),
-            )
-            assert poll_operation(ctx, _require_dict_key(rev_op, "operation_id", "revoke kp1"))["state"] == "succeeded"
-
-            still_up = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}")
-            assert still_up.get("lifecycle") == "enabled", (
-                f"Active plugin on kp2 must remain enabled when kp1 revoked: {still_up!r}"
-            )
-
-            p2_dis = disable_plugin(ctx, pid)
-            try:
-                rb_prep_op = ctx.call_phase1(
-                    "POST",
-                    f"/api/v1/plugins/{pid}/upgrades/prepare",
-                    json_body={
-                        "package_hash": pkg1.sha256_hex,
-                        "version": "1.0.0",
-                        "state_policy": "preserve",
-                        "target_config": {"schema_revision": schema_rev, "values": {}, "secrets": {}},
-                    },
-                    if_match=str(p2_dis["revision"]),
-                    idempotency_key=uniq("t3p04rbprep"),
-                )
-                rb_done = poll_operation(ctx, _require_dict_key(rb_prep_op, "operation_id", "rb prepare"))
-                if rb_done["state"] == "succeeded":
-                    rb_prep = rb_done.get("result") or rb_done
-                    rb_digest = _extract_target_config_digest(rb_prep)
-                    assert_api_error(
-                        lambda: ctx.call_phase1(
-                            "POST",
-                            f"/api/v1/plugins/{pid}/rollback",
-                            json_body={
-                                "package_hash": pkg1.sha256_hex,
-                                "preparation_id": rb_prep["preparation_id"],
-                                "consent_token": rb_prep["consent_token"],
-                                "grants": extract_prep_grants(rb_prep),
-                                "state_policy": "preserve",
-                                "target_config_digest": rb_digest,
-                            },
-                            if_match=str(p2_dis["revision"]),
-                            idempotency_key=uniq("t3p04rb"),
-                        ),
-                        (403, 409),
-                        label="rollback to revoked-key package",
-                    )
-            except ApiError as exc:
-                assert exc.status in (403, 409), f"Unexpected rollback error: {exc}"
-        finally:
-            _safe_cleanup_plugin(ctx, pid)
 
     @registry.case(
         id="T3-P05",
@@ -699,11 +446,9 @@ def register_cases(registry: SuiteRegistry) -> None:
         related_features=(5, 6, 8),
     )
     def test_t3_p05_staged_install_crash_enable_audit(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pin_trust_key(ctx, kp, label=uniq("t3p05"))
         pid = f"org.example.{uniq('t3p05')}"
         pkg = build_cmplugin(plugin_id=pid, kind="hook")
-        up = upload_cmplugin(ctx, pkg.bytes, sig_text=sign_cmplugin_sha256(pkg.bytes, kp, hashed=True))
+        up = upload_cmplugin(ctx, pkg.bytes)
         prep_op = ctx.call_phase1(
             "POST",
             "/api/v1/plugin-installations/prepare",
@@ -778,13 +523,13 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t3_p06_lifecycle_upgrade_schema_reset_rollback(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('t3p06')}"
         try:
-            pkg1, kp, p1 = setup_signed_plugin_ready(
+            pkg1,  p1 = setup_local_plugin_ready(
                 ctx, plugin_id=pid, version="1.0.0", state_schema=1, kind="hook", enable=True
             )
             cfg0 = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}/config")
             schema_rev = str(cfg0["schema_revision"])
             pkg2 = build_cmplugin(plugin_id=pid, version="2.0.0", state_schema=2, kind="hook")
-            up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp, hashed=True))
+            up2 = upload_cmplugin(ctx, pkg2.bytes)
 
             # preserve across state_schema 1->2 must be rejected
             try:
@@ -795,7 +540,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                         "upload_id": up2["upload_id"],
                         "version": "2.0.0",
                         "state_policy": "preserve",
-                        "target_config": {"schema_revision": schema_rev, "values": {}, "secrets": {}},
+                        "target_config": {"schema_revision": schema_rev, "values": {}},
                     },
                     if_match=str(p1["revision"]),
                     idempotency_key=uniq("t3p06badp"),
@@ -819,7 +564,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                     "target_config": {
                         "schema_revision": schema_rev,
                         "values": {"dry_run": False, "threshold": 88},
-                        "secrets": {},
+
                     },
                 },
                 if_match=str(p1["revision"]),
@@ -845,7 +590,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                     "target_config": {
                         "schema_revision": schema_rev,
                         "values": {"dry_run": False, "threshold": 88},
-                        "secrets": {},
+
                     },
                 },
                 if_match=str(p_dis["revision"]),
@@ -908,7 +653,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                     "target_config": {
                         "schema_revision": schema_rev,
                         "values": {"dry_run": True, "threshold": 10},
-                        "secrets": {},
+
                     },
                 },
                 if_match=str(p2_dis["revision"]),
@@ -949,14 +694,14 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t3_p07_upgrade_grant_diff_and_digest_tamper(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('t3p07')}"
         try:
-            pkg1, kp, p1 = setup_signed_plugin_ready(
+            pkg1,  p1 = setup_local_plugin_ready(
                 ctx,
                 plugin_id=pid,
                 version="1.0.0",
                 kind="hook",
                 hooks=[{"id": "search.after", "priority": 400}],
                 hook_permissions=["hooks:search.after"],
-                schema_override=build_secret_config_schema(),
+                schema_override=build_standard_config_schema(),
                 enable=False,
             )
             cfg0 = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}/config")
@@ -966,14 +711,14 @@ def register_cases(registry: SuiteRegistry) -> None:
                 json_body={
                     "schema_revision": cfg0["schema_revision"],
                     "values": {"profile_label": "init", "dry_run": True, "threshold": 10},
-                    "secrets": {"api_token": {"action": "replace", "value": "keep-secret-v1"}},
+
                 },
                 if_match=str(cfg0["revision"]),
                 idempotency_key=uniq("t3p07cfg"),
             )
             p1_latest = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}")
 
-            evolved_schema = build_secret_config_schema()
+            evolved_schema = build_standard_config_schema()
             evolved_schema["properties"]["mode"] = {"type": "string", "default": "safe"}
             target_schema_rev = hashlib.sha256(
                 json.dumps(evolved_schema, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -986,7 +731,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 hook_permissions=["hooks:search.after", "kv"],
                 schema_override=evolved_schema,
             )
-            up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp, hashed=True))
+            up2 = upload_cmplugin(ctx, pkg2.bytes)
             prep_op = ctx.call_phase1(
                 "POST",
                 f"/api/v1/plugins/{pid}/upgrades/prepare",
@@ -1002,7 +747,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                             "threshold": 10,
                             "mode": "safe",
                         },
-                        "secrets": {},
+
                     },
                 },
                 if_match=str(p1_latest["revision"]),
@@ -1050,10 +795,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             p2 = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}")
             assert p2.get("version") == "1.1.0"
             cfg2 = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}/config")
-            cfg2_secs = _require_dict_key(cfg2, "secrets", "GET /config post-upgrade")
-            cfg2_tok = _require_dict_key(cfg2_secs, "api_token", "GET /config post-upgrade secrets")
-            assert isinstance(cfg2_tok, dict) and cfg2_tok.get("configured") is True
-            assert "keep-secret-v1" not in str(cfg2)
+            assert cfg2.get("values", {}).get("profile_label")
         finally:
             _safe_cleanup_plugin(ctx, pid)
 
@@ -1061,7 +803,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         id="T3-P08",
         tier=3,
         feature_id=8,
-        name="Purpose-bound /plugin-reauth + If-Match CAS + Member RBAC across trust keys and uploads",
+        name="Purpose-bound /plugin-reauth + If-Match CAS + Member RBAC across upload and lifecycle routes",
         self_test=False,
         related_features=(8, 4, 2),
     )
@@ -1075,43 +817,17 @@ def register_cases(registry: SuiteRegistry) -> None:
             (401,),
             label="wrong password on /plugin-reauth",
         )
-        tok_up = obtain_reauth(ctx, purpose="plugin:upload")
-        tok_tk = obtain_reauth(ctx, purpose="trust-key:create")
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        prep = ctx.call_phase1(
-            "POST",
-            "/api/v1/plugin-trust-keys/prepare",
-            json_body={"public_key": kp.public_key_text, "label": uniq("t3p08")},
-        )
-        assert_api_error(
-            lambda: ctx.call_phase1(
-                "POST",
-                "/api/v1/plugin-trust-keys",
-                json_body={
-                    "public_key": kp.public_key_text,
-                    "fingerprint": _require_dict_key(prep, "fingerprint", "trust-keys/prepare"),
-                    "consent_token": _require_dict_key(prep, "consent_token", "trust-keys/prepare"),
-                    "reauth_token": tok_up,
-                    "label": uniq("badpurp"),
-                },
-                if_match="0",
-                idempotency_key=uniq("t3p08badtk"),
-            ),
-            (401, 403),
-            label="plugin:upload token on trust-key:create",
-        )
+        tok_wrong = obtain_reauth(ctx, purpose="plugin:upgrade")
         pid = f"org.example.{uniq('t3p08')}"
         pkg = build_cmplugin(plugin_id=pid, kind="hook")
-        sig = sign_cmplugin_sha256(pkg.bytes, kp, hashed=True)
         assert_api_error(
-            lambda: upload_cmplugin(ctx, pkg.bytes, sig_text=sig, reauth_token=tok_tk),
+            lambda: upload_cmplugin(ctx, pkg.bytes, reauth_token=tok_wrong),
             (401, 403),
-            label="trust-key:create token on plugin-uploads",
+            label="plugin:upgrade token on plugin-uploads",
         )
 
-        pin_trust_key(ctx, kp, label=uniq("t3p08ok"))
         try:
-            prepare_and_install_plugin(ctx, pkg, kp=kp, pin_key=False)
+            prepare_and_install_plugin(ctx, pkg)
             assert_api_error(
                 lambda: ctx.call_phase1(
                     "POST",
@@ -1137,7 +853,6 @@ def register_cases(registry: SuiteRegistry) -> None:
             _, mc = create_member_client(ctx)
             for label, fn in (
                 ("member /plugin-reauth", lambda: mc.post("/api/v1/plugin-reauth", json_body={"password": "x", "purpose": "plugin:upload"})),
-                ("member /plugin-trust-keys", lambda: mc.get("/api/v1/plugin-trust-keys")),
                 ("member /plugins", lambda: mc.get("/api/v1/plugins")),
                 ("member /config/validate", lambda: mc.post(f"/api/v1/plugins/{pid}/config/validate", json_body={"values": {}})),
             ):
@@ -1162,7 +877,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         pid = f"org.example.{uniq('t3p09')}"
         ref = f"plugin:{pid}/e2e-demo"
         try:
-            _, _, p0 = setup_signed_plugin_ready(
+            _,  p0 = setup_local_plugin_ready(
                 ctx, plugin_id=pid, kind="yaml-only", site_id="e2e-demo", enable=False
             )
             cat0 = unwrap_list(ctx.call_phase1("GET", "/api/v1/sites/catalog"), "sites catalog")
@@ -1211,7 +926,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         qb = ctx.new_qbit()
         pid = f"org.example.{uniq('t3p10')}"
         try:
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx, plugin_id=pid, kind="yaml-only", site_id="e2e-demo", enable=True
             )
             site_a = ensure_site(
@@ -1276,8 +991,8 @@ def register_cases(registry: SuiteRegistry) -> None:
         idx_pid = f"org.example.{uniq('t3p11i')}"
         try:
             ensure_plugin_enabled(ctx, "builtin.nexusphp-maintenance")
-            setup_signed_plugin_ready(ctx, plugin_id=maint_pid, kind="maintenance", enable=True)
-            setup_signed_plugin_ready(ctx, plugin_id=idx_pid, kind="indexer", enable=True)
+            setup_local_plugin_ready(ctx, plugin_id=maint_pid, kind="maintenance", enable=True)
+            setup_local_plugin_ready(ctx, plugin_id=idx_pid, kind="indexer", enable=True)
             site = ensure_site(
                 ctx,
                 pt.url,
@@ -1346,7 +1061,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         try:
             ensure_plugin_enabled(ctx, "builtin.nexusphp-maintenance")
             put_browser_settings(ctx, True, cdp.url)
-            _, _, p_3p = setup_signed_plugin_ready(ctx, plugin_id=pid_3p, kind="maintenance", enable=True)
+            _,  p_3p = setup_local_plugin_ready(ctx, plugin_id=pid_3p, kind="maintenance", enable=True)
             site1 = ensure_site(ctx, pt1.url, profile_id="demo")
             site2 = ensure_site(ctx, pt2.url, profile_id="demo")
             for s in (site1, site2):
@@ -1422,7 +1137,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         try:
             ensure_plugin_enabled(ctx, "builtin.nexusphp-maintenance")
             put_browser_settings(ctx, True, cdp.url)
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=hook_pid,
                 kind="hook",
@@ -1504,14 +1219,14 @@ def register_cases(registry: SuiteRegistry) -> None:
         pid_sa1 = f"org.example.{uniq('t3p14sa1')}"
         pid_sa2 = f"org.example.{uniq('t3p14sa2')}"
         try:
-            setup_signed_plugin_ready(ctx, plugin_id=pid_y, kind="yaml-only", site_id="e2e-demo", enable=True)
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(ctx, plugin_id=pid_y, kind="yaml-only", site_id="e2e-demo", enable=True)
+            setup_local_plugin_ready(
                 ctx, plugin_id=pid_sb, kind="hook", hooks=[{"id": "search.before", "priority": 100}], enable=True
             )
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx, plugin_id=pid_sa1, kind="hook", hooks=[{"id": "search.after", "priority": 100}], enable=True
             )
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx, plugin_id=pid_sa2, kind="hook", hooks=[{"id": "search.after", "priority": 200}], enable=True
             )
             ensure_site(ctx, pt.url, profile_id=f"plugin:{pid_y}/e2e-demo")
@@ -1559,7 +1274,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             ensure_plugin_enabled(ctx, "cm.boost")
             for hid in ("filter.after", "subscribe.score", "subscribe.select"):
                 hpid = f"org.example.{uniq('t3p15')}"
-                setup_signed_plugin_ready(
+                setup_local_plugin_ready(
                     ctx,
                     plugin_id=hpid,
                     kind="hook",
@@ -1644,7 +1359,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         ensure_plugin_enabled(ctx, "cm.boost")
         hook_pid = f"org.example.{uniq('t3p16')}"
         try:
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=hook_pid,
                 kind="hook",
@@ -1733,7 +1448,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         ensure_plugin_enabled(ctx, "cm.boost")
         hook_pid = f"org.example.{uniq('t3p17')}"
         try:
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=hook_pid,
                 kind="hook",
@@ -1906,10 +1621,10 @@ def register_cases(registry: SuiteRegistry) -> None:
         pid_ren = f"org.example.{uniq('t3p19r')}"
         pid_cmp = f"org.example.{uniq('t3p19c')}"
         try:
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx, plugin_id=pid_ren, kind="hook", hooks=[{"id": "transfer.rename", "priority": 200}], enable=True
             )
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=pid_cmp,
                 kind="hook",
@@ -1959,10 +1674,10 @@ def register_cases(registry: SuiteRegistry) -> None:
         prev_watch: Optional[str] = None
         watch_set = False
         try:
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx, plugin_id=pid_ren, kind="hook", hooks=[{"id": "transfer.rename", "priority": 200}], enable=True
             )
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=pid_cmp,
                 kind="hook",
@@ -2041,7 +1756,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         prev_watch: Optional[str] = None
         watch_set = False
         try:
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=obs_pid,
                 kind="hook",
@@ -2130,7 +1845,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         id="T3-P22",
         tier=3,
         feature_id=22,
-        name="Author CLI scaffold --ui react / build / pack / sign -> MF contract 1.0.0 -> plugin_ui_trust & cookie assets",
+        name="Author CLI scaffold --ui react / build / pack / validate -> MF contract 1.0.0 -> plugin_ui_trust & cookie assets",
         self_test=False,
         related_features=(22, 23, 24),
     )
@@ -2141,9 +1856,6 @@ def register_cases(registry: SuiteRegistry) -> None:
         proj = ctx.tmp_dir / "t3p22_proj"
         out_pkg = ctx.tmp_dir / "t3p22.cmplugin"
         pid = f"org.example.{uniq('t3p22')}"
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        key_file = ctx.tmp_dir / "t3p22.key"
-        key_file.write_text(kp.secret_seed.hex(), encoding="utf-8")
 
         assert run_plugin_cli(
             ctx, ["scaffold", "--world", "hook-plugin", "--api", "1.0.0", "--ui", "react", str(proj)]
@@ -2155,17 +1867,11 @@ def register_cases(registry: SuiteRegistry) -> None:
         assert run_plugin_cli(ctx, ["build", str(proj)]).returncode == 0
         assert run_plugin_cli(ctx, ["pack", str(proj), "--output", str(out_pkg)]).returncode == 0
         assert out_pkg.is_file()
-        assert run_plugin_cli(ctx, ["sign", str(out_pkg), "--key", str(key_file)]).returncode == 0
-        sig_path = out_pkg.with_suffix(".cmplugin.minisig")
-        assert sig_path.is_file(), f"Missing .minisig at {sig_path}"
 
         pkg_bytes = out_pkg.read_bytes()
-        sig_text = sig_path.read_text(encoding="utf-8")
-        assert verify_minisign(hashlib.sha256(pkg_bytes).digest(), sig_text, kp.public_key_text).valid
 
-        pin_trust_key(ctx, kp, label=uniq("t3p22k"))
         try:
-            up = upload_cmplugin(ctx, pkg_bytes, sig_text=sig_text)
+            up = upload_cmplugin(ctx, pkg_bytes, )
             prep_op = ctx.call_phase1(
                 "POST",
                 "/api/v1/plugin-installations/prepare",
@@ -2200,7 +1906,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         id="T3-P23",
         tier=3,
         feature_id=23,
-        name="Author CLI canonical validator parity with server & dev-mode sideload vs unsigned rejection",
+        name="Author CLI canonical validator parity with server & development sideload vs local upload",
         self_test=False,
         related_features=(23, 1, 2, 3),
     )
@@ -2235,11 +1941,8 @@ def register_cases(registry: SuiteRegistry) -> None:
 
         _safe_restore_developer_mode(ctx, False)
         assert run_plugin_cli(ctx, ["dev", str(proj), "--instance", ctx.base_url]).returncode != 0
-        assert_api_error(
-            lambda: upload_cmplugin(ctx, out_pkg.read_bytes(), sig_text=None),
-            (401, 403),
-            label="unsigned upload while dev mode off",
-        )
+        artifact = out_pkg.read_bytes()
+        assert upload_cmplugin(ctx, artifact)["hash"] == hashlib.sha256(artifact).hexdigest()
 
         try:
             set_developer_mode(ctx, True)
@@ -2265,7 +1968,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         site = ensure_site(ctx, pt.url, profile_id="pterclub", cookie="uid=42; pass=ui-secret-999")
         pid = f"org.example.{uniq('t3p24')}"
         try:
-            pkg, _, plugin = setup_signed_plugin_ready(
+            pkg,  plugin = setup_local_plugin_ready(
                 ctx,
                 plugin_id=pid,
                 kind="ui-only",
@@ -2334,7 +2037,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t3_p25_route_separation_four_surfaces_and_editability(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('t3p25')}"
         try:
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=pid,
                 kind="ui-only",
@@ -2389,7 +2092,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             ctx.call_phase1(
                 "PUT",
                 f"/api/v1/plugins/{pid}/config",
-                json_body={"schema_revision": cfg0["schema_revision"], "values": {"dry_run": False, "threshold": 15}, "secrets": {}},
+                json_body={"schema_revision": cfg0["schema_revision"], "values": {"dry_run": False, "threshold": 15}},
                 if_match=str(cfg0["revision"]),
                 idempotency_key=uniq("t3p25cfg"),
             )
@@ -2409,7 +2112,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 lambda: ctx.call_phase1(
                     "PUT",
                     f"/api/v1/plugins/{pid}/config",
-                    json_body={"schema_revision": cfg1["schema_revision"], "values": {"dry_run": True, "threshold": 20}, "secrets": {}},
+                    json_body={"schema_revision": cfg1["schema_revision"], "values": {"dry_run": True, "threshold": 20}},
                     if_match=str(cfg1["revision"]),
                     idempotency_key=uniq("t3p25lock"),
                 ),
@@ -2516,7 +2219,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_t3_p27_upgrade_invalidates_ui_trust_and_generation(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('t3p27')}"
         try:
-            pkg1, kp, p1 = setup_signed_plugin_ready(
+            pkg1,  p1 = setup_local_plugin_ready(
                 ctx,
                 plugin_id=pid,
                 version="1.0.0",
@@ -2538,7 +2241,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 extra_ui_assets={"ui/assets/v2.js": (b"export const v = 2;\n", "application/javascript")},
             )
             assert pkg2.sha256_hex != pkg1.sha256_hex
-            up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp, hashed=True))
+            up2 = upload_cmplugin(ctx, pkg2.bytes)
             cfg0 = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}/config")
             p_dis = disable_plugin(ctx, pid)
             prep_op = ctx.call_phase1(
@@ -2548,7 +2251,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                     "upload_id": up2["upload_id"],
                     "version": "1.1.0",
                     "state_policy": "preserve",
-                    "target_config": {"schema_revision": str(cfg0["schema_revision"]), "values": {}, "secrets": {}},
+                    "target_config": {"schema_revision": str(cfg0["schema_revision"]), "values": {}},
                 },
                 if_match=str(p_dis["revision"]),
                 idempotency_key=uniq("t3p27prep"),

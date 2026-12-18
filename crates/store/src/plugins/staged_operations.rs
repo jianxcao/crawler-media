@@ -300,7 +300,7 @@ impl App<'_> {
                 )?;
             }
             tx.execute(
-                "INSERT INTO plugin_versions VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO plugin_versions VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     version.plugin_id,
                     version.package_hash,
@@ -309,8 +309,7 @@ impl App<'_> {
                     version.config_schema_json,
                     version.state_schema,
                     version.artifact_path,
-                    version.signing_key_id,
-                    version.signature_status,
+                    version.package_source,
                     version.ui_metadata_ref,
                     version.credential_bound
                 ],

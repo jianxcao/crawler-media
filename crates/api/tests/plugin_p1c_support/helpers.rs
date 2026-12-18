@@ -132,33 +132,6 @@ pub fn plant_disabled_guard_op(state: &ApiState, pid: &str, rev: i64, key: &str)
     acc.operation.operation_id
 }
 
-pub async fn create_trust_key_req(
-    state: &ApiState,
-    prep: &TrustKeyPreparationView,
-    consent_token: String,
-    reauth_token: String,
-    key: &str,
-) -> Result<TrustKeyView, PluginServiceError> {
-    let (k, r) = req_ctx("POST", "/plugin-trust-keys", key, 1);
-    state
-        .plugins()
-        .create_trust_key(
-            state,
-            admin_id(),
-            CreateTrustKeyInput {
-                label: Some("Peek Key".into()),
-                public_key: prep.public_key.clone(),
-                fingerprint: prep.fingerprint.clone(),
-                consent_token,
-                reauth_token,
-                expected_revision: 0,
-                idempotency_key: k,
-                request: r,
-            },
-        )
-        .await
-}
-
 pub async fn stage_upload_req(
     state: &ApiState,
     bytes: Vec<u8>,
@@ -174,7 +147,6 @@ pub async fn stage_upload_req(
                 actor_user_id: admin_id(),
                 upload_id: uuid::Uuid::new_v4(),
                 cmplugin_bytes: bytes,
-                signature_text: None,
                 expected_sha256: None,
                 reauth_token,
                 idempotency_key: uk,

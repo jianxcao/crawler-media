@@ -8,10 +8,7 @@ use plugin_api::{BrowserPurpose, ErrorCode, ErrorDetail, GuestRole, PluginTrust}
 use plugin_host::Invocation;
 use serde_json::{Value, json};
 
-use crate::support::plugin_http_support::{
-    HttpEnv,
-    pkg::{TestSigningKey, build_stored_zip},
-};
+use crate::support::plugin_http_support::{HttpEnv, pkg::build_stored_zip};
 
 const INDEXER_WASM: &[u8] =
     include_bytes!("../../../plugin-host/tests/fixtures/indexer_fixture.wasm");
@@ -111,29 +108,25 @@ fn seed_r8_browser_site(store: &Store, name: &str, url: &str, pid: &str) -> Site
     site_id
 }
 
-fn build_r8_browser_pkg(pid: &str, key: &TestSigningKey) -> (Vec<u8>, String) {
+fn build_r8_browser_pkg(pid: &str) -> Vec<u8> {
     let manifest = format!(
         "manifest_version = 1\nid = \"{pid}\"\nname = \"R8B\"\nversion = \"1.0.0\"\napi = \"1.0.0\"\nlicense = \"MIT\"\nauthors = [\"t\"]\ndescription = \"d\"\nconfig_schema = \"config.schema.json\"\nstate_schema = 1\ncredential_binding = \"invocation-site\"\n[[components]]\nid = \"fixture\"\nentry = \"indexer.wasm\"\nworld = \"crawler:plugin/indexer-plugin@1.0.0\"\npermissions = [\"http\", \"http:site-auth\", \"read:sites\", \"browser:search\", \"indexer:provide\"]\n[[components.indexers]]\nid = \"fixture\"\nname = \"Fixture\"\nkind = \"pt\"\ncapabilities = [\"search\", \"rss\", \"detail\", \"resolve-download\", \"user-stats\", \"categories\"]\nsite_schema = \"site.schema.json\"\n"
     );
     let schema = r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
-    let pkg_bytes = build_stored_zip(&[
+    build_stored_zip(&[
         ("plugin.toml", manifest.as_bytes()),
         ("config.schema.json", schema.as_bytes()),
         ("site.schema.json", schema.as_bytes()),
         ("indexer.wasm", INDEXER_WASM),
-    ]);
-    let sig = key.sign_package(&pkg_bytes);
-    (pkg_bytes, sig)
+    ])
 }
 
 #[tokio::test]
 async fn browser_adapter_decodes_charsets_enforces_origin_after_redirect_and_joins_query_site_urls()
 {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(88);
-    env.pin_trust_key(&key, "r8-bkey").await;
     let pid = "org.example.r8-browser";
-    let (pkg_bytes, sig) = build_r8_browser_pkg(pid, &key);
+    let pkg_bytes = build_r8_browser_pkg(pid);
     let site_id = seed_r8_browser_site(
         env.state.store().as_ref(),
         "QuerySite",
@@ -161,7 +154,7 @@ async fn browser_adapter_decodes_charsets_enforces_origin_after_redirect_and_joi
         {"capability": "browser:search", "scope": {"Site": meta_site_id.to_string()}, "sensitive": true},
         {"capability": "indexer:provide", "scope": {"Site": meta_site_id.to_string()}, "sensitive": true}
     ]);
-    let inst = env.install_pkg(&pkg_bytes, Some(&sig), grants).await;
+    let inst = env.install_pkg(&pkg_bytes, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r8-b-en")
         .await;
 

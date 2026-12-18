@@ -37,6 +37,37 @@ pub(super) fn disable(app: &App<'_>, id: &str, generation: i64) -> Result<(), St
     Ok(())
 }
 impl App<'_> {
+    fn pending_plugin_task_cleanup(
+        &self,
+        after: Option<uuid::Uuid>,
+        size: usize,
+    ) -> Result<Vec<uuid::Uuid>, StoreError> {
+        let mut stmt = self.app.prepare_cached(
+            "SELECT binding_id FROM plugin_task_cleanup
+             WHERE binding_id>?1 ORDER BY binding_id LIMIT ?2",
+        )?;
+        stmt.query_map(
+            params![
+                after.map(|id| id.to_string()).unwrap_or_default(),
+                super::paging::limit(Some(size))
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|row| Ok(uuid::Uuid::parse_str(&row?)?))
+        .collect()
+    }
+
+    pub fn acknowledge_plugin_task_cleanup(
+        &self,
+        binding_id: uuid::Uuid,
+    ) -> Result<(), StoreError> {
+        self.app.execute(
+            "DELETE FROM plugin_task_cleanup WHERE binding_id=?1",
+            [binding_id.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn get_plugin_task_binding_by_id(
         &self,
         binding_id: uuid::Uuid,
@@ -128,6 +159,14 @@ impl App<'_> {
     }
 }
 impl Store {
+    pub fn pending_plugin_task_cleanup(
+        &self,
+        after: Option<uuid::Uuid>,
+        size: usize,
+    ) -> Result<Vec<uuid::Uuid>, StoreError> {
+        self.with_app_read(|app| app.pending_plugin_task_cleanup(after, size))
+    }
+
     pub fn get_plugin_task_binding_by_id(
         &self,
         binding_id: uuid::Uuid,

@@ -72,7 +72,6 @@ test("PluginManagerView repository settings modal manages custom repositories an
       const toggleBtn = within(advDialog).getAllByRole("button", { name: "已启用" })[0] as HTMLButtonElement;
       assert.equal(toggleBtn.disabled, false);
     });
-    assert.equal(within(advDialog).queryByText("Ed25519 信任密钥"), null);
     assert.equal(within(advDialog).queryByText("开发者模式"), null);
 
     fireEvent.change(within(advDialog).getByPlaceholderText("仓库 ID (如 community)"), { target: { value: "community" } });
@@ -157,9 +156,6 @@ test("PluginMarketTab supports repo switching, filtering, reviewed install, and 
           plugin_id: "cm.checkin",
           version: "1.0.0",
           package_hash: makeCatalogEntry().sha256, base_revision: 0,
-          signature_status: "signed",
-          signing_key_id: "860ADD6B5472C243",
-          fingerprint: "f".repeat(64),
           consent_token: "consent-inst-1",
           expires_at: new Date(Date.now() + 60_000).toISOString(),
           grant_diff: {
@@ -168,7 +164,7 @@ test("PluginMarketTab supports repo switching, filtering, reviewed install, and 
             removed: [],
             required: ["read:sites"],
           },
-          impact: { summary: "将安装官方签名插件 cm.checkin", requires_reauth: false, requires_drain: false, resets_state: false },
+          impact: { summary: "将安装仓库插件 cm.checkin", requires_reauth: false, requires_drain: false, resets_state: false },
         },
       }, 202);
     }
@@ -190,7 +186,7 @@ test("PluginMarketTab supports repo switching, filtering, reviewed install, and 
       return jsonResp({ ...installed.find((p) => p.id === "cm.boost"), task_count: 0 });
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/config")) {
-      return jsonResp({ plugin_id: "cm.boost", schema_revision: "s1", revision: 2, config_revision: 1, values: { dry_run: true }, secrets: {} });
+      return jsonResp({ plugin_id: "cm.boost", schema_revision: "s1", revision: 2, config_revision: 1, values: { dry_run: true } });
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/upgrades/prepare")) {
       prepareUpgradeAttempts += 1;
@@ -209,8 +205,6 @@ test("PluginMarketTab supports repo switching, filtering, reviewed install, and 
           target_version: "1.1.0",
           version: "1.1.0",
           package_hash: makeCatalogEntry().sha256, base_revision: 2,
-          signature_status: "signed",
-          signing_key_id: "860ADD6B5472C243",
           state_policy: body.state_policy,
           target_config_digest: "d".repeat(64),
           consent_token: "consent-up-1",
@@ -276,7 +270,9 @@ test("PluginMarketTab supports repo switching, filtering, reviewed install, and 
     const prepInstCall = apiCalls.find((c) => c.url.endsWith("/api/v1/plugin-installations/prepare"));
     assert.deepEqual(prepInstCall?.body, { repo_id: "official", plugin_id: "cm.checkin", version: "1.0.0" });
     const execInstCall = apiCalls.find((c) => c.url.endsWith("/api/v1/plugin-installations"));
-    assert.equal((execInstCall?.body as { trust_ui?: boolean })?.trust_ui, false);
+    assert.ok(execInstCall);
+    assert.equal(Object.hasOwn(execInstCall.body ?? {}, "trust_ui"), false);
+
     assert.equal(installed.find((p) => p.id === "cm.checkin")?.enabled, false);
 
     // 3. Reviewed upgrade with incompatible state retry + wrong password keeps form visible + valid reset reauth
@@ -303,10 +299,10 @@ test("PluginMarketTab supports repo switching, filtering, reviewed install, and 
   }
 });
 
-test("PluginUploadModal stages local unsigned .cmplugin multipart upload and supports switching to upgrade", async () => {
+test("PluginUploadModal stages local .cmplugin multipart upload and supports switching to upgrade", async () => {
   const origFetch = globalThis.fetch;
   const uploadState: {
-    captured: { fields: string[]; hasFile: boolean; hasSig: boolean; ifMatch: string | null; idem: string | null } | null;
+    captured: { fields: string[]; hasFile: boolean; ifMatch: string | null; idem: string | null } | null;
   } = { captured: null };
   let completedCalls = 0;
 
@@ -326,16 +322,12 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
       uploadState.captured = {
         fields,
         hasFile: form.get("file") instanceof Blob,
-        hasSig: form.get("signature") instanceof Blob,
         ifMatch: headers.get("If-Match"),
         idem: headers.get("Idempotency-Key"),
       };
       return jsonResp({
         upload_id: form.get("upload_id"),
         hash: "9".repeat(64),
-        signature_status: "local",
-        signing_key_id: null,
-        fingerprint: "e".repeat(64),
         expires_at: new Date(Date.now() + 60_000).toISOString(),
       }, 201);
     }
@@ -348,9 +340,6 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
           plugin_id: "cm.checkin",
           version: "1.2.0",
           package_hash: "9".repeat(64),
-          signature_status: "local",
-          signing_key_id: null,
-          fingerprint: "e".repeat(64),
           consent_token: "consent-u-1",
           expires_at: new Date(Date.now() + 60_000).toISOString(),
           grant_diff: { added: [], kept: [{ capability: "read:sites", scope: "Global", sensitive: false }], removed: [], required: ["read:sites"] },
@@ -362,7 +351,7 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
       return jsonResp(makeSummary({ id: "cm.checkin", version: "1.0.0", revision: 4 }));
     }
     if (url.endsWith("/api/v1/plugins/cm.checkin/config")) {
-      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 4, config_revision: 1, values: { interval_secs: 86400 }, secrets: {} });
+      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 4, config_revision: 1, values: { interval_secs: 86400 } });
     }
     if (url.endsWith("/api/v1/plugins/cm.checkin/upgrades/prepare")) {
       return jsonResp({
@@ -374,8 +363,6 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
           target_version: "1.2.0",
           version: "1.2.0",
           package_hash: "9".repeat(64),
-          signature_status: "local",
-          signing_key_id: null,
           state_policy: "preserve",
           target_config_digest: "c".repeat(64),
           consent_token: "consent-u-up-1",
@@ -416,16 +403,14 @@ test("PluginUploadModal stages local unsigned .cmplugin multipart upload and sup
     fireEvent.submit(within(dialog).getByRole("button", { name: "上传并预检" }).closest("form")!);
 
     await waitFor(() => assert.ok(within(dialog).getByText(/插件 cm.checkin 已存在/)));
-    assert.ok(within(dialog).getByText("本地上传"));
-    assert.ok(within(dialog).getByText(/密钥指纹：/));
+    assert.ok(within(dialog).getByText(/来源：本地上传/));
+    assert.ok(within(dialog).getByText("9".repeat(64), { exact: false }));
     const captured = uploadState.captured;
     assert.ok(captured);
     assert.equal(captured.ifMatch, '"0"');
     assert.ok(captured.idem);
     assert.equal(captured.hasFile, true);
-    assert.equal(captured.hasSig, false);
-    assert.ok(captured.fields.includes("upload_id"));
-    assert.ok(captured.fields.includes("reauth_token"));
+    assert.deepEqual(captured.fields.sort(), ["file", "reauth_token", "upload_id"]);
 
     fireEvent.click(within(dialog).getByRole("button", { name: "转为升级预览" }));
     await waitFor(() => assert.ok(within(dialog).getByText("状态与配置迁移预览")));
@@ -479,7 +464,7 @@ test("PluginMarketTab clears loading state when all repos are disabled mid-fetch
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/config") && method === "GET") {
       return Promise.resolve(
-        jsonResp({ plugin_id: "cm.boost", schema_revision: "s1", revision: 2, config_revision: 1, values: {}, secrets: {} }),
+        jsonResp({ plugin_id: "cm.boost", schema_revision: "s1", revision: 2, config_revision: 1, values: {} }),
       );
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/upgrades/prepare") && method === "POST") {
@@ -645,13 +630,13 @@ const upgradeSource = { repo_id: "official", version: "2.0.0" };
 
 function savedConfigServer(t: TestContext) {
   const saved = { plugin_id: "cm.checkin", revision: 15, config_revision: 4, schema_revision: "s1",
-    values: { interval_secs: 3600 }, secrets: {} };
+    values: { interval_secs: 3600 } };
   const server = {
     detail: makeSummary({ revision: 15, config_revision: 4 }),
     config: { ...saved } as Record<string, unknown> | null,
     saved,
     readConfig: false,
-    prepared: [] as Array<{ match: string | null; policy: string; values: unknown; secrets: unknown; useSchemaDefaults: unknown }>,
+    prepared: [] as Array<{ match: string | null; policy: string; values: unknown; useSchemaDefaults: unknown }>,
   };
   const orig = globalThis.fetch;
   t.after(() => { globalThis.fetch = orig; });
@@ -666,7 +651,7 @@ function savedConfigServer(t: TestContext) {
     if (url.endsWith("/plugins/cm.checkin/upgrades/prepare")) {
       const body = JSON.parse(String(init?.body));
       server.prepared.push({ match: new Headers(init?.headers).get("If-Match"), policy: body.state_policy,
-        values: body.target_config.values, secrets: body.target_config.secrets, useSchemaDefaults: body.target_config.use_schema_defaults });
+        values: body.target_config.values, useSchemaDefaults: body.target_config.use_schema_defaults });
       return jsonResp({ operation_id: "prepared", state: "succeeded", result: {
         plugin_id: saved.plugin_id, base_revision: server.detail.revision, version: upgradeSource.version,
         state_policy: body.state_policy,
@@ -684,7 +669,6 @@ for (const [reason, config, detail] of [
   ["invalid revision", { revision: 0 }, { revision: 0 }],
   ["invalid config revision", { config_revision: -1 }, { config_revision: -1 }],
   ["missing values", { values: undefined }], ["array values", { values: [] }],
-  ["null secrets", { secrets: null }], ["array secrets", { secrets: [] }],
   ["reset also needs config", null],
 ] as const) {
   test("Round 32 saved config snapshot rejects " + reason, async (t) => {
@@ -699,7 +683,7 @@ for (const [reason, config, detail] of [
   });
 }
 
-for (const kind of ["current", "empty", "secret", "default", "reset"] as const) {
+for (const kind of ["current", "empty", "default", "reset"] as const) {
   test("Round 32 saved config snapshot accepts " + kind, async (t) => {
     const server = savedConfigServer(t);
     const defaults = kind === "default";
@@ -708,15 +692,11 @@ for (const kind of ["current", "empty", "secret", "default", "reset"] as const) 
       server.detail.config_revision = 0;
       server.config = { ...server.saved, config_revision: 0, values: {} };
     }
-    if (kind === "secret") server.config = {
-      ...server.saved, secrets: { api_key: { configured: true }, password: { configured: false } },
-    };
     const result = await prepareUpgradeWithSavedConfig("cm.checkin", upgradeSource, policy, defaults);
     assert.equal(result.baseRevision, 15);
     assert.equal(server.readConfig, !defaults);
     assert.deepEqual(server.prepared, [{
       match: '"15"', policy, values: defaults || kind === "empty" ? {} : { interval_secs: 3600 },
-      secrets: kind === "secret" ? { api_key: { action: "keep" } } : {},
       useSchemaDefaults: defaults ? true : undefined,
     }]);
   });

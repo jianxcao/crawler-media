@@ -9,7 +9,7 @@ const PID: &str = "org.example.upgradetasks";
 async fn installed() -> HttpEnv {
     let env = HttpEnv::new().await;
     let old = build_task_package(PID, "1.0.0", 1, false);
-    let detail = env.install_pkg(&old, None, json!([])).await;
+    let detail = env.install_pkg(&old, json!([])).await;
     env.enable_plugin(PID, detail["revision"].as_i64().unwrap(), "enable")
         .await;
     env
@@ -73,7 +73,7 @@ async fn upgrade_checks_even_disabled_bindings_before_internal_drain() {
     let original = env.state.store().get_plugin(PID).unwrap().unwrap();
     let revision = format!("\"{}\"", original.revision);
     let new = build_task_package(PID, "1.1.0", 1, false);
-    let upload = env.upload_pkg(&new, None, "upload").await;
+    let upload = env.upload_pkg(&new, "upload").await;
     let (status, _, body) = env
         .send(req_json(
             "POST",

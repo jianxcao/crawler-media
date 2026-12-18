@@ -3,7 +3,7 @@ use crate::{App, Store, StoreError};
 use rusqlite::{OptionalExtension, params};
 
 pub(super) const COLUMNS: &str = "plugin_id,active_package_hash,lifecycle,desired_enabled,revision,config_revision,generation,active_operation_id,failure_reason";
-pub(super) const VERSION_COLUMNS: &str = "plugin_id,package_hash,version,manifest_json,config_schema_json,state_schema,artifact_path,signing_key_id,signature_status,ui_metadata_ref,credential_bound";
+pub(super) const VERSION_COLUMNS: &str = "plugin_id,package_hash,version,manifest_json,config_schema_json,state_schema,artifact_path,package_source,ui_metadata_ref,credential_bound";
 
 pub(super) fn generation_floor_key(plugin_id: &str) -> String {
     format!("plugin.generation_floor.{plugin_id}")
@@ -56,10 +56,9 @@ pub(super) fn version_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PluginVersi
         config_schema_json: r.get(4)?,
         state_schema: r.get(5)?,
         artifact_path: r.get(6)?,
-        signing_key_id: r.get(7)?,
-        signature_status: r.get(8)?,
-        ui_metadata_ref: r.get(9)?,
-        credential_bound: r.get(10)?,
+        package_source: r.get(7)?,
+        ui_metadata_ref: r.get(8)?,
+        credential_bound: r.get(9)?,
     })
 }
 
@@ -203,7 +202,7 @@ impl App<'_> {
             )?;
         }
         tx.execute(
-            "INSERT INTO plugin_versions VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO plugin_versions VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 version.plugin_id,
                 version.package_hash,
@@ -212,8 +211,7 @@ impl App<'_> {
                 version.config_schema_json,
                 version.state_schema,
                 version.artifact_path,
-                version.signing_key_id,
-                version.signature_status,
+                version.package_source,
                 version.ui_metadata_ref,
                 version.credential_bound
             ],

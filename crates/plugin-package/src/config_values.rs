@@ -1,27 +1,8 @@
 use crate::schema::{collect_ref_chain_nodes, escape_json_pointer_seg};
-use crate::schema_annotations::node_has_secret_flag;
 use crate::{PackageError, SchemaFieldError, ValidatedConfigSchema};
 use regex_automata::meta::Regex;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretConfiguredStatus {
-    pub configured: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RedactedConfigView {
-    pub values: Value,
-    pub secrets: BTreeMap<String, SecretConfiguredStatus>,
-}
-
-#[derive(Clone, Copy)]
-enum SecretLookup<'a> {
-    RuntimePaths(&'a HashSet<&'a [String]>),
-    SchemaDefault,
-}
 
 impl ValidatedConfigSchema {
     pub fn validate_values(
@@ -29,52 +10,19 @@ impl ValidatedConfigSchema {
         values: &Value,
         materialize_defaults: bool,
     ) -> Result<Value, Vec<SchemaFieldError>> {
-        let secret_paths: HashSet<&[String]> = self
-            .secret_fields
-            .iter()
-            .map(|s| s.path_segments.as_slice())
-            .collect();
         let mut errors = Vec::new();
         let out = validate_value_node_with_defs(
             &self.defs,
             &self.root,
             values,
             "/values",
-            &[],
             materialize_defaults,
-            SecretLookup::RuntimePaths(&secret_paths),
             &mut errors,
         );
         if errors.is_empty() {
             Ok(out)
         } else {
             Err(errors)
-        }
-    }
-
-    pub fn redact_config(
-        &self,
-        public_values: &Value,
-        configured_secrets: &BTreeSet<String>,
-    ) -> RedactedConfigView {
-        let secret_paths: HashSet<&[String]> = self
-            .secret_fields
-            .iter()
-            .map(|s| s.path_segments.as_slice())
-            .collect();
-        let cleaned = strip_secret_keys(public_values, &[], &secret_paths);
-        let mut secrets = BTreeMap::new();
-        for spec in &self.secret_fields {
-            secrets.insert(
-                spec.key.clone(),
-                SecretConfiguredStatus {
-                    configured: configured_secrets.contains(&spec.key),
-                },
-            );
-        }
-        RedactedConfigView {
-            values: cleaned,
-            secrets,
         }
     }
 }
@@ -85,16 +33,7 @@ pub(crate) fn validate_default_value(
     default_val: &Value,
 ) -> Result<(), PackageError> {
     let mut errors = Vec::new();
-    validate_value_node_with_defs(
-        defs,
-        node,
-        default_val,
-        "/default",
-        &[],
-        false,
-        SecretLookup::SchemaDefault,
-        &mut errors,
-    );
+    validate_value_node_with_defs(defs, node, default_val, "/default", false, &mut errors);
     if let Some(first) = errors.first() {
         return Err(PackageError::InvalidSchema(format!(
             "invalid default value at `{}`: {}",
@@ -113,27 +52,12 @@ pub fn validate_config_values(
         .map_err(|fields| PackageError::InvalidConfig { fields })
 }
 
-pub fn project_config_with_secrets(
-    schema: &ValidatedConfigSchema,
-    public_values: &Value,
-    configured_keys: &BTreeSet<String>,
-) -> Value {
-    let view = schema.redact_config(public_values, configured_keys);
-    serde_json::json!({
-        "values": view.values,
-        "secrets": view.secrets,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 fn validate_value_node_with_defs(
     defs: &HashMap<String, Value>,
     raw_node: &Value,
     val: &Value,
     pointer: &str,
-    cur_path: &[String],
     materialize_defaults: bool,
-    secret_lookup: SecretLookup<'_>,
     errors: &mut Vec<SchemaFieldError>,
 ) -> Value {
     let chain = match collect_ref_chain_nodes(raw_node, defs) {
@@ -165,17 +89,10 @@ fn validate_value_node_with_defs(
         .iter()
         .find_map(|o| o.get("type").and_then(Value::as_str));
     match ty {
-        Some("object") => validate_object_value(
-            defs,
-            &objs,
-            val,
-            pointer,
-            cur_path,
-            materialize_defaults,
-            secret_lookup,
-            errors,
-        ),
-        Some("array") => validate_array_value(defs, &objs, val, pointer, secret_lookup, errors),
+        Some("object") => {
+            validate_object_value(defs, &objs, val, pointer, materialize_defaults, errors)
+        }
+        Some("array") => validate_array_value(defs, &objs, val, pointer, errors),
         Some("string") => {
             if !val.is_string() {
                 errors.push(field_err(pointer, "type", "expected string"));
@@ -222,9 +139,7 @@ fn validate_object_value(
     objs: &[&Map<String, Value>],
     val: &Value,
     pointer: &str,
-    cur_path: &[String],
     materialize_defaults: bool,
-    secret_lookup: SecretLookup<'_>,
     errors: &mut Vec<SchemaFieldError>,
 ) -> Value {
     let Some(in_map) = val.as_object() else {
@@ -251,14 +166,8 @@ fn validate_object_value(
     let mut out_map = in_map.clone();
     if materialize_defaults {
         for (&k, prop_raw) in &props {
-            let mut child_path = cur_path.to_vec();
-            child_path.push(k.to_string());
-            if is_secret_prop(defs, &props, secret_lookup, k, &child_path)
-                || out_map.contains_key(k)
-            {
-                continue;
-            }
-            if let Ok(chain) = collect_ref_chain_nodes(prop_raw, defs)
+            if !out_map.contains_key(k)
+                && let Ok(chain) = collect_ref_chain_nodes(prop_raw, defs)
                 && let Some(def) = chain.iter().find_map(|n| n.get("default"))
             {
                 out_map.insert(k.to_string(), def.clone());
@@ -267,11 +176,6 @@ fn validate_object_value(
     }
 
     for k in &required_keys {
-        let mut child_path = cur_path.to_vec();
-        child_path.push((*k).to_string());
-        if is_secret_prop(defs, &props, secret_lookup, k, &child_path) {
-            continue;
-        }
         if !out_map.contains_key(*k) {
             errors.push(field_err(
                 &format!("{pointer}/{}", escape_json_pointer_seg(k)),
@@ -284,16 +188,6 @@ fn validate_object_value(
     let mut finalized = Map::new();
     for (k, child_val) in &out_map {
         let child_pointer = format!("{pointer}/{}", escape_json_pointer_seg(k));
-        let mut child_path = cur_path.to_vec();
-        child_path.push(k.clone());
-        if is_secret_prop(defs, &props, secret_lookup, k, &child_path) {
-            errors.push(field_err(
-                &child_pointer,
-                "secret_in_values",
-                format!("secret field `{k}` cannot be supplied in plaintext values"),
-            ));
-            continue;
-        }
         let Some(prop_raw) = props.get(k.as_str()).copied() else {
             errors.push(field_err(
                 &child_pointer,
@@ -307,9 +201,7 @@ fn validate_object_value(
             prop_raw,
             child_val,
             &child_pointer,
-            &child_path,
             materialize_defaults,
-            secret_lookup,
             errors,
         );
         finalized.insert(k.clone(), validated_child);
@@ -317,28 +209,11 @@ fn validate_object_value(
     Value::Object(finalized)
 }
 
-fn is_secret_prop(
-    defs: &HashMap<String, Value>,
-    props: &BTreeMap<&str, &Value>,
-    secret_lookup: SecretLookup<'_>,
-    key: &str,
-    child_path: &[String],
-) -> bool {
-    match secret_lookup {
-        SecretLookup::RuntimePaths(paths) => paths.contains(child_path),
-        SecretLookup::SchemaDefault => props.get(key).is_some_and(|prop_raw| {
-            collect_ref_chain_nodes(prop_raw, defs)
-                .is_ok_and(|chain| chain.iter().any(|n| node_has_secret_flag(n)))
-        }),
-    }
-}
-
 fn validate_array_value(
     defs: &HashMap<String, Value>,
     objs: &[&Map<String, Value>],
     val: &Value,
     pointer: &str,
-    secret_lookup: SecretLookup<'_>,
     errors: &mut Vec<SchemaFieldError>,
 ) -> Value {
     let Some(arr) = val.as_array() else {
@@ -388,9 +263,7 @@ fn validate_array_value(
                 item_schema,
                 item,
                 &item_ptr,
-                &[],
                 false,
-                secret_lookup,
                 errors,
             ));
         }
@@ -399,7 +272,7 @@ fn validate_array_value(
     val.clone()
 }
 
-pub(crate) fn validate_string_value(
+fn validate_string_value(
     obj: &Map<String, Value>,
     val: &Value,
     pointer: &str,
@@ -496,23 +369,7 @@ fn check_min_max(
     }
 }
 
-fn strip_secret_keys(val: &Value, cur_path: &[String], secret_paths: &HashSet<&[String]>) -> Value {
-    let Some(map) = val.as_object() else {
-        return val.clone();
-    };
-    let mut out = Map::new();
-    for (k, v) in map {
-        let mut next = cur_path.to_vec();
-        next.push(k.clone());
-        if secret_paths.contains(next.as_slice()) {
-            continue;
-        }
-        out.insert(k.clone(), strip_secret_keys(v, &next, secret_paths));
-    }
-    Value::Object(out)
-}
-
-pub(crate) fn field_err(path: &str, code: &str, message: impl Into<String>) -> SchemaFieldError {
+fn field_err(path: &str, code: &str, message: impl Into<String>) -> SchemaFieldError {
     SchemaFieldError {
         path: path.to_string(),
         code: code.to_string(),

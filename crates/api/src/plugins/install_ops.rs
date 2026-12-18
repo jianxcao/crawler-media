@@ -1,11 +1,9 @@
 use std::collections::BTreeSet;
 
 use plugin_package::{PluginManifest, validate_cmplugin_bytes};
-use sha2::{Digest, Sha256};
 use store::plugins::{
-    AcceptStagedPluginOperation, GrantPluginUiTrust, PluginCommandCause, PluginEffectObservation,
-    PluginGrant, PluginGrantScope, PluginOperationState, PluginRecord, PluginSubject,
-    PluginTaskDefinition, PluginVersionMetadata, RecordPluginAudit, StagedPluginIntent,
+    AcceptStagedPluginOperation, PluginCommandCause, PluginGrant, PluginGrantScope,
+    PluginOperationState, PluginRecord, PluginSubject, PluginTaskDefinition, StagedPluginIntent,
     StagedPluginOpKind,
 };
 use uuid::Uuid;
@@ -18,16 +16,13 @@ use super::idempotency::{
 use super::reauth::{ConsentPayload, now_unix};
 use super::service::{PluginService, run_app_read, run_blocking};
 use super::staging::{
-    PackageTrustSource, build_package_policy_for_source, gc_unreferenced_artifacts_with_store,
-    map_signature_status_for_source, materialize_immutable_package_sync,
-    read_staged_upload_for_actor_sync, signature_fingerprint,
-    version_metadata_from_validated_source,
+    gc_unreferenced_artifacts_with_store, materialize_immutable_package_sync, package_policy,
+    read_staged_upload_for_actor_sync, version_metadata_from_validated_source,
 };
 use super::task_ops::{PLUGIN_TASK_MAX_INTERVAL_SECS, PLUGIN_TASK_MIN_INTERVAL_SECS};
 use super::types::{
     ExecuteInstallInput, GrantDiffView, InstallationPreparationView, OperationAdminView,
-    PluginServiceError, PreparationImpactView, PrepareInstallInput, format_rfc3339,
-    map_package_err,
+    PluginServiceError, PreparationImpactView, PrepareInstallInput, map_package_err,
 };
 use super::wasm_runner::compile_validated_package_components;
 use crate::management::ApiState;
@@ -101,51 +96,6 @@ pub(super) fn validate_grant_targets<L: super::config_ops::ConfigObjectLookup>(
     Ok(())
 }
 
-pub(super) fn grant_signed_ui_trust_in_app(
-    app: &store::App<'_>,
-    actor_user_id: domain::UserId,
-    record: &PluginRecord,
-    version_meta: &PluginVersionMetadata,
-    validated: &plugin_package::ValidatedPackage,
-    now: i64,
-    action_path: &str,
-) -> Result<(), PluginServiceError> {
-    if version_meta.signature_status != "signed" || validated.manifest.ui.is_none() {
-        return Ok(());
-    }
-    let Some(ui_bundle) = validated.ui.as_ref() else {
-        return Ok(());
-    };
-    let manifest_bytes = serde_json::to_vec(&ui_bundle.asset_manifest)
-        .map_err(|e| PluginServiceError::Io(e.to_string()))?;
-    let bundle_sha256 = super::staging::hex_lower(&Sha256::digest(&manifest_bytes));
-    let existing = app.get_ui_trust(&record.plugin_id, &record.package_hash)?;
-    if existing.as_ref().is_some_and(|r| r.revoked_at.is_none()) {
-        return Ok(());
-    }
-    let expected_revision = existing.map_or(0, |r| r.revision);
-    app.grant_ui_trust(&GrantPluginUiTrust {
-        plugin_id: record.plugin_id.clone(),
-        package_sha256: record.package_hash.clone(),
-        bundle_sha256,
-        granted_by_user_id: actor_user_id.to_string(),
-        granted_at: format_rfc3339(now),
-        expected_revision,
-    })?;
-    let _ = app.append_plugin_audit(&RecordPluginAudit {
-        plugin_id: record.plugin_id.clone(),
-        generation: Some(record.generation),
-        action: "ui_trust.grant".into(),
-        method: "POST".into(),
-        path: action_path.into(),
-        cause_id: format!("ui-trust:signed-install:{}", record.plugin_id),
-        state: PluginOperationState::Succeeded,
-        phase: "granted".into(),
-        effect: PluginEffectObservation::Confirmed,
-    })?;
-    Ok(())
-}
-
 pub(super) fn seed_manifest_task_bindings_in_app(
     app: &store::App<'_>,
     plugin: &PluginRecord,
@@ -208,14 +158,9 @@ impl PluginService {
         )
         .await
         {
-            Ok((validated, trust_source)) => {
-                let prep_view = build_install_prep_view(
-                    self,
-                    input.actor_user_id,
-                    upload_id,
-                    &validated,
-                    trust_source,
-                );
+            Ok(validated) => {
+                let prep_view =
+                    build_install_prep_view(self, input.actor_user_id, upload_id, &validated);
                 persist_prepare_install_op(state, &input, &prep_view).await
             }
             Err(err) => Err(err),
@@ -309,7 +254,6 @@ impl PluginService {
             upload_id,
             package_hash,
             input.grants,
-            input.trust_ui,
         )
         .await
     }
@@ -351,7 +295,6 @@ async fn run_install_blocking(
     upload_id: Uuid,
     expected_hash: String,
     grants: Vec<PluginGrant>,
-    trust_ui: bool,
 ) -> Result<OperationAdminView, PluginServiceError> {
     let op_id = claim.operation_id();
     run_blocking(move || {
@@ -364,7 +307,6 @@ async fn run_install_blocking(
             upload_id,
             &expected_hash,
             &grants,
-            trust_ui,
         );
         drop(pin);
         if res
@@ -473,17 +415,17 @@ async fn validate_and_compile_install(
     upload_id: Uuid,
     expected_pid: Option<String>,
     expected_ver: Option<String>,
-) -> Result<(plugin_package::ValidatedPackage, PackageTrustSource), PluginServiceError> {
+) -> Result<plugin_package::ValidatedPackage, PluginServiceError> {
     let s = state.clone();
     let host = service
         .wasm_host()
         .map_err(|e| PluginServiceError::invalid("plugin.invalid_component", e.to_string()))?
         .clone();
     run_blocking(move || {
-        let (pkg_bytes, sig_text, meta) =
+        let (pkg_bytes, meta) =
             read_staged_upload_for_actor_sync(s.store.data_dir(), upload_id, Some(actor_user_id))?;
-        let source = meta.trust_source();
-        let policy = build_package_policy_for_source(&s.store, sig_text, source)?;
+        let source = meta.source;
+        let policy = package_policy(&s.store, source)?;
         let pkg = validate_cmplugin_bytes(&pkg_bytes, &policy).map_err(map_package_err)?;
         if expected_pid
             .as_deref()
@@ -501,7 +443,7 @@ async fn validate_and_compile_install(
         }
         compile_validated_package_components(&host, &pkg)
             .map_err(|e| PluginServiceError::invalid("plugin.invalid_component", e.to_string()))?;
-        Ok((pkg, source))
+        Ok(pkg)
     })
     .await
 }
@@ -564,7 +506,6 @@ fn build_install_prep_view(
     actor_user_id: domain::UserId,
     upload_id: Uuid,
     validated: &plugin_package::ValidatedPackage,
-    source: PackageTrustSource,
 ) -> InstallationPreparationView {
     let plugin_id = validated.manifest.id.clone();
     let pkg_hash = validated.package_sha256_hex.clone();
@@ -578,9 +519,6 @@ fn build_install_prep_view(
             sensitive: grant_is_sensitive(cap),
         })
         .collect();
-    let (sig_status, signing_key_id) =
-        map_signature_status_for_source(&validated.signature.status, source);
-    let fingerprint = signature_fingerprint(&validated.signature.status);
     let preparation_id = Uuid::new_v4();
     let (consent_token, expires_at) = service.consent().mint(
         actor_user_id,
@@ -599,9 +537,7 @@ fn build_install_prep_view(
         version: version_str.clone(),
         package_hash: pkg_hash,
         base_revision: 0,
-        signature_status: sig_status.to_string(),
-        signing_key_id,
-        fingerprint,
+
         required_capabilities: required_caps.clone(),
         grant_diff: GrantDiffView {
             added: suggested_grants,
@@ -706,10 +642,9 @@ fn execute_staged_install_sync(
     upload_id: Uuid,
     expected_hash: &str,
     grants_exec: &[PluginGrant],
-    trust_ui: bool,
 ) -> Result<OperationAdminView, PluginServiceError> {
     let op_id = claim.operation_id();
-    let (pkg_bytes, sig_text, meta) =
+    let (pkg_bytes, meta) =
         read_staged_upload_for_actor_sync(s.store.data_dir(), upload_id, expected_actor)?;
     if meta.package_hash != expected_hash {
         return Err(PluginServiceError::conflict(
@@ -717,8 +652,8 @@ fn execute_staged_install_sync(
             "staged upload hash mismatch",
         ));
     }
-    let source = meta.trust_source();
-    let policy = build_package_policy_for_source(&s.store, sig_text.clone(), source)?;
+    let source = meta.source;
+    let policy = package_policy(&s.store, source)?;
     let validated = validate_cmplugin_bytes(&pkg_bytes, &policy).map_err(map_package_err)?;
     if validated.package_sha256_hex != expected_hash {
         return Err(PluginServiceError::conflict(
@@ -735,30 +670,16 @@ fn execute_staged_install_sync(
         *claim = saved_phase_claim;
         return Err(err);
     }
-    let artifact_rel = materialize_immutable_package_sync(
-        s.store.data_dir(),
-        &pkg_bytes,
-        sig_text.as_deref(),
-        &validated,
-    )?;
+    let artifact_rel =
+        materialize_immutable_package_sync(s.store.data_dir(), &pkg_bytes, &validated)?;
     let version_meta = version_metadata_from_validated_source(&validated, artifact_rel, source);
     let saved_claim = claim.clone();
     let committed = super::service::run_foreground_app_tx(s, true, |app| {
+        super::staging::check_package_source_enabled(source, app.plugin_developer_mode()?.enabled)?;
         validate_grant_targets(app, grants_exec)?;
         let now = now_unix();
         let record = app.register_staged_plugin_version(claim, &version_meta, grants_exec, now)?;
         seed_manifest_task_bindings_in_app(app, &record, &validated.manifest)?;
-        if trust_ui && let Some(actor) = expected_actor {
-            grant_signed_ui_trust_in_app(
-                app,
-                actor,
-                &record,
-                &version_meta,
-                &validated,
-                now,
-                "/plugin-installations",
-            )?;
-        }
         let result = serde_json::json!({
             "plugin_id": record.plugin_id, "package_hash": record.package_hash,
             "version": version_meta.version, "lifecycle": record.lifecycle,

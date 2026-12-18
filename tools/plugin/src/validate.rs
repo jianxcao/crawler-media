@@ -5,16 +5,15 @@ pub(crate) use crate::path_guard::{
     read_project_file_no_symlinks_optional,
 };
 use plugin_package::{
-    ArchiveEntryMeta, PackageError, PackagePolicy, PluginManifest, SignatureStatus, TrustedKey,
-    build_deterministic_cmplugin_zip, is_forbidden_ui_asset_path, parse_minisign_public_key,
-    validate_cmplugin_bytes, validate_config_schema, validate_manifest_toml_with_policy,
-    validate_safe_package_path, validate_site_profile_yaml, validate_ui_manifest_with_policy,
-    verify_minisign,
+    ArchiveEntryMeta, PackageError, PackagePolicy, PluginManifest,
+    build_deterministic_cmplugin_zip, is_forbidden_ui_asset_path, validate_cmplugin_reader,
+    validate_config_schema, validate_manifest_toml_with_policy, validate_safe_package_path,
+    validate_site_profile_yaml, validate_ui_manifest_with_policy,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
@@ -22,18 +21,15 @@ const FORBIDDEN_EXEC_EXTS: &[&str] = &[
     "sh", "bat", "cmd", "exe", "dll", "so", "dylib", "ps1", "py", "rb", "pl",
 ];
 
-pub fn execute_validate_with_trust_key(
-    path: &Path,
-    trust_key: Option<&str>,
-) -> Result<String, CliError> {
+pub fn execute_validate(path: &Path) -> Result<String, CliError> {
     let clean_path = ensure_no_symlink_components(path, true)?;
     let meta = fs::symlink_metadata(&clean_path)?;
     if meta.is_file() {
-        return validate_archive_file(&clean_path, trust_key);
-    }
-    if trust_key.is_some() {
-        return Err(CliError::Usage(
-            "--trust-key can only be used when validating a .cmplugin archive file".into(),
+        let validated =
+            validate_cmplugin_reader(fs::File::open(&clean_path)?, PackagePolicy::default())?;
+        return Ok(format!(
+            "Valid plugin package: {}@{} (sha256: {})\n",
+            validated.manifest.id, validated.manifest.version, validated.package_sha256_hex
         ));
     }
     let manifest = validate_project_dir(&clean_path, false)?;
@@ -41,97 +37,6 @@ pub fn execute_validate_with_trust_key(
         "Valid plugin project: {}@{}\n",
         manifest.id, manifest.version
     ))
-}
-
-fn load_trusted_public_key(raw: &str) -> Result<TrustedKey, CliError> {
-    let candidate_path = Path::new(raw);
-    let key_text = if !raw.contains('\n') && fs::symlink_metadata(candidate_path).is_ok() {
-        let clean_key = ensure_no_symlink_components(candidate_path, true)?;
-        if fs::symlink_metadata(&clean_key)?.is_file() {
-            fs::read_to_string(&clean_key)?
-        } else {
-            raw.to_string()
-        }
-    } else if !raw.contains('\n') && candidate_path.is_file() {
-        let clean_key = ensure_no_symlink_components(candidate_path, true)?;
-        fs::read_to_string(&clean_key)?
-    } else {
-        raw.to_string()
-    };
-    let parsed = parse_minisign_public_key(&key_text)?;
-    Ok(TrustedKey {
-        key_id: parsed.key_id,
-        public_key: key_text,
-        revoked: false,
-    })
-}
-
-fn parse_minisig_syntax_key_id(sig_text: &str) -> Result<String, CliError> {
-    match verify_minisign(&[0u8; 32], sig_text, &[]) {
-        Err(PackageError::UntrustedKey(key_id)) => Ok(key_id),
-        Err(err) => Err(CliError::Package(err)),
-        Ok(ver) => match ver.status {
-            SignatureStatus::Trusted { key_id, .. } => Ok(key_id),
-            SignatureStatus::UnsignedDevMode => Ok(String::new()),
-        },
-    }
-}
-
-fn validate_archive_file(path: &Path, trust_key: Option<&str>) -> Result<String, CliError> {
-    let bytes = fs::read(path)?;
-    let sig_path = PathBuf::from(format!("{}.minisig", path.display()));
-    let clean_sig = ensure_no_symlink_components(&sig_path, false)?;
-    let detached_signature = match fs::symlink_metadata(&clean_sig) {
-        Ok(meta) if meta.is_file() => Some(fs::read_to_string(&clean_sig)?),
-        Ok(_) => {
-            return Err(CliError::Validation(format!(
-                "signature path `{}` is not a regular file",
-                sig_path.display()
-            )));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(CliError::Io(err)),
-    };
-
-    if let Some(raw_trust) = trust_key {
-        let trusted = load_trusted_public_key(raw_trust)?;
-        let policy = PackagePolicy {
-            dev_mode: false,
-            detached_signature,
-            trust_keys: vec![trusted],
-            ..PackagePolicy::default()
-        };
-        let validated = validate_cmplugin_bytes(&bytes, &policy)?;
-        let key_id = match &validated.signature.status {
-            SignatureStatus::Trusted { key_id, .. } => key_id.as_str(),
-            SignatureStatus::UnsignedDevMode => "unsigned",
-        };
-        return Ok(format!(
-            "Valid signed plugin package: {}@{} (sha256: {}, key_id: {key_id})\n",
-            validated.manifest.id, validated.manifest.version, validated.package_sha256_hex
-        ));
-    }
-
-    let sig_key_id = match &detached_signature {
-        Some(sig_text) => Some(parse_minisig_syntax_key_id(sig_text)?),
-        None => None,
-    };
-    let policy = PackagePolicy {
-        dev_mode: true,
-        detached_signature: None,
-        ..PackagePolicy::default()
-    };
-    let validated = validate_cmplugin_bytes(&bytes, &policy)?;
-    match sig_key_id {
-        Some(key_id) => Ok(format!(
-            "Valid plugin package: {}@{} (sha256: {}, signature key_id: {key_id})\n",
-            validated.manifest.id, validated.manifest.version, validated.package_sha256_hex
-        )),
-        None => Ok(format!(
-            "Valid plugin package: {}@{} (sha256: {})\n",
-            validated.manifest.id, validated.manifest.version, validated.package_sha256_hex
-        )),
-    }
 }
 
 pub fn validate_project_dir(

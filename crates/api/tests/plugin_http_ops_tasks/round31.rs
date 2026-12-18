@@ -738,3 +738,22 @@ async fn manual_receipts_keep_their_exact_dispatched_job_after_pruning() {
         .unwrap();
     assert!(updated["job_id"].is_null());
 }
+
+#[tokio::test]
+async fn round34_generic_cancel_preserves_plugin_due_time() {
+    let (env, capture) = installed().await;
+    let before = wait_for_next_run(&env);
+    let (status, _, body) = env
+        .send(req_json(
+            "POST",
+            &format!("/api/v1/jobs/{}/cancel", def(&env)),
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    super::assert_err(status, &body, StatusCode::CONFLICT, "job.use_plugin_tasks");
+    tick(&env).await;
+    assert_eq!(current(&env), before);
+    assert!(capture.0.lock().is_empty());
+}

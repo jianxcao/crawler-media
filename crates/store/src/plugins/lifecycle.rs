@@ -10,60 +10,19 @@ pub struct UninstalledPlugin {
     pub private_data_removed: bool,
 }
 
-pub(super) struct ActivationPolicy {
-    pub developer_mode_enabled: bool,
-    pub signing_key_active: Option<bool>,
-}
-
 pub(super) fn check_activation_policy(
     app: &App<'_>,
     version: &PluginVersionMetadata,
-) -> Result<ActivationPolicy, StoreError> {
+) -> Result<bool, StoreError> {
     super::ui_trust::ensure_unique_manifest_remote_name(
         app,
         &version.plugin_id,
         &version.manifest_json,
     )?;
     let dev_mode = super::developer_mode::is_enabled(app)?;
-    match version.signature_status.as_str() {
-        "signed" | "minisign" => {
-            let key_id = version
-                .signing_key_id
-                .as_deref()
-                .ok_or(PluginError::Denied)?;
-            if !super::trust_keys::is_key_active(app, key_id)? {
-                return Err(PluginError::Denied.into());
-            }
-            Ok(ActivationPolicy {
-                developer_mode_enabled: dev_mode,
-                signing_key_active: Some(true),
-            })
-        }
-        "unsigned" | "development" => {
-            if version.signing_key_id.is_some() {
-                return Err(
-                    PluginError::Invalid("unsigned package cannot carry signing_key_id").into(),
-                );
-            }
-            if !dev_mode {
-                return Err(PluginError::Denied.into());
-            }
-            Ok(ActivationPolicy {
-                developer_mode_enabled: true,
-                signing_key_active: None,
-            })
-        }
-        "repository" | "local" | "builtin" => {
-            if version.signing_key_id.is_some() {
-                return Err(
-                    PluginError::Invalid("unsigned package cannot carry signing_key_id").into(),
-                );
-            }
-            Ok(ActivationPolicy {
-                developer_mode_enabled: dev_mode,
-                signing_key_active: None,
-            })
-        }
+    match version.package_source.as_str() {
+        "development" if dev_mode => Ok(dev_mode),
+        "builtin" | "local" | "repository" => Ok(dev_mode),
         _ => Err(PluginError::Denied.into()),
     }
 }
@@ -225,7 +184,7 @@ impl App<'_> {
         let version = self
             .get_plugin_version(id, &p.package_hash)?
             .ok_or(PluginError::NotFound)?;
-        let policy = check_activation_policy(self, &version)?;
+        let developer_mode_enabled = check_activation_policy(self, &version)?;
         tx.execute(
             "UPDATE plugins SET lifecycle='enabling',desired_enabled=1,revision=revision+1,generation=generation+1,active_operation_id=?2,failure_reason=NULL WHERE plugin_id=?1",
             params![id, operation.to_string()],
@@ -239,8 +198,7 @@ impl App<'_> {
             version,
             config,
             grants,
-            developer_mode_enabled: policy.developer_mode_enabled,
-            signing_key_active: policy.signing_key_active,
+            developer_mode_enabled,
         })
     }
 
@@ -290,13 +248,15 @@ impl App<'_> {
                     Ok(_) => (true, None),
                     Err(_) => (
                         false,
-                        Some(
-                            failure_reason.unwrap_or(if version.signing_key_id.is_some() {
-                                "signing-key-revoked"
-                            } else {
+                        Some(failure_reason.unwrap_or(
+                            if version.package_source == "development"
+                                && !super::developer_mode::is_enabled(self)?
+                            {
                                 "developer-mode-disabled"
-                            }),
-                        ),
+                            } else {
+                                "validation-rejected"
+                            },
+                        )),
                     ),
                 }
             }
@@ -364,31 +324,10 @@ impl App<'_> {
         Ok(updated)
     }
 
-    pub fn list_active_plugins_for_trust_key(
-        &self,
-        key_id: &str,
-    ) -> Result<Vec<PluginRecord>, StoreError> {
+    pub fn list_active_development_plugins(&self) -> Result<Vec<PluginRecord>, StoreError> {
         let tx = crate::read_tx(self.app)?;
         let mut stmt = tx.prepare(&format!(
-            "SELECT {} FROM plugins p JOIN plugin_versions v ON v.plugin_id=p.plugin_id AND v.package_hash=p.active_package_hash WHERE p.lifecycle IN ('enabling','enabled') AND v.signing_key_id=?1 ORDER BY p.plugin_id",
-            super::records::COLUMNS
-                .split(',')
-                .map(|c| format!("p.{c}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        ))?;
-        let items = stmt
-            .query_map([key_id], super::records::plugin_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        tx.commit()?;
-        Ok(items)
-    }
-
-    pub fn list_active_unsigned_plugins(&self) -> Result<Vec<PluginRecord>, StoreError> {
-        let tx = crate::read_tx(self.app)?;
-        let mut stmt = tx.prepare(&format!(
-            "SELECT {} FROM plugins p JOIN plugin_versions v ON v.plugin_id=p.plugin_id AND v.package_hash=p.active_package_hash WHERE p.lifecycle IN ('enabling','enabled') AND v.signature_status IN ('unsigned','development') ORDER BY p.plugin_id",
+            "SELECT {} FROM plugins p JOIN plugin_versions v ON v.plugin_id=p.plugin_id AND v.package_hash=p.active_package_hash WHERE p.lifecycle IN ('enabling','enabled') AND v.package_source='development' ORDER BY p.plugin_id",
             super::records::COLUMNS
                 .split(',')
                 .map(|c| format!("p.{c}"))
@@ -450,11 +389,17 @@ impl App<'_> {
         drop(hstmt);
         candidates.insert(p.package_hash);
 
+        // The App transaction owns uninstall; Jobs cleanup is acknowledged
+        // only after the exact binding's definition has been removed there.
+        tx.execute(
+            "INSERT INTO plugin_task_cleanup(binding_id)
+             SELECT binding_id FROM plugin_task_bindings WHERE plugin_id=?1",
+            [id],
+        )?;
         for table in [
             "plugin_grants",
             "plugin_task_bindings",
             "plugin_configs",
-            "plugin_config_secrets",
             "plugin_ui_trust",
             "plugin_versions",
         ] {
@@ -530,14 +475,8 @@ impl Store {
     ) -> Result<PluginRecord, StoreError> {
         self.with_app(|app| app.finalize_plugin_lifecycle_checked(observed, failure_reason))
     }
-    pub fn list_active_plugins_for_trust_key(
-        &self,
-        key_id: &str,
-    ) -> Result<Vec<PluginRecord>, StoreError> {
-        self.with_app_read(|app| app.list_active_plugins_for_trust_key(key_id))
-    }
-    pub fn list_active_unsigned_plugins(&self) -> Result<Vec<PluginRecord>, StoreError> {
-        self.with_app_read(|app| app.list_active_unsigned_plugins())
+    pub fn list_active_development_plugins(&self) -> Result<Vec<PluginRecord>, StoreError> {
+        self.with_app_read(|app| app.list_active_development_plugins())
     }
     pub fn uninstall_plugin(
         &self,

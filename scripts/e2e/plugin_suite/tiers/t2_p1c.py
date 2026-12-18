@@ -5,44 +5,19 @@ import json
 import uuid
 
 from ..lib.client import ApiError
-from ..lib.fixtures import (
-    build_cmplugin,
-    build_negative_cmplugin,
-    build_secret_config_schema,
-    generate_minisign_keypair,
-    sign_cmplugin_sha256,
-)
+from ..lib.fixtures import build_cmplugin, build_negative_cmplugin, build_standard_config_schema
 from . import SuiteRegistry, TestContext
-from ._helpers import (
-    assert_api_error,
-    create_member_client,
-    disable_plugin,
-    extract_prep_grants,
-    obtain_reauth,
-    pin_trust_key,
-    poll_operation,
-    post_multipart_phase1,
-    prepare_and_install_plugin,
-    restart_and_relogin,
-    set_developer_mode,
-    setup_signed_plugin_ready,
-    uniq,
-    upload_cmplugin,
-)
+from ._helpers import assert_api_error, create_member_client, disable_plugin, extract_prep_grants, obtain_reauth, poll_operation, post_multipart_phase1, prepare_and_install_plugin, restart_and_relogin, set_developer_mode, setup_local_plugin_ready, uniq, upload_cmplugin, sideload_development_package
 
 
 def _upload_negative_package(
     ctx: TestContext,
     raw_bytes: bytes,
-    kp=None,
     expected_statuses=(400, 422),
 ) -> None:
     reauth = obtain_reauth(ctx, purpose="plugin:upload")
     uid = str(uuid.uuid4())
     files = [("file", "bad.cmplugin", raw_bytes, "application/zip")]
-    if kp is not None:
-        sig = sign_cmplugin_sha256(raw_bytes, kp, hashed=True)
-        files.append(("signature", "bad.cmplugin.minisig", sig.encode("utf-8"), "text/plain"))
     assert_api_error(
         lambda: post_multipart_phase1(
             ctx.client,
@@ -138,128 +113,37 @@ def register_cases(registry: SuiteRegistry) -> None:
             set_developer_mode(ctx, False)
 
     # -----------------------------------------------------------------------
-    # Feature #2: Minisign Offline Signature & Dev-Mode Policy (5 T2 cases)
+    # Feature #2: Local upload and development mode
     # -----------------------------------------------------------------------
 
     @registry.case(
         id="T2-F02-01",
         tier=2,
         feature_id=2,
-        name="Normal mode (dev_mode=false) rejects unsigned .cmplugin",
+        name="Local package upload succeeds when developer mode is off",
         self_test=False,
     )
-    def test_t2_f02_unsigned_rejected(ctx: TestContext) -> None:
+    def test_t2_f02_local_upload_without_dev_mode(ctx: TestContext) -> None:
         set_developer_mode(ctx, False)
         pkg = build_cmplugin(plugin_id=f"org.example.{uniq('unsig')}", kind="hook")
-        _upload_negative_package(ctx, pkg.bytes, kp=None, expected_statuses=(400, 403, 422))
+        assert upload_cmplugin(ctx, pkg.bytes)["hash"] == pkg.sha256_hex
 
-    @registry.case(
-        id="T2-F02-02",
-        tier=2,
-        feature_id=2,
-        name="Tampered package or tampered minisig comment rejected even when developer mode is enabled",
-        self_test=False,
-    )
-    def test_t2_f02_tampered_sig_even_in_devmode(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=b"\x41" * 32)
-        pin_trust_key(ctx, kp, label=uniq("t2f02"))
-        pkg = build_cmplugin(plugin_id=f"org.example.{uniq('tamp')}", kind="hook")
-        bad_sig = sign_cmplugin_sha256(pkg.bytes, kp, hashed=True, tamper_comment=True)
-        set_developer_mode(ctx, True)
-        try:
-            reauth = obtain_reauth(ctx, purpose="plugin:upload")
-            uid = str(uuid.uuid4())
-            assert_api_error(
-                lambda: post_multipart_phase1(
-                    ctx.client,
-                    "/api/v1/plugin-uploads",
-                    fields={"upload_id": uid},
-                    files=[
-                        ("file", "plugin.cmplugin", pkg.bytes, "application/zip"),
-                        ("signature", "plugin.cmplugin.minisig", bad_sig.encode("utf-8"), "text/plain"),
-                    ],
-                    reauth_token=reauth,
-                    idempotency_key=f"idem-{uid}",
-                    if_match="0",
-                ),
-                (400, 403, 422),
-                label="tampered signature in dev mode",
-            )
-        finally:
-            set_developer_mode(ctx, False)
 
-    @registry.case(
-        id="T2-F02-03",
-        tier=2,
-        feature_id=2,
-        name="Untrusted signer (including bundled publisher.pub inside ZIP) rejected",
-        self_test=False,
-    )
-    def test_t2_f02_untrusted_and_bundled_pubkey(ctx: TestContext) -> None:
-        set_developer_mode(ctx, False)
-        kp_untrusted = generate_minisign_keypair(seed=b"\x42" * 32)
-        pkg_bytes = build_negative_cmplugin("bundled_pubkey_zip")
-        _upload_negative_package(ctx, pkg_bytes, kp=kp_untrusted, expected_statuses=(400, 403, 422))
 
-    @registry.case(
-        id="T2-F02-04",
-        tier=2,
-        feature_id=2,
-        name="Revoked trust key blocks upload and blocks enable if revoked mid-install",
-        self_test=False,
-    )
-    def test_t2_f02_revoked_key_blocks(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pinned = pin_trust_key(ctx, kp, label=uniq("revblk"))
-        pid = f"org.example.{uniq('revblk')}"
-        pkg = build_cmplugin(plugin_id=pid, kind="hook")
-        sig = sign_cmplugin_sha256(pkg.bytes, kp, hashed=True)
-        plugin, _ = prepare_and_install_plugin(ctx, pkg, kp=kp, sig_text=sig, pin_key=False)
-        reauth = obtain_reauth(ctx, purpose="trust-key:revoke")
-        rev_op = ctx.call_phase1(
-            "POST",
-            f"/api/v1/plugin-trust-keys/{pinned['key_id']}/revoke",
-            json_body={"reason": "revoked before enable", "reauth_token": reauth},
-            if_match=str(pinned["revision"]),
-            idempotency_key=uniq("revblk"),
-        )
-        rev_done = poll_operation(ctx, rev_op["operation_id"])
-        assert rev_done["state"] == "succeeded"
-        _upload_negative_package(ctx, pkg.bytes, kp=kp, expected_statuses=(400, 403, 409, 422))
-        assert_api_error(
-            lambda: ctx.call_phase1(
-                "POST",
-                f"/api/v1/plugins/{pid}/enable",
-                json_body={},
-                if_match=str(plugin["revision"]),
-                idempotency_key=uniq("enrev"),
-            ),
-            (400, 403, 409),
-            label="enable with revoked signing key",
-        )
 
     @registry.case(
         id="T2-F02-05",
         tier=2,
         feature_id=2,
-        name="Disabling developer mode drains/disables unsigned active plugins",
+        name="Disabling developer mode drains/disables active development plugins",
         self_test=False,
     )
-    def test_t2_f02_disable_devmode_drains_unsigned(ctx: TestContext) -> None:
+    def test_t2_f02_disable_devmode_drains_development_packages(ctx: TestContext) -> None:
         set_developer_mode(ctx, True)
         try:
             pid = f"org.example.{uniq('devdr')}"
             pkg = build_cmplugin(plugin_id=pid, kind="hook")
-            plugin, _ = prepare_and_install_plugin(ctx, pkg, kp=None, sig_text=None, pin_key=False)
-            en_op = ctx.call_phase1(
-                "POST",
-                f"/api/v1/plugins/{pid}/enable",
-                json_body={},
-                if_match=str(plugin["revision"]),
-                idempotency_key=uniq("endev"),
-            )
-            en_done = poll_operation(ctx, en_op["operation_id"])
-            assert en_done["state"] == "succeeded"
+            sideload_development_package(ctx, pkg.bytes)
             set_developer_mode(ctx, False)
             after = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}")
             assert after["lifecycle"] == "disabled"
@@ -340,14 +224,14 @@ def register_cases(registry: SuiteRegistry) -> None:
         id="T2-F03-04",
         tier=2,
         feature_id=3,
-        name="PUT /config rejects out-of-range, missing required, unknown prop, and secret in values with fields[]",
+        name="PUT /config rejects out-of-range, missing required, unknown prop, fields with fields[]",
         self_test=False,
     )
     def test_t2_f03_config_value_validation_errors(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg, _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f03val')}",
-            schema_override=build_secret_config_schema(),
+            schema_override=build_standard_config_schema(),
             enable=False,
         )
         cfg = ctx.call_phase1("GET", f"/api/v1/plugins/{pkg.plugin_id}/config")
@@ -357,8 +241,8 @@ def register_cases(registry: SuiteRegistry) -> None:
                 f"/api/v1/plugins/{pkg.plugin_id}/config",
                 json_body={
                     "schema_revision": cfg["schema_revision"],
-                    "values": {"threshold": 999999, "api_token": "leaked-in-values", "extra": 1},
-                    "secrets": {},
+                    "values": {"threshold": 999999, "extra": 1},
+
                 },
                 if_match=str(cfg["revision"]),
                 idempotency_key=uniq("badcfg"),
@@ -393,167 +277,12 @@ def register_cases(registry: SuiteRegistry) -> None:
             set_developer_mode(ctx, False)
 
     # -----------------------------------------------------------------------
-    # Feature #4: plugin_trust_keys DDL & Trust Key Admin APIs (5 T2 cases)
     # -----------------------------------------------------------------------
 
-    @registry.case(
-        id="T2-F04-01",
-        tier=2,
-        feature_id=4,
-        name="Pinning malformed minisign public key or empty label fails with 400",
-        self_test=False,
-    )
-    def test_t2_f04_malformed_key(ctx: TestContext) -> None:
-        assert_api_error(
-            lambda: ctx.call_phase1(
-                "POST",
-                "/api/v1/plugin-trust-keys/prepare",
-                json_body={"public_key": "not-a-minisign-key", "label": ""},
-            ),
-            (400,),
-            label="malformed trust key",
-        )
 
-    @registry.case(
-        id="T2-F04-02",
-        tier=2,
-        feature_id=4,
-        name="Pinning duplicate key_id or fingerprint fails with 409",
-        self_test=False,
-    )
-    def test_t2_f04_duplicate_key(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pin_trust_key(ctx, kp, label=uniq("dup1"))
-        prep = ctx.call_phase1(
-            "POST",
-            "/api/v1/plugin-trust-keys/prepare",
-            json_body={"public_key": kp.public_key_text, "label": uniq("dup2")},
-        )
-        reauth = obtain_reauth(ctx, purpose="trust-key:create")
-        assert_api_error(
-            lambda: ctx.call_phase1(
-                "POST",
-                "/api/v1/plugin-trust-keys",
-                json_body={
-                    "public_key": kp.public_key_text,
-                    "fingerprint": prep["fingerprint"],
-                    "consent_token": prep["consent_token"],
-                    "reauth_token": reauth,
-                    "label": "dup2",
-                },
-                if_match="0",
-                idempotency_key=uniq("dupkey"),
-            ),
-            (409,),
-            label="duplicate trust key",
-        )
 
-    @registry.case(
-        id="T2-F04-03",
-        tier=2,
-        feature_id=4,
-        name="Trust key pin/revoke with wrong-purpose reauth or stale consent fails",
-        self_test=False,
-    )
-    def test_t2_f04_reauth_and_consent_enforcement(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        prep = ctx.call_phase1(
-            "POST",
-            "/api/v1/plugin-trust-keys/prepare",
-            json_body={"public_key": kp.public_key_text, "label": uniq("badreauth")},
-        )
-        wrong_reauth = obtain_reauth(ctx, purpose="plugin:upload")
-        assert_api_error(
-            lambda: ctx.call_phase1(
-                "POST",
-                "/api/v1/plugin-trust-keys",
-                json_body={
-                    "public_key": kp.public_key_text,
-                    "fingerprint": prep["fingerprint"],
-                    "consent_token": prep["consent_token"],
-                    "reauth_token": wrong_reauth,
-                    "label": "bad",
-                },
-                if_match="0",
-                idempotency_key=uniq("badre"),
-            ),
-            (401, 403),
-            label="wrong-purpose reauth_token on trust key pin",
-        )
-        good_reauth = obtain_reauth(ctx, purpose="trust-key:create")
-        assert_api_error(
-            lambda: ctx.call_phase1(
-                "POST",
-                "/api/v1/plugin-trust-keys",
-                json_body={
-                    "public_key": kp.public_key_text,
-                    "fingerprint": prep["fingerprint"],
-                    "consent_token": "stale-or-forged-consent",
-                    "reauth_token": good_reauth,
-                    "label": "bad",
-                },
-                if_match="0",
-                idempotency_key=uniq("badcon"),
-            ),
-            (400, 409),
-            label="stale consent_token on trust key pin",
-        )
 
-    @registry.case(
-        id="T2-F04-04",
-        tier=2,
-        feature_id=4,
-        name="Trust key revoke enforces If-Match (428/409) and 404 on unknown keyId",
-        self_test=False,
-    )
-    def test_t2_f04_revoke_cas_and_404(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pinned = pin_trust_key(ctx, kp, label=uniq("cas"))
-        reauth = obtain_reauth(ctx, purpose="trust-key:revoke")
-        assert_api_error(
-            lambda: ctx.call_phase1(
-                "POST",
-                f"/api/v1/plugin-trust-keys/{pinned['key_id']}/revoke",
-                json_body={"reason": "no if-match", "reauth_token": reauth},
-                idempotency_key=uniq("noim"),
-            ),
-            (428,),
-            label="missing If-Match on trust key revoke",
-        )
-        assert_api_error(
-            lambda: ctx.call_phase1(
-                "POST",
-                f"/api/v1/plugin-trust-keys/{pinned['key_id']}/revoke",
-                json_body={"reason": "stale if-match", "reauth_token": reauth},
-                if_match="999",
-                idempotency_key=uniq("staleim"),
-            ),
-            (409,),
-            label="stale If-Match on trust key revoke",
-        )
-        r404 = ctx.client.raw_request(
-            "POST",
-            "/api/v1/plugin-trust-keys/FFFFFFFFFFFFFFFF/revoke",
-            body=json.dumps({"reason": "x", "reauth_token": reauth}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "If-Match": '"1"', "Idempotency-Key": uniq("k404")},
-        )
-        assert r404.status == 404
 
-    @registry.case(
-        id="T2-F04-05",
-        tier=2,
-        feature_id=4,
-        name="Member user calling /plugin-trust-keys* receives 403 auth.forbidden",
-        self_test=False,
-    )
-    def test_t2_f04_member_forbidden(ctx: TestContext) -> None:
-        ctx.call_phase1("GET", "/api/v1/plugin-trust-keys")
-        _, mc = create_member_client(ctx)
-        assert_api_error(
-            lambda: mc.get("/api/v1/plugin-trust-keys"),
-            (403,),
-            label="member GET /plugin-trust-keys",
-        )
 
     # -----------------------------------------------------------------------
     # Feature #5: Staged Install & Crash Recovery (5 T2 cases)
@@ -568,14 +297,13 @@ def register_cases(registry: SuiteRegistry) -> None:
     )
     def test_t2_f05_package_conflict(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('pconf')}"
-        pkg1, kp, _ = setup_signed_plugin_ready(ctx, plugin_id=pid, version="1.0.0", enable=False)
+        pkg1,  _ = setup_local_plugin_ready(ctx, plugin_id=pid, version="1.0.0", enable=False)
         pkg2 = build_cmplugin(
             plugin_id=pid,
             version="1.0.0",
             extra_files={"README.md": b"# different bytes same version\n"},
         )
-        sig2 = sign_cmplugin_sha256(pkg2.bytes, kp, hashed=True)
-        up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sig2)
+        up2 = upload_cmplugin(ctx, pkg2.bytes)
         assert_api_error(
             lambda: ctx.call_phase1(
                 "POST",
@@ -596,11 +324,9 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f05_operation_active_lock(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pin_trust_key(ctx, kp, label=uniq("actlock"))
         pid = f"org.example.{uniq('actlock')}"
         pkg = build_cmplugin(plugin_id=pid, kind="hook")
-        plugin, _ = prepare_and_install_plugin(ctx, pkg, kp=kp, pin_key=False)
+        plugin, _ = prepare_and_install_plugin(ctx, pkg)
         op1 = ctx.call_phase1(
             "POST",
             f"/api/v1/plugins/{pid}/enable",
@@ -633,12 +359,10 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f05_idempotency_conflict(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pin_trust_key(ctx, kp, label=uniq("idemc"))
         pkg1 = build_cmplugin(plugin_id=f"org.example.{uniq('ic1')}", kind="hook")
         pkg2 = build_cmplugin(plugin_id=f"org.example.{uniq('ic2')}", kind="hook")
-        up1 = upload_cmplugin(ctx, pkg1.bytes, sig_text=sign_cmplugin_sha256(pkg1.bytes, kp))
-        up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp))
+        up1 = upload_cmplugin(ctx, pkg1.bytes)
+        up2 = upload_cmplugin(ctx, pkg2.bytes)
         shared_key = uniq("sharedidem")
         op1 = ctx.call_phase1(
             "POST",
@@ -668,10 +392,8 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f05_precondition_and_revision_conflict(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pin_trust_key(ctx, kp, label=uniq("ifm"))
         pkg = build_cmplugin(plugin_id=f"org.example.{uniq('ifm')}", kind="hook")
-        up = upload_cmplugin(ctx, pkg.bytes, sig_text=sign_cmplugin_sha256(pkg.bytes, kp))
+        up = upload_cmplugin(ctx, pkg.bytes)
         assert_api_error(
             lambda: ctx.call_phase1(
                 "POST",
@@ -702,11 +424,9 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f05_kill_no_auto_enable_and_stale_consent(ctx: TestContext) -> None:
-        kp = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pin_trust_key(ctx, kp, label=uniq("knoen"))
         pid = f"org.example.{uniq('knoen')}"
         pkg = build_cmplugin(plugin_id=pid, kind="hook")
-        up = upload_cmplugin(ctx, pkg.bytes, sig_text=sign_cmplugin_sha256(pkg.bytes, kp))
+        up = upload_cmplugin(ctx, pkg.bytes)
         prep_op = ctx.call_phase1(
             "POST",
             "/api/v1/plugin-installations/prepare",
@@ -761,7 +481,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f06_not_drained_rejections(ctx: TestContext) -> None:
-        pkg, _, enabled = setup_signed_plugin_ready(
+        pkg,  enabled = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f06nd')}", enable=True
         )
         cfg = ctx.call_phase1("GET", f"/api/v1/plugins/{pkg.plugin_id}/config")
@@ -769,7 +489,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             lambda: ctx.call_phase1(
                 "PUT",
                 f"/api/v1/plugins/{pkg.plugin_id}/config",
-                json_body={"schema_revision": cfg["schema_revision"], "values": {"dry_run": False}, "secrets": {}},
+                json_body={"schema_revision": cfg["schema_revision"], "values": {"dry_run": False}},
                 if_match=str(cfg["revision"]),
                 idempotency_key=uniq("ndcfg"),
             ),
@@ -837,7 +557,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             "required": ["must_set"],
             "properties": {"must_set": {"type": "string", "minLength": 5}},
         }
-        pkg, _, plugin = setup_signed_plugin_ready(
+        pkg,  plugin = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f06badcfg')}",
             schema_override=req_schema,
@@ -869,7 +589,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f06_wildcard_grant_rejected(ctx: TestContext) -> None:
-        pkg, _, plugin = setup_signed_plugin_ready(
+        pkg,  plugin = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f06wc')}", enable=False
         )
         perms = ctx.call_phase1("GET", f"/api/v1/plugins/{pkg.plugin_id}/permissions")
@@ -904,7 +624,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f06_cas_and_404(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg, _ = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f06cas')}", enable=False
         )
         assert_api_error(
@@ -944,7 +664,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f06_invalid_transitions(ctx: TestContext) -> None:
-        pkg, _, enabled = setup_signed_plugin_ready(
+        pkg,  enabled = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f06tr')}", enable=True
         )
         assert_api_error(
@@ -958,7 +678,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             (409,),
             label="enable already-enabled plugin",
         )
-        _, _, disabled = setup_signed_plugin_ready(
+        _,  disabled = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f06trd')}", enable=False
         )
         assert_api_error(
@@ -986,9 +706,9 @@ def register_cases(registry: SuiteRegistry) -> None:
     )
     def test_t2_f07_schema_mismatch_preserve(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('f07sm')}"
-        _, kp, p1 = setup_signed_plugin_ready(ctx, plugin_id=pid, version="1.0.0", state_schema=1, enable=False)
+        _,  p1 = setup_local_plugin_ready(ctx, plugin_id=pid, version="1.0.0", state_schema=1, enable=False)
         pkg2 = build_cmplugin(plugin_id=pid, version="2.0.0", state_schema=2)
-        up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp))
+        up2 = upload_cmplugin(ctx, pkg2.bytes)
         assert_api_error(
             lambda: ctx.call_phase1(
                 "POST",
@@ -1010,9 +730,9 @@ def register_cases(registry: SuiteRegistry) -> None:
     )
     def test_t2_f07_reset_missing_reauth(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('f07nr')}"
-        _, kp, p1 = setup_signed_plugin_ready(ctx, plugin_id=pid, version="1.0.0", state_schema=1, enable=False)
+        _,  p1 = setup_local_plugin_ready(ctx, plugin_id=pid, version="1.0.0", state_schema=1, enable=False)
         pkg2 = build_cmplugin(plugin_id=pid, version="2.0.0", state_schema=2)
-        up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp))
+        up2 = upload_cmplugin(ctx, pkg2.bytes)
         cfg = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}/config")
         prep_op = ctx.call_phase1(
             "POST",
@@ -1023,7 +743,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 "target_config": {
                     "schema_revision": cfg["schema_revision"],
                     "values": {"dry_run": True},
-                    "secrets": {},
+
                 },
             },
             if_match=str(p1["revision"]),
@@ -1059,9 +779,9 @@ def register_cases(registry: SuiteRegistry) -> None:
     )
     def test_t2_f07_consent_digest_mismatch(ctx: TestContext) -> None:
         pid = f"org.example.{uniq('f07cd')}"
-        _, kp, p1 = setup_signed_plugin_ready(ctx, plugin_id=pid, version="1.0.0", state_schema=1, enable=False)
+        _,  p1 = setup_local_plugin_ready(ctx, plugin_id=pid, version="1.0.0", state_schema=1, enable=False)
         pkg2 = build_cmplugin(plugin_id=pid, version="1.1.0", state_schema=1)
-        up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp))
+        up2 = upload_cmplugin(ctx, pkg2.bytes)
         prep_op = ctx.call_phase1(
             "POST",
             f"/api/v1/plugins/{pid}/upgrades/prepare",
@@ -1090,69 +810,6 @@ def register_cases(registry: SuiteRegistry) -> None:
             label="mismatched target_config_digest",
         )
 
-    @registry.case(
-        id="T2-F07-04",
-        tier=2,
-        feature_id=7,
-        name="Rollback to version whose signing key was revoked is rejected",
-        self_test=False,
-    )
-    def test_t2_f07_rollback_revoked_key(ctx: TestContext) -> None:
-        pid = f"org.example.{uniq('f07rb')}"
-        kp1 = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        kp2 = generate_minisign_keypair(seed=uuid.uuid4().bytes + uuid.uuid4().bytes)
-        pinned1 = pin_trust_key(ctx, kp1, label=uniq("rbk1"))
-        pin_trust_key(ctx, kp2, label=uniq("rbk2"))
-        pkg1 = build_cmplugin(plugin_id=pid, version="1.0.0", state_schema=1)
-        p1, _ = prepare_and_install_plugin(ctx, pkg1, kp=kp1, pin_key=False)
-        pkg2 = build_cmplugin(plugin_id=pid, version="1.1.0", state_schema=1)
-        up2 = upload_cmplugin(ctx, pkg2.bytes, sig_text=sign_cmplugin_sha256(pkg2.bytes, kp2))
-        prep_op = ctx.call_phase1(
-            "POST",
-            f"/api/v1/plugins/{pid}/upgrades/prepare",
-            json_body={"upload_id": up2["upload_id"], "state_policy": "preserve", "target_config": {}},
-            if_match=str(p1["revision"]),
-            idempotency_key=uniq("rbup"),
-        )
-        prep = (poll_operation(ctx, prep_op["operation_id"]).get("result")) or {}
-        grants = extract_prep_grants(prep)
-        assert len(grants) >= 1, f"Expected non-empty grants in prep: {prep!r}"
-        up_op = ctx.call_phase1(
-            "POST",
-            f"/api/v1/plugins/{pid}/upgrade",
-            json_body={
-                "preparation_id": prep["preparation_id"],
-                "consent_token": prep["consent_token"],
-                "grants": grants,
-                "state_policy": "preserve",
-                "target_config_digest": prep.get("target_config_digest", ""),
-            },
-            if_match=str(p1["revision"]),
-            idempotency_key=uniq("rbup2"),
-        )
-        assert poll_operation(ctx, up_op["operation_id"])["state"] == "succeeded"
-        reauth_rev = obtain_reauth(ctx, purpose="trust-key:revoke")
-        rev_op = ctx.call_phase1(
-            "POST",
-            f"/api/v1/plugin-trust-keys/{pinned1['key_id']}/revoke",
-            json_body={"reason": "revoke v1", "reauth_token": reauth_rev},
-            if_match=str(pinned1["revision"]),
-            idempotency_key=uniq("rbrev"),
-        )
-        rev_done = poll_operation(ctx, rev_op["operation_id"])
-        assert rev_done["state"] == "succeeded"
-        p2 = ctx.call_phase1("GET", f"/api/v1/plugins/{pid}")
-        assert_api_error(
-            lambda: ctx.call_phase1(
-                "POST",
-                f"/api/v1/plugins/{pid}/upgrades/prepare",
-                json_body={"version": "1.0.0", "state_policy": "preserve", "target_config": {}},
-                if_match=str(p2["revision"]),
-                idempotency_key=uniq("rbprepbad"),
-            ),
-            (403, 409),
-            label="rollback to version signed by revoked key",
-        )
 
     @registry.case(
         id="T2-F07-05",
@@ -1162,7 +819,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         self_test=False,
     )
     def test_t2_f07_state_reset_guards(ctx: TestContext) -> None:
-        pkg, _, enabled = setup_signed_plugin_ready(
+        pkg,  enabled = setup_local_plugin_ready(
             ctx, plugin_id=f"org.example.{uniq('f07sr')}", enable=True
         )
         prep = ctx.call_phase1(
@@ -1281,51 +938,29 @@ def register_cases(registry: SuiteRegistry) -> None:
         r = ctx.client.raw_request("GET", "/api/v1/plugin-operations/00000000-0000-0000-0000-000000000000")
         assert r.status == 404
 
+
     @registry.case(
         id="T2-F08-04",
         tier=2,
         feature_id=8,
-        name="PUT /config rejects empty secret replace and unknown secret key with 400",
+        name="Removed config secrets field is rejected without saving values",
         self_test=False,
     )
-    def test_t2_f08_secret_validation_boundaries(ctx: TestContext) -> None:
-        pkg, _, _ = setup_signed_plugin_ready(
-            ctx,
-            plugin_id=f"org.example.{uniq('f08sec')}",
-            schema_override=build_secret_config_schema(),
-            enable=False,
-        )
-        cfg = ctx.call_phase1("GET", f"/api/v1/plugins/{pkg.plugin_id}/config")
+    def test_t2_f08_reject_legacy_config_field(ctx: TestContext) -> None:
+        pkg = build_cmplugin(plugin_id=f"org.example.{uniq('cfg-old')}", kind="hook")
+        prepare_and_install_plugin(ctx, pkg)
+        path = f"/api/v1/plugins/{pkg.plugin_id}/config"
+        cfg = ctx.call_phase1("GET", path)
         assert_api_error(
             lambda: ctx.call_phase1(
-                "PUT",
-                f"/api/v1/plugins/{pkg.plugin_id}/config",
-                json_body={
-                    "schema_revision": cfg["schema_revision"],
-                    "values": {"profile_label": "x"},
-                    "secrets": {"api_token": {"action": "replace", "value": ""}},
-                },
-                if_match=str(cfg["revision"]),
-                idempotency_key=uniq("empsec"),
+                "PUT", path,
+                json_body={"schema_revision": cfg["schema_revision"], "values": {}, "secrets": {}},
+                if_match=str(cfg["revision"]), idempotency_key=uniq("cfg-old"),
             ),
             (400,),
-            label="empty secret replace",
+            label="removed config field",
         )
-        assert_api_error(
-            lambda: ctx.call_phase1(
-                "PUT",
-                f"/api/v1/plugins/{pkg.plugin_id}/config",
-                json_body={
-                    "schema_revision": cfg["schema_revision"],
-                    "values": {"profile_label": "x"},
-                    "secrets": {"nonexistent_secret": {"action": "replace", "value": "abc"}},
-                },
-                if_match=str(cfg["revision"]),
-                idempotency_key=uniq("unksec"),
-            ),
-            (400,),
-            label="unknown secret key",
-        )
+        assert ctx.call_phase1("GET", path) == cfg
 
     @registry.case(
         id="T2-F08-05",
@@ -1339,7 +974,6 @@ def register_cases(registry: SuiteRegistry) -> None:
         for path in (
             "/api/v1/plugin-repos",
             "/api/v1/list-subscriptions",
-            "/api/v1/plugins/org.example.none/endpoint-keys",
             "/api/v1/plugins/org.example.none/state/exports",
             "/api/v1/plugins/org.example.none/widgets",
         ):

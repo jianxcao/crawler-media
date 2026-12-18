@@ -145,11 +145,34 @@ pub(super) fn report_event(
     Ok(applied)
     })?;
     if committed && matches!(event, PlaybackEvent::Playing) {
-        let unit = (target.season != UNIT_WHOLE)
-            .then(|| domain::UnitKey::new(target.season, target.episode));
-        enqueue_playback_metadata_probe(&provider.state, &target.file, unit);
+        enqueue_playback_metadata_probe(&provider.state, &target.file);
     }
     Ok(())
+}
+
+/// Offer only after the protocol route has prepared successful playable bytes.
+pub(super) fn resolved_video_stream(
+    state: crate::management::ApiState,
+    file: domain::LibraryFile,
+    is_strm: bool,
+) -> media_server::provider::ResolvedVideoStream {
+    media_server::provider::ResolvedVideoStream {
+        path: file.path.clone(),
+        is_strm,
+        on_playback: Some(Box::new(move || {
+            let Ok(budget) = state.http_work.try_reserve() else {
+                return;
+            };
+            tokio::spawn(async move {
+                if let Err(error) = budget
+                    .run_to_completion(move || enqueue_playback_metadata_probe(&state, &file))
+                    .await
+                {
+                    tracing::debug!(%error, "Jellyfin 取流的媒体信息触发已跳过");
+                }
+            });
+        })),
+    }
 }
 
 /// Enqueue pure media-info probing on Jellyfin/Emby playback (matching Web playback:
@@ -157,7 +180,6 @@ pub(super) fn report_event(
 pub(super) fn enqueue_playback_metadata_probe(
     state: &crate::management::ApiState,
     file: &domain::LibraryFile,
-    _unit: Option<domain::UnitKey>,
 ) {
     if !state.instance_writable() || state.require_write_admitted().is_err() {
         return;
@@ -165,7 +187,9 @@ pub(super) fn enqueue_playback_metadata_probe(
     let Some(coverage) = state.store.file_coverage_by_id(file.file_id).ok().flatten() else {
         return;
     };
-    if coverage.file.publication != domain::FilePublication::Published
+    if coverage.file.version != file.version
+        || coverage.file.path != file.path
+        || coverage.file.publication != domain::FilePublication::Published
         || coverage.file.presence != domain::FilePresence::Present
         || !state
             .store

@@ -24,16 +24,15 @@ import {
   listMarketUpdates,
   listPluginAudit,
   listPluginEvents,
-  listPluginTasks,
   type PluginDetailView as PluginDetailData,
   type PluginEventDeliveryView,
   type PluginMarketUpdateInfo,
   type PluginPermissionsView,
   type PluginTaskView,
-  type TaskReceiptView,
   type UiDescriptorView,
   type UiTrustPreparationView,
 } from "@/lib/api/plugins";
+import { readLiveTasks } from "@/lib/api/plugin-workflows";
 import { HttpError } from "@/lib/http";
 import { evictPluginFederationCache } from "@/lib/plugins/federation-loader";
 import { useOptionalSession } from "@/lib/session";
@@ -164,7 +163,8 @@ function usePluginDetailLoader(pluginId: string) {
   const [uiAuthExpired, setUiAuthExpired] = useState(false);
   const [perms, setPerms] = useState<PluginPermissionsView | null>(null);
   const [tasks, setTasks] = useState<PluginTaskView[]>([]);
-  const [receiptsByTask, setReceiptsByTask] = useState<Record<string, TaskReceiptView[]>>({});
+  const [taskError, setTaskError] = useState<string | null>(null);
+  const [tasksLoading, setTasksLoading] = useState(true);
   const [audit, setAudit] = useState<AuditEventView[]>([]);
   const [events, setEvents] = useState<PluginEventDeliveryView[]>([]);
   const [marketUpdate, setMarketUpdate] = useState<PluginMarketUpdateInfo | null>(null);
@@ -173,8 +173,29 @@ function usePluginDetailLoader(pluginId: string) {
 
   const reqSeqRef = useRef(0);
   const loadedPluginRef = useRef<string | null>(null);
+  const tasksRequest = useRef<AbortController | null>(null);
+
+  const loadTasks = useCallback(async () => {
+    tasksRequest.current?.abort();
+    const request = new AbortController();
+    tasksRequest.current = request;
+    setTasksLoading(true);
+    setTaskError(null);
+    try {
+      const all = await readLiveTasks(pluginId, request.signal);
+      if (!request.signal.aborted) setTasks([...all.values()]);
+    } catch (err) {
+      if (!request.signal.aborted) {
+        setTasks([]);
+        setTaskError(err instanceof Error ? err.message : "读取插件任务失败");
+      }
+    } finally {
+      if (!request.signal.aborted) setTasksLoading(false);
+    }
+  }, [pluginId]);
 
   const loadAll = useCallback(async () => {
+    const taskLoad = loadTasks();
     const seq = ++reqSeqRef.current;
     if (loadedPluginRef.current !== pluginId) {
       setLoading(true);
@@ -182,14 +203,13 @@ function usePluginDetailLoader(pluginId: string) {
     setError(null);
     let saw401 = false;
     try {
-      const [det, ui, perm, taskPage, auditPage, evItems] = await Promise.all([
+      const [det, ui, perm, auditPage, evItems] = await Promise.all([
         getPluginDetail(pluginId),
         fetchPluginUiDescriptor(pluginId).catch((err: unknown) => {
           if (isUnauthorizedError(err)) saw401 = true;
           return null;
         }),
         getPluginPermissions(pluginId).catch(() => null),
-        listPluginTasks(pluginId).catch(() => ({ items: [], next_cursor: null })),
         listPluginAudit(pluginId).catch(() => ({ items: [], next_cursor: null })),
         listPluginEvents(pluginId).catch(() => []),
       ]);
@@ -213,7 +233,6 @@ function usePluginDetailLoader(pluginId: string) {
       setUiDesc(effectiveUi);
       setUiAuthExpired(saw401);
       setPerms(perm);
-      setTasks(taskPage.items);
       setAudit(auditPage.items);
       setEvents(evItems);
     } catch (err) {
@@ -224,12 +243,14 @@ function usePluginDetailLoader(pluginId: string) {
         setLoading(false);
       }
     }
-  }, [pluginId, sessionUserId]);
+    await taskLoad;
+  }, [loadTasks, pluginId, sessionUserId]);
 
   useEffect(() => {
     void loadAll();
     return () => {
       reqSeqRef.current += 1;
+      tasksRequest.current?.abort();
     };
   }, [loadAll]);
 
@@ -253,18 +274,18 @@ function usePluginDetailLoader(pluginId: string) {
   }, [pluginId, detailVersion]);
 
   return {
-    detail, uiDesc, uiAuthExpired, perms, tasks, receiptsByTask, setReceiptsByTask,
+    detail, uiDesc, uiAuthExpired, perms, tasks, taskError, tasksLoading, loadTasks,
     audit, events, marketUpdate, loading, error, loadAll,
   };
 }
 
-export function PluginDetailView({
-  pluginId,
-  preferredSurfaceId,
-}: {
-  pluginId: string;
-  preferredSurfaceId?: string;
-}) {
+interface PluginDetailProps { pluginId: string; preferredSurfaceId?: string }
+
+export function PluginDetailView(props: PluginDetailProps) {
+  return <PluginDetailPane key={props.pluginId} {...props} />;
+}
+
+function PluginDetailPane({ pluginId, preferredSurfaceId }: PluginDetailProps) {
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const explicitTab = searchParams.get("tab") as DetailTab | null;
@@ -279,7 +300,7 @@ export function PluginDetailView({
   const actions = usePluginDetailActions({
     pluginId, detail: state.detail, uiDesc: state.uiDesc, perms: state.perms,
     trustPrep, reauthPassword, setBusyAction, setTrustPrep, setReauthPassword,
-    setTrustBusy, setReceiptsByTask: state.setReceiptsByTask,
+    setTrustBusy,
     loadAll: state.loadAll,
   });
 
@@ -340,12 +361,18 @@ export function PluginDetailView({
       );
     }
     if (section === "tasks") {
+      if (state.taskError) return (
+        <div role="alert" className="space-y-2 rounded-xl border border-[var(--danger)]/30 p-4 text-caption">
+          <p>读取插件任务失败：{state.taskError}</p>
+          <button type="button" onClick={() => void state.loadTasks()} className="btn-glass px-3 py-1.5">重试读取任务</button>
+        </div>
+      );
+      if (state.tasksLoading) return <p role="status" className="text-caption">正在读取插件任务…</p>;
       return (
         <PluginTasksTab
-          pluginId={pluginId} tasks={state.tasks} receiptsByTask={state.receiptsByTask}
-          onReceiptsLoaded={(taskId, items) => state.setReceiptsByTask((prev) => ({ ...prev, [taskId]: items }))}
+          pluginId={pluginId} tasks={state.tasks}
           busyAction={busyAction} onToggleTask={(task) => void actions.handleToggleTask(task)}
-          onRunTask={(task) => void actions.handleRunTask(task)} onTasksChanged={() => void state.loadAll()}
+          onRunTask={actions.handleRunTask}
         />
       );
     }

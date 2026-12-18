@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use plugin_cli::{CliError, run};
-use plugin_package::{PackageError, parse_signing_key};
+use plugin_package::PackageError;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -137,7 +137,7 @@ fn validate_and_project_commands_reject_symlink_ancestors_dotdot_and_dangling_sy
 }
 
 #[test]
-fn validate_rejects_symlinked_cmplugin_and_symlinked_minisig() {
+fn validate_rejects_symlinked_cmplugin() {
     let tmp = TempDir::new().expect("tmp");
     let proj = tmp.path().join("real_proj");
     write_valid_site_project(&proj);
@@ -150,6 +150,14 @@ fn validate_rejects_symlinked_cmplugin_and_symlinked_minisig() {
         &real_pkg.to_string_lossy(),
     ]))
     .expect("pack real.cmplugin");
+    let output = run(&args(&["validate", &real_pkg.to_string_lossy()])).expect("validate archive");
+    let digest =
+        <sha2::Sha256 as sha2::Digest>::digest(fs::read(&real_pkg).expect("archive bytes"));
+    assert!(
+        output
+            .trim_end()
+            .ends_with(&format!("(sha256: {digest:x})"))
+    );
 
     // 1. Symlinked `.cmplugin` file & archive under symlinked parent directory
     let sym_pkg = tmp.path().join("sym.cmplugin");
@@ -170,48 +178,6 @@ fn validate_rejects_symlinked_cmplugin_and_symlinked_minisig() {
             &sym_holder.join("copy.cmplugin").to_string_lossy(),
         ])),
         "validate sym_holder/copy.cmplugin",
-    );
-
-    // 2. Sign real_pkg, move .minisig outside, and replace `.cmplugin.minisig` with a symlink
-    let key_hex: String = [0x42u8; 32].iter().map(|b| format!("{b:02x}")).collect();
-    let key_file = tmp.path().join("sign.key");
-    fs::write(&key_file, &key_hex).expect("write key");
-    run(&args(&[
-        "sign",
-        &real_pkg.to_string_lossy(),
-        "--key",
-        &key_file.to_string_lossy(),
-    ]))
-    .expect("sign real.cmplugin");
-
-    let sig_path = tmp.path().join("real.cmplugin.minisig");
-    let ext_sig = tmp.path().join("external.minisig");
-    fs::rename(&sig_path, &ext_sig).expect("move minisig");
-    symlink(&ext_sig, &sig_path).expect("symlink .cmplugin.minisig");
-
-    let pubkey = parse_signing_key(&key_hex)
-        .expect("parse key")
-        .public_key_text();
-    assert_unsafe_path(
-        run(&args(&["validate", &real_pkg.to_string_lossy()])),
-        "validate with symlinked .cmplugin.minisig (offline)",
-    );
-    assert_unsafe_path(
-        run(&args(&[
-            "validate",
-            &real_pkg.to_string_lossy(),
-            "--trust-key",
-            &pubkey,
-        ])),
-        "validate with symlinked .cmplugin.minisig (--trust-key)",
-    );
-
-    // Dangling `.cmplugin.minisig` symlink must also be rejected with UnsafePath
-    fs::remove_file(&sig_path).expect("rm sig symlink");
-    symlink(tmp.path().join("missing.minisig"), &sig_path).expect("dangling minisig symlink");
-    assert_unsafe_path(
-        run(&args(&["validate", &real_pkg.to_string_lossy()])),
-        "validate with dangling .cmplugin.minisig symlink",
     );
 }
 
@@ -294,108 +260,4 @@ fn pack_rejects_symlinked_output_file_and_symlinked_output_parent_components() {
     ]))
     .expect("pack into clean nested output path");
     assert!(clean_nested.is_file());
-}
-
-#[test]
-fn sign_rejects_symlinks_on_package_key_and_minisig_output() {
-    let tmp = TempDir::new().expect("tmp");
-    let proj = tmp.path().join("sign_proj");
-    write_valid_site_project(&proj);
-
-    let real_pkg = tmp.path().join("pkg.cmplugin");
-    run(&args(&[
-        "pack",
-        &proj.to_string_lossy(),
-        "--output",
-        &real_pkg.to_string_lossy(),
-    ]))
-    .expect("pack pkg.cmplugin");
-
-    let key_hex: String = [0x55u8; 32].iter().map(|b| format!("{b:02x}")).collect();
-    let real_key = tmp.path().join("real.key");
-    fs::write(&real_key, &key_hex).expect("write key");
-
-    // 1. Symlinked package file
-    let sym_pkg = tmp.path().join("sym_pkg.cmplugin");
-    symlink(&real_pkg, &sym_pkg).expect("symlink package");
-    assert_unsafe_path(
-        run(&args(&[
-            "sign",
-            &sym_pkg.to_string_lossy(),
-            "--key",
-            &real_key.to_string_lossy(),
-        ])),
-        "sign symlinked package",
-    );
-    assert!(!tmp.path().join("sym_pkg.cmplugin.minisig").exists());
-
-    // 2. Symlinked key file (and dangling key symlink)
-    let sym_key = tmp.path().join("sym.key");
-    symlink(&real_key, &sym_key).expect("symlink key");
-    assert_unsafe_path(
-        run(&args(&[
-            "sign",
-            &real_pkg.to_string_lossy(),
-            "--key",
-            &sym_key.to_string_lossy(),
-        ])),
-        "sign with symlinked key",
-    );
-    let dangling_key = tmp.path().join("dangling.key");
-    symlink(tmp.path().join("no_such.key"), &dangling_key).expect("dangling key");
-    assert_unsafe_path(
-        run(&args(&[
-            "sign",
-            &real_pkg.to_string_lossy(),
-            "--key",
-            &dangling_key.to_string_lossy(),
-        ])),
-        "sign with dangling key symlink",
-    );
-    assert!(!tmp.path().join("pkg.cmplugin.minisig").exists());
-
-    // 3. Pre-existing symlink at `pkg.cmplugin.minisig` (both existing target & dangling target)
-    let victim_sig = tmp.path().join("victim_sig.txt");
-    fs::write(&victim_sig, b"original-victim").expect("write victim_sig");
-    let sig_out = tmp.path().join("pkg.cmplugin.minisig");
-    symlink(&victim_sig, &sig_out).expect("symlink minisig output");
-
-    assert_unsafe_path(
-        run(&args(&[
-            "sign",
-            &real_pkg.to_string_lossy(),
-            "--key",
-            &real_key.to_string_lossy(),
-        ])),
-        "sign when .minisig is a symlink to existing file",
-    );
-    assert_eq!(
-        fs::read(&victim_sig).expect("read victim_sig"),
-        b"original-victim"
-    );
-
-    fs::remove_file(&sig_out).expect("rm sig_out symlink");
-    let uncreated_sig_victim = tmp.path().join("uncreated_sig_victim.txt");
-    symlink(&uncreated_sig_victim, &sig_out).expect("dangling minisig output symlink");
-    assert_unsafe_path(
-        run(&args(&[
-            "sign",
-            &real_pkg.to_string_lossy(),
-            "--key",
-            &real_key.to_string_lossy(),
-        ])),
-        "sign when .minisig is a dangling symlink",
-    );
-    assert!(!uncreated_sig_victim.exists());
-
-    // 4. Positive control: removing symlink allows clean signing
-    fs::remove_file(&sig_out).expect("rm dangling sig_out");
-    run(&args(&[
-        "sign",
-        &real_pkg.to_string_lossy(),
-        "--key",
-        &real_key.to_string_lossy(),
-    ]))
-    .expect("clean sign succeeds");
-    assert!(sig_out.is_file());
 }

@@ -135,7 +135,7 @@ fn validate_component_world_tables(
     match world_name {
         "hook-plugin" => validate_hooks_table(c, policy),
         "task-plugin" => validate_tasks_table(c, task_ids),
-        "endpoint-plugin" => validate_endpoints_table(c, perm_set, policy),
+        "endpoint-plugin" => validate_endpoints_table(c, perm_set),
         "indexer-plugin" => validate_indexers_table(c, perm_set),
         "maintenance-plugin" => validate_maintenance_table(c, perm_set),
         other => Err(PackageError::UnsupportedWorld {
@@ -210,7 +210,6 @@ fn validate_tasks_table(
 fn validate_endpoints_table(
     c: &ComponentManifest,
     perm_set: &HashSet<&str>,
-    policy: &PackagePolicy,
 ) -> Result<(), PackageError> {
     if c.endpoints.is_empty() || c.endpoints.len() > 32 {
         return Err(PackageError::InvalidManifest(
@@ -250,11 +249,10 @@ fn validate_endpoints_table(
                 ep.method, ep.path
             )));
         }
-        if !policy.allowed_endpoint_auths.iter().any(|a| a == &ep.auth) {
+        if !matches!(ep.auth.as_str(), "admin" | "user") {
             return Err(PackageError::InvalidManifest(format!(
-                "invalid endpoint auth `{}`; allowed: {}",
-                ep.auth,
-                policy.allowed_endpoint_auths.join("/")
+                "invalid endpoint auth `{}`; allowed: admin/user",
+                ep.auth
             )));
         }
         validate_safe_rel_path(&ep.input_schema, &ep.input_schema)?;

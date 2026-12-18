@@ -21,7 +21,7 @@ use plugin_host::Invocation;
 use serde_json::{Value, json};
 use support::plugin_http_support::{
     HttpEnv, TOKEN, assert_err,
-    pkg::{self, TestSigningKey, build_stored_zip},
+    pkg::{self, build_stored_zip},
     req_json,
 };
 use uuid::Uuid;
@@ -144,11 +144,8 @@ fn insert_site_url(store: &Store, name: &str, url: &str, profile: &str, enabled:
 #[tokio::test]
 async fn browser_open_blocks_rfc1918_private_hosts_and_cdp_self_endpoint() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(111);
-    env.pin_trust_key(&key, "r11-bkey").await;
     let pid = "org.example.r11-browser-ssrf";
     let pkg_bytes = build_r11_indexer_pkg(pid);
-    let sig = key.sign_package(&pkg_bytes);
     let store = env.state.store();
     store.put_setting("cdp.enabled", "true").unwrap();
     let prof = format!("plugin:{pid}/fixture");
@@ -174,9 +171,7 @@ async fn browser_open_blocks_rfc1918_private_hosts_and_cdp_self_endpoint() {
             );
         }
     }
-    let inst = env
-        .install_pkg(&pkg_bytes, Some(&sig), Value::Array(grants))
-        .await;
+    let inst = env.install_pkg(&pkg_bytes, Value::Array(grants)).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r11-bs-en")
         .await;
 
@@ -247,11 +242,8 @@ async fn browser_open_blocks_rfc1918_private_hosts_and_cdp_self_endpoint() {
 #[tokio::test]
 async fn browser_fill_credential_slot_redacts_dom_query_text_and_attribute() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(112);
-    env.pin_trust_key(&key, "r11-fill-key").await;
     let pid = "org.example.r11-browser-fill";
     let pkg_bytes = build_r11_indexer_pkg(pid);
-    let sig = key.sign_package(&pkg_bytes);
     let store = env.state.store();
     store.put_setting("cdp.enabled", "true").unwrap();
     let ok_site = insert_site_url(
@@ -268,7 +260,7 @@ async fn browser_fill_credential_slot_redacts_dom_query_text_and_attribute() {
         {"capability": "browser:search", "scope": {"Site": ok_site.to_string()}, "sensitive": true},
         {"capability": "indexer:provide", "scope": {"Site": ok_site.to_string()}, "sensitive": true}
     ]);
-    let inst = env.install_pkg(&pkg_bytes, Some(&sig), grants).await;
+    let inst = env.install_pkg(&pkg_bytes, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r11-fill-en")
         .await;
 
@@ -453,8 +445,6 @@ fn build_r11_site_cmd_pkg(pid: &str) -> Vec<u8> {
 #[tokio::test]
 async fn indexer_search_and_downloader_add_reject_disabled_and_missing_sites() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(1105);
-    env.pin_trust_key(&key, "k-1105").await;
     let disabled_site = insert_site_url(
         env.state.store().as_ref(),
         "DisabledPT",
@@ -484,7 +474,6 @@ async fn indexer_search_and_downloader_add_reject_disabled_and_missing_sites() {
     let pkg_bytes = build_r11_site_cmd_pkg(pid);
     env.install_pkg(
         &pkg_bytes,
-        Some(&key.sign_package(&pkg_bytes)),
         json!([
             { "capability": "read:sites", "scope": "Global", "sensitive": false },
             { "capability": "command:indexer.search", "scope": "Global", "sensitive": false },

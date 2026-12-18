@@ -1,6 +1,6 @@
 mod common;
 
-use common::{ZipEntrySpec, build_zip, dev_policy, minimal_config_schema_json};
+use common::{ZipEntrySpec, build_zip, minimal_config_schema_json};
 use plugin_package::{PackageError, validate_cmplugin_bytes, validate_manifest_toml};
 
 fn replace_base_manifest(extra: &str) -> String {
@@ -207,7 +207,7 @@ fn man_24_phase1_events_allowlist_endpoint_fragment_http_origin_and_yaml_anchors
         ZipEntrySpec::stored("sites/bomb.yaml", bomb_yaml.as_bytes()),
     ]);
     assert!(matches!(
-        validate_cmplugin_bytes(&zip_bomb, dev_policy()),
+        validate_cmplugin_bytes(&zip_bomb, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidManifest(_))
     ));
 
@@ -223,7 +223,7 @@ fn man_24_phase1_events_allowlist_endpoint_fragment_http_origin_and_yaml_anchors
         ),
         ZipEntrySpec::stored("sites/safe.yaml", safe_yaml.as_bytes()),
     ]);
-    assert!(validate_cmplugin_bytes(&zip_safe, dev_policy()).is_ok());
+    assert!(validate_cmplugin_bytes(&zip_safe, plugin_package::PackagePolicy::default()).is_ok());
 }
 
 fn build_site_zip(yaml: &str) -> Vec<u8> {
@@ -257,7 +257,11 @@ fn man_25_yaml_anchor_bypasses_rejected_and_block_scalars_accepted() {
     ];
     for body in bypass_bodies {
         let yaml = format!("{base_hdr}{body}");
-        let err = validate_cmplugin_bytes(&build_site_zip(&yaml), dev_policy()).unwrap_err();
+        let err = validate_cmplugin_bytes(
+            &build_site_zip(&yaml),
+            plugin_package::PackagePolicy::default(),
+        )
+        .unwrap_err();
         assert!(
             matches!(&err, PackageError::InvalidManifest(msg) if msg.contains("anchor")),
             "expected anchor/alias InvalidManifest for `{body}`, got {err:?}"
@@ -265,7 +269,11 @@ fn man_25_yaml_anchor_bypasses_rejected_and_block_scalars_accepted() {
     }
 
     let bom_yaml = format!("\u{FEFF}{base_hdr}x: &a [*a]\n");
-    let bom_err = validate_cmplugin_bytes(&build_site_zip(&bom_yaml), dev_policy()).unwrap_err();
+    let bom_err = validate_cmplugin_bytes(
+        &build_site_zip(&bom_yaml),
+        plugin_package::PackagePolicy::default(),
+    )
+    .unwrap_err();
     assert!(
         matches!(&bom_err, PackageError::InvalidManifest(msg) if msg.contains("anchor")),
         "expected anchor/alias InvalidManifest for BOM yaml, got {bom_err:?}"
@@ -282,8 +290,11 @@ fn man_25_yaml_anchor_bypasses_rejected_and_block_scalars_accepted() {
     ];
     for body in valid_bodies {
         let yaml = format!("{base_hdr}{body}");
-        validate_cmplugin_bytes(&build_site_zip(&yaml), dev_policy())
-            .unwrap_or_else(|e| panic!("valid YAML `{body}` failed: {e:?}"));
+        validate_cmplugin_bytes(
+            &build_site_zip(&yaml),
+            plugin_package::PackagePolicy::default(),
+        )
+        .unwrap_or_else(|e| panic!("valid YAML `{body}` failed: {e:?}"));
     }
 }
 
@@ -309,8 +320,11 @@ fn man_26_all_24_builtin_site_profiles_accepted_by_yaml_guard() {
         } else {
             panic!("profile {} missing `id: ` line", path.display());
         };
-        validate_cmplugin_bytes(&build_site_zip(&patched), dev_policy())
-            .unwrap_or_else(|e| panic!("profile {} failed: {e:?}", path.display()));
+        validate_cmplugin_bytes(
+            &build_site_zip(&patched),
+            plugin_package::PackagePolicy::default(),
+        )
+        .unwrap_or_else(|e| panic!("profile {} failed: {e:?}", path.display()));
     }
     assert_eq!(count, 25, "expected all 25 profiles to be checked");
 }
@@ -344,8 +358,11 @@ fn man_27_yaml_guard_rejects_all_linebreak_tag_flow_and_indent_bypasses() {
     ];
     for body in must_reject {
         let yaml = format!("{base_hdr}{body}");
-        let err = validate_cmplugin_bytes(&build_site_zip(&yaml), dev_policy())
-            .expect_err(&format!("expected rejection for `{body:?}`"));
+        let err = validate_cmplugin_bytes(
+            &build_site_zip(&yaml),
+            plugin_package::PackagePolicy::default(),
+        )
+        .expect_err(&format!("expected rejection for `{body:?}`"));
         assert!(
             matches!(err, PackageError::InvalidManifest(_)),
             "expected InvalidManifest for `{body:?}`, got {err:?}"
@@ -360,8 +377,11 @@ fn man_27_yaml_guard_rejects_all_linebreak_tag_flow_and_indent_bypasses() {
     ];
     for body in must_accept {
         let yaml = format!("{base_hdr}{body}");
-        validate_cmplugin_bytes(&build_site_zip(&yaml), dev_policy())
-            .unwrap_or_else(|e| panic!("valid YAML `{body:?}` failed: {e:?}"));
+        validate_cmplugin_bytes(
+            &build_site_zip(&yaml),
+            plugin_package::PackagePolicy::default(),
+        )
+        .unwrap_or_else(|e| panic!("valid YAML `{body:?}` failed: {e:?}"));
     }
 }
 

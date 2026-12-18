@@ -16,9 +16,9 @@ use super::recovery_lifecycle::recover_interrupted_lifecycle_plugins;
 use super::recovery_rollforward::try_roll_forward_preserve_upgrade;
 use super::service::run_foreground_app_tx;
 use super::staging::{
-    PackageTrustSource, StagedUploadMeta, build_package_policy_for_source,
-    gc_unreferenced_artifacts_with_store, materialize_immutable_package_sync,
-    read_packaged_archive_for_version, uploads_root, version_metadata_from_validated_source,
+    PackageSource, StagedUploadMeta, gc_unreferenced_artifacts_with_store,
+    materialize_immutable_package_sync, package_policy, read_packaged_archive_for_version,
+    uploads_root, version_metadata_from_validated_source,
 };
 use super::types::{PluginServiceError, map_package_err};
 use super::wasm_runner::compile_validated_package_components;
@@ -389,9 +389,8 @@ fn read_recovery_source(
     archive_full: &Path,
     plugin_id: &str,
     package_hash: Option<&str>,
-    has_sig: bool,
     state: &ApiState,
-) -> Result<PackageTrustSource, PluginServiceError> {
+) -> Result<PackageSource, PluginServiceError> {
     if archive_full.starts_with(uploads_root(data_dir)) {
         let missing = || {
             PluginServiceError::not_found("plugin.upload_missing", "staged upload metadata missing")
@@ -406,28 +405,14 @@ fn read_recovery_source(
                 "staged upload hash mismatch",
             ));
         }
-        if (meta.has_sig || meta.signature_status == "signed") && !has_sig {
-            return Err(PluginServiceError::not_found(
-                "plugin.upload_missing",
-                "staged signature missing",
-            ));
-        }
-        return Ok(meta.trust_source());
+        return Ok(meta.source);
     }
     if let Some(hash) = package_hash
         && let Some(ver) = state.store.get_plugin_version(plugin_id, hash)?
     {
-        if ver.signature_status == "signed" && !has_sig {
-            return Err(PluginServiceError::not_found(
-                "plugin.artifact_missing",
-                "package signature unavailable",
-            ));
-        }
-        return Ok(PackageTrustSource::from_signature_status(
-            &ver.signature_status,
-        ));
+        return PackageSource::from_label(&ver.package_source);
     }
-    Ok(PackageTrustSource::Development)
+    Ok(PackageSource::Development)
 }
 
 pub(super) fn read_recovery_archive(
@@ -436,7 +421,7 @@ pub(super) fn read_recovery_archive(
     plugin_id: &str,
     package_hash: Option<&str>,
     state: &ApiState,
-) -> Result<(Vec<u8>, Option<String>, PackageTrustSource), PluginServiceError> {
+) -> Result<(Vec<u8>, PackageSource), PluginServiceError> {
     if let Some(rel) = artifact_path {
         let p = Path::new(rel);
         let full = if p.is_absolute() {
@@ -444,45 +429,29 @@ pub(super) fn read_recovery_archive(
         } else {
             data_dir.join(p)
         };
-        let (archive_path, sig_path) = if full.is_dir() {
-            (full.join("package.cmplugin"), full.join("package.minisig"))
+        let archive_path = if full.is_dir() {
+            full.join("package.cmplugin")
         } else {
-            (full.clone(), full.with_extension("minisig"))
+            full
         };
+
         if archive_path.is_file() {
             let bytes =
                 std::fs::read(&archive_path).map_err(|e| PluginServiceError::Io(e.to_string()))?;
-            let sig = if sig_path.exists() {
-                Some(
-                    std::fs::read_to_string(&sig_path)
-                        .map_err(|e| PluginServiceError::Io(e.to_string()))?,
-                )
-            } else {
-                None
-            };
-            let source = read_recovery_source(
-                data_dir,
-                &archive_path,
-                plugin_id,
-                package_hash,
-                sig.is_some(),
-                state,
-            )?;
-            return Ok((bytes, sig, source));
+            let source =
+                read_recovery_source(data_dir, &archive_path, plugin_id, package_hash, state)?;
+            if let Some(hash) = package_hash {
+                super::staging::verify_package_digest(&bytes, hash)?;
+            }
+            return Ok((bytes, source));
         }
     }
     if let Some(hash) = package_hash
         && let Some(ver) = state.store.get_plugin_version(plugin_id, hash)?
     {
-        let (bytes, sig) = read_packaged_archive_for_version(data_dir, &ver)?;
-        if ver.signature_status == "signed" && sig.is_none() {
-            return Err(PluginServiceError::not_found(
-                "plugin.artifact_missing",
-                "package signature unavailable",
-            ));
-        }
-        let source = PackageTrustSource::from_signature_status(&ver.signature_status);
-        return Ok((bytes, sig, source));
+        let bytes = read_packaged_archive_for_version(data_dir, &ver)?;
+        let source = PackageSource::from_label(&ver.package_source)?;
+        return Ok((bytes, source));
     }
     Err(PluginServiceError::not_found(
         "plugin.artifact_missing",
@@ -513,14 +482,14 @@ fn recover_staged_install(
     };
     let pin = state.plugins.staging_pins().pin(expected_hash);
     let res = (|| -> Result<(), PluginServiceError> {
-        let (bytes, sig, source) = read_recovery_archive(
+        let (bytes, source) = read_recovery_archive(
             state.store.data_dir(),
             intent.artifact_path.as_deref(),
             &intent.target_plugin_id,
             Some(expected_hash),
             state,
         )?;
-        let policy = build_package_policy_for_source(&state.store, sig.clone(), source)?;
+        let policy = package_policy(&state.store, source)?;
         let validated = validate_cmplugin_bytes(&bytes, &policy).map_err(map_package_err)?;
         if validated.package_sha256_hex != expected_hash
             || validated.manifest.id != intent.target_plugin_id
@@ -536,12 +505,8 @@ fn recover_staged_install(
             .map_err(|e| PluginServiceError::invalid("plugin.invalid_component", e.to_string()))?;
         compile_validated_package_components(host, &validated)
             .map_err(|e| PluginServiceError::invalid("plugin.invalid_component", e.to_string()))?;
-        let artifact_rel = materialize_immutable_package_sync(
-            state.store.data_dir(),
-            &bytes,
-            sig.as_deref(),
-            &validated,
-        )?;
+        let artifact_rel =
+            materialize_immutable_package_sync(state.store.data_dir(), &bytes, &validated)?;
         let version_meta = version_metadata_from_validated_source(&validated, artifact_rel, source);
         let op_id = claim.operation_id();
         let saved_claim = claim.clone();
@@ -767,16 +732,10 @@ fn recover_staged_uninstall(
     let Some((removed_bindings, prev_gen)) = uninstalled else {
         return Ok(());
     };
-    if !removed_bindings.is_empty()
-        && let Ok(reservation) = state.jobs.reserve()
-        && let Ok(queue) = reservation.acquire()
-    {
-        for b in &removed_bindings {
-            let _ = queue.delete_def(jobs::JobIdentity::plugin_task(
-                domain::PluginTaskBindingId::from_uuid(b.binding_id),
-            ));
-        }
-    }
+    super::reconcile::cleanup_plugin_tasks(
+        state,
+        removed_bindings.iter().map(|binding| binding.binding_id),
+    );
     state.plugins.cache().evict_plugin(&intent.target_plugin_id);
     state
         .plugins

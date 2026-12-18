@@ -3,10 +3,7 @@ mod plugin_http_support;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use plugin_http_support::{
-    HttpEnv, TOKEN, assert_err, assert_ok,
-    pkg::{TestSigningKey, build_task_package},
-};
+use plugin_http_support::{HttpEnv, TOKEN, assert_err, assert_ok, pkg::build_task_package};
 use plugin_package::build_deterministic_cmplugin_zip;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -125,15 +122,12 @@ async fn dev_sideload_enforces_rbac_dev_mode_and_reloads_dev_plugin() {
 }
 
 #[tokio::test]
-async fn dev_sideload_refuses_to_overwrite_signed_trusted_plugin() {
+async fn dev_sideload_refuses_to_overwrite_locally_installed_plugin() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(505);
-    env.pin_trust_key(&key, "Signed").await;
 
-    let pid = "org.example.signed-locked";
-    let signed_bytes = build_task_package(pid, "1.0.0", 1, false);
-    let sig = key.sign_package(&signed_bytes);
-    let detail = env.install_pkg(&signed_bytes, Some(&sig), json!([])).await;
+    let pid = "org.example.local-locked";
+    let local_bytes = build_task_package(pid, "1.0.0", 1, false);
+    let detail = env.install_pkg(&local_bytes, json!([])).await;
     assert_eq!(detail["id"], pid);
 
     env.enable_dev_mode().await;
@@ -217,14 +211,11 @@ async fn custom_plugin_http_endpoints_execute_wasm_and_enforce_admin() {
     use tower::ServiceExt;
 
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(709);
-    env.pin_trust_key(&key, "k-709").await;
     let pid = "org.example.http-ep";
     let pkg = build_endpoint_pkg(pid);
     let installed = env
         .install_pkg(
             &pkg,
-            Some(&key.sign_package(&pkg)),
             json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]),
         )
         .await;
@@ -355,15 +346,12 @@ async fn get_plugin_endpoints_forbid_mutations_and_ui_only_returns_404() {
     use plugin_http_support::req_json;
 
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(712);
-    env.pin_trust_key(&key, "k-712").await;
 
     let pid = "org.example.http-ep-ro";
     let pkg = build_endpoint_pkg(pid);
     let installed = env
         .install_pkg(
             &pkg,
-            Some(&key.sign_package(&pkg)),
             json!([
                 { "capability": "kv", "scope": "Global", "sensitive": false },
                 { "capability": "command:site.maintenance", "scope": "Global", "sensitive": false }
@@ -397,9 +385,7 @@ async fn get_plugin_endpoints_forbid_mutations_and_ui_only_returns_404() {
 
     let ui_pid = "org.example.ui-only-ep";
     let ui_pkg = build_minimal_ui_only_pkg(ui_pid);
-    let ui_inst = env
-        .install_pkg(&ui_pkg, Some(&key.sign_package(&ui_pkg)), json!([]))
-        .await;
+    let ui_inst = env.install_pkg(&ui_pkg, json!([])).await;
     env.enable_plugin(ui_pid, ui_inst["revision"].as_i64().unwrap(), "en-ui-only")
         .await;
     let (st_ui, _, b_ui) = env
@@ -459,14 +445,10 @@ async fn config_options_and_attributed_put_config_reject_draining_and_disabled_p
     use uuid::Uuid;
 
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(713);
-    env.pin_trust_key(&key, "k-713").await;
 
     let cfg_pid = "org.example.cfg-drain-gate";
     let cfg_pkg = build_ui_only_pkg_with_surface(cfg_pid, "config", "./Config", &["read:sites"]);
-    let cfg_inst = env
-        .install_pkg(&cfg_pkg, Some(&key.sign_package(&cfg_pkg)), json!([]))
-        .await;
+    let cfg_inst = env.install_pkg(&cfg_pkg, json!([])).await;
     env.enable_plugin(cfg_pid, cfg_inst["revision"].as_i64().unwrap(), "en-cfg-g")
         .await;
     grant_ui_trust_for_pkg(&env, cfg_pid).await;
@@ -494,9 +476,7 @@ async fn config_options_and_attributed_put_config_reject_draining_and_disabled_p
 
     let pg_pid = "org.example.page-only-dis";
     let pg_pkg = build_ui_only_pkg_with_surface(pg_pid, "page", "./Page", &["read:sites"]);
-    let pg_inst = env
-        .install_pkg(&pg_pkg, Some(&key.sign_package(&pg_pkg)), json!([]))
-        .await;
+    let pg_inst = env.install_pkg(&pg_pkg, json!([])).await;
     let pg_hash = pg_inst["package_hash"].as_str().unwrap().to_string();
     let pg_gen = pg_inst["generation"].as_i64().unwrap().to_string();
     grant_ui_trust_for_pkg(&env, pg_pid).await;
@@ -523,7 +503,7 @@ async fn config_options_and_attributed_put_config_reject_draining_and_disabled_p
                 ("x-plugin-package", pg_hash.as_str()),
                 ("x-plugin-generation", pg_gen.as_str()),
             ],
-            Some(json!({ "schema_revision": "1", "values": {}, "secrets": {} })),
+            Some(json!({ "schema_revision": "1", "values": {} })),
         ))
         .await;
     assert_err(st_put, &b_put, StatusCode::FORBIDDEN, "plugin.not_enabled");

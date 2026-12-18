@@ -3,13 +3,7 @@ use store::download_operations::*;
 use store::plugins::*;
 use store::{Db, Store, StoreError};
 
-fn version(
-    id: &str,
-    ver: &str,
-    hash: &str,
-    key_id: Option<&str>,
-    sig_status: &str,
-) -> PluginVersionMetadata {
+fn version(id: &str, ver: &str, hash: &str, source: &str) -> PluginVersionMetadata {
     PluginVersionMetadata {
         plugin_id: id.into(),
         package_hash: hash.into(),
@@ -18,8 +12,7 @@ fn version(
         config_schema_json: "{}".into(),
         state_schema: "1".into(),
         artifact_path: "/never-read/pkg".into(),
-        signing_key_id: key_id.map(Into::into),
-        signature_status: sig_status.into(),
+        package_source: source.into(),
         ui_metadata_ref: None,
         credential_bound: false,
     }
@@ -82,7 +75,7 @@ fn revoke_and_grant_match_persisted_padded_or_uppercase_object_kind_rows() {
 
     let pid = "org.example.r7a1";
     let p = store
-        .register_plugin_version(&version(pid, "1.0.0", "h-r7a1", None, "development"), 0)
+        .register_plugin_version(&version(pid, "1.0.0", "h-r7a1", "development"), 0)
         .unwrap();
     let sid1 = SiteId::new();
     let sid2 = SiteId::new();
@@ -233,14 +226,14 @@ fn register_plugin_version_and_staged_register_respect_install_lock_and_active_o
 
     // Direct register_plugin_version must not bypass an active staged install lock.
     assert!(matches!(
-        store.register_plugin_version(&version(pid, "1.0.0", "h1", None, "development"), 0),
+        store.register_plugin_version(&version(pid, "1.0.0", "h1", "development"), 0),
         Err(StoreError::Plugin(PluginError::OperationActive(op))) if op == begin.operation.operation_id
     ));
 
     // Direct register_plugin_version on an existing plugin with active_operation_id must also fail.
     let pid2 = "org.example.r7a2b";
     let p2 = store
-        .register_plugin_version(&version(pid2, "1.0.0", "h2a", None, "development"), 0)
+        .register_plugin_version(&version(pid2, "1.0.0", "h2a", "development"), 0)
         .unwrap();
     let op2 = uuid::Uuid::new_v4();
     let snap2 = store
@@ -248,7 +241,7 @@ fn register_plugin_version_and_staged_register_respect_install_lock_and_active_o
         .unwrap();
     assert!(matches!(
         store.register_plugin_version(
-            &version(pid2, "1.1.0", "h2b", None, "development"),
+            &version(pid2, "1.1.0", "h2b", "development"),
             snap2.plugin.revision,
         ),
         Err(StoreError::Plugin(PluginError::OperationActive(op))) if op == op2

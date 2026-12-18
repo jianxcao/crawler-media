@@ -9,14 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import uuid
 
 from ..lib.client import ApiClient, ApiError
-from ..lib.fixtures import (
-    CmpluginPackage,
-    MinisignKeypair,
-    build_cmplugin,
-    generate_minisign_keypair,
-    load_fixture_wasm,
-    sign_cmplugin_sha256,
-)
+from ..lib.fixtures import CmpluginPackage, build_cmplugin, load_fixture_wasm
 from ..lib.instance import InstanceSupervisor, default_binary_path
 from . import TestContext, UnimplementedFeatureError
 
@@ -137,36 +130,11 @@ def set_developer_mode(ctx: TestContext, enabled: bool) -> Dict[str, Any]:
     return res
 
 
-def pin_trust_key(
-    ctx: TestContext,
-    kp: MinisignKeypair,
-    label: str = "e2e-publisher",
-) -> Dict[str, Any]:
-    prep = ctx.call_phase1(
-        "POST",
-        "/api/v1/plugin-trust-keys/prepare",
-        json_body={"public_key": kp.public_key_text, "label": label},
-    )
-    reauth = obtain_reauth(ctx, purpose="trust-key:create")
-    return ctx.call_phase1(
-        "POST",
-        "/api/v1/plugin-trust-keys",
-        json_body={
-            "public_key": kp.public_key_text,
-            "fingerprint": prep["fingerprint"],
-            "consent_token": prep["consent_token"],
-            "reauth_token": reauth,
-            "label": label,
-        },
-        if_match="0",
-        idempotency_key=uniq("trust-pin"),
-    )
 
 
 def upload_cmplugin(
     ctx: TestContext,
     pkg_bytes: bytes,
-    sig_text: Optional[str] = None,
     upload_id: Optional[str] = None,
     reauth_token: Optional[str] = None,
     idempotency_key: Optional[str] = None,
@@ -176,8 +144,6 @@ def upload_cmplugin(
     files: List[Tuple[str, str, bytes, str]] = [
         ("file", "plugin.cmplugin", pkg_bytes, "application/zip")
     ]
-    if sig_text is not None:
-        files.append(("signature", "plugin.cmplugin.minisig", sig_text.encode("utf-8"), "text/plain"))
     return post_multipart_phase1(
         ctx.client,
         "/api/v1/plugin-uploads",
@@ -187,6 +153,22 @@ def upload_cmplugin(
         idempotency_key=idempotency_key or f"idem-{uid}",
         if_match="0",
     )
+
+
+def sideload_development_package(ctx: TestContext, package: bytes) -> Dict[str, Any]:
+    _, envelope = ctx.client.request_envelope(
+        "POST",
+        "/api/v1/plugins/dev",
+        raw_body=package,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    detail = envelope["data"]
+    pid = detail["id"]
+    if pid not in ctx.created_plugin_ids:
+        ctx.created_plugin_ids.append(pid)
+    if detail["lifecycle"] != "enabled":
+        detail = enable_plugin(ctx, pid, revision=int(detail["revision"]))
+    return detail
 
 
 def poll_operation(
@@ -237,16 +219,9 @@ def extract_prep_grants(prep: Dict[str, Any]) -> List[Any]:
 def prepare_and_install_plugin(
     ctx: TestContext,
     pkg: CmpluginPackage,
-    kp: Optional[MinisignKeypair] = None,
-    sig_text: Optional[str] = None,
     grants: Optional[List[Any]] = None,
-    pin_key: bool = True,
 ) -> Tuple[Dict[str, Any], str]:
-    if kp is not None and pin_key:
-        pin_trust_key(ctx, kp, label=f"key-{uniq()}")
-    if sig_text is None and kp is not None:
-        sig_text = sign_cmplugin_sha256(pkg.bytes, kp, hashed=True)
-    uploaded = upload_cmplugin(ctx, pkg.bytes, sig_text=sig_text)
+    uploaded = upload_cmplugin(ctx, pkg.bytes)
     assert isinstance(uploaded, dict) and "hash" in uploaded and "upload_id" in uploaded, (
         f"Expected upload dict with 'hash' and 'upload_id', got {uploaded!r}"
     )
@@ -369,7 +344,7 @@ def disable_plugin(ctx: TestContext, plugin_id: str, reason: str = "e2e-disable"
     return disabled
 
 
-def setup_signed_plugin_ready(
+def setup_local_plugin_ready(
     ctx: TestContext,
     plugin_id: Optional[str] = None,
     version: str = "1.0.0",
@@ -379,14 +354,12 @@ def setup_signed_plugin_ready(
     schema_override: Optional[Dict[str, Any]] = None,
     grants: Optional[List[Any]] = None,
     enable: bool = True,
-    seed: Optional[bytes] = None,
     tracked_pids: Optional[List[str]] = None,
     **pkg_kwargs: Any,
-) -> Tuple[CmpluginPackage, MinisignKeypair, Dict[str, Any]]:
+) -> Tuple[CmpluginPackage, Dict[str, Any]]:
     pid = plugin_id or f"org.example.{uniq('p')}"
     if tracked_pids is not None:
         tracked_pids.append(pid)
-    kp = generate_minisign_keypair(seed=seed or uuid.uuid4().bytes + uuid.uuid4().bytes)
     pkg = build_cmplugin(
         plugin_id=pid,
         version=version,
@@ -396,10 +369,10 @@ def setup_signed_plugin_ready(
         schema_override=schema_override,
         **pkg_kwargs,
     )
-    plugin, _ = prepare_and_install_plugin(ctx, pkg, kp=kp, grants=grants)
+    plugin, _ = prepare_and_install_plugin(ctx, pkg,  grants=grants)
     if enable:
         plugin = enable_plugin(ctx, pid, revision=int(plugin["revision"]))
-    return pkg, kp, plugin
+    return pkg, plugin
 
 
 def grant_ui_trust(
@@ -899,7 +872,7 @@ def install_first_party_cm_plugin(ctx: TestContext, plugin_id: str) -> Dict[str,
     else:
         raise ValueError(f"Unsupported first-party fixture plugin_id: {plugin_id!r}")
 
-    _, _, plugin = setup_signed_plugin_ready(
+    _,  plugin = setup_local_plugin_ready(
         ctx,
         plugin_id=plugin_id,
         version="1.0.0",
@@ -943,7 +916,7 @@ def ensure_plugin_enabled(ctx: TestContext, plugin_id: str) -> Dict[str, Any]:
                 json_body={
                     "schema_revision": cfg["schema_revision"],
                     "values": vals,
-                    "secrets": {},
+
                 },
                 if_match=str(plugin["revision"]),
                 idempotency_key=uniq("boostcfg"),

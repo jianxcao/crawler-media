@@ -14,7 +14,7 @@ async fn config_schema_and_validate_fields() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.cfgv", "1.0.0", 1, true);
-    env.install_pkg(&pkg, None, json!([])).await;
+    env.install_pkg(&pkg, json!([])).await;
 
     let (st_sc, _, b_sc) = env
         .send(req_json(
@@ -48,8 +48,7 @@ async fn config_schema_and_validate_fields() {
             &[],
             Some(json!({
                 "schema_revision": schema_rev,
-                "values": { "mode": "ok" },
-                "secrets": { "api_secret": { "action": "replace", "value": "ab" } }
+                "values": { "mode": "ok" }
             })),
         ))
         .await;
@@ -71,12 +70,35 @@ async fn config_schema_and_validate_fields() {
             &[],
             Some(json!({
                 "schema_revision": schema_rev,
-                "values": { "mode": "ok" },
-                "secrets": { "api_secret": { "action": "replace", "value": "valid-secret-123" } }
+                "values": { "mode": "ok", "profile":"main", "enabled":false, "count":0, "label":"" }
             })),
         ))
         .await;
     assert_eq!(assert_ok(st_ok, &b_ok, StatusCode::OK)["valid"], true);
+    let values = json!({"mode":"ok", "profile":"main", "enabled":false, "count":0, "label":""});
+    let (st_old, _, _) = env
+        .send(req_json(
+            "POST",
+            "/api/v1/plugins/org.example.cfgv/config/validate",
+            Some(TOKEN),
+            &[],
+            Some(json!({"schema_revision": schema_rev, "values": values, "secrets": {}})),
+        ))
+        .await;
+    assert_eq!(st_old, StatusCode::BAD_REQUEST);
+    let (st_put, _, b_put) = env
+        .send(req_json(
+            "PUT",
+            "/api/v1/plugins/org.example.cfgv/config",
+            Some(TOKEN),
+            &[
+                ("if-match", &format!("\"{}\"", cfg0["revision"])),
+                ("idempotency-key", "cfgv-values"),
+            ],
+            Some(json!({"schema_revision": schema_rev, "values": values})),
+        ))
+        .await;
+    assert_eq!(assert_ok(st_put, &b_put, StatusCode::OK)["values"], values);
 }
 
 #[tokio::test]
@@ -84,7 +106,7 @@ async fn config_put_enforces_if_match_428_400_409() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.cfgim", "1.0.0", 1, true);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
+    let detail = env.install_pkg(&pkg, json!([])).await;
     let rev = detail["revision"].as_i64().unwrap();
     let (st_sc, _, b_sc) = env
         .send(req_json(
@@ -100,8 +122,7 @@ async fn config_put_enforces_if_match_428_400_409() {
         .unwrap()
         .to_string();
     let put_body = json!({
-        "schema_revision": schema_rev, "values": { "mode": "one" },
-        "secrets": { "api_secret": { "action": "replace", "value": "valid-secret-123" } }
+        "schema_revision": schema_rev, "values": { "mode": "one", "profile":"main" }
     });
 
     let (st_428, _, b_428) = env
@@ -159,75 +180,11 @@ async fn config_put_enforces_if_match_428_400_409() {
 }
 
 #[tokio::test]
-async fn config_put_secret_replace_keep_and_clear_actions() {
-    let env = HttpEnv::new().await;
-    env.enable_dev_mode().await;
-    let pkg = build_task_package("org.example.cfg", "1.0.0", 1, true);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
-    let rev = detail["revision"].as_i64().unwrap();
-    let (st_sc, _, b_sc) = env
-        .send(req_json(
-            "GET",
-            "/api/v1/plugins/org.example.cfg/config-schema",
-            Some(TOKEN),
-            &[],
-            None,
-        ))
-        .await;
-    let schema_rev = assert_ok(st_sc, &b_sc, StatusCode::OK)["schema_revision"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let (st_p1, h_p1, b_p1) = env
-        .send(req_json(
-            "PUT",
-            "/api/v1/plugins/org.example.cfg/config",
-            Some(TOKEN),
-            &[
-                ("if-match", &format!("\"{rev}\"")),
-                ("idempotency-key", "cfg-put-1"),
-            ],
-            Some(json!({
-                "schema_revision": schema_rev, "values": { "mode": "one" },
-                "secrets": { "api_secret": { "action": "replace", "value": "valid-secret-123" } }
-            })),
-        ))
-        .await;
-    let c1 = assert_ok(st_p1, &b_p1, StatusCode::OK);
-    let rev1 = c1["revision"].as_i64().unwrap();
-    assert_eq!(etag(&h_p1), format!("\"{rev1}\""));
-    assert_eq!(c1["secrets"]["api_secret"]["configured"], true);
-
-    let (st_p2, h_p2, b_p2) = env
-        .send(req_json("PUT", "/api/v1/plugins/org.example.cfg/config", Some(TOKEN), &[("if-match", &format!("\"{rev1}\"")), ("idempotency-key", "cfg-put-2")], Some(json!({
-            "schema_revision": schema_rev, "values": { "mode": "two" }, "secrets": { "api_secret": { "action": "keep" } }
-        }))))
-        .await;
-    let c2 = assert_ok(st_p2, &b_p2, StatusCode::OK);
-    let rev2 = c2["revision"].as_i64().unwrap();
-    assert_eq!(etag(&h_p2), format!("\"{rev2}\""));
-    assert_eq!(c2["values"]["mode"], "two");
-
-    let (st_clr, _, b_clr) = env
-        .send(req_json("PUT", "/api/v1/plugins/org.example.cfg/config", Some(TOKEN), &[("if-match", &format!("\"{rev2}\"")), ("idempotency-key", "cfg-put-clr")], Some(json!({
-            "schema_revision": schema_rev, "values": { "mode": "two" }, "secrets": { "api_secret": { "action": "clear" } }
-        }))))
-        .await;
-    assert_err(
-        st_clr,
-        &b_clr,
-        StatusCode::BAD_REQUEST,
-        "plugin.config_invalid",
-    );
-}
-
-#[tokio::test]
 async fn config_put_rejects_enabled_plugin_with_409_not_drained() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.cfgen", "1.0.0", 1, false);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
+    let detail = env.install_pkg(&pkg, json!([])).await;
     env.enable_plugin(
         "org.example.cfgen",
         detail["revision"].as_i64().unwrap(),
@@ -277,7 +234,7 @@ async fn permissions_prepare_rejects_unknown_site_and_accepts_valid() {
         true,
         &["kv", "http:site-auth"],
     );
-    env.install_pkg(&pkg, None, json!([])).await;
+    env.install_pkg(&pkg, json!([])).await;
 
     let (st_p, h_p, b_p) = env
         .send(req_json(
@@ -336,7 +293,7 @@ async fn permissions_grant_and_revoke_drains_plugin() {
         true,
         &["kv", "http:site-auth"],
     );
-    let rev = env.install_pkg(&pkg, None, json!([])).await["revision"]
+    let rev = env.install_pkg(&pkg, json!([])).await["revision"]
         .as_i64()
         .unwrap();
     let grants = json!([
@@ -407,7 +364,7 @@ async fn if_match_rejects_signed_revisions_and_scope_rejects_unknown_fields() {
     env.enable_dev_mode().await;
     let site_id = env.insert_site("Strict Scope Site");
     let pkg = build_task_package("org.example.strictim", "1.0.0", 1, false);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
+    let detail = env.install_pkg(&pkg, json!([])).await;
     let rev = detail["revision"].as_i64().unwrap();
     assert_eq!(rev, 1);
 
@@ -520,7 +477,7 @@ async fn login_admin_cookie(env: &HttpEnv) -> String {
 
 async fn install_and_trust_ui(env: &HttpEnv, pid: &str, surface_kind: &str) -> (String, i64) {
     let (zip, hash) = build_cfg_ui_zip(pid, surface_kind);
-    let detail = env.install_pkg(&zip, None, json!([])).await;
+    let detail = env.install_pkg(&zip, json!([])).await;
     let generation = detail["generation"].as_i64().unwrap();
     let (st_p, _, b_p) = env
         .send(req_json(

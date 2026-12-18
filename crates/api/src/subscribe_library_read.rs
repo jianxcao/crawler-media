@@ -41,6 +41,17 @@ pub fn observe_subscribe_library_facts(
     subscribe: &Subscribe,
     kind: MediaKind,
 ) -> Result<SubscribeLibraryObservation, String> {
+    observe_subscribe_library_facts_with(state, subscribe, kind, &|path| {
+        state.file_stats.is_file(path)
+    })
+}
+
+pub(crate) fn observe_subscribe_library_facts_with(
+    state: &ApiState,
+    subscribe: &Subscribe,
+    kind: MediaKind,
+    is_file: &dyn Fn(&std::path::Path) -> bool,
+) -> Result<SubscribeLibraryObservation, String> {
     let snapshot = {
         let store = state.store.as_ref();
         store
@@ -68,7 +79,8 @@ pub fn observe_subscribe_library_facts(
         .cloned()
         .unwrap_or_default();
 
-    let facts = evaluate_subscribe_facts_out_of_lock_with(&snapshot, state.file_stats.as_ref())
+    let facts = store::resolve_subscribe_facts(&snapshot)
+        .and_then(|resolved| resolved.evaluate(is_file))
         .map_err(|e| e.to_string())?;
 
     {

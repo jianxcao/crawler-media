@@ -22,9 +22,7 @@ use store::download_operations::{
 };
 use support::NoopFetcher;
 use support::plugin_http_support::{
-    ADMIN_PASS, HttpEnv, TOKEN, assert_ok,
-    pkg::{TestSigningKey, build_stored_zip},
-    plugins_fixture, req_json,
+    ADMIN_PASS, HttpEnv, TOKEN, assert_ok, pkg::build_stored_zip, plugins_fixture, req_json,
 };
 use uuid::Uuid;
 
@@ -284,8 +282,6 @@ async fn downloader_add_plugin_command_rejects_disabled_and_missing_downloaders(
 #[tokio::test]
 async fn browser_adapter_blocks_teredo_zero_net_and_private_hostnames_on_self_listen() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(93);
-    env.pin_trust_key(&key, "r10-bkey").await;
     let pid = "org.example.r10-browser-ssrf";
     let manifest = format!(
         "manifest_version = 1\nid = \"{pid}\"\nname = \"R10B\"\nversion = \"1.0.0\"\napi = \"1.0.0\"\nlicense = \"MIT\"\nauthors = [\"t\"]\ndescription = \"d\"\nconfig_schema = \"config.schema.json\"\nstate_schema = 1\ncredential_binding = \"invocation-site\"\n[[components]]\nid = \"fixture\"\nentry = \"indexer.wasm\"\nworld = \"crawler:plugin/indexer-plugin@1.0.0\"\npermissions = [\"http\", \"http:site-auth\", \"read:sites\", \"browser:search\", \"indexer:provide\"]\n[[components.indexers]]\nid = \"fixture\"\nname = \"Fixture\"\nkind = \"pt\"\ncapabilities = [\"search\", \"rss\", \"detail\", \"resolve-download\", \"user-stats\", \"categories\"]\nsite_schema = \"site.schema.json\"\n"
@@ -297,7 +293,6 @@ async fn browser_adapter_blocks_teredo_zero_net_and_private_hostnames_on_self_li
         ("site.schema.json", schema.as_bytes()),
         ("indexer.wasm", INDEXER_WASM),
     ]);
-    let sig = key.sign_package(&pkg_bytes);
 
     let store = env.state.store();
     store.put_setting("cdp.enabled", "true").unwrap();
@@ -347,9 +342,7 @@ async fn browser_adapter_blocks_teredo_zero_net_and_private_hostnames_on_self_li
             );
         }
     }
-    let inst = env
-        .install_pkg(&pkg_bytes, Some(&sig), Value::Array(grants))
-        .await;
+    let inst = env.install_pkg(&pkg_bytes, Value::Array(grants)).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "r10-bs-en")
         .await;
 

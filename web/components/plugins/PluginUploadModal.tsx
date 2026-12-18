@@ -6,7 +6,6 @@ import { useToast } from "@/components/feedback";
 import { Modal } from "@/components/modal";
 import { captureUpgradeTasks, enableSnapshotAndTasks, PluginTaskEnableError } from "@/lib/api/plugin-workflows";
 import {
-  buildKeepSecrets,
   ensureOperationSucceeded,
   executePluginInstall,
   executePluginUpgrade,
@@ -30,7 +29,7 @@ import {
 import { evictPluginFederationCache, resetPluginRuntime } from "@/lib/plugins/federation-loader";
 import { queueUpgradeReloadNotice } from "@/lib/plugins/reload-notice";
 
-import { PluginGrantReview, SignatureStatusBadge, type PackagePreparation } from "./PluginGrantReview";
+import { PluginGrantReview, type PackagePreparation } from "./PluginGrantReview";
 import { selectedGrants } from "./plugin-grants";
 
 export function canResetUpgrade(err: unknown) {
@@ -61,7 +60,7 @@ function assertUpgradeSnapshot(pluginId: string, detail: PluginDetailView, cfg: 
   if (detail?.id !== pluginId || cfg?.plugin_id !== pluginId ||
       !Number.isSafeInteger(detail.revision) || detail.revision <= 0 || cfg.revision !== detail.revision ||
       !Number.isSafeInteger(detail.config_revision) || detail.config_revision < 0 ||
-      cfg.config_revision !== detail.config_revision || !isRecord(cfg.values) || !isRecord(cfg.secrets)) {
+      cfg.config_revision !== detail.config_revision || !isRecord(cfg.values)) {
     throw new Error("插件配置不完整或版本已变更，请刷新后重新预检");
   }
 }
@@ -84,12 +83,12 @@ export async function prepareUpgradeWithSavedConfig(
     throw new Error("无法确认插件版本，请刷新后重新预检");
   }
   let targetConfig: PrepareUpgradeRequest["target_config"] = {
-    schema_revision: "", values: {}, secrets: {}, use_schema_defaults: true,
+    schema_revision: "", values: {}, use_schema_defaults: true,
   };
   if (!useDefaultCfg) {
     if (!cfg) throw new Error("无法读取已保存的配置，请刷新后重新预检");
     assertUpgradeSnapshot(pluginId, detail, cfg);
-    targetConfig = { schema_revision: "", values: cfg.values, secrets: buildKeepSecrets(cfg) };
+    targetConfig = { schema_revision: "", values: cfg.values };
   }
   const op = await preparePluginUpgrade(
     pluginId,
@@ -125,7 +124,6 @@ export async function runPreparedInstallOrUpgrade(args: {
     preparation_id: prep.preparation_id,
     consent_token: prep.consent_token,
     grants: selectedGrants(prep.grant_diff, args.selectedGrantKeys),
-    trust_ui: false,
   };
   let receipt: unknown;
   let upgradeTasks: Awaited<ReturnType<typeof captureUpgradeTasks>> | undefined;
@@ -180,13 +178,12 @@ export async function runPreparedInstallOrUpgrade(args: {
 }
 
 export function PreparedPluginReview({
-  prep, source, useDefaults, local, fingerprint, busy, setBusy, onCancel, onInvalid, onCompleted,
+  prep, source, useDefaults, local, busy, setBusy, onCancel, onInvalid, onCompleted,
 }: {
   prep: PackagePreparation;
   source: string;
   useDefaults: boolean;
   local?: boolean;
-  fingerprint?: string | null;
   busy: boolean;
   setBusy: (v: boolean) => void;
   onCancel: () => void;
@@ -228,7 +225,7 @@ export function PreparedPluginReview({
     }
   }
   return (
-    <PluginGrantReview prep={prep} source={source} local={local} fingerprint={fingerprint}
+    <PluginGrantReview prep={prep} source={source} local={local}
       useDefaults={useDefaults} busy={busy} error={error} onConfirm={confirm} onCancel={onCancel} />
   );
 }
@@ -304,7 +301,7 @@ function UploadForm({ open, onClose, installedPlugins, initialUpgradePlugin, onC
     clearStagedPreparation();
     try {
       const reauth = await reauthPluginAdmin(uploadPassword, "plugin:upload");
-      const up = await stagePluginUpload(packageFile, undefined, {
+      const up = await stagePluginUpload(packageFile, {
         reauthToken: reauth.reauth_token,
         expectedSha256: expectedSha256.trim() || undefined,
       });
@@ -446,9 +443,9 @@ function UploadForm({ open, onClose, installedPlugins, initialUpgradePlugin, onC
           <h2 className="text-title font-bold text-[var(--text)]">{mode === "upgrade" ? "确认升级插件" : "确认安装插件"}</h2>
           {alreadyInstalled ? (
             <div className="space-y-3 text-caption">
+              <p>来源：本地上传 · {packageFile?.name}</p>
+              <p className="break-all font-mono">SHA-256: {staged.hash}</p>
               <p>插件 {prep.plugin_id} 已存在，请切换为升级流程继续。</p>
-              <SignatureStatusBadge status={staged.signature_status} keyId={staged.signing_key_id} />
-              {staged.fingerprint && <p className="break-all font-mono">密钥指纹：{staged.fingerprint}</p>}
               <div className="flex justify-end gap-2">
                 <button type="button" disabled={busy} onClick={() => goBack(null)} className="btn-glass px-4 py-2">返回</button>
                 <button type="button" disabled={busy} className="btn-accent rounded-full px-4 py-2 font-semibold"
@@ -459,7 +456,7 @@ function UploadForm({ open, onClose, installedPlugins, initialUpgradePlugin, onC
             </div>
           ) : (
             <PreparedPluginReview prep={prep} source={"本地上传 · " + packageFile?.name} local
-              fingerprint={staged.fingerprint} useDefaults={resetConfigDefaults} busy={busy} setBusy={setBusy}
+              useDefaults={resetConfigDefaults} busy={busy} setBusy={setBusy}
               onCancel={() => goBack(null)} onInvalid={goBack} onCompleted={() => {
                 clearStagedPreparation();
                 onClose();

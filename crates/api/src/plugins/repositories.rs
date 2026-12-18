@@ -21,10 +21,7 @@ use super::idempotency::{
     check_idempotent_replay, check_idempotent_replay_after_write, validate_idempotency_input,
 };
 use super::service::{PluginService, run_app_read, run_blocking};
-use super::staging::{
-    PackageTrustSource, build_package_policy_for_source, stage_upload_with_source_sync,
-    uploads_root,
-};
+use super::staging::{PackageSource, stage_upload_with_source_sync, uploads_root};
 use super::types::PluginServiceError;
 use crate::management::ApiState;
 
@@ -70,7 +67,6 @@ pub struct PluginCatalogItemView {
     pub authors: Vec<String>,
     pub license: String,
     pub package_url: String,
-    pub signature_url: Option<String>,
     pub sha256: String,
     pub capabilities: Vec<String>,
     pub homepage: Option<String>,
@@ -280,12 +276,6 @@ pub(super) async fn download_and_stage_from_repo(
     })
     .await?;
 
-    let sig_for_policy = downloaded.signature_text.clone();
-    let package_policy = run_app_read(state, move |store| {
-        build_package_policy_for_source(store, sig_for_policy, PackageTrustSource::Repository)
-    })
-    .await?;
-
     let data_dir = state.store.data_dir().to_path_buf();
     let upload_id = Uuid::new_v4();
     let version = downloaded.version;
@@ -296,10 +286,8 @@ pub(super) async fn download_and_stage_from_repo(
             actor_user_id,
             upload_id,
             &downloaded.package_bytes,
-            downloaded.signature_text.as_deref(),
             Some(&expected_sha256),
-            &package_policy,
-            PackageTrustSource::Repository,
+            PackageSource::Repository,
         )
     })
     .await?;

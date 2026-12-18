@@ -152,7 +152,7 @@ async fn p1_staged_uninstall_crash_recovery_purges_private_kv_when_remove_privat
     let pkg_bytes = build_task_zip(pid, &["kv"]);
     let grants = json!([{ "capability": "kv", "scope": "Global", "sensitive": false }]);
 
-    let inst0 = env.install_pkg(&pkg_bytes, None, grants.clone()).await;
+    let inst0 = env.install_pkg(&pkg_bytes, grants.clone()).await;
     let op0 = env
         .state
         .plugins()
@@ -187,7 +187,7 @@ async fn p1_staged_uninstall_crash_recovery_purges_private_kv_when_remove_privat
         Some("remove")
     );
 
-    let inst1 = env.install_pkg(&pkg_bytes, None, grants.clone()).await;
+    let inst1 = env.install_pkg(&pkg_bytes, grants.clone()).await;
     env.enable_plugin(pid, inst1["revision"].as_i64().unwrap(), "en-uninstrec-1")
         .await;
     let p_en = env.state.store().get_plugin(pid).unwrap().unwrap();
@@ -215,7 +215,7 @@ async fn p1_staged_uninstall_crash_recovery_purges_private_kv_when_remove_privat
         .unwrap();
     assert_eq!(rec_op.operation.state, PluginOperationState::Succeeded);
 
-    let inst2 = env.install_pkg(&pkg_bytes, None, grants).await;
+    let inst2 = env.install_pkg(&pkg_bytes, grants).await;
     env.enable_plugin(pid, inst2["revision"].as_i64().unwrap(), "en-uninstrec-2")
         .await;
     let p_en2 = env.state.store().get_plugin(pid).unwrap().unwrap();
@@ -251,9 +251,7 @@ async fn p1_site_bound_invocation_rejects_cross_site_and_global_targets_even_wit
         { "capability": "command:site.maintenance", "scope": "Global", "sensitive": false },
         { "capability": "command:schedule.set", "scope": "Global", "sensitive": false },
     ]);
-    let inst = env
-        .install_pkg(&build_task_zip(pid, &caps), None, grants)
-        .await;
+    let inst = env.install_pkg(&build_task_zip(pid, &caps), grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "en-cmdscope-1")
         .await;
 
@@ -389,8 +387,6 @@ title = "Main"
 #[tokio::test]
 async fn p1_ui_command_resolves_handle_targets_for_credential_bound_and_site_scoped_grants() {
     let env = HttpEnv::new().await;
-    let key = pkg::TestSigningKey::generate(811);
-    env.pin_trust_key(&key, "k-811").await;
     let site_a = env.insert_site("CredBoundSiteA");
     let site_b = env.insert_site("CredBoundSiteB");
     let pid = "org.example.cbui";
@@ -399,9 +395,7 @@ async fn p1_ui_command_resolves_handle_targets_for_credential_bound_and_site_sco
         { "capability": "http:site-auth", "scope": { "Site": site_a.to_string() }, "sensitive": false },
         { "capability": "command:site.maintenance", "scope": { "Site": site_a.to_string() }, "sensitive": false },
     ]);
-    let inst = env
-        .install_pkg(&zip_bytes, Some(&key.sign_package(&zip_bytes)), grants)
-        .await;
+    let inst = env.install_pkg(&zip_bytes, grants).await;
     env.enable_plugin(pid, inst["revision"].as_i64().unwrap(), "en-cbui")
         .await;
 
@@ -633,7 +627,6 @@ async fn p2_downloader_scoped_grants_infer_target_from_task_and_plan_handles() {
     let inst = env
         .install_pkg(
             &zip,
-            None,
             json!([
                 { "capability": "command:downloader.prepare-cleanup", "scope": scope_a, "sensitive": false },
                 { "capability": "command:downloader.delete-files", "scope": scope_a, "sensitive": false },

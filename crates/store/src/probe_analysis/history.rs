@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 pub(super) struct AnalysisHistory {
     pub(super) outcome: String,
+    pub(super) job_id: String,
     sampling_plan: Option<String>,
     context: Option<String>,
     completed_analysis: bool,
@@ -110,7 +111,7 @@ impl crate::LibraryConnection<'_> {
         self.library
             .query_row(
                 "SELECT u.detection_outcome_json,u.sampling_plan_json,u.analysis_context_json,
-                        u.stage='analysis' AND u.status IN ('succeeded','partial')
+                        u.stage='analysis' AND u.status IN ('succeeded','partial'),u.job_id
                  FROM probe_job_units u
                  WHERE u.rowid = (
                     SELECT rowid FROM probe_job_units
@@ -144,6 +145,7 @@ impl crate::LibraryConnection<'_> {
                         sampling_plan: row.get(1)?,
                         context: row.get(2)?,
                         completed_analysis: row.get(3)?,
+                        job_id: row.get(4)?,
                     })
                 },
             )

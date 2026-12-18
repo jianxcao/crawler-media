@@ -79,24 +79,3 @@ pub struct PluginQuota {
     pub plugin_kv_bytes: i64,
     pub plugin_blob_bytes: i64,
 }
-
-#[derive(Clone)]
-pub enum PluginSecretChange {
-    Keep,
-    Replace(Vec<u8>),
-    Clear,
-}
-impl std::fmt::Debug for PluginSecretChange {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Keep => f.write_str("Keep"),
-            Self::Replace(bytes) => write!(f, "Replace(<{} bytes>)", bytes.len()),
-            Self::Clear => f.write_str("Clear"),
-        }
-    }
-}
-#[derive(Clone, Debug)]
-pub struct PluginSecretUpdate {
-    pub key: String,
-    pub change: PluginSecretChange,
-}

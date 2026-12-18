@@ -7,7 +7,6 @@ mod pack;
 mod path_guard;
 mod scaffold;
 mod scaffold_templates;
-mod sign;
 mod test_cmd;
 mod validate;
 

@@ -6,11 +6,7 @@ mod plugin_http_support;
 use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
-use plugin_http_support::{
-    HttpEnv, TOKEN, assert_err, assert_ok,
-    pkg::{TestSigningKey, task_wasm},
-    req_json,
-};
+use plugin_http_support::{HttpEnv, TOKEN, assert_err, assert_ok, pkg::task_wasm, req_json};
 use plugin_package::build_deterministic_cmplugin_zip;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -159,8 +155,6 @@ async fn grant_ui_trust(env: &HttpEnv, pid: &str) {
 async fn disabled_trusted_plugin_allows_config_options_while_sites_list_returns_403_and_exposes_styles()
  {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(701);
-    env.pin_trust_key(&key, "k-701").await;
     let site_id = env.insert_site("Disabled Config Site");
     let browser_site_id = env.insert_site("Browser Config Site");
     let store = env.state.store();
@@ -179,8 +173,7 @@ async fn disabled_trusted_plugin_allows_config_options_while_sites_list_returns_
         Some("ui/assets/style-8f9a1b.css"),
     );
     let pkg_hash = sha256_hex(&pkg);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-        .await;
+    env.install_pkg(&pkg, json!([])).await;
     grant_ui_trust(&env, pid).await;
 
     // Descriptor exposes discovered .css paths from asset-manifest.json
@@ -269,8 +262,6 @@ async fn disabled_trusted_plugin_allows_config_options_while_sites_list_returns_
 #[tokio::test]
 async fn ui_attributed_writes_and_cleanup_preview_reject_missing_ui_capabilities() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(702);
-    env.pin_trust_key(&key, "k-702").await;
     let site_id = env.insert_site("Cap Guard Site");
 
     let pid = "org.example.uicapguard";
@@ -293,8 +284,7 @@ async fn ui_attributed_writes_and_cleanup_preview_reject_missing_ui_capabilities
         { "capability": "command:site.maintenance", "scope": "Global", "sensitive": false },
         { "capability": "command:downloader.delete-files", "scope": "Global", "sensitive": true },
     ]);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), grants)
-        .await;
+    env.install_pkg(&pkg, grants).await;
     let rev = env.get_plugin_rev(pid).await;
     env.enable_plugin(pid, rev, "en-capguard").await;
     grant_ui_trust(&env, pid).await;
@@ -371,8 +361,6 @@ async fn ui_attributed_writes_and_cleanup_preview_reject_missing_ui_capabilities
 #[tokio::test]
 async fn ui_attributed_commands_require_opaque_handles_over_raw_ids() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(703);
-    env.pin_trust_key(&key, "k-703").await;
     let site_id = env.insert_site("Handle Guard Site");
 
     let pid = "org.example.uihandleguard";
@@ -396,8 +384,7 @@ async fn ui_attributed_commands_require_opaque_handles_over_raw_ids() {
         { "capability": "command:downloader.prepare-cleanup", "scope": "Global", "sensitive": false },
         { "capability": "command:indexer.search", "scope": "Global", "sensitive": false },
     ]);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), grants)
-        .await;
+    env.install_pkg(&pkg, grants).await;
     let rev = env.get_plugin_rev(pid).await;
     env.enable_plugin(pid, rev, "en-hdlguard").await;
     grant_ui_trust(&env, pid).await;
@@ -437,9 +424,7 @@ async fn ui_attributed_commands_require_opaque_handles_over_raw_ids() {
     }
 }
 
-async fn setup_indexer_plugin(env: &HttpEnv, seed: u64, pid: &str) -> String {
-    let key = TestSigningKey::generate(seed);
-    env.pin_trust_key(&key, &format!("k-{seed}")).await;
+async fn setup_indexer_plugin(env: &HttpEnv, pid: &str) -> String {
     let pkg = build_ui_pkg(
         pid,
         "idxRedactRemote",
@@ -456,8 +441,7 @@ async fn setup_indexer_plugin(env: &HttpEnv, seed: u64, pid: &str) -> String {
     let grants = json!([
         { "capability": "command:indexer.search", "scope": "Global", "sensitive": false }
     ]);
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), grants)
-        .await;
+    env.install_pkg(&pkg, grants).await;
     let rev = env.get_plugin_rev(pid).await;
     env.enable_plugin(pid, rev, "en-idxr").await;
     grant_ui_trust(env, pid).await;
@@ -504,7 +488,7 @@ async fn indexer_cached_returns_409_while_pending_redacts_passkey_and_resolves_h
     let env = HttpEnv::new().await;
     let site_id = env.insert_site("Indexer Redact Site");
     let pid = "org.example.idxredact";
-    let pkg_hash = setup_indexer_plugin(&env, 704, pid).await;
+    let pkg_hash = setup_indexer_plugin(&env, pid).await;
     let attr = [
         ("x-plugin-package", pkg_hash.as_str()),
         ("x-plugin-generation", "1"),
@@ -662,14 +646,10 @@ fn seed_selection_movie_file(env: &HttpEnv) -> (String, domain::LedgerId, i64) {
 #[tokio::test]
 async fn files_selection_ui_query_mints_verified_handle_and_checks_revisions() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(710);
-    env.pin_trust_key(&key, "k-710").await;
     let pid = "org.example.filesel";
     let pkg = build_ui_pkg(pid, "fileSelRemote", &["read:library"], None, None);
     let pkg_hash = sha256_hex(&pkg);
-    let installed = env
-        .install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-        .await;
+    let installed = env.install_pkg(&pkg, json!([])).await;
     env.enable_plugin(pid, installed["revision"].as_i64().unwrap(), "en-fsel")
         .await;
     grant_ui_trust(&env, pid).await;
@@ -759,13 +739,9 @@ async fn files_selection_ui_query_mints_verified_handle_and_checks_revisions() {
 #[tokio::test]
 async fn draining_plugin_ui_descriptor_marks_config_surface_unmountable_and_read_only() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(711);
-    env.pin_trust_key(&key, "k-711").await;
     let pid = "org.example.drainui";
     let pkg = build_ui_pkg(pid, "drainUiRemote", &["read:sites"], None, None);
-    let installed = env
-        .install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-        .await;
+    let installed = env.install_pkg(&pkg, json!([])).await;
     env.enable_plugin(pid, installed["revision"].as_i64().unwrap(), "en-drain")
         .await;
     grant_ui_trust(&env, pid).await;

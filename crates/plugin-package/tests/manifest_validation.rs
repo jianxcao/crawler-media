@@ -1,6 +1,6 @@
 mod common;
 
-use common::{ZipEntrySpec, build_zip, dev_policy, minimal_config_schema_json, minimal_site_yaml};
+use common::{ZipEntrySpec, build_zip, minimal_config_schema_json, minimal_site_yaml};
 use plugin_package::{
     PackageError, PackagePolicy, validate_cmplugin_bytes, validate_manifest_toml,
     validate_manifest_toml_with_policy,
@@ -254,7 +254,8 @@ fn man_09_valid_yaml_only_package() {
             minimal_site_yaml("custom-site").as_bytes(),
         ),
     ]);
-    let pkg = validate_cmplugin_bytes(&zip, dev_policy()).expect("yaml-only valid");
+    let pkg = validate_cmplugin_bytes(&zip, plugin_package::PackagePolicy::default())
+        .expect("yaml-only valid");
     assert!(pkg.components.is_empty());
     assert_eq!(pkg.sites.len(), 1);
     assert_eq!(pkg.sites[0].id, "custom-site");
@@ -296,7 +297,7 @@ fn man_11_component_count_and_id_and_entry_checks() {
         ZipEntrySpec::stored("components/c1.wasm", b"not-wasm-magic"),
     ]);
     assert!(matches!(
-        validate_cmplugin_bytes(&bad_wasm_zip, dev_policy()),
+        validate_cmplugin_bytes(&bad_wasm_zip, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidManifest(_))
     ));
 }
@@ -524,7 +525,7 @@ fn man_20_site_yaml_validation_and_collision_rejection() {
         ),
     ]);
     assert!(matches!(
-        validate_cmplugin_bytes(&zip_missing, dev_policy()),
+        validate_cmplugin_bytes(&zip_missing, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidManifest(_))
     ));
 
@@ -538,7 +539,7 @@ fn man_20_site_yaml_validation_and_collision_rejection() {
         ZipEntrySpec::stored("sites/demo.yaml", minimal_site_yaml("demo").as_bytes()),
     ]);
     assert!(matches!(
-        validate_cmplugin_bytes(&zip_builtin, dev_policy()),
+        validate_cmplugin_bytes(&zip_builtin, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidManifest(_))
     ));
 
@@ -553,7 +554,7 @@ fn man_20_site_yaml_validation_and_collision_rejection() {
         ZipEntrySpec::stored("sites/b.yaml", minimal_site_yaml("same-id").as_bytes()),
     ]);
     assert!(matches!(
-        validate_cmplugin_bytes(&zip_dup, dev_policy()),
+        validate_cmplugin_bytes(&zip_dup, plugin_package::PackagePolicy::default()),
         Err(PackageError::InvalidManifest(_))
     ));
 
@@ -685,14 +686,15 @@ fn man_25_phase2_commands_and_endpoint_auth_rejected_by_default() {
 
     let mut widened = PackagePolicy::default();
     widened.allowed_commands.push("library.refresh".into());
-    widened.allowed_endpoint_auths.push("apikey".into());
     let widened_cmd_toml = replace_base_manifest(
         "[[components]]\nid = \"h\"\nentry = \"components/h.wasm\"\nworld = \"crawler:plugin/hook-plugin@1.0.0\"\npermissions = [\"command:library.refresh\"]\n[[components.hooks]]\nid = \"search.after\"\npriority = 10\n",
     );
     validate_manifest_toml_with_policy(&widened_cmd_toml, &widened)
         .expect("widened policy.allowed_commands allows extra command");
-    validate_manifest_toml_with_policy(&apikey_toml, &widened)
-        .expect("widened policy.allowed_endpoint_auths allows apikey");
+    assert!(matches!(
+        validate_manifest_toml_with_policy(&apikey_toml, &widened),
+        Err(PackageError::InvalidManifest(_))
+    ));
 }
 
 #[test]

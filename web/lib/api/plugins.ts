@@ -57,15 +57,6 @@ export function extractHttpErrorCode(err: unknown): string | null {
   return typeof body.error?.code === "string" ? body.error.code : null;
 }
 
-export function buildKeepSecrets(config: PluginConfigView | null | undefined): Record<string, SecretWriteAction> {
-  if (!config?.secrets) return {};
-  const out: Record<string, SecretWriteAction> = {};
-  for (const [k, st] of Object.entries(config.secrets)) {
-    if (st?.configured) out[k] = { action: "keep" };
-  }
-  return out;
-}
-
 function writeHeaders(
   expectedRevision?: number | string,
   idempotencyKey?: string,
@@ -210,7 +201,6 @@ export interface PluginSummaryView {
 }
 
 export interface PluginDetailView extends PluginSummaryView {
-  signing_key_id: string | null;
   state_schema: number;
   credential_bound: boolean;
   task_count: number;
@@ -224,17 +214,6 @@ export interface PluginConfigSchemaView {
   schema: Record<string, unknown>;
 }
 
-export interface SecretConfiguredStatus {
-  configured: boolean;
-  updated_at?: string | null;
-  updated_by?: string | null;
-}
-
-export type SecretWriteAction =
-  | { action: "keep" }
-  | { action: "clear" }
-  | { action: "replace"; value: string };
-
 export type PluginTaskRevision = Pick<PluginTaskView, "binding_id" | "definition_revision"> & { task_id: string };
 
 export interface PluginConfigView {
@@ -243,7 +222,6 @@ export interface PluginConfigView {
   config_revision: number;
   schema_revision: string;
   values: Record<string, unknown>;
-  secrets: Record<string, SecretConfiguredStatus>;
   task_revision_change?: PluginTaskRevision & { previous_definition_revision: number };
 }
 
@@ -377,20 +355,19 @@ export interface PluginRepositoriesResponse { repositories: PluginRepositoryView
 
 export interface PluginCatalogEntryView {
   id: string; name: string; version: string; description: string;
-  authors: string[]; license: string; package_url: string; signature_url: string | null;
+  authors: string[]; license: string; package_url: string;
   sha256: string; capabilities: string[]; homepage: string | null;
   installed_version: string | null; lifecycle: string | null; update_available: boolean;
 }
 export interface PluginRepositoryCatalogView { repo_id: string; repo_name: string; plugins: PluginCatalogEntryView[] }
 export interface StagedUploadView {
-  upload_id: string; hash: string; signature_status: string;
-  signing_key_id: string | null; fingerprint: string | null; expires_at: string;
+  upload_id: string; hash: string;
+  expires_at: string;
 }
 export interface GrantDiffView { added: PluginGrantSpec[]; kept: PluginGrantSpec[]; removed: PluginGrantSpec[]; required: string[] }
 export interface PreparationImpactView { summary: string; requires_drain: boolean; requires_reauth: boolean; resets_state: boolean }
 export interface InstallationPreparationView {
   preparation_id: string; plugin_id: string; version: string; package_hash: string; base_revision: number;
-  signature_status: string; signing_key_id: string | null; fingerprint: string | null;
   required_capabilities: string[]; grant_diff: GrantDiffView; config_schema: Record<string, unknown>;
   config_schema_revision: string; state_schema: number; impact: PreparationImpactView;
   consent_token: string; expires_at: string;
@@ -407,7 +384,7 @@ export interface StateDiffView {
 }
 export interface UpgradePreparationView {
   preparation_id: string; plugin_id: string; version: string; package_hash: string; base_revision: number;
-  signature_status: string; signing_key_id: string | null; state_policy: string; target_config_digest: string;
+  state_policy: string; target_config_digest: string;
   grant_diff: GrantDiffView; config_diff: ConfigDiffView; state_diff: StateDiffView;
   impact: PreparationImpactView; consent_token: string; expires_at: string;
 }
@@ -416,17 +393,16 @@ export interface ExecuteInstallRequest {
   preparation_id: string;
   consent_token: string;
   grants: PluginGrantSpec[];
-  trust_ui?: boolean;
 }
 export interface PrepareUpgradeRequest {
   version?: string; upload_id?: string; package_hash?: string; repo_id?: string;
-  target_config?: { schema_revision: string; values: Record<string, unknown>; secrets?: Record<string, SecretWriteAction>; use_schema_defaults?: true };
-  site_id?: string; state_policy: "preserve" | "reset";
+  target_config?: { schema_revision: string; values: Record<string, unknown>; use_schema_defaults?: true };
+  state_policy: "preserve" | "reset";
 }
 export interface ExecuteUpgradeRequest {
   preparation_id: string; consent_token: string; grants: PluginGrantSpec[];
   state_policy: "preserve" | "reset"; target_config_digest: string; reauth_token?: string;
-  trust_ui?: boolean; expected_tasks?: PluginTaskRevision[];
+  expected_tasks?: PluginTaskRevision[];
 }
 
 /**
@@ -491,8 +467,6 @@ export function updatePluginConfig(
   body: {
     schema_revision: string;
     values: Record<string, unknown>;
-    secrets?: Record<string, SecretWriteAction>;
-    site_id?: string;
   },
   expectedRevision: number | string,
   attribution?: { packageHash: string; generation: number },
@@ -500,9 +474,7 @@ export function updatePluginConfig(
   const payload: Record<string, unknown> = {
     schema_revision: body.schema_revision,
     values: body.values,
-    secrets: body.secrets ?? {},
   };
-  if (body.site_id?.trim()) payload.site_id = body.site_id.trim();
   return writeJson("PUT", `/plugins/${encodeURIComponent(pluginId)}/config`, payload, {
     expectedRevision,
     extraHeaders: attrHeaders(attribution),
@@ -561,9 +533,10 @@ export function uninstallPlugin(
 export function listPluginTasks(
   pluginId: string,
   cursor?: string | null,
+  signal?: AbortSignal,
 ): Promise<{ items: PluginTaskView[]; next_cursor: string | null }> {
   const query = new URLSearchParams(cursor ? { limit: "50", cursor } : { limit: "50" });
-  return unwrapPaged(request<ApiEnvelope<PluginTaskView[]>>(`/plugins/${encodeURIComponent(pluginId)}/tasks?${query}`));
+  return unwrapPaged(request<ApiEnvelope<PluginTaskView[]>>(`/plugins/${encodeURIComponent(pluginId)}/tasks?${query}`, { signal }));
 }
 
 export function updatePluginTask(
@@ -597,8 +570,16 @@ export function runPluginTask(
   });
 }
 
-export function listPluginTaskReceipts(pluginId: string, taskId: string): Promise<{ items: TaskReceiptView[]; next_cursor: string | null }> {
-  return unwrapPaged(request<ApiEnvelope<TaskReceiptView[]>>(`/plugins/${encodeURIComponent(pluginId)}/tasks/${encodeURIComponent(taskId)}/receipts?limit=30`));
+export function listPluginTaskReceipts(
+  pluginId: string,
+  taskId: string,
+  cursor?: string | null,
+): Promise<{ items: TaskReceiptView[]; next_cursor: string | null }> {
+  const params = new URLSearchParams({ limit: "5" });
+  if (cursor) params.set("cursor", cursor);
+  return unwrapPaged(request<ApiEnvelope<TaskReceiptView[]>>(
+    `/plugins/${encodeURIComponent(pluginId)}/tasks/${encodeURIComponent(taskId)}/receipts?${params}`,
+  ));
 }
 
 export function listPluginAudit(pluginId: string): Promise<{ items: AuditEventView[]; next_cursor: string | null }> {
@@ -663,13 +644,11 @@ export function getPluginRepositoryCatalog(repoId: string, init?: RequestInit): 
 
 export function stagePluginUpload(
   packageFile: File,
-  signatureFile?: File,
   options?: { reauthToken?: string; expectedSha256?: string; uploadId?: string },
 ): Promise<StagedUploadView> {
   const form = new FormData();
   form.append("upload_id", options?.uploadId ?? newUuid());
   form.append("file", packageFile);
-  if (signatureFile) form.append("signature", signatureFile);
   if (options?.reauthToken) form.append("reauth_token", options.reauthToken);
   if (options?.expectedSha256?.trim()) form.append("expected_sha256", options.expectedSha256.trim());
   return unwrap(

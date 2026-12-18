@@ -13,11 +13,7 @@ use indexer::{
 };
 use plugin_api::{BrowserPurpose, ErrorCode, ErrorDetail, GuestRole, PluginTrust};
 use plugin_host::Invocation;
-use plugin_http_support::{
-    HttpEnv, TOKEN, assert_err, assert_ok,
-    pkg::{TestSigningKey, build_stored_zip},
-    req_json,
-};
+use plugin_http_support::{HttpEnv, TOKEN, assert_err, assert_ok, pkg::build_stored_zip, req_json};
 use serde_json::{Value, json};
 
 const INDEXER_WASM: &[u8] = include_bytes!("../../plugin-host/tests/fixtures/indexer_fixture.wasm");
@@ -87,7 +83,7 @@ impl PluginBrowserPage for FakePluginPage {
     }
 }
 
-fn build_signed_indexer_pkg(plugin_id: &str, key: &TestSigningKey) -> (Vec<u8>, String) {
+fn build_indexer_pkg(plugin_id: &str) -> Vec<u8> {
     let manifest = format!(
         r#"manifest_version = 1
 id = "{plugin_id}"
@@ -116,14 +112,12 @@ site_schema = "site.schema.json"
 "#
     );
     let schema = r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
-    let pkg = build_stored_zip(&[
+    build_stored_zip(&[
         ("plugin.toml", manifest.as_bytes()),
         ("config.schema.json", schema.as_bytes()),
         ("site.schema.json", schema.as_bytes()),
         ("indexer.wasm", INDEXER_WASM),
-    ]);
-    let sig = key.sign_package(&pkg);
-    (pkg, sig)
+    ])
 }
 
 fn insert_browser_site(store: &store::Store, profile_id: &str) -> SiteId {
@@ -175,15 +169,13 @@ fn make_fake_browser() -> (Arc<Browser>, Arc<FakeBrowserPageState>) {
 }
 
 #[tokio::test]
-async fn third_party_signed_plugin_gets_browser_isolation_unavailable_while_allowlisted_succeeds() {
+async fn third_party_plugin_gets_browser_isolation_unavailable_while_allowlisted_succeeds() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(9);
-    env.pin_trust_key(&key, "test").await;
 
-    let (pkg, sig) = build_signed_indexer_pkg("org.example.signed-browser", &key);
+    let pkg = build_indexer_pkg("org.example.local-browser");
     let site_id = insert_browser_site(
         env.state.store().as_ref(),
-        "plugin:org.example.signed-browser/fixture",
+        "plugin:org.example.local-browser/fixture",
     );
     let grants = json!([
         {"capability": "http", "scope": "Global", "sensitive": false},
@@ -192,12 +184,12 @@ async fn third_party_signed_plugin_gets_browser_isolation_unavailable_while_allo
         {"capability": "browser:search", "scope": {"Site": site_id.to_string()}, "sensitive": true},
         {"capability": "indexer:provide", "scope": {"Site": site_id.to_string()}, "sensitive": true}
     ]);
-    let installed = env.install_pkg(&pkg, Some(&sig), grants).await;
+    let installed = env.install_pkg(&pkg, grants).await;
     let op = env
         .enable_plugin(
-            "org.example.signed-browser",
+            "org.example.local-browser",
             installed["revision"].as_i64().unwrap(),
-            "en-signed-b",
+            "en-local-b",
         )
         .await;
     assert_eq!(op["state"], "succeeded");
@@ -209,7 +201,7 @@ async fn third_party_signed_plugin_gets_browser_isolation_unavailable_while_allo
         .site_credential_epoch(&site_id.to_string())
         .unwrap()
         .unwrap();
-    let mut inv = Invocation::new("org.example.signed-browser", Duration::from_secs(5));
+    let mut inv = Invocation::new("org.example.local-browser", Duration::from_secs(5));
     inv.generation = 1;
     inv.role = GuestRole::Indexer;
     inv.site_id = Some(site_id.to_string());
@@ -226,7 +218,7 @@ async fn third_party_signed_plugin_gets_browser_isolation_unavailable_while_allo
 
     let state_trusted = state_untrusted
         .clone()
-        .with_admin_trusted_plugins(["org.example.signed-browser"]);
+        .with_admin_trusted_plugins(["org.example.local-browser"]);
     let ports_t = state_trusted.plugins().host_ports();
     inv.trust = PluginTrust::AdminTrusted;
     let _g2 = ports_t.begin_invocation(&inv).unwrap();
@@ -345,9 +337,8 @@ async fn browser_availability_and_checks_routes_enforce_contracts() {
     let created = assert_ok(st_ok, &b_ok, StatusCode::CREATED);
     let site_id = created["id"].as_str().unwrap().to_string();
 
-    let key = TestSigningKey::generate(11);
-    let (pkg, _) = build_signed_indexer_pkg("org.example.avail", &key);
-    let installed = env.install_pkg(&pkg, None, json!([])).await;
+    let pkg = build_indexer_pkg("org.example.avail");
+    let installed = env.install_pkg(&pkg, json!([])).await;
     let op_en = env
         .enable_plugin(
             "org.example.avail",
@@ -433,7 +424,6 @@ actions = ["verify-session", "check-in"]
     let inst = env
         .install_pkg(
             &zip,
-            None,
             json!([
                 { "capability": "http", "scope": "Global", "sensitive": false },
                 { "capability": "http:site-auth", "scope": "Global", "sensitive": false },
@@ -615,7 +605,7 @@ async fn provider_site_grants_enforced_and_set_cookie_capture_restricted_to_main
         {"capability": "indexer:provide", "scope": {"Site": site_a.to_string()}, "sensitive": true},
         {"capability": "maintenance:provide", "scope": {"Site": site_a.to_string()}, "sensitive": true}
     ]);
-    let inst = env.install_pkg(&zip, None, grants).await;
+    let inst = env.install_pkg(&zip, grants).await;
     env.enable_plugin(
         "org.example.prov",
         inst["revision"].as_i64().unwrap(),
@@ -719,7 +709,6 @@ async fn run_task_job_resolves_site_id_from_input_override_with_config_fallback(
     let inst = env
         .install_pkg(
             &zip,
-            None,
             json!([{"capability": "http:site-auth", "scope": "Global", "sensitive": true}]),
         )
         .await;

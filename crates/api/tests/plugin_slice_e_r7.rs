@@ -30,7 +30,6 @@ async fn install_and_prepare_v2(env: &HttpEnv, pid: &str, tag: u8) -> (Value, Op
     let inst = env
         .install_pkg(
             &zip_v1,
-            None,
             json!([{"capability": "kv", "scope": "Global", "sensitive": false}]),
         )
         .await;
@@ -65,9 +64,7 @@ async fn install_and_prepare_v2(env: &HttpEnv, pid: &str, tag: u8) -> (Value, Op
         .await;
 
     let zip_v2 = pkg::build_task_package_custom(pid, "1.1.0", 1, false, None, false, &["kv"]);
-    let up_v2 = env
-        .upload_pkg(&zip_v2, None, &format!("r7-up-v2-{tag}"))
-        .await;
+    let up_v2 = env.upload_pkg(&zip_v2, &format!("r7-up-v2-{tag}")).await;
     let cur = env.state.store().get_plugin(pid).unwrap().unwrap();
     let (st_prep, _, b_prep) = env
         .send(req_json(
@@ -84,8 +81,7 @@ async fn install_and_prepare_v2(env: &HttpEnv, pid: &str, tag: u8) -> (Value, Op
                 "state_policy": "preserve",
                 "target_config": {
                     "schema_revision": srev,
-                    "values": { "mode": "fast" },
-                    "secrets": {}
+                    "values": { "mode": "fast" }
                 }
             })),
         ))

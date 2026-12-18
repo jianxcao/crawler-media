@@ -57,10 +57,7 @@ async fn verify_manifest_bytes_against_version(
     {
         let expected_hex = expected_hex.to_string();
         let matched = tokio::task::spawn_blocking(move || {
-            let policy = plugin_package::PackagePolicy {
-                dev_mode: true,
-                ..Default::default()
-            };
+            let policy = plugin_package::PackagePolicy::default();
             let Ok(validated) = plugin_package::validate_cmplugin_bytes(&archive_bytes, &policy)
             else {
                 return false;

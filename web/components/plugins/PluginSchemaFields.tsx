@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 
 import {
   formatArrayInputText,
-  hasVisibleNonSecretLeaf,
+  hasVisibleLeaf,
   isJsonArrayItemSchema,
   isObjectSchemaNode,
   isPlainObject,
@@ -95,7 +95,6 @@ export interface ObjectFieldsGroupProps {
   objDraft: Record<string, unknown>;
   parentSegs: readonly string[];
   defs: Record<string, JsonSchemaProperty>;
-  secretKeySet: ReadonlySet<string>;
   editable: boolean;
   saving: boolean;
   sites: SchemaOptionItem[];
@@ -110,7 +109,6 @@ export function ObjectFieldsGroup({
   objDraft,
   parentSegs,
   defs,
-  secretKeySet,
   editable,
   saving,
   sites,
@@ -124,9 +122,7 @@ export function ObjectFieldsGroup({
     ? (objNode.properties as Record<string, JsonSchemaProperty>)
     : {};
   const reqSet = new Set(Array.isArray(objNode.required) ? objNode.required.map(String) : []);
-  const entries = Object.entries(props).filter(
-    ([key]) => !secretKeySet.has([...parentSegs, key].join(".")),
-  );
+  const entries = Object.entries(props);
 
   return (
     <>
@@ -141,7 +137,7 @@ export function ObjectFieldsGroup({
         const isReq = reqSet.has(key);
 
         if (isObjectSchemaNode(prop)) {
-          if (!hasVisibleNonSecretLeaf(prop, segs, defs, secretKeySet, depth + 1)) {
+          if (!hasVisibleLeaf(prop, segs, defs, depth + 1)) {
             return null;
           }
           const childDraft = isPlainObject(rawVal) ? (rawVal as Record<string, unknown>) : {};
@@ -159,7 +155,6 @@ export function ObjectFieldsGroup({
                 objDraft={childDraft}
                 parentSegs={segs}
                 defs={defs}
-                secretKeySet={secretKeySet}
                 editable={editable}
                 saving={saving}
                 sites={sites}

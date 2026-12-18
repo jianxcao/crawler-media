@@ -5,7 +5,7 @@ pub const WIT_SERVICES: &str = include_str!("../../../crates/plugin-api/wit/serv
 pub const WIT_WORLDS: &str = include_str!("../../../crates/plugin-api/wit/worlds.wit");
 const SDK_CARGO_LOCK: &str = include_str!("../../../sdk/Cargo.lock");
 
-pub const GITIGNORE: &str = "/target\n/*.cmplugin\n/*.minisig\n/components/*.wasm\n/ui/node_modules\n/ui/assets\n/ui/asset-manifest.json\n";
+pub const GITIGNORE: &str = "/target\n/*.cmplugin\n/components/*.wasm\n/ui/node_modules\n/ui/assets\n/ui/asset-manifest.json\n";
 
 pub const DEFAULT_CONFIG_SCHEMA: &str = r#"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",

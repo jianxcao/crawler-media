@@ -4,7 +4,7 @@ mod plugin_http_support;
 use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
-use plugin_http_support::{HttpEnv, TOKEN, assert_ok, pkg::TestSigningKey, req_json};
+use plugin_http_support::{HttpEnv, TOKEN, assert_ok, req_json};
 use plugin_package::build_deterministic_cmplugin_zip;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -169,8 +169,6 @@ async fn assert_ui_query_auth_gates(env: &HttpEnv, pid: &str) {
 #[tokio::test]
 async fn ui_query_closed_set_redaction_capabilities_and_errors() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(601);
-    env.pin_trust_key(&key, "k-601").await;
     let site_id = env.insert_site("PT Secret Demo");
     let browser_site_id = env.insert_site("PT Browser Demo");
     let store = env.state.store();
@@ -196,8 +194,7 @@ async fn ui_query_closed_set_redaction_capabilities_and_errors() {
             "read:subscribes",
         ],
     );
-    env.install_pkg(&pkg, Some(&key.sign_package(&pkg)), json!([]))
-        .await;
+    env.install_pkg(&pkg, json!([])).await;
     assert_ui_query_auth_gates(&env, pid).await;
 
     let (st_sites, b_sites) =
@@ -229,10 +226,10 @@ async fn ui_query_closed_set_redaction_capabilities_and_errors() {
         assert_ok(st_q, &b_q, StatusCode::OK);
     }
 
-    assert_ui_query_error_cases(&env, &key, pid).await;
+    assert_ui_query_error_cases(&env, pid).await;
 }
 
-async fn assert_ui_query_error_cases(env: &HttpEnv, key: &TestSigningKey, pid: &str) {
+async fn assert_ui_query_error_cases(env: &HttpEnv, pid: &str) {
     let (st_ic, b_ic) = post_ui_query(
         env,
         pid,
@@ -253,8 +250,7 @@ async fn assert_ui_query_error_cases(env: &HttpEnv, key: &TestSigningKey, pid: &
 
     let pid_narrow = "org.example.uinarrow";
     let pkg_narrow = build_cmd_ui_package(pid_narrow, "1.0.0", "uiNarrowRemote", &["read:sites"]);
-    env.install_pkg(&pkg_narrow, Some(&key.sign_package(&pkg_narrow)), json!([]))
-        .await;
+    env.install_pkg(&pkg_narrow, json!([])).await;
     let rev_n = env.get_plugin_rev(pid_narrow).await;
     env.enable_plugin(pid_narrow, rev_n, "en-narrow").await;
     grant_ui_trust(env, pid_narrow).await;
@@ -265,8 +261,6 @@ async fn assert_ui_query_error_cases(env: &HttpEnv, key: &TestSigningKey, pid: &
 #[tokio::test]
 async fn ui_handle_ttl_scoping_and_attribution_headers_on_commands() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(602);
-    env.pin_trust_key(&key, "k-602").await;
     let site_id = env.insert_site("Attribution PT");
 
     let pid = "org.example.uiattr";
@@ -279,8 +273,7 @@ async fn ui_handle_ttl_scoping_and_attribution_headers_on_commands() {
     let h1 = sha256_hex(&pkg1);
     let grant_cmd =
         json!([{ "capability": "command:indexer.search", "scope": "Global", "sensitive": false }]);
-    env.install_pkg(&pkg1, Some(&key.sign_package(&pkg1)), grant_cmd.clone())
-        .await;
+    env.install_pkg(&pkg1, grant_cmd.clone()).await;
     let rev = env.get_plugin_rev(pid).await;
     env.enable_plugin(pid, rev, "en-ua1").await;
     grant_ui_trust(&env, pid).await;
@@ -337,12 +330,11 @@ async fn ui_handle_ttl_scoping_and_attribution_headers_on_commands() {
         StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
     ));
 
-    assert_cross_plugin_and_forged_headers_rejected(&env, &key, pid, &h1, &handle, grant_cmd).await;
+    assert_cross_plugin_and_forged_headers_rejected(&env, pid, &h1, &handle, grant_cmd).await;
 }
 
 async fn assert_cross_plugin_and_forged_headers_rejected(
     env: &HttpEnv,
-    key: &TestSigningKey,
     pid: &str,
     h1: &str,
     handle: &str,
@@ -356,8 +348,7 @@ async fn assert_cross_plugin_and_forged_headers_rejected(
         "uiAttrRemote2",
         &["read:sites", "command:indexer.search"],
     );
-    env.install_pkg(&pkg2, Some(&key.sign_package(&pkg2)), grant_cmd)
-        .await;
+    env.install_pkg(&pkg2, grant_cmd).await;
     let rev2 = env.get_plugin_rev(pid2).await;
     env.enable_plugin(pid2, rev2, "en-ua2").await;
     grant_ui_trust(env, pid2).await;
@@ -418,8 +409,6 @@ async fn assert_cross_plugin_and_forged_headers_rejected(
 #[tokio::test]
 async fn ui_handle_site_maintenance_owned_download_and_browser_availability() {
     let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(602);
-    env.pin_trust_key(&key, "k-602").await;
     let site_id = env.insert_site("PT Maint Handle");
     let pid = "org.example.maintui";
     let pkg = build_cmd_ui_package(
@@ -433,14 +422,13 @@ async fn ui_handle_site_maintenance_owned_download_and_browser_availability() {
             "command:downloader.delete-task",
         ],
     );
-    let sig = key.sign_package(&pkg);
     let grants = json!([
         { "capability": "read:sites", "scope": "Global", "sensitive": false },
         { "capability": "read:boost", "scope": "Global", "sensitive": false },
         { "capability": "command:site.maintenance", "scope": "Global", "sensitive": false },
         { "capability": "command:downloader.delete-task", "scope": "Global", "sensitive": false },
     ]);
-    env.install_pkg(&pkg, Some(&sig), grants).await;
+    env.install_pkg(&pkg, grants).await;
     let rev = env.get_plugin_rev(pid).await;
     env.enable_plugin(pid, rev, "en-mu").await;
     grant_ui_trust(&env, pid).await;
@@ -636,8 +624,7 @@ async fn enabled_config_not_editable_put_409_and_checkin_invalid_config_400() {
             ],
             Some(json!({
                 "schema_revision": schema_rev,
-                "values": { "interval_secs": 7200 },
-                "secrets": {}
+                "values": { "interval_secs": 7200 }
             })),
         ))
         .await;
@@ -674,8 +661,7 @@ async fn enabled_config_not_editable_put_409_and_checkin_invalid_config_400() {
             ],
             Some(json!({
                 "schema_revision": schema_rev,
-                "values": { "interval_secs": 10, "transport": "ftp", "sites": [] },
-                "secrets": {}
+                "values": { "interval_secs": 10, "transport": "ftp", "sites": [] }
             })),
         ))
         .await;
@@ -720,7 +706,8 @@ async fn checkin_config_update_syncs_interval_secs_to_task_binding() {
         cfg["revision"].as_i64().unwrap(),
         cfg["schema_revision"].as_str().unwrap(),
     );
-    let put_body = json!({ "schema_revision": srev, "values": { "interval_secs": 7200, "sites": [] }, "secrets": {} });
+    let put_body =
+        json!({ "schema_revision": srev, "values": { "interval_secs": 7200, "sites": [] } });
     let (st_ok, _, b_ok) = env
         .send(req_json(
             "PUT",
@@ -763,8 +750,7 @@ async fn checkin_config_update_syncs_interval_secs_to_task_binding() {
     let rev_after = env.get_plugin_rev("cm.checkin").await;
     let over_body = json!({
         "schema_revision": srev,
-        "values": { "interval_secs": 172_800, "sites": [] },
-        "secrets": {}
+        "values": { "interval_secs": 172_800, "sites": [] }
     });
     let (st_over, _, b_over) = env
         .send(req_json(

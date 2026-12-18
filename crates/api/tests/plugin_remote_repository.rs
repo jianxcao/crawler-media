@@ -10,11 +10,11 @@ use axum::body::to_bytes;
 use axum::http::StatusCode;
 use net_guard::TargetPolicy;
 use plugin_http_support::{
-    HttpEnv, TOKEN, assert_err, assert_ok, assert_paged, build_state,
-    pkg::{TestSigningKey, build_task_package, schema_rev},
+    HttpEnv, TOKEN, assert_err, assert_ok, build_state,
+    pkg::{build_task_package, schema_rev},
     req_json,
 };
-use remote_repo::{StubRepoServer, build_signed_ui_fixture, pkg_route, sha256_hex, sig_route};
+use remote_repo::{StubRepoServer, build_ui_fixture, pkg_route, sha256_hex};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -77,8 +77,7 @@ async fn post_prepare_upgrade(
     (st, raw)
 }
 
-async fn setup_local_repo(env: &HttpEnv, addr: SocketAddr, key: &TestSigningKey) {
-    env.pin_trust_key(key, "Stub Signing Key").await;
+async fn setup_local_repo(env: &HttpEnv, addr: SocketAddr) {
     let body = json!({
         "repositories": [{
             "id": "local",
@@ -100,7 +99,7 @@ async fn setup_local_repo(env: &HttpEnv, addr: SocketAddr, key: &TestSigningKey)
 }
 
 #[tokio::test]
-async fn plugin_repositories_crud_without_seeding_official_trust_key() {
+async fn plugin_repositories_crud_on_fresh_instance() {
     let env = HttpEnv::new().await;
     let (st_mem, _) = get_json(&env, "/api/v1/plugin-repositories", &env.member_token).await;
     assert_eq!(st_mem, StatusCode::FORBIDDEN);
@@ -114,13 +113,6 @@ async fn plugin_repositories_crud_without_seeding_official_trust_key() {
     assert_eq!(repos[0]["id"], "official");
     assert_eq!(repos[0]["index_url"], OFFICIAL_INDEX_URL);
     assert_eq!(repos[0]["builtin"], true);
-
-    let (st_tk, b_tk) = get_json(&env, "/api/v1/plugin-trust-keys", TOKEN).await;
-    let (keys, _) = assert_paged(st_tk, &b_tk);
-    assert!(
-        keys.is_empty(),
-        "bootstrap must not seed legacy official signing trust key: {keys:?}"
-    );
 
     let save = json!({
         "repositories": [{
@@ -149,74 +141,12 @@ async fn plugin_repositories_crud_without_seeding_official_trust_key() {
 }
 
 #[tokio::test]
-async fn plugin_repositories_reject_tampered_sha_and_untrusted_sig() {
-    let trusted = TestSigningKey::generate(51);
-    let untrusted = TestSigningKey::generate(99);
-    let pkg = build_task_package("org.example.remote", "1.0.0", 1, false);
-    let sig_ok = trusted.sign_package(&pkg);
-    let sig_bad = untrusted.sign_package(&pkg);
-    let srv = StubRepoServer::start(vec![
-        pkg_route("/v1.cmplugin", &pkg),
-        sig_route("/v1.minisig", sig_ok),
-        sig_route("/v1-bad.minisig", sig_bad),
-    ]);
-    let a = srv.addr;
-    srv.set_index(json!([
-        srv.entry(
-            "org.example.tampered",
-            "T",
-            "1.0.0",
-            "/v1.cmplugin",
-            Some("/v1.minisig"),
-            "0".repeat(64)
-        ),
-        srv.entry(
-            "org.example.untrusted",
-            "U",
-            "1.0.0",
-            "/v1.cmplugin",
-            Some("/v1-bad.minisig"),
-            sha256_hex(&pkg)
-        ),
-    ]));
-
-    let env = build_env_with_loopback(a);
-    setup_local_repo(&env, a, &trusted).await;
-
-    let (st_t, b_t) = post_prepare_install(
-        &env,
-        "it-tamp",
-        json!({ "repo_id": "local", "plugin_id": "org.example.tampered" }),
-    )
-    .await;
-    assert_err(
-        st_t,
-        &b_t,
-        StatusCode::BAD_REQUEST,
-        "plugin.invalid_package",
-    );
-
-    let (st_u, b_u) = post_prepare_install(
-        &env,
-        "it-untr",
-        json!({ "repo_id": "local", "plugin_id": "org.example.untrusted" }),
-    )
-    .await;
-    assert_err(st_u, &b_u, StatusCode::FORBIDDEN, "plugin.untrusted_key");
-}
-
-#[tokio::test]
 async fn plugin_repositories_catalog_install_and_upgrade_flow() {
-    let trusted = TestSigningKey::generate(52);
     let pkg1 = build_task_package("org.example.remote", "1.0.0", 1, false);
-    let sig1 = trusted.sign_package(&pkg1);
     let pkg2 = build_task_package("org.example.remote", "1.1.0", 1, false);
-    let sig2 = trusted.sign_package(&pkg2);
     let srv = StubRepoServer::start(vec![
         pkg_route("/v1.cmplugin", &pkg1),
-        sig_route("/v1.minisig", sig1),
         pkg_route("/v2.cmplugin", &pkg2),
-        sig_route("/v2.minisig", sig2),
     ]);
     let a = srv.addr;
     srv.set_index(json!([srv.entry(
@@ -224,12 +154,11 @@ async fn plugin_repositories_catalog_install_and_upgrade_flow() {
         "Remote",
         "1.0.0",
         "/v1.cmplugin",
-        Some("/v1.minisig"),
         sha256_hex(&pkg1)
     )]));
 
     let env = build_env_with_loopback(a);
-    setup_local_repo(&env, a, &trusted).await;
+    setup_local_repo(&env, a).await;
 
     let (st_p1, b_p1) = post_prepare_install(
         &env,
@@ -261,7 +190,6 @@ async fn plugin_repositories_catalog_install_and_upgrade_flow() {
         "Remote",
         "1.1.0",
         "/v2.cmplugin",
-        Some("/v2.minisig"),
         sha256_hex(&pkg2)
     )]));
 
@@ -286,14 +214,25 @@ async fn plugin_repositories_catalog_install_and_upgrade_flow() {
     .await;
     let up_prep = &assert_ok(st_up, &b_up, StatusCode::ACCEPTED)["result"];
     assert_eq!(up_prep["version"], "1.1.0");
-    assert_eq!(up_prep["signature_status"], "signed");
+    let record = env
+        .state
+        .store()
+        .get_plugin("org.example.remote")
+        .unwrap()
+        .unwrap();
+    let installed = env
+        .state
+        .store()
+        .get_plugin_version(&record.plugin_id, &record.package_hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(installed.package_source, "repository");
 }
 
-async fn exec_install_with_trust_opt(
+async fn execute_repository_install(
     env: &HttpEnv,
     body: Value,
     key_prefix: &str,
-    trust_ui: bool,
 ) -> (Value, Value) {
     let (st_p, b_p) = post_prepare_install(env, &format!("{key_prefix}-p"), body).await;
     let prep = assert_ok(st_p, &b_p, StatusCode::ACCEPTED)["result"].clone();
@@ -310,17 +249,10 @@ async fn exec_install_with_trust_opt(
                 "preparation_id": prep["preparation_id"],
                 "consent_token": prep["consent_token"],
                 "grants": [],
-                "trust_ui": trust_ui
             })),
         ))
         .await;
     (prep, assert_ok(st_e, &b_e, StatusCode::ACCEPTED))
-}
-
-async fn exec_install_with_trust(env: &HttpEnv, body: Value, key_prefix: &str) -> Value {
-    exec_install_with_trust_opt(env, body, key_prefix, true)
-        .await
-        .1
 }
 
 async fn get_ui_descriptor(env: &HttpEnv, plugin_id: &str) -> Value {
@@ -328,98 +260,7 @@ async fn get_ui_descriptor(env: &HttpEnv, plugin_id: &str) -> Value {
     assert_ok(st, &body, StatusCode::OK)
 }
 
-#[tokio::test]
-async fn signed_install_and_upgrade_with_trust_ui_auto_trust_only_signed_packages() {
-    let trusted = TestSigningKey::generate(61);
-    let pkg1 = build_signed_ui_fixture("org.example.signedui", "1.0.0", "cm_signedui_v1");
-    let sig1 = trusted.sign_package(&pkg1);
-    let pkg2 = build_signed_ui_fixture("org.example.signedui", "1.1.0", "cm_signedui_v2");
-    let sig2 = trusted.sign_package(&pkg2);
-    let srv = StubRepoServer::start(vec![
-        pkg_route("/v1.cmplugin", &pkg1),
-        sig_route("/v1.minisig", sig1),
-        pkg_route("/v2.cmplugin", &pkg2),
-        sig_route("/v2.minisig", sig2),
-    ]);
-    let a = srv.addr;
-    srv.set_index(json!([srv.entry(
-        "org.example.signedui",
-        "测试插件",
-        "1.0.0",
-        "/v1.cmplugin",
-        Some("/v1.minisig"),
-        sha256_hex(&pkg1)
-    )]));
-
-    let env = build_env_with_loopback(a);
-    setup_local_repo(&env, a, &trusted).await;
-
-    // 1. Install signed package with trust_ui: true -> immediately trusted
-    let op1 = exec_install_with_trust(
-        &env,
-        json!({ "repo_id": "local", "plugin_id": "org.example.signedui" }),
-        "tui-s1",
-    )
-    .await;
-    assert_eq!(op1["state"], "succeeded");
-    assert_eq!(
-        get_ui_descriptor(&env, "org.example.signedui").await["ui_trusted"],
-        true
-    );
-
-    // 2. Upgrade signed package with trust_ui: true -> new package also trusted
-    srv.set_index(json!([srv.entry(
-        "org.example.signedui",
-        "测试插件",
-        "1.1.0",
-        "/v2.cmplugin",
-        Some("/v2.minisig"),
-        sha256_hex(&pkg2)
-    )]));
-    let rev1 = env.get_plugin_rev("org.example.signedui").await;
-    let (_, op_up) =
-        exec_upgrade_with_trust(&env, "org.example.signedui", "local", rev1, "tui-u").await;
-    assert_eq!(op_up["state"], "succeeded");
-
-    let ui2 = get_ui_descriptor(&env, "org.example.signedui").await;
-    assert_eq!(ui2["version"], "1.1.0");
-    assert_eq!(ui2["ui_trusted"], true);
-
-    // 3. Local unsigned upload (without dev mode): even with trust_ui=true, unsigned packages
-    //    must stay untrusted until explicitly approved via password-reauthenticated /ui-trust/grant.
-    let local_no = build_signed_ui_fixture("org.example.localno", "1.0.0", "cm_localno_v1");
-    let up_no = env.upload_pkg(&local_no, None, "tui-local-no-up").await;
-    assert_eq!(up_no["signature_status"], "local");
-    let (prep_no, op_no) = exec_install_with_trust_opt(
-        &env,
-        json!({ "upload_id": up_no["upload_id"] }),
-        "tui-local-no",
-        false,
-    )
-    .await;
-    assert_eq!(prep_no["signature_status"], "local");
-    assert_eq!(op_no["state"], "succeeded");
-    assert_eq!(
-        get_ui_descriptor(&env, "org.example.localno").await["ui_trusted"],
-        false
-    );
-
-    let local_yes = build_signed_ui_fixture("org.example.localyes", "1.0.0", "cm_localyes_v1");
-    let up_yes = env.upload_pkg(&local_yes, None, "tui-local-yes-up").await;
-    let op_yes = exec_install_with_trust(
-        &env,
-        json!({ "upload_id": up_yes["upload_id"] }),
-        "tui-local-yes",
-    )
-    .await;
-    assert_eq!(op_yes["state"], "succeeded");
-    assert_eq!(
-        get_ui_descriptor(&env, "org.example.localyes").await["ui_trusted"],
-        false
-    );
-}
-
-async fn exec_upgrade_with_trust(
+async fn execute_repository_upgrade(
     env: &HttpEnv,
     plugin_id: &str,
     repo_id: &str,
@@ -450,7 +291,6 @@ async fn exec_upgrade_with_trust(
                 "grants": [],
                 "state_policy": "preserve",
                 "target_config_digest": prep["target_config_digest"],
-                "trust_ui": true
             })),
         ))
         .await;
@@ -515,16 +355,9 @@ async fn setup_community_repo(env: &HttpEnv, addr: SocketAddr) {
 }
 
 #[tokio::test]
-async fn unsigned_trusted_repo_rejects_tamper_bad_sig_and_respects_trust_ui_false() {
-    let untrusted = TestSigningKey::generate(88);
-    let pkg1 = build_signed_ui_fixture("org.example.commui", "1.0.0", "cm_commui_v1");
-    let pkg_notrust = build_signed_ui_fixture("org.example.commno", "1.0.0", "cm_commno_v1");
-    let bad_sig = untrusted.sign_package(&pkg1);
-    let srv = StubRepoServer::start(vec![
-        pkg_route("/v1.cmplugin", &pkg1),
-        pkg_route("/no.cmplugin", &pkg_notrust),
-        sig_route("/bad.minisig", bad_sig),
-    ]);
+async fn repository_rejects_bad_hash_and_does_not_automatically_trust_ui() {
+    let pkg_notrust = build_ui_fixture("org.example.commno", "1.0.0", "cm_commno_v1");
+    let srv = StubRepoServer::start(vec![pkg_route("/no.cmplugin", &pkg_notrust)]);
     let a = srv.addr;
     srv.set_index(json!([
         srv.entry(
@@ -532,44 +365,26 @@ async fn unsigned_trusted_repo_rejects_tamper_bad_sig_and_respects_trust_ui_fals
             "不信任UI",
             "1.0.0",
             "/no.cmplugin",
-            None,
             sha256_hex(&pkg_notrust)
         ),
         srv.entry(
             "org.example.badsha",
             "篡改包",
             "1.0.0",
-            "/v1.cmplugin",
-            None,
+            "/no.cmplugin",
             "0".repeat(64)
-        ),
-        srv.entry(
-            "org.example.badsig",
-            "坏签名",
-            "1.0.0",
-            "/v1.cmplugin",
-            Some("/bad.minisig"),
-            sha256_hex(&pkg1)
         ),
     ]));
 
     let env = build_env_with_loopback(a);
     setup_community_repo(&env, a).await;
 
-    for (pid, key, st_exp, code_exp) in [
-        (
-            "org.example.badsha",
-            "comm-bad",
-            StatusCode::BAD_REQUEST,
-            "plugin.invalid_package",
-        ),
-        (
-            "org.example.badsig",
-            "comm-bsig",
-            StatusCode::FORBIDDEN,
-            "plugin.untrusted_key",
-        ),
-    ] {
+    for (pid, key, st_exp, code_exp) in [(
+        "org.example.badsha",
+        "comm-bad",
+        StatusCode::BAD_REQUEST,
+        "plugin.invalid_package",
+    )] {
         let (st, b) = post_prepare_install(
             &env,
             key,
@@ -579,14 +394,12 @@ async fn unsigned_trusted_repo_rejects_tamper_bad_sig_and_respects_trust_ui_fals
         assert_err(st, &b, st_exp, code_exp);
     }
 
-    let (prep_no, op_no) = exec_install_with_trust_opt(
+    let (_prep_no, op_no) = execute_repository_install(
         &env,
         json!({ "repo_id": "community", "plugin_id": "org.example.commno" }),
         "comm-no",
-        false,
     )
     .await;
-    assert_eq!(prep_no["signature_status"], "repository");
     assert_eq!(op_no["state"], "succeeded");
     assert_eq!(
         get_ui_descriptor(&env, "org.example.commno").await["ui_trusted"],
@@ -595,9 +408,39 @@ async fn unsigned_trusted_repo_rejects_tamper_bad_sig_and_respects_trust_ui_fals
 }
 
 #[tokio::test]
-async fn unsigned_trusted_repo_install_upgrade_rollback_and_manifest_tamper() {
-    let pkg1 = build_signed_ui_fixture("org.example.commui", "1.0.0", "cm_commui_v1");
-    let pkg2 = build_signed_ui_fixture("org.example.commui", "1.1.0", "cm_commui_v2");
+async fn repository_catalog_rejects_legacy_signature_url() {
+    let pkg = build_task_package("org.example.legacy-entry", "1.0.0", 1, false);
+    let srv = StubRepoServer::start(vec![pkg_route("/legacy.cmplugin", &pkg)]);
+    let mut entry = srv.entry(
+        "org.example.legacy-entry",
+        "Legacy Entry",
+        "1.0.0",
+        "/legacy.cmplugin",
+        sha256_hex(&pkg),
+    );
+    entry["signature_url"] = json!(format!("http://{}/obsolete", srv.addr));
+    srv.set_index(json!([entry]));
+
+    let env = build_env_with_loopback(srv.addr);
+    setup_local_repo(&env, srv.addr).await;
+    let (status, body) = post_prepare_install(
+        &env,
+        "legacy-entry",
+        json!({"repo_id":"local", "plugin_id":"org.example.legacy-entry"}),
+    )
+    .await;
+    assert_err(
+        status,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "plugin.invalid_catalog",
+    );
+}
+
+#[tokio::test]
+async fn repository_install_upgrade_rollback_and_manifest_tamper() {
+    let pkg1 = build_ui_fixture("org.example.commui", "1.0.0", "cm_commui_v1");
+    let pkg2 = build_ui_fixture("org.example.commui", "1.1.0", "cm_commui_v2");
     let srv = StubRepoServer::start(vec![
         pkg_route("/v1.cmplugin", &pkg1),
         pkg_route("/v2.cmplugin", &pkg2),
@@ -608,21 +451,18 @@ async fn unsigned_trusted_repo_install_upgrade_rollback_and_manifest_tamper() {
         "社区插件",
         "1.0.0",
         "/v1.cmplugin",
-        None,
         sha256_hex(&pkg1)
     )]));
 
     let env = build_env_with_loopback(a);
     setup_community_repo(&env, a).await;
 
-    let (prep1, op1) = exec_install_with_trust_opt(
+    let (_prep1, op1) = execute_repository_install(
         &env,
         json!({ "repo_id": "community", "plugin_id": "org.example.commui" }),
         "comm-i1",
-        true,
     )
     .await;
-    assert_eq!(prep1["signature_status"], "repository");
     assert_eq!(op1["state"], "succeeded");
     assert_eq!(
         get_ui_descriptor(&env, "org.example.commui").await["ui_trusted"],
@@ -643,7 +483,6 @@ async fn unsigned_trusted_repo_install_upgrade_rollback_and_manifest_tamper() {
         "社区插件",
         "1.1.0",
         "/v2.cmplugin",
-        None,
         "f".repeat(64)
     )]));
     let (st_ut, b_ut) = post_prepare_upgrade(
@@ -666,12 +505,10 @@ async fn unsigned_trusted_repo_install_upgrade_rollback_and_manifest_tamper() {
         "社区插件",
         "1.1.0",
         "/v2.cmplugin",
-        None,
         sha256_hex(&pkg2)
     )]));
-    let (up_prep, op2) =
-        exec_upgrade_with_trust(&env, "org.example.commui", "community", rev2, "comm-u").await;
-    assert_eq!(up_prep["signature_status"], "repository");
+    let (_up_prep, op2) =
+        execute_repository_upgrade(&env, "org.example.commui", "community", rev2, "comm-u").await;
     assert_eq!(op2["state"], "succeeded");
     let rev3 = env.get_plugin_rev("org.example.commui").await;
     env.enable_plugin("org.example.commui", rev3, "comm-en2")
@@ -699,31 +536,6 @@ async fn unsigned_trusted_repo_install_upgrade_rollback_and_manifest_tamper() {
     assert_repo_rollback_and_manifest_tamper(&env, "org.example.commui", &sha256_hex(&pkg1)).await;
 }
 
-#[tokio::test]
-async fn staged_signed_upload_missing_minisig_fails_closed_on_install_prepare() {
-    let env = HttpEnv::new().await;
-    let key = TestSigningKey::generate(89);
-    env.pin_trust_key(&key, "Signed Missing Sig Key").await;
-    let pkg = build_task_package("org.example.missingsig", "1.0.0", 1, false);
-    let sig = key.sign_package(&pkg);
-    let up = env.upload_pkg(&pkg, Some(&sig), "up-miss-sig").await;
-    assert_eq!(up["signature_status"], "signed");
-    let upload_id = up["upload_id"].as_str().unwrap();
-
-    let sig_path = env
-        .state
-        .store()
-        .data_dir()
-        .join("plugins/uploads")
-        .join(upload_id)
-        .join("package.minisig");
-    std::fs::remove_file(&sig_path).unwrap();
-
-    let (st, body) =
-        post_prepare_install(&env, "prep-miss-sig", json!({ "upload_id": upload_id })).await;
-    assert_err(st, &body, StatusCode::NOT_FOUND, "plugin.upload_missing");
-}
-
 async fn assert_repo_rollback_and_manifest_tamper(env: &HttpEnv, pid: &str, v1_hash: &str) {
     let rev = env.get_plugin_rev(pid).await;
     let (st_p, b_p) = post_prepare_upgrade(
@@ -735,7 +547,6 @@ async fn assert_repo_rollback_and_manifest_tamper(env: &HttpEnv, pid: &str, v1_h
     )
     .await;
     let prep = assert_ok(st_p, &b_p, StatusCode::ACCEPTED)["result"].clone();
-    assert_eq!(prep["signature_status"], "repository");
     let (st_rb, _, b_rb) = env
         .send(req_json(
             "POST",

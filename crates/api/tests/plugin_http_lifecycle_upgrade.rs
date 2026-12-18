@@ -20,7 +20,7 @@ async fn lifecycle_enable_idempotency_replay_and_conflict() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.life1", "1.0.0", 1, false);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
+    let detail = env.install_pkg(&pkg, json!([])).await;
     let if_match = format!("\"{}\"", detail["revision"].as_i64().unwrap());
 
     let (st_e1, h_e1, b_e1) = env
@@ -112,7 +112,7 @@ async fn lifecycle_disable_and_uninstall_routes() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg = build_task_package("org.example.life2", "1.0.0", 1, false);
-    let detail = env.install_pkg(&pkg, None, json!([])).await;
+    let detail = env.install_pkg(&pkg, json!([])).await;
     env.enable_plugin(
         "org.example.life2",
         detail["revision"].as_i64().unwrap(),
@@ -188,7 +188,7 @@ async fn round32_sensitive_diff_upgrade_keeps_each_existing_scope() {
             "scope": { "Object": { "kind": "downloader", "id": env.insert_downloader(name) } }
         }));
     }
-    let detail = env.install_pkg(&old, None, json!(grants)).await;
+    let detail = env.install_pkg(&old, json!(grants)).await;
     let revision = detail["revision"].as_i64().unwrap();
     let new = build_task_package_custom(
         pid,
@@ -203,7 +203,7 @@ async fn round32_sensitive_diff_upgrade_keeps_each_existing_scope() {
             "command:downloader.delete-files",
         ],
     );
-    let upload = env.upload_pkg(&new, None, "upgrade-review-upload").await;
+    let upload = env.upload_pkg(&new, "upgrade-review-upload").await;
     let (status, _, body) = env
         .send(req_json(
             "POST",
@@ -240,7 +240,7 @@ async fn upgrade_preserve_auto_drains_enabled_plugin() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg1 = build_task_package("org.example.upgp", "1.0.0", 1, false);
-    let d1 = env.install_pkg(&pkg1, None, json!([])).await;
+    let d1 = env.install_pkg(&pkg1, json!([])).await;
     env.enable_plugin("org.example.upgp", d1["revision"].as_i64().unwrap(), "en-1")
         .await;
 
@@ -271,7 +271,7 @@ async fn upgrade_preserve_auto_drains_enabled_plugin() {
         .to_string();
 
     let pkg2 = build_task_package("org.example.upgp", "1.1.0", 1, false);
-    let up2 = env.upload_pkg(&pkg2, None, "up-v2").await;
+    let up2 = env.upload_pkg(&pkg2, "up-v2").await;
     let (st_p2, _, b_p2) = env
         .send(req_json("POST", "/api/v1/plugins/org.example.upgp/upgrades/prepare", Some(TOKEN), &[("if-match", &format!("\"{rev_en}\"")), ("idempotency-key", "upg-p-2")], Some(json!({
             "version": "1.1.0", "upload_id": up2["upload_id"],
@@ -295,7 +295,7 @@ async fn upgrade_preserve_rejects_state_schema_mismatch() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg1 = build_task_package("org.example.upgm", "1.0.0", 1, false);
-    let d1 = env.install_pkg(&pkg1, None, json!([])).await;
+    let d1 = env.install_pkg(&pkg1, json!([])).await;
     let rev1 = d1["revision"].as_i64().unwrap();
     let (st_sc, _, b_sc) = env
         .send(req_json(
@@ -312,7 +312,7 @@ async fn upgrade_preserve_rejects_state_schema_mismatch() {
         .to_string();
 
     let pkg2 = build_task_package("org.example.upgm", "2.0.0", 2, false);
-    let up2 = env.upload_pkg(&pkg2, None, "up-mm").await;
+    let up2 = env.upload_pkg(&pkg2, "up-mm").await;
     let (st_bad, _, b_bad) = env
         .send(req_json("POST", "/api/v1/plugins/org.example.upgm/upgrades/prepare", Some(TOKEN), &[("if-match", &format!("\"{rev1}\"")), ("idempotency-key", "upg-p-bad")], Some(json!({
             "version": "2.0.0", "upload_id": up2["upload_id"],
@@ -332,7 +332,7 @@ async fn upgrade_reset_and_rollback_with_reauth_succeed() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg1 = build_task_package("org.example.rb", "1.0.0", 1, false);
-    let d1 = env.install_pkg(&pkg1, None, json!([])).await;
+    let d1 = env.install_pkg(&pkg1, json!([])).await;
     let hash1 = d1["package_hash"].as_str().unwrap().to_string();
     let rev1 = d1["revision"].as_i64().unwrap();
     let (st_sc, _, b_sc) = env
@@ -350,7 +350,7 @@ async fn upgrade_reset_and_rollback_with_reauth_succeed() {
         .to_string();
 
     let pkg2 = build_task_package("org.example.rb", "2.0.0", 2, false);
-    let up2 = env.upload_pkg(&pkg2, None, "up-rb-2").await;
+    let up2 = env.upload_pkg(&pkg2, "up-rb-2").await;
     let (st_p2, _, b_p2) = env
         .send(req_json("POST", "/api/v1/plugins/org.example.rb/upgrades/prepare", Some(TOKEN), &[("if-match", &format!("\"{rev1}\"")), ("idempotency-key", "rb-up-p")], Some(json!({
             "version": "2.0.0", "upload_id": up2["upload_id"], "target_config": { "schema_revision": srev, "values": { "mode": "v2" } }, "state_policy": "reset"
@@ -407,7 +407,7 @@ async fn state_reset_prepare_and_execute_with_http_security_scopes() {
     env.enable_dev_mode().await;
     let site_id = env.insert_site("Reset Scope Site");
     let pkg = build_task_package("org.example.srhttp", "1.0.0", 1, false);
-    let d = env.install_pkg(&pkg, None, json!([])).await;
+    let d = env.install_pkg(&pkg, json!([])).await;
     let rev = d["revision"].as_i64().unwrap();
 
     let (st_bad, _, b_bad) = env
@@ -455,11 +455,11 @@ async fn upgrade_prepare_artifact_missing_sanitizes_filesystem_path() {
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg1 = build_task_package("org.example.missart", "1.0.0", 1, false);
-    let d1 = env.install_pkg(&pkg1, None, json!([])).await;
+    let d1 = env.install_pkg(&pkg1, json!([])).await;
     let hash1 = d1["package_hash"].as_str().unwrap().to_string();
     let rev1 = d1["revision"].as_i64().unwrap();
     let pkg2 = build_task_package("org.example.missart", "1.1.0", 1, false);
-    let up2 = env.upload_pkg(&pkg2, None, "up-miss-2").await;
+    let up2 = env.upload_pkg(&pkg2, "up-miss-2").await;
     let srev = plugin_http_support::pkg::schema_rev(false, None);
     let (st_p, _, b_p) = env
         .send(req_json("POST", "/api/v1/plugins/org.example.missart/upgrades/prepare", Some(TOKEN), &[("if-match", &format!("\"{rev1}\"")), ("idempotency-key", "miss-up-p")], Some(json!({
@@ -505,11 +505,11 @@ async fn idempotency_canonical_json_replays_reordered_keys_and_rejects_changes()
     let env = HttpEnv::new().await;
     env.enable_dev_mode().await;
     let pkg1 = build_task_package("org.example.canon", "1.0.0", 1, false);
-    let d1 = env.install_pkg(&pkg1, None, json!([])).await;
+    let d1 = env.install_pkg(&pkg1, json!([])).await;
     let rev1 = d1["revision"].as_i64().unwrap();
     let srev = plugin_http_support::pkg::schema_rev(false, None);
     let pkg2 = build_task_package("org.example.canon", "1.1.0", 1, false);
-    let up2 = env.upload_pkg(&pkg2, None, "canon-up").await;
+    let up2 = env.upload_pkg(&pkg2, "canon-up").await;
     let (st_p, _, b_p) = env
         .send(req_json("POST", "/api/v1/plugins/org.example.canon/upgrades/prepare", Some(TOKEN), &[("if-match", &format!("\"{rev1}\"")), ("idempotency-key", "canon-prep")], Some(json!({
             "version": "1.1.0", "upload_id": up2["upload_id"], "target_config": { "schema_revision": srev, "values": { "mode": "ok" } }, "state_policy": "preserve"
@@ -564,12 +564,12 @@ async fn prepare_upgrade_resolves_semver_rollback_without_package_hash() {
     env.enable_dev_mode().await;
     let pid = "org.example.rbver";
     let pkg1 = build_task_package(pid, "1.0.0", 1, false);
-    let d1 = env.install_pkg(&pkg1, None, json!([])).await;
+    let d1 = env.install_pkg(&pkg1, json!([])).await;
     let rev1 = d1["revision"].as_i64().unwrap();
     let srev = plugin_http_support::pkg::schema_rev(false, None);
 
     let pkg2 = build_task_package(pid, "2.0.0", 1, false);
-    let up2 = env.upload_pkg(&pkg2, None, "rbver-up").await;
+    let up2 = env.upload_pkg(&pkg2, "rbver-up").await;
     let (st_p2, _, b_p2) = env
         .send(req_json(
             "POST",

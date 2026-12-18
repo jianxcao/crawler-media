@@ -14,7 +14,7 @@ from ._helpers import (
     ensure_site,
     poll_operation,
     resolve_bin_path,
-    setup_signed_plugin_ready,
+    setup_local_plugin_ready,
     trigger_job,
     uniq,
     unwrap_items,
@@ -64,7 +64,7 @@ def register_cases(registry: SuiteRegistry) -> None:
     def test_f14_search_before(ctx: TestContext) -> None:
         pt = ctx.new_pt_site(expected_cookie="uid=42; pass=valid")
         ensure_site(ctx, pt.url, profile_id="demo")
-        pkg, _, _ = setup_signed_plugin_ready(
+        pkg,  _ = setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('sbef')}",
             kind="hook",
@@ -118,14 +118,14 @@ def register_cases(registry: SuiteRegistry) -> None:
             },
         ]
         ensure_site(ctx, pt.url, profile_id="demo")
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('sa1')}",
             kind="hook",
             hooks=[{"id": "search.after", "priority": 100}],
             enable=True,
         )
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('sa2')}",
             kind="hook",
@@ -154,7 +154,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         lib = ensure_library(ctx)
         sub = create_subscribe(ctx, lib["id"])
         for hid in ("filter.after", "subscribe.score", "subscribe.select"):
-            setup_signed_plugin_ready(
+            setup_local_plugin_ready(
                 ctx,
                 plugin_id=f"org.example.{uniq('subh')}",
                 kind="hook",
@@ -179,7 +179,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         qb = ctx.new_qbit()
         dl = ensure_downloader(ctx, qb.url)
         ensure_site(ctx, pt.url)
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('dlbef')}",
             kind="hook",
@@ -485,7 +485,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         site = ensure_site(ctx, pt.url, profile_id="demo")
         lib = ensure_library(ctx)
         sub = create_subscribe(ctx, lib["id"])
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f16act')}",
             kind="hook",
@@ -632,7 +632,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         ensure_site(ctx, pt.url, profile_id="demo")
         lib = ensure_library(ctx)
         sub = create_subscribe(ctx, lib["id"])
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f17t')}",
             kind="hook",
@@ -660,7 +660,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         ensure_site(ctx, pt.url, profile_id="demo")
         lib = ensure_library(ctx)
         sub = create_subscribe(ctx, lib["id"])
-        setup_signed_plugin_ready(
+        setup_local_plugin_ready(
             ctx,
             plugin_id=f"org.example.{uniq('f17m')}",
             kind="hook",

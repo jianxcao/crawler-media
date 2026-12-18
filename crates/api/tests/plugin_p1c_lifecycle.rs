@@ -2,10 +2,9 @@
 mod plugin_p1c_support;
 
 use api::plugins::*;
-use plugin_p1c_support::pkg::{TestSigningKey, build_task_package};
+use plugin_p1c_support::pkg::build_task_package;
 use plugin_p1c_support::{
-    admin_id, build_state, enable_dev_mode, enable_plugin_ok, issue_reauth, pin_trust_key, req_ctx,
-    upload_and_install,
+    admin_id, build_state, enable_dev_mode, enable_plugin_ok, req_ctx, upload_and_install,
 };
 use store::plugins::{
     AcceptPluginOperation, PluginCommandCause, PluginGrant, PluginGrantScope, PluginLifecycle,
@@ -13,52 +12,42 @@ use store::plugins::{
 };
 
 #[tokio::test]
-async fn revoke_trust_key_drains_enabled_plugin_and_uninstall_cleans_artifacts() {
+async fn disable_and_uninstall_cleans_artifacts() {
     let tmp = tempfile::tempdir().unwrap();
     let state = build_state(tmp.path());
     let actor = admin_id();
 
-    let key = TestSigningKey::generate(777);
-    let key_view = pin_trust_key(&state, &key).await;
     let pkg = build_task_package("org.example.cascade", "1.0.0", 1, false);
-    let sig = key.sign_package(&pkg);
-    let installed = upload_and_install(&state, pkg, Some(sig), vec![]).await;
+    let installed = upload_and_install(&state, pkg, vec![]).await;
     enable_plugin_ok(&state, "org.example.cascade", installed.revision, "en-cas").await;
 
-    let reauth = issue_reauth(&state, ReauthPurpose::TrustKeyRevoke).await;
-    let (rk, rr) = req_ctx("POST", "/plugin-trust-keys/revoke", "rev-k", 21);
-    let rev_op = state
-        .plugins()
-        .revoke_trust_key(
-            &state,
-            actor,
-            RevokeTrustKeyInput {
-                key_id: key_view.key_id,
-                reason: "compromised".into(),
-                reauth_token: reauth,
-                expected_revision: key_view.revision,
-                idempotency_key: rk,
-                request: rr,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(rev_op.state, PluginOperationState::Succeeded);
-
-    let after_revoke = state
+    let enabled = state
         .plugins()
         .get_plugin(&state, "org.example.cascade")
         .await
         .unwrap();
-    assert_eq!(after_revoke.lifecycle, PluginLifecycle::Disabled);
-    assert!(!after_revoke.enabled);
+    plugin_p1c_support::disable_plugin_ok(
+        &state,
+        "org.example.cascade",
+        enabled.revision,
+        "disable-cas",
+    )
+    .await;
+
+    let after_disable = state
+        .plugins()
+        .get_plugin(&state, "org.example.cascade")
+        .await
+        .unwrap();
+    assert_eq!(after_disable.lifecycle, PluginLifecycle::Disabled);
+    assert!(!after_disable.enabled);
 
     let pkg_dir = state
         .store()
         .data_dir()
         .join("plugins")
         .join("packages")
-        .join(&after_revoke.package_hash);
+        .join(&after_disable.package_hash);
     assert!(pkg_dir.exists());
 
     let (uk, ur) = req_ctx("POST", "/plugins/org.example.cascade/uninstall", "un-1", 22);
@@ -70,7 +59,7 @@ async fn revoke_trust_key_drains_enabled_plugin_and_uninstall_cleans_artifacts()
             UninstallPluginInput {
                 actor_user_id: actor,
                 remove_private_data: true,
-                expected_revision: after_revoke.revision,
+                expected_revision: after_disable.revision,
                 idempotency_key: uk,
                 request: ur,
             },
@@ -91,20 +80,20 @@ async fn revoke_trust_key_drains_enabled_plugin_and_uninstall_cleans_artifacts()
 fn mark_version_development(state: &api::ApiState, plugin_id: &str) {
     let conn = rusqlite::Connection::open(state.store().data_dir().join("app.db")).unwrap();
     conn.execute(
-        "UPDATE plugin_versions SET signature_status = 'development' WHERE plugin_id = ?1",
+        "UPDATE plugin_versions SET package_source = 'development' WHERE plugin_id = ?1",
         rusqlite::params![plugin_id],
     )
     .unwrap();
 }
 
 #[tokio::test]
-async fn disable_developer_mode_drains_unsigned_plugin() {
+async fn disable_developer_mode_drains_development_plugin() {
     let tmp = tempfile::tempdir().unwrap();
     let state = build_state(tmp.path());
     enable_dev_mode(&state).await;
 
     let pkg = build_task_package("org.example.devdis", "1.0.0", 1, false);
-    let installed = upload_and_install(&state, pkg, None, vec![]).await;
+    let installed = upload_and_install(&state, pkg, vec![]).await;
     mark_version_development(&state, "org.example.devdis");
     enable_plugin_ok(&state, "org.example.devdis", installed.revision, "en-dd").await;
 
@@ -133,92 +122,6 @@ async fn disable_developer_mode_drains_unsigned_plugin() {
 }
 
 #[tokio::test]
-async fn revoke_trust_key_aborts_enabling_plugin_and_settles_enable_op_failed() {
-    let tmp = tempfile::tempdir().unwrap();
-    let state = build_state(tmp.path());
-    let actor = admin_id();
-
-    let key = TestSigningKey::generate(888);
-    let key_view = pin_trust_key(&state, &key).await;
-    let pkg = build_task_package("org.example.enabort", "1.0.0", 1, false);
-    let sig = key.sign_package(&pkg);
-    let installed = upload_and_install(&state, pkg, Some(sig), vec![]).await;
-
-    // Simulate a plugin mid-way through enable_plugin (`Enabling` + active `enable` op)
-    let (ek, er) = req_ctx(
-        "POST",
-        "/plugins/org.example.enabort/enable",
-        "en-abort-1",
-        30,
-    );
-    let accepted = state
-        .store()
-        .accept_plugin_operation(&AcceptPluginOperation {
-            plugin_id: Some("org.example.enabort".into()),
-            subject: PluginSubject::User(actor),
-            idempotency_key: ek,
-            request: er,
-            kind: "enable".into(),
-            expected_revision: Some(installed.revision),
-            expected_generation: None,
-            cause: PluginCommandCause::root("enable:org.example.enabort"),
-        })
-        .unwrap();
-    let _snap = state
-        .store()
-        .begin_plugin_enable_checked(
-            "org.example.enabort",
-            installed.revision,
-            accepted.operation.operation_id,
-        )
-        .unwrap();
-    state
-        .store()
-        .claim_plugin_command(
-            accepted.operation.operation_id,
-            accepted.operation.revision,
-            None,
-            0,
-            10,
-        )
-        .unwrap();
-
-    let reauth = issue_reauth(&state, ReauthPurpose::TrustKeyRevoke).await;
-    let (rk, rr) = req_ctx("POST", "/plugin-trust-keys/revoke", "rev-abort", 31);
-    let rev_op = state
-        .plugins()
-        .revoke_trust_key(
-            &state,
-            actor,
-            RevokeTrustKeyInput {
-                key_id: key_view.key_id,
-                reason: "revoked-during-enable".into(),
-                reauth_token: reauth,
-                expected_revision: key_view.revision,
-                idempotency_key: rk,
-                request: rr,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(rev_op.state, PluginOperationState::Succeeded);
-
-    let enable_after = state
-        .plugins()
-        .get_operation(&state, accepted.operation.operation_id)
-        .await
-        .unwrap();
-    assert_eq!(enable_after.state, PluginOperationState::Failed);
-    let p_after = state
-        .plugins()
-        .get_plugin(&state, "org.example.enabort")
-        .await
-        .unwrap();
-    assert_eq!(p_after.lifecycle, PluginLifecycle::Disabled);
-    assert_eq!(p_after.active_operation_id, None);
-}
-
-#[tokio::test]
 async fn cascade_drain_continues_across_plugins_when_one_fails_to_drain() {
     let tmp = tempfile::tempdir().unwrap();
     let state = build_state(tmp.path());
@@ -232,8 +135,8 @@ async fn cascade_drain_continues_across_plugins_when_one_fails_to_drain() {
         scope: PluginGrantScope::Global,
         sensitive: false,
     }];
-    let pa = upload_and_install(&state, pkg_a, None, grants).await;
-    let pb = upload_and_install(&state, pkg_b, None, vec![]).await;
+    let pa = upload_and_install(&state, pkg_a, grants).await;
+    let pb = upload_and_install(&state, pkg_b, vec![]).await;
     mark_version_development(&state, "org.example.cas-a");
     mark_version_development(&state, "org.example.cas-b");
     enable_plugin_ok(&state, "org.example.cas-a", pa.revision, "en-ca").await;
@@ -339,7 +242,7 @@ async fn failed_uninstall_settles_failed_and_clears_active_op() {
         scope: PluginGrantScope::Global,
         sensitive: false,
     }];
-    let installed = upload_and_install(&state, pkg, None, grants).await;
+    let installed = upload_and_install(&state, pkg, grants).await;
     enable_plugin_ok(
         &state,
         "org.example.unfail",
@@ -454,7 +357,7 @@ async fn disable_plugin_blocked_drain_settles_without_leaving_running() {
         scope: PluginGrantScope::Global,
         sensitive: false,
     }];
-    let installed = upload_and_install(&state, pkg, None, grants).await;
+    let installed = upload_and_install(&state, pkg, grants).await;
     enable_plugin_ok(
         &state,
         "org.example.disfail",
@@ -532,158 +435,6 @@ async fn disable_plugin_blocked_drain_settles_without_leaving_running() {
 }
 
 #[tokio::test]
-async fn enable_after_revoke_trust_key_leaves_zero_non_terminal_ops() {
-    let tmp = tempfile::tempdir().unwrap();
-    let state = build_state(tmp.path());
-    let actor = admin_id();
-
-    let key = TestSigningKey::generate(889);
-    let key_view = pin_trust_key(&state, &key).await;
-    let pkg = build_task_package("org.example.seqrev", "1.0.0", 1, false);
-    let sig = key.sign_package(&pkg);
-    let installed = upload_and_install(&state, pkg, Some(sig), vec![]).await;
-
-    let reauth = issue_reauth(&state, ReauthPurpose::TrustKeyRevoke).await;
-    let (rk, rr) = req_ctx("POST", "/plugin-trust-keys/revoke", "seq-rev-k", 61);
-    state
-        .plugins()
-        .revoke_trust_key(
-            &state,
-            actor,
-            RevokeTrustKeyInput {
-                key_id: key_view.key_id,
-                reason: "revoked".into(),
-                reauth_token: reauth,
-                expected_revision: key_view.revision,
-                idempotency_key: rk,
-                request: rr,
-            },
-        )
-        .await
-        .unwrap();
-
-    let (ek, er) = req_ctx("POST", "/plugins/org.example.seqrev/enable", "seq-en", 62);
-    let en_err = state
-        .plugins()
-        .enable_plugin(
-            &state,
-            "org.example.seqrev",
-            EnablePluginInput {
-                actor_user_id: actor,
-                expected_revision: installed.revision,
-                idempotency_key: ek,
-                request: er,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(en_err.status_and_code().0, 403);
-    let ops = state
-        .store()
-        .list_plugin_operations_admin(Some("org.example.seqrev"), None, None, Some(20))
-        .unwrap();
-    assert!(ops.items.iter().all(|o| o.state.is_terminal()));
-
-    let (uk, ur) = req_ctx(
-        "POST",
-        "/plugins/org.example.seqrev/uninstall",
-        "seq-un",
-        63,
-    );
-    let un = state
-        .plugins()
-        .uninstall_plugin(
-            &state,
-            "org.example.seqrev",
-            UninstallPluginInput {
-                actor_user_id: actor,
-                remove_private_data: false,
-                expected_revision: installed.revision,
-                idempotency_key: uk,
-                request: ur,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(un.state, PluginOperationState::Succeeded);
-}
-
-#[tokio::test]
-async fn concurrent_enable_and_revoke_trust_key_leaves_zero_non_terminal_ops() {
-    let tmp = tempfile::tempdir().unwrap();
-    let state = std::sync::Arc::new(build_state(tmp.path()));
-
-    for iter in 0..4 {
-        let k2 = TestSigningKey::generate(900 + iter);
-        let kv2 = pin_trust_key(&state, &k2).await;
-        let pid = format!("org.example.racerev{iter}");
-        let pkg2 = build_task_package(&pid, "1.0.0", 1, false);
-        let sig2 = k2.sign_package(&pkg2);
-        let inst2 = upload_and_install(&state, pkg2, Some(sig2), vec![]).await;
-        let r2 = issue_reauth(&state, ReauthPurpose::TrustKeyRevoke).await;
-        let bar = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-        let (st1, st2, b1, b2) = (state.clone(), state.clone(), bar.clone(), bar.clone());
-        let p_clone = pid.clone();
-        let kid = kv2.key_id.clone();
-        let h_en = tokio::spawn(async move {
-            b1.wait().await;
-            let (ek, er) = req_ctx(
-                "POST",
-                &format!("/plugins/{p_clone}/enable"),
-                &format!("re-{iter}"),
-                64,
-            );
-            st1.plugins()
-                .enable_plugin(
-                    &st1,
-                    &p_clone,
-                    EnablePluginInput {
-                        actor_user_id: admin_id(),
-                        expected_revision: inst2.revision,
-                        idempotency_key: ek,
-                        request: er,
-                    },
-                )
-                .await
-        });
-        let h_rv = tokio::spawn(async move {
-            b2.wait().await;
-            let (rk, rr) = req_ctx(
-                "POST",
-                "/plugin-trust-keys/revoke",
-                &format!("rr-{iter}"),
-                65,
-            );
-            st2.plugins()
-                .revoke_trust_key(
-                    &st2,
-                    admin_id(),
-                    RevokeTrustKeyInput {
-                        key_id: kid,
-                        reason: "race".into(),
-                        reauth_token: r2,
-                        expected_revision: kv2.revision,
-                        idempotency_key: rk,
-                        request: rr,
-                    },
-                )
-                .await
-        });
-        let _ = h_en.await.unwrap();
-        let _ = h_rv.await.unwrap();
-        let race_ops = state
-            .store()
-            .list_plugin_operations_admin(Some(&pid), None, None, Some(20))
-            .unwrap();
-        assert!(
-            race_ops.items.iter().all(|o| o.state.is_terminal()),
-            "non-terminal ops leaked in iter {iter}: {:?}",
-            race_ops.items
-        );
-    }
-}
-
-#[tokio::test]
 async fn permissions_grant_revoke_cascade() {
     let tmp = tempfile::tempdir().unwrap();
     let state = build_state(tmp.path());
@@ -691,7 +442,7 @@ async fn permissions_grant_revoke_cascade() {
     enable_dev_mode(&state).await;
 
     let pkg = build_task_package("org.example.perms", "1.0.0", 1, false);
-    let detail = upload_and_install(&state, pkg, None, vec![]).await;
+    let detail = upload_and_install(&state, pkg, vec![]).await;
     let kv_grant = PluginGrant {
         capability: "kv".into(),
         scope: PluginGrantScope::Global,

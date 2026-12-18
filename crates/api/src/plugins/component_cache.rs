@@ -343,7 +343,7 @@ pub(crate) fn validate_installed_components(
         .parse::<u32>()
         .map_err(|e| Failure::InvalidComponent(format!("invalid state_schema: {e}")))?;
     for comp in &manifest.components {
-        if version.signature_status == "builtin" && comp.entry == "builtin" {
+        if version.package_source == "builtin" && comp.entry == "builtin" {
             continue;
         }
         let bytes = read_component_entry_bytes(data_dir, version, &comp.entry)

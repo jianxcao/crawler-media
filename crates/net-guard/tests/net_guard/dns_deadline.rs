@@ -328,20 +328,28 @@ fn slow_drip_body_aborts_at_wall_clock_global_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let drip_srv = thread::spawn(move || {
+        let mut responses = Vec::new();
         for _ in 0..2 {
             let Ok((mut stream, _)) = listener.accept() else {
-                return;
+                break;
             };
-            let mut req_buf = [0u8; 512];
-            let _ = stream.read(&mut req_buf);
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n");
-            let _ = stream.flush();
-            for _ in 0..14 {
-                thread::sleep(Duration::from_millis(60));
-                if stream.write_all(b"x").is_err() || stream.flush().is_err() {
-                    break;
+            // The first timed-out client may not immediately close its socket.
+            // Do not make the second client's headers wait for that body.
+            responses.push(thread::spawn(move || {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n");
+                let _ = stream.flush();
+                for _ in 0..14 {
+                    thread::sleep(Duration::from_millis(60));
+                    if stream.write_all(b"x").is_err() || stream.flush().is_err() {
+                        break;
+                    }
                 }
-            }
+            }));
+        }
+        for response in responses {
+            response.join().unwrap();
         }
     });
 

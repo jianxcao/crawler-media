@@ -343,7 +343,7 @@ pub async fn install_dl_hooks(env: &HttpEnv, id: &str, perms: &[&str], hooks_tom
         .map(|c| serde_json::json!({ "capability": c, "scope": "Global", "sensitive": false }))
         .collect();
     let pkg = build_policy_pkg(id, hooks_toml, perms);
-    let inst = env.install_pkg(&pkg, None, serde_json::json!(caps)).await;
+    let inst = env.install_pkg(&pkg, serde_json::json!(caps)).await;
     let rev = inst["revision"].as_i64().unwrap();
     env.enable_plugin(id, rev, &format!("en-{id}")).await;
 }

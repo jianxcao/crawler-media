@@ -47,7 +47,7 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
   let stopPoll: (() => void) | undefined;
   let task: FrameTask | null = null;
   let defaultStoredOnly = false;
-  type Write = { refresh?: ChapterLoadOptions };
+  type Write = { refresh?: ChapterLoadOptions; rediscover?: boolean };
   let activeWrite: Write | null = null;
   const invalidate = () => { epoch++; controller?.abort(); stopPoll?.(); stopPoll = undefined; };
   const begin = (initialLoadOptions: ChapterLoadOptions | undefined, write: Write | null) => {
@@ -79,18 +79,47 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
         if (current() && !write?.refresh) options.onError("章节暂不可用");
       }
     };
-    const accept = async (response: FrameStatus, explicit: boolean) => {
+    const accept = async (response: FrameStatus, explicit: boolean, reloadTerminal = true) => {
       if (!current()) return;
       if (explicit || response.superseded || !task) task = response.task;
       else if (response.task) task = applyFrameStatus(task, response.task);
       options.onTask(task);
-      options.onError(null);
-      if (response.superseded || !shouldPollFrameTask(task)) await reload();
+      if (reloadTerminal || !reloadPending) options.onError(null);
+      if (reloadTerminal && (response.superseded || !shouldPollFrameTask(task))) await reload();
     };
+    const needsDiscovery = () => !!write?.rediscover && !shouldPollFrameTask(task);
+    const rediscover = async () => {
+      if (!write || !current() || !needsDiscovery()) return true;
+      write.rediscover = false;
+      try {
+        const response = await options.loadStatus(undefined, signal);
+        if (!current() || write.rediscover) return true;
+        const next = response.task;
+        const changed = next !== null && (
+          next.task_id !== task?.task_id || next.generation !== task?.generation ||
+          next.attempt !== task?.attempt || next.state !== task?.state
+        );
+        // Don't retry a failed chapter GET immediately just because the task
+        // lookup succeeded. Its existing read-only retry remains scheduled.
+        await accept(response, true, changed && !reloadPending);
+        return true;
+      } catch {
+        if (current()) {
+          write.rediscover = true;
+          options.onError("状态暂不可用");
+        }
+        return false;
+      }
+    };
+    const needsPoll = () => shouldPollFrameTask(task) || reloadPending || needsDiscovery();
     const follow = () => {
-      if (!current() || (!shouldPollFrameTask(task) && !reloadPending)) return;
+      if (!current() || !needsPoll()) return;
       stopPoll = startSingleFlightPoll(async (roundSignal) => {
         if (!current() || roundSignal.aborted) return false;
+        if (needsDiscovery()) {
+          await rediscover();
+          return current() && !roundSignal.aborted && needsPoll();
+        }
         if (reloadPending && !shouldPollFrameTask(task)) {
           await reload();
           return current() && !roundSignal.aborted && (reloadPending || shouldPollFrameTask(task));
@@ -100,6 +129,8 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
         try {
           const response = await options.loadStatus(expected, signal);
           if (!current() || roundSignal.aborted) return false;
+          // The identity-scoped status also reports a superseding task.
+          if (write) write.rediscover = false;
           await accept(response, false);
           if (!current() || roundSignal.aborted) return false;
           if (reloadPending && shouldPollFrameTask(task) && !response.superseded) {
@@ -110,7 +141,7 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
           if (!current() || roundSignal.aborted) return false;
           options.onError("状态暂不可用");
         }
-        return shouldPollFrameTask(task) || reloadPending;
+        return needsPoll();
       }, 1000, options.clock);
     };
     const discover = async (loadOptions?: ChapterLoadOptions) => {
@@ -139,7 +170,7 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
         }, 1000, options.clock);
       }
     };
-    return { signal, current, discover, accept, follow, reload };
+    return { signal, current, discover, accept, follow, reload, needsDiscovery, rediscover };
   };
   const runOperation = async (
     work: (operation: ReturnType<typeof begin>) => Promise<void>,
@@ -158,7 +189,10 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
     }
     // A notification that arrived during the last read still needs a fresh
     // snapshot. Finish it before polling, without submitting another write.
-    while (operation.current() && write?.refresh) await operation.reload();
+    while (operation.current() && write) {
+      if (write.refresh) await operation.reload();
+      else if (!operation.needsDiscovery() || !await operation.rediscover()) break;
+    }
     if (!operation.current()) return;
     activeWrite = null;
     if (failure !== null) options.onError(failure);
@@ -174,6 +208,7 @@ export function createChapterFrameSession<Chapter>(options: SessionOptions<Chapt
         // Background marker/probe updates must not abort a user POST. The
         // strictest read wins so a clear cannot republish a cloud answer.
         if (!activeWrite.refresh?.storedOnly) activeWrite.refresh = loadOptions ?? {};
+        activeWrite.rediscover = true;
         return;
       }
       await runOperation((operation) => operation.discover(loadOptions), loadOptions, null);

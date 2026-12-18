@@ -1,6 +1,6 @@
 use crate::PackageError;
-use crate::minisign::hex_lower;
-use crate::schema_annotations::validate_annotations_and_secret;
+use crate::digest::hex_lower;
+use crate::schema_annotations::validate_annotations;
 use regex_automata::meta::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,6 @@ const ALLOWED_KEYWORDS: &[&str] = &[
     "description",
     "default",
     "enum",
-    "writeOnly",
     "format",
     "x-ui",
     "properties",
@@ -39,21 +38,12 @@ const ALLOWED_KEYWORDS: &[&str] = &[
 
 const ALLOWED_TYPES: &[&str] = &["object", "array", "string", "integer", "number", "boolean"];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SecretFieldSpec {
-    pub key: String,
-    pub path_segments: Vec<String>,
-    pub pointer: String,
-    pub required: bool,
-}
-
 #[derive(Clone, Debug)]
 pub struct ValidatedConfigSchema {
     pub(crate) schema_revision: String,
     pub(crate) canonical_json: String,
     pub(crate) root: Value,
     pub(crate) defs: HashMap<String, Value>,
-    pub(crate) secret_fields: Vec<SecretFieldSpec>,
 }
 
 impl ValidatedConfigSchema {
@@ -65,19 +55,8 @@ impl ValidatedConfigSchema {
         &self.canonical_json
     }
 
-    pub fn secret_fields(&self) -> &[SecretFieldSpec] {
-        &self.secret_fields
-    }
-
     pub fn root_json(&self) -> &Value {
         &self.root
-    }
-
-    pub(crate) fn resolve_node_chain<'a>(
-        &'a self,
-        node: &'a Value,
-    ) -> Result<Vec<&'a Value>, PackageError> {
-        collect_ref_chain_nodes(node, &self.defs)
     }
 }
 
@@ -123,21 +102,18 @@ pub fn validate_config_schema(json: &Value) -> Result<ValidatedConfigSchema, Pac
         defs: &defs,
         node_count: 0,
         visiting_refs: HashSet::new(),
-        secrets: Vec::new(),
     };
 
     // Validate all $defs independently too (even if unreferenced) for cycles/keywords
     for (def_name, def_val) in &defs {
         ctx.visiting_refs.insert(def_name.clone());
-        validate_node(def_val, 0, false, &mut ctx, None, false)?;
+        validate_node(def_val, 0, &mut ctx)?;
         ctx.visiting_refs.remove(def_name);
     }
 
-    // Reset node_count for root traversal & secret collection
+    // Reset node_count for root traversal
     ctx.node_count = 0;
-    ctx.secrets.clear();
-    let root_segs: Vec<String> = Vec::new();
-    validate_node(json, 0, false, &mut ctx, Some(&root_segs), false)?;
+    validate_node(json, 0, &mut ctx)?;
 
     let root_resolved = resolve_ref_chain(json, &defs)?;
     let root_type = root_resolved
@@ -155,13 +131,11 @@ pub fn validate_config_schema(json: &Value) -> Result<ValidatedConfigSchema, Pac
     let digest = Sha256::digest(canonical_json.as_bytes());
     let schema_revision = hex_lower(digest.as_slice());
 
-    let secret_fields = ctx.secrets;
     Ok(ValidatedConfigSchema {
         schema_revision,
         canonical_json,
         root: json.clone(),
         defs,
-        secret_fields,
     })
 }
 
@@ -169,7 +143,6 @@ struct ValidateCtx<'a> {
     defs: &'a HashMap<String, Value>,
     node_count: usize,
     visiting_refs: HashSet<String>,
-    secrets: Vec<SecretFieldSpec>,
 }
 
 fn extract_defs(root: &Map<String, Value>) -> Result<HashMap<String, Value>, PackageError> {
@@ -217,10 +190,7 @@ fn resolve_ref_chain<'a>(
 fn validate_node(
     node: &Value,
     depth: usize,
-    inside_array: bool,
     ctx: &mut ValidateCtx<'_>,
-    path_segments: Option<&[String]>,
-    is_required: bool,
 ) -> Result<(), PackageError> {
     if depth > MAX_SCHEMA_DEPTH {
         return Err(PackageError::InvalidSchema(format!(
@@ -252,7 +222,6 @@ fn validate_node(
         ));
     }
 
-    let secrets_before = ctx.secrets.len();
     let mut target_chain: Vec<&Value> = Vec::new();
     let has_ref = obj.contains_key("$ref");
     if let Some(ref_val) = obj.get("$ref") {
@@ -269,7 +238,7 @@ fn validate_node(
                 "recursive $ref cycle detected at `{ref_str}`"
             )));
         }
-        validate_node(target, depth, inside_array, ctx, path_segments, is_required)?;
+        validate_node(target, depth, ctx)?;
         ctx.visiting_refs.remove(def_name);
         target_chain = collect_ref_chain_nodes(target, ctx.defs)?;
     }
@@ -289,28 +258,8 @@ fn validate_node(
     }
     let effective_ty = own_ty.or(target_ty);
 
-    validate_annotations_and_secret(
-        obj,
-        effective_ty,
-        &target_chain,
-        inside_array,
-        &mut ctx.secrets,
-        path_segments,
-        is_required,
-        secrets_before,
-    )?;
-
-    validate_node_constraints(
-        obj,
-        effective_ty,
-        &target_chain,
-        has_ref,
-        depth,
-        inside_array,
-        ctx,
-        path_segments,
-        secrets_before,
-    )?;
+    validate_annotations(obj)?;
+    validate_node_constraints(obj, effective_ty, &target_chain, has_ref, depth, ctx)?;
 
     if let Some(en) = obj.get("enum") {
         let arr = en
@@ -343,29 +292,17 @@ fn parse_schema_type(obj: &Map<String, Value>) -> Result<Option<&str>, PackageEr
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_node_constraints(
     obj: &Map<String, Value>,
     effective_ty: Option<&str>,
     target_chain: &[&Value],
     has_ref: bool,
     depth: usize,
-    inside_array: bool,
     ctx: &mut ValidateCtx<'_>,
-    path_segments: Option<&[String]>,
-    secrets_before: usize,
 ) -> Result<(), PackageError> {
     match effective_ty {
         Some("object") => {
-            validate_object_node(
-                obj,
-                target_chain,
-                depth,
-                inside_array,
-                ctx,
-                path_segments,
-                secrets_before,
-            )?;
+            validate_object_node(obj, target_chain, depth, ctx)?;
         }
         Some("array") => {
             if !has_ref
@@ -404,25 +341,18 @@ fn parse_local_ref(ref_str: &str) -> Result<&str, PackageError> {
     Ok(name)
 }
 
-fn collect_required_union(
-    obj: &Map<String, Value>,
-    target_chain: &[&Value],
-) -> Result<HashSet<String>, PackageError> {
-    let mut req_set = HashSet::new();
-    for node_map in std::iter::once(obj).chain(target_chain.iter().filter_map(|n| n.as_object())) {
-        if let Some(req) = node_map.get("required") {
-            let arr = req
-                .as_array()
-                .ok_or_else(|| PackageError::InvalidSchema("required must be an array".into()))?;
-            for item in arr {
-                let s = item.as_str().ok_or_else(|| {
-                    PackageError::InvalidSchema("required items must be strings".into())
-                })?;
-                req_set.insert(s.to_string());
-            }
+fn validate_required(obj: &Map<String, Value>) -> Result<(), PackageError> {
+    if let Some(req) = obj.get("required") {
+        let arr = req
+            .as_array()
+            .ok_or_else(|| PackageError::InvalidSchema("required must be an array".into()))?;
+        if arr.iter().any(|item| !item.is_string()) {
+            return Err(PackageError::InvalidSchema(
+                "required items must be strings".into(),
+            ));
         }
     }
-    Ok(req_set)
+    Ok(())
 }
 
 fn collect_chain_prop_keys<'a>(target_chain: &'a [&'a Value]) -> HashSet<&'a str> {
@@ -441,10 +371,7 @@ fn validate_object_node(
     obj: &Map<String, Value>,
     target_chain: &[&Value],
     depth: usize,
-    inside_array: bool,
     ctx: &mut ValidateCtx<'_>,
-    path_segments: Option<&[String]>,
-    secrets_before: usize,
 ) -> Result<(), PackageError> {
     if let Some(ap) = obj.get("additionalProperties")
         && ap.as_bool() != Some(false)
@@ -453,22 +380,7 @@ fn validate_object_node(
             "additionalProperties must be false for closed config objects".into(),
         ));
     }
-    let req_set = collect_required_union(obj, target_chain)?;
-    if let Some(segs) = path_segments
-        && !req_set.is_empty()
-    {
-        for spec in &mut ctx.secrets[secrets_before..] {
-            if spec.path_segments.len() == segs.len() + 1
-                && spec.path_segments.starts_with(segs)
-                && spec
-                    .path_segments
-                    .last()
-                    .is_some_and(|k| req_set.contains(k))
-            {
-                spec.required = true;
-            }
-        }
-    }
+    validate_required(obj)?;
     let chain_prop_keys = collect_chain_prop_keys(target_chain);
     if let Some(props) = obj.get("properties") {
         let pmap = props
@@ -485,19 +397,7 @@ fn validate_object_node(
                     "property `{prop_name}` cannot redeclare property defined in $ref target"
                 )));
             }
-            let next_segs = path_segments.map(|segs| {
-                let mut v = segs.to_vec();
-                v.push(prop_name.clone());
-                v
-            });
-            validate_node(
-                prop_schema,
-                depth + 1,
-                inside_array,
-                ctx,
-                next_segs.as_deref(),
-                req_set.contains(prop_name),
-            )?;
+            validate_node(prop_schema, depth + 1, ctx)?;
         }
     }
     Ok(())
@@ -532,7 +432,7 @@ fn validate_array_node(
                 "array schema cannot redeclare `items` defined in $ref target".into(),
             ));
         }
-        validate_node(items, depth + 1, true, ctx, None, false)?;
+        validate_node(items, depth + 1, ctx)?;
     } else if !chain_has_items {
         return Err(PackageError::InvalidSchema(
             "array schema must declare `items`".into(),

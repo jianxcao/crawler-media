@@ -263,7 +263,13 @@ async fn capture_pending(
         search.record(window.clone());
         persist(manager, unit, &captured_plan)?;
         let sample = match capture_kind(
-            manager, &context, &request, kind, &window, &phase, &stage_key,
+            manager,
+            context,
+            request,
+            &captured_plan.searches[index],
+            &window,
+            &phase,
+            stage_key,
         )
         .await
         {
@@ -366,12 +372,13 @@ async fn capture_kind(
     manager: &ProbeManager,
     context: &AdaptiveCaptureContext,
     request: &EpisodeCaptureRequest,
-    kind: marker::SegmentKind,
+    search: &super::intro_search::KindSearch,
     window: &marker::SampleWindow,
     phase: &str,
     stage_key: &str,
 ) -> Result<marker::EpisodeEvidence, String> {
     let job_id = &request.job_id;
+    let kind = search.kind;
     let duration = request.media_duration_ms;
     let descriptor = marker::adaptive::EpisodeDescriptor {
         ledger_id: request.row.file.file_id.to_string(),
@@ -411,7 +418,8 @@ async fn capture_kind(
             super::intro_search::name(kind),
         )
         .map_err(|e| e.to_string())?
-        .len();
+        .len()
+        .saturating_add(search.prior_attempts);
     let result = crate::fingerprint_job::adaptive::capture::capture_bounded_sample(
         &context,
         &request,

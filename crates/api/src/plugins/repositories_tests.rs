@@ -9,9 +9,7 @@ use axum::http::{Request, StatusCode};
 use downloader::MemoryDownloader;
 use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
 use net_guard::TargetPolicy;
-use plugin_package::{
-    MinisignSigningKey, build_deterministic_cmplugin_zip, parse_signing_key, sign_cmplugin_bytes,
-};
+use plugin_package::build_deterministic_cmplugin_zip;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -131,29 +129,6 @@ impl Env {
             .await;
         assert_eq!(st, StatusCode::OK, "{v:?}");
         v["data"]["reauth_token"].as_str().expect("reauth").into()
-    }
-
-    async fn pin_key(&self, key: &MinisignSigningKey, label: &str) {
-        let body = Some(json!({ "public_key": key.public_key_text(), "label": label }));
-        let (st, bp) = self
-            .send(req_json(
-                "POST",
-                "/api/v1/plugin-trust-keys/prepare",
-                Some(ADMIN_TOKEN),
-                &[],
-                body,
-            ))
-            .await;
-        assert_eq!(st, StatusCode::OK, "{bp:?}");
-        let p = &bp["data"];
-        let reauth = self.reauth("trust-key:create").await;
-        let create = json!({ "label": label, "public_key": p["public_key"], "fingerprint": p["fingerprint"], "consent_token": p["consent_token"], "reauth_token": reauth });
-        assert_eq!(
-            self.post("/api/v1/plugin-trust-keys", "\"0\"", "tk", create)
-                .await
-                .0,
-            StatusCode::CREATED
-        );
     }
 
     async fn enable_dev(&self) {
@@ -330,16 +305,6 @@ fn req_mp(uri: &str, idem: &str, parts: &[(&str, Option<&str>, &[u8])]) -> Reque
         .expect("mp")
 }
 
-fn make_key(byte: u8) -> MinisignSigningKey {
-    parse_signing_key(
-        &[byte; 32]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>(),
-    )
-    .expect("key")
-}
-
 fn build_pkg(id: &str, ver: &str) -> Vec<u8> {
     let m = format!(
         "manifest_version = 1\nid = \"{id}\"\nname = \"M {id}\"\nversion = \"{ver}\"\napi = \"1.0.0\"\nlicense = \"MIT\"\nauthors = [\"T\"]\ndescription = \"T\"\nconfig_schema = \"schemas/c.json\"\nstate_schema = 1\n[[components]]\nid = \"w\"\nentry = \"components/w.wasm\"\nworld = \"crawler:plugin/task-plugin@1.0.0\"\npermissions = [\"kv\"]\n[[components.tasks]]\nid = \"sync\"\ninput_schema = \"schemas/t.json\"\n[components.tasks.schedule]\nkind = \"interval\"\nseconds = 300\n"
@@ -466,15 +431,8 @@ fn uploaded_ids(env: &Env) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn cat_item(
-    id: &str,
-    name: &str,
-    ver: &str,
-    pkg: String,
-    sig: Option<String>,
-    sha: String,
-) -> Value {
-    json!({ "id": id, "name": name, "version": ver, "description": "desc", "authors": ["T"], "license": "MIT", "package_url": pkg, "signature_url": sig, "sha256": sha, "capabilities": ["kv"], "homepage": "https://example.com/p" })
+fn cat_item(id: &str, name: &str, ver: &str, pkg: String, sha: String) -> Value {
+    json!({ "id": id, "name": name, "version": ver, "description": "desc", "authors": ["T"], "license": "MIT", "package_url": pkg, "sha256": sha, "capabilities": ["kv"], "homepage": "https://example.com/p" })
 }
 
 #[tokio::test]
@@ -556,9 +514,9 @@ async fn repositories_catalog_merges_installed_version_and_semver_updates() {
         build_pkg("org.example.cat-c", "2.0.0"),
     );
     let index = json!({ "schema_version": 1, "generated_at": "2026-11-27T00:00:00Z", "repository": { "id": "local", "name": "Local Test Repo" }, "plugins": [
-        cat_item("org.example.cat-a", "Plugin A", "1.2.0", "https://cdn.example.com/a-1.2.0.cmplugin".into(), Some("https://cdn.example.com/a.minisig".into()), sha256_hex(&pkg_a1)),
-        cat_item("org.example.cat-b", "Plugin B", "1.0.0", "https://cdn.example.com/b-1.0.0.cmplugin".into(), None, sha256_hex(&pkg_b)),
-        cat_item("org.example.cat-c", "Plugin C", "2.0.0", "https://cdn.example.com/c-2.0.0.cmplugin".into(), None, sha256_hex(&pkg_c)),
+        cat_item("org.example.cat-a", "Plugin A", "1.2.0", "https://cdn.example.com/a-1.2.0.cmplugin".into(), sha256_hex(&pkg_a1)),
+        cat_item("org.example.cat-b", "Plugin B", "1.0.0", "https://cdn.example.com/b-1.0.0.cmplugin".into(), sha256_hex(&pkg_b)),
+        cat_item("org.example.cat-c", "Plugin C", "2.0.0", "https://cdn.example.com/c-2.0.0.cmplugin".into(), sha256_hex(&pkg_c)),
     ] });
     let srv = DynamicRepoServer::start(vec![
         (
@@ -624,28 +582,14 @@ async fn repositories_catalog_merges_installed_version_and_semver_updates() {
 }
 
 #[tokio::test]
-async fn repositories_prepare_install_rejects_tampered_sha_untrusted_sig_and_oversize() {
-    let (trusted, untrusted) = (make_key(0x31), make_key(0x99));
-    let pkg = build_pkg("org.example.untrusted", "1.0.0");
-    let sig_t = sign_cmplugin_bytes(&pkg, &trusted, "p.cmplugin").expect("sign");
-    let sig_u = sign_cmplugin_bytes(&pkg, &untrusted, "p.cmplugin").expect("sign");
+async fn repositories_prepare_install_rejects_wrong_sha_and_oversize() {
+    let pkg = build_pkg("org.example.tampered", "1.0.0");
     let huge = vec![0x50u8; 16 * 1024 * 1024 + 64];
     let srv = DynamicRepoServer::start(vec![
         (
             "/pkg.cmplugin".into(),
             "application/octet-stream",
             pkg.clone(),
-        ),
-        ("/trusted.minisig".into(), "text/plain", sig_t.into_bytes()),
-        (
-            "/untrusted.minisig".into(),
-            "text/plain",
-            sig_u.into_bytes(),
-        ),
-        (
-            "/bigsig.minisig".into(),
-            "text/plain",
-            vec![b'x'; 16 * 1024 + 64],
         ),
         (
             "/huge.cmplugin".into(),
@@ -655,10 +599,8 @@ async fn repositories_prepare_install_rejects_tampered_sha_untrusted_sig_and_ove
     ]);
     let a = srv.addr;
     let idx = json!({ "schema_version": 1, "plugins": [
-        cat_item("org.example.tampered", "T", "1.0.0", format!("http://{a}/pkg.cmplugin"), Some(format!("http://{a}/trusted.minisig")), "f".repeat(64)),
-        cat_item("org.example.untrusted", "U", "1.0.0", format!("http://{a}/pkg.cmplugin"), Some(format!("http://{a}/untrusted.minisig")), sha256_hex(&pkg)),
-        cat_item("org.example.bigsig", "B", "1.0.0", format!("http://{a}/pkg.cmplugin"), Some(format!("http://{a}/bigsig.minisig")), sha256_hex(&pkg)),
-        cat_item("org.example.hugepkg", "H", "1.0.0", format!("http://{a}/huge.cmplugin"), Some(format!("http://{a}/trusted.minisig")), sha256_hex(&huge)),
+        cat_item("org.example.tampered", "T", "1.0.0", format!("http://{a}/pkg.cmplugin"), "f".repeat(64)),
+        cat_item("org.example.hugepkg", "H", "1.0.0", format!("http://{a}/huge.cmplugin"), sha256_hex(&huge)),
     ] });
     srv.set_route(
         "/index.json",
@@ -670,7 +612,6 @@ async fn repositories_prepare_install_rejects_tampered_sha_untrusted_sig_and_ove
         TargetPolicy::production().with_test_loopback_socket(a),
     ))
     .await;
-    env.pin_key(&trusted, "Official Key").await;
     env.save_local(a).await;
 
     let (st_t, bt) = env.prep_repo("org.example.tampered").await;
@@ -680,17 +621,6 @@ async fn repositories_prepare_install_rejects_tampered_sha_untrusted_sig_and_ove
         "tampered sha256 must fail before staging"
     );
 
-    let (st_u, bu) = env.prep_repo("org.example.untrusted").await;
-    assert_eq!(
-        (st_u, bu["error"]["code"].as_str()),
-        (StatusCode::FORBIDDEN, Some("plugin.untrusted_key"))
-    );
-    assert!(uploaded_ids(&env).is_empty());
-
-    assert_eq!(
-        env.prep_repo("org.example.bigsig").await.0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
     assert_eq!(
         env.prep_repo("org.example.hugepkg").await.0,
         StatusCode::PAYLOAD_TOO_LARGE
@@ -698,15 +628,10 @@ async fn repositories_prepare_install_rejects_tampered_sha_untrusted_sig_and_ove
 }
 
 #[tokio::test]
-async fn repositories_install_and_upgrade_signed_package_end_to_end() {
-    let trusted = make_key(0x31);
+async fn repositories_install_and_upgrade_keyless_package_end_to_end() {
     let (pkg1, pkg2) = (
         build_pkg("org.example.mkt", "1.0.0"),
         build_pkg("org.example.mkt", "1.1.0"),
-    );
-    let (sig1, sig2) = (
-        sign_cmplugin_bytes(&pkg1, &trusted, "m1.cmplugin").expect("s1"),
-        sign_cmplugin_bytes(&pkg2, &trusted, "m2.cmplugin").expect("s2"),
     );
     let srv = DynamicRepoServer::start(vec![
         (
@@ -714,16 +639,14 @@ async fn repositories_install_and_upgrade_signed_package_end_to_end() {
             "application/octet-stream",
             pkg1.clone(),
         ),
-        ("/m1.minisig".into(), "text/plain", sig1.into_bytes()),
         (
             "/m2.cmplugin".into(),
             "application/octet-stream",
             pkg2.clone(),
         ),
-        ("/m2.minisig".into(), "text/plain", sig2.into_bytes()),
     ]);
     let a = srv.addr;
-    let idx1 = json!({ "schema_version": 1, "plugins": [cat_item("org.example.mkt", "Market", "1.0.0", format!("http://{a}/m1.cmplugin"), Some(format!("http://{a}/m1.minisig")), sha256_hex(&pkg1))] });
+    let idx1 = json!({ "schema_version": 1, "plugins": [cat_item("org.example.mkt", "Market", "1.0.0", format!("http://{a}/m1.cmplugin"), sha256_hex(&pkg1))] });
     srv.set_route(
         "/index.json",
         "application/json",
@@ -734,16 +657,12 @@ async fn repositories_install_and_upgrade_signed_package_end_to_end() {
         TargetPolicy::production().with_test_loopback_socket(a),
     ))
     .await;
-    env.pin_key(&trusted, "Official Key").await;
     env.save_local(a).await;
 
     let (st_p1, bp1) = env.prep_repo("org.example.mkt").await;
     assert_eq!(st_p1, StatusCode::ACCEPTED, "{bp1:?}");
     let p1 = &bp1["data"]["result"];
-    assert_eq!(
-        (&p1["version"], &p1["signature_status"]),
-        (&json!("1.0.0"), &json!("signed"))
-    );
+    assert_eq!(p1["version"], "1.0.0");
     let ei = json!({ "preparation_id": p1["preparation_id"], "consent_token": p1["consent_token"], "grants": [] });
     let (st_i1, bi1) = env
         .post("/api/v1/plugin-installations", "\"0\"", "ie1", ei)
@@ -759,7 +678,7 @@ async fn repositories_install_and_upgrade_signed_package_end_to_end() {
         .await;
     let if_rev2 = format!("\"{}\"", det2["revision"].as_i64().unwrap());
 
-    let idx2 = json!({ "schema_version": 1, "plugins": [cat_item("org.example.mkt", "Market", "1.1.0", format!("http://{a}/m2.cmplugin"), Some(format!("http://{a}/m2.minisig")), sha256_hex(&pkg2))] });
+    let idx2 = json!({ "schema_version": 1, "plugins": [cat_item("org.example.mkt", "Market", "1.1.0", format!("http://{a}/m2.cmplugin"), sha256_hex(&pkg2))] });
     srv.set_route(
         "/index.json",
         "application/json",
@@ -776,10 +695,7 @@ async fn repositories_install_and_upgrade_signed_package_end_to_end() {
         .await;
     assert_eq!(st_up, StatusCode::ACCEPTED, "{bup:?}");
     let up = &bup["data"]["result"];
-    assert_eq!(
-        (&up["version"], &up["signature_status"]),
-        (&json!("1.1.0"), &json!("signed"))
-    );
+    assert_eq!(up["version"], "1.1.0");
     let eu = json!({ "preparation_id": up["preparation_id"], "consent_token": up["consent_token"], "grants": [], "state_policy": "preserve", "target_config_digest": up["config_diff"]["target_config_digest"] });
     let (st_ue, bue) = env
         .post(
@@ -793,5 +709,14 @@ async fn repositories_install_and_upgrade_signed_package_end_to_end() {
         (st_ue, &bue["data"]["state"]),
         (StatusCode::ACCEPTED, &json!("succeeded"))
     );
-    assert_eq!(env.plugin("org.example.mkt").await["version"], "1.1.0");
+    let current = env.plugin("org.example.mkt").await;
+    assert_eq!(current["version"], "1.1.0");
+    assert_eq!(current["package_hash"], sha256_hex(&pkg2));
+    let stored = env
+        .state
+        .store()
+        .get_plugin_version("org.example.mkt", current["package_hash"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.package_source, "repository");
 }

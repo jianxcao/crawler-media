@@ -96,6 +96,18 @@ pub(crate) fn create(
     Ok((media, subscribe))
 }
 
+/// The predecessor's decision guard protects the follow-up and its consent.
+/// Persist its Jobs intent now so it can be synchronized outside that guard.
+pub(crate) fn create_followup_with_pending_jobs(
+    store: &crate::Store,
+    incoming: Media,
+    mut subscribe: Subscribe,
+) -> Result<Subscribe, CreateError> {
+    let (_media, creation, _) = stage_store_creation(store, incoming, &mut subscribe, None)?;
+    store.finalize_subscribe_creation(&creation)?;
+    Ok(subscribe)
+}
+
 fn stage_store_creation(
     store: &crate::Store,
     incoming: Media,

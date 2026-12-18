@@ -159,6 +159,9 @@ pub(crate) fn reconcile_drain_effects(
         return Ok(());
     }
     let _ = crate::download_service::reconcile_pending_operations(state, now);
+    if let Err(error) = reconcile_task_cleanup_step(state) {
+        tracing::warn!(%error, "Could not read pending plugin task cleanup");
+    }
     reconcile_task_step(state)?;
     reconcile_pending_commands_step(state)?;
     reconcile_unresolved_step(state)?;
@@ -307,6 +310,56 @@ fn reconcile_draining_plugins_step(state: &ApiState) -> Result<(), PluginService
         tracing::warn!(%error, "could not publish registry after draining plugins");
     }
     Ok(())
+}
+
+fn reconcile_task_cleanup_step(state: &ApiState) -> Result<(), StoreError> {
+    let after = *state.plugins.task_cleanup_cursor().lock();
+    let mut batch = state.store.pending_plugin_task_cleanup(after, PAGE_SIZE)?;
+    if batch.is_empty() && after.is_some() {
+        batch = state.store.pending_plugin_task_cleanup(None, PAGE_SIZE)?;
+    }
+    *state.plugins.task_cleanup_cursor().lock() = batch.last().copied();
+    cleanup_plugin_tasks(state, batch);
+    Ok(())
+}
+
+/// A missing Jobs definition also satisfies the obligation: a previous attempt
+/// may have committed deletion and crashed before its App acknowledgement.
+pub(super) fn cleanup_plugin_tasks(state: &ApiState, ids: impl IntoIterator<Item = uuid::Uuid>) {
+    let mut ids = ids.into_iter().peekable();
+    if ids.peek().is_none() || !state.instance_writable() || state.write_gate.is_closed() {
+        return;
+    }
+    let confirmed = {
+        let queue = match state.jobs.acquire() {
+            Ok(queue) => queue,
+            Err(error) => {
+                tracing::warn!(%error, "Plugin task cleanup awaits Jobs admission");
+                return;
+            }
+        };
+        let mut confirmed = Vec::new();
+        for binding in ids {
+            let id = domain::PluginTaskBindingId::from_uuid(binding);
+            match queue.delete_def(jobs::JobIdentity::plugin_task(id)) {
+                Ok(_) => confirmed.push(binding),
+                Err(error) => {
+                    tracing::warn!(binding_id = %binding, %error, "Plugin task cleanup remains pending")
+                }
+            }
+        }
+        confirmed
+    };
+    if !confirmed.is_empty()
+        && let Err(error) = super::service::run_foreground_app_tx(state, false, |app| {
+            for &binding in &confirmed {
+                app.acknowledge_plugin_task_cleanup(binding)?;
+            }
+            Ok(())
+        })
+    {
+        tracing::warn!(%error, "Plugin task cleanup acknowledgement remains pending");
+    }
 }
 
 fn reconcile_task_step(state: &ApiState) -> Result<(), PluginServiceError> {

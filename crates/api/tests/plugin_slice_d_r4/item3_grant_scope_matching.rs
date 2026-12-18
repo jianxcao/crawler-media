@@ -73,7 +73,7 @@ async fn slice_d_r4_item3a_store_require_grant_semantic_site_and_trimmed_uuid_ma
             "sensitive": false
         }
     ]);
-    let detail = env.install_pkg(&zip, None, grants).await;
+    let detail = env.install_pkg(&zip, grants).await;
     let rev_dis = detail["revision"].as_i64().unwrap();
 
     // Also add library & subscribe command grants via store replace_plugin_grants to test all 3 UUID kinds!
