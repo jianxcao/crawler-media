@@ -180,6 +180,11 @@ fn serve_ws(
     log: Arc<Mutex<Vec<String>>>,
     cmd_log: Arc<Mutex<Vec<Value>>>,
 ) {
+    if mode == "redirect_loader" {
+        // The redirect fixture models immediate CDP events, not TCP delayed
+        // ACKs for multiple tiny WebSocket frames. Keep the same 250ms deadline.
+        stream.set_nodelay(true).unwrap();
+    }
     let mut socket = tungstenite::accept(stream).unwrap();
     let mut cookie = false;
     let mut network = false;
@@ -282,7 +287,12 @@ fn response(command: &Value, mode: &str, authenticated: bool, polls: &mut usize)
         }
         "Runtime.evaluate" if command["params"]["expression"] == "document.readyState" => {
             *polls += 1;
-            let state = if mode == "dom_ready_stalled_subresource" {
+            let state = if mode == "redirect_loader" {
+                // This fixture already emitted the redirected loader's load
+                // event. Don't inject the generic delayed-readiness polls;
+                // goto must still match that event to the active loader.
+                "complete"
+            } else if mode == "dom_ready_stalled_subresource" {
                 "interactive"
             } else if mode == "loading" || (mode != "success" && *polls < 3) {
                 "loading"
