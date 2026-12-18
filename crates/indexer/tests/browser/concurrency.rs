@@ -298,12 +298,23 @@ fn cousin_and_cross_level_subdomains_are_serialized() {
 
 #[test]
 fn waiting_beyond_the_queue_cap_is_busy_before_navigation() {
+    use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
-    struct BlockPage;
+    struct BlockPage {
+        entered: mpsc::Sender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
     impl PageSession for BlockPage {
         fn goto(&self, _: &str) -> Result<(), IndexerError> {
-            std::thread::sleep(Duration::from_millis(200));
+            self.entered
+                .send(())
+                .expect("test still waiting for navigation");
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test releases the first navigation");
             Ok(())
         }
         fn set_site_cookies(&self, _: &str, _: &str) -> Result<(), IndexerError> {
@@ -314,12 +325,18 @@ fn waiting_beyond_the_queue_cap_is_busy_before_navigation() {
         }
     }
 
+    let (entered, navigation_started) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Arc::new(Mutex::new(released));
     let opened_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let opened_count_c = opened_count.clone();
 
     let browser = Browser::with_opener(BrowserConfig::enabled_for_test(), move |_| {
         opened_count_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Arc::new(BlockPage) as Arc<dyn PageSession>)
+        Ok(Arc::new(BlockPage {
+            entered: entered.clone(),
+            release: released.clone(),
+        }) as Arc<dyn PageSession>)
     })
     .with_max_sessions(1)
     .with_render_deadline(Duration::from_secs(2))
@@ -341,7 +358,9 @@ fn waiting_beyond_the_queue_cap_is_busy_before_navigation() {
         b1.render(&req)
     });
 
-    std::thread::sleep(Duration::from_millis(20));
+    navigation_started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first navigation holds the only browser slot");
 
     let b2 = browser.clone();
     let res2 = b2.render(&FetchRequest {
@@ -355,6 +374,7 @@ fn waiting_beyond_the_queue_cap_is_busy_before_navigation() {
         cdp_url: Some("http://127.0.0.1:9222".into()),
     });
 
+    release.send(()).unwrap();
     assert!(h1.join().unwrap().is_ok());
     assert!(matches!(res2, Err(IndexerError::BrowserBusy)));
     assert_eq!(opened_count.load(std::sync::atomic::Ordering::SeqCst), 1);

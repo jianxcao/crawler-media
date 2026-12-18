@@ -339,36 +339,101 @@ async fn recover_committed_reclassification(reassign: bool) {
 
     let client = std::sync::Arc::new(downloader::QbitDownloader::connect(h.qb.config()).unwrap());
     h.restart(client);
+    let review_ids = |now_ms| {
+        h.state
+            .store()
+            .due_subscribe_coverage_reviews(now_ms, 16, None)
+            .unwrap()
+            .into_iter()
+            .map(|review| review.id)
+            .collect::<Vec<_>>()
+    };
+    let original = review_ids(1000);
     assert_eq!(
-        h.state
-            .store()
-            .due_subscribe_coverage_reviews(1000, 16, None)
-            .unwrap()
-            .len(),
-        1
+        original.len(),
+        1,
+        "reassign={reassign}: review survived restart"
     );
-    for _ in 0..2 {
-        let response = h
-            .app
-            .clone()
-            .oneshot(request(
-                "POST",
-                "/api/v1/jobs/tick?now=1",
-                Some(TOKEN),
-                json!(null),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(state_of(&h, id), "active");
-        assert_eq!(search_def_enabled(&h, id), Some(true));
+
+    // Model a temporary conflicting deletion reservation on the fresh state.
+    // No deletion runs; the first recovery tick must durably defer this review.
+    if reassign {
+        let guard = h.state.subscribe_guard(id);
+        let _lock = guard.lock();
+        h.state.mark_subscribe_deleting(id);
     }
-    assert!(
-        h.state
-            .store()
-            .due_subscribe_coverage_reviews(1000, 16, None)
-            .unwrap()
-            .is_empty()
+    let mut now = 1;
+    tick_coverage_recovery(&h, now, reassign).await;
+    if reassign {
+        let guard = h.state.subscribe_guard(id);
+        let _lock = guard.lock();
+        h.state.clear_subscribe_deleting(id);
+        assert_eq!(
+            state_of(&h, id),
+            "completed",
+            "the temporary deletion reservation must defer reactivation"
+        );
+    }
+
+    // A tick can defer work; use its logical clock rather than sleeping.
+    // A completed subscription must retain this exact deferred review. An
+    // active one may still owe the ACK or the independent Jobs synchronization.
+    for _ in 0..5 {
+        let status = state_of(&h, id);
+        let remaining = review_ids(i64::MAX);
+        if status == "active" && remaining.is_empty() && search_def_enabled(&h, id) == Some(true) {
+            break;
+        }
+        assert!(
+            matches!(status.as_str(), "completed" | "active"),
+            "reassign={reassign} now={now}: unexpected state {status}"
+        );
+        if status == "completed" || !remaining.is_empty() {
+            assert_eq!(
+                remaining, original,
+                "reassign={reassign} now={now}: deferred review must remain durable"
+            );
+            assert!(
+                review_ids(now * 1000).is_empty(),
+                "reassign={reassign} now={now}: retained review did not defer"
+            );
+        }
+        now += 30;
+        tick_coverage_recovery(&h, now, reassign).await;
+    }
+    for pass in ["recovered", "idempotent"] {
+        assert_eq!(
+            state_of(&h, id),
+            "active",
+            "reassign={reassign} now={now} {pass}: review must reactivate the subscription"
+        );
+        assert_eq!(search_def_enabled(&h, id), Some(true));
+        assert!(
+            review_ids(i64::MAX).is_empty(),
+            "reassign={reassign} now={now} {pass}: original review must be acknowledged"
+        );
+        if pass == "recovered" {
+            tick_coverage_recovery(&h, now, reassign).await;
+        }
+    }
+}
+
+async fn tick_coverage_recovery(h: &Harness, now: i64, reassign: bool) {
+    let response = h
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/api/v1/jobs/tick?now={now}"),
+            Some(TOKEN),
+            json!(null),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "reassign={reassign} now={now}: recovery tick failed"
     );
 }
 

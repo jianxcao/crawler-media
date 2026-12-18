@@ -208,12 +208,16 @@ fn cancelled_read_holds_capacity_until_worker_finishes() {
         .set_capacity(std::num::NonZeroUsize::new(1).unwrap())
         .unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let holder_readers = readers.clone();
     let holder = std::thread::spawn(move || {
-        let _lease = readers.try_checkout().unwrap();
+        let _lease = holder_readers.try_checkout().unwrap();
         tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        released
+            .recv_timeout(Duration::from_secs(10))
+            .expect("test releases the held App reader");
     });
-    rx.recv().unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -224,12 +228,31 @@ fn cancelled_read_holds_capacity_until_worker_finishes() {
             let provider = provider.clone();
             async move { provider.get_user(user).await }
         });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // The worker has taken its BlockingBudget permit and entered the real App reader queue.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while readers.waiting() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("first lookup reaches the occupied reader pool");
         assert_eq!(budget.available_permits(), 0);
-        assert!(provider.get_user(user).await.is_err());
+
         task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(readers.waiting(), 1, "blocking worker is still waiting");
         assert_eq!(budget.available_permits(), 0);
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        let err = provider.get_user(user).await.unwrap_err();
+        assert_eq!(err, api::blocking_budget::BlockingError::Busy.to_string());
+
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while budget.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("blocking worker has returned its permit after reader release");
         assert_eq!(budget.available_permits(), 1);
         assert!(provider.get_user(user).await.unwrap().is_some());
     });
