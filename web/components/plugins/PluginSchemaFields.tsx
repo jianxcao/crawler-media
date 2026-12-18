@@ -147,6 +147,16 @@ export function ObjectFieldsGroup({
               className="space-y-3 rounded-xl border border-white/10 bg-white/[0.02] p-3.5"
             >
               <legend className="px-1 text-sub font-semibold text-[var(--text)]">{label}</legend>
+              {!isReq && editable && isPlainObject(rawVal) && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => onSetPath(segs, undefined)}
+                  className="rounded px-1 text-caption text-[var(--text-muted)] underline disabled:opacity-50"
+                >
+                  清除 {label}
+                </button>
+              )}
               {prop.description && (
                 <p className="text-caption text-[var(--text-faint)]">{prop.description}</p>
               )}

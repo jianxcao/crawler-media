@@ -574,3 +574,100 @@ test("R12-F3: PluginSchemaForm, BoostConfig, and CheckinConfig render stale save
     clearFederationCache();
   }
 });
+
+test("round35_preserve_explicit_values on unrelated edits and resave", async () => {
+  const schema = {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      label: { type: "string" },
+      mode: { type: "string", enum: ["", "auto"], default: "auto" },
+      options: { type: "object", additionalProperties: false, properties: { report: { type: "boolean" } } },
+      filters: { type: "object", additionalProperties: false, properties: { names: { type: "array", items: { type: "string" } } } },
+    },
+  };
+  const initial = { label: "old", mode: "", options: { report: false }, filters: { names: [] } };
+  const saves: Array<Record<string, unknown>> = [];
+  const form = (values: Record<string, unknown>) => (
+    <PluginSchemaForm
+      schema={schema}
+      values={values}
+      editable
+      sites={[]}
+      downloaders={[]}
+      onSave={async (next) => { saves.push(next); }}
+    />
+  );
+  try {
+    const view = render(form(initial));
+    fireEvent.change(screen.getByLabelText("label"), { target: { value: "new" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => assert.equal(saves.length, 1));
+    assert.deepEqual(saves[0], { ...initial, label: "new" });
+    view.rerender(form(saves[0]));
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => assert.equal(saves.length, 2));
+    assert.deepEqual(saves[1], saves[0]);
+
+    // Unset is a distinct select option from the legitimate empty enum value.
+    const unset = screen.getByRole("option", { name: "自动 / 默认" }) as HTMLOptionElement;
+    fireEvent.change(screen.getByLabelText("mode"), { target: { value: unset.value } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => assert.equal(saves.length, 3));
+    assert.deepEqual(saves[2], { label: "new", options: initial.options, filters: initial.filters });
+
+    // Choosing the empty enum from the default state is also an explicit value.
+    view.rerender(form({ label: "original" }));
+    fireEvent.change(screen.getByLabelText("mode"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => assert.equal(saves.length, 4));
+    assert.deepEqual(saves[3], { label: "original", mode: "" });
+  } finally {
+    cleanup();
+  }
+});
+
+test("round35_clear_optional_sibling preserves explicit values until the whole object is removed", async () => {
+  const schema = {
+    type: "object",
+    properties: {
+      options: {
+        title: "Options",
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          nickname: { type: "string", minLength: 1 },
+          report: { type: "boolean" },
+          names: { type: "array", items: { type: "string" } },
+        },
+      },
+    },
+  };
+  const initial = { options: { nickname: "x", report: false, names: [] } };
+  const saves: Array<Record<string, unknown>> = [];
+  const form = (values: Record<string, unknown>) => (
+    <PluginSchemaForm
+      schema={schema}
+      values={values}
+      editable
+      sites={[]}
+      downloaders={[]}
+      onSave={async (next) => { saves.push(next); }}
+    />
+  );
+  try {
+    const view = render(form(initial));
+    fireEvent.change(screen.getByLabelText("nickname"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => assert.equal(saves.length, 1));
+    assert.deepEqual(saves[0], { options: { report: false, names: [] } });
+
+    view.rerender(form(saves[0]));
+    fireEvent.click(screen.getByRole("button", { name: "清除 Options" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => assert.equal(saves.length, 2));
+    assert.deepEqual(saves[1], {});
+  } finally {
+    cleanup();
+  }
+});

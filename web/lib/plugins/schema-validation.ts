@@ -257,6 +257,18 @@ function isEffectivelyEmptyOptionalObject(
     const cp = mergeSchemaNode(rawChildProp, defs, depth + 1);
     const cv = obj[ck];
     const initVal = initialObj?.[ck];
+    // Preserve explicit saved values, not defaults materialized by the draft.
+    // Clearing an optional sibling is not intent to clear its entire object.
+    // An intentionally cleared required anchor retains the existing collapse rule.
+    if (
+      (!hasClearedField || nonBoolReqKeys.length === 0) &&
+      initialObj !== undefined &&
+      Object.hasOwn(initialObj, ck) &&
+      ((cp.type === "boolean" && cv === false) ||
+        (cp.type === "array" && Array.isArray(cv) && cv.length === 0 && jsonValuesEqual(cv, initVal)))
+    ) {
+      return false;
+    }
     if (
       isChildFieldEmpty(
         cv,
@@ -661,6 +673,7 @@ export function validateAndNormalizeObject(
       prop.type === "string" &&
       !isReq &&
       val === "" &&
+      !(Array.isArray(prop.enum) && prop.enum.includes("")) &&
       ((prop.minLength ?? 0) > 0 ||
         prop.pattern !== undefined ||
         (prop.patterns?.length ?? 0) > 0 ||
