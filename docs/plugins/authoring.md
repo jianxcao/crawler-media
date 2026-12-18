@@ -1,5 +1,6 @@
 # 插件作者与组件 API 契约
 
+> [插件发布与配置约束](../adr/0013-wasm-plugin-runtime.md#插件不使用密钥) 适用于正式包、开发包和示例。插件只声明普通配置，Site 凭据由宿主管理。
 > 状态：Phase 1 已实施并接入（WASM Component ABI `crawler:plugin@1.0.0`、`.cmplugin` 打包器与开发者 CLI `tools/plugin`、第一方与示例插件均已交付；Phase 2 扩展见[实施状态](implementation-status.md)）。
 > 配套：[总体设计](../superpowers/specs/2026-11-03-plugin-system-design.md)、[管理界面与 HTTP API](ui-and-api.md)、[React前端编写与SDK](frontend.md)、[实施计划](../superpowers/plans/2026-11-03-plugin-system-plan.md)。本文定义作者契约，不把提案接口写成仓库现有能力。
 
@@ -17,7 +18,7 @@
 | 插件自己的后台操作入口 | `endpoint-plugin` | 宿主认证的端点，返回受限 JSON 或 operation-id |
 | 自定义配置、业务详情、仪表盘、侧栏整页 | 独立React/Vite UI、`[ui]`声明，无WIT world | 模块联邦加载受信任前端代码，Host SDK调用宿主；详见[前端合同](frontend.md) |
 
-一个包可以带多个组件，每个组件选择一个精确world；一个组件不通过“推测导出集合”自动获得其他world。组件各自拥有权限上限。无凭据包可共享global KV；凭据绑定包只能在宿主`security_scope=(site_id,credential_epoch)`内共享KV/blob、配置秘密、读取视图、operation结果和guest输出；A域数据不能被B域/global任务/低权限endpoint取回。人工替换凭据或URL换域，正常同Site会话刷新不换域。凭据包整体出站只允许当前域的Admin授权目的地；不能用拆组件或跨调用保存数据规避。
+一个包可以带多个组件，每个组件选择一个精确world；一个组件不通过“推测导出集合”自动获得其他world。组件各自拥有权限上限。无凭据包可共享global KV；凭据绑定包只能在宿主`security_scope=(site_id,credential_epoch)`内共享KV/blob、读取视图、operation结果和guest输出；A域数据不能被B域/global任务/低权限endpoint取回。人工替换凭据或URL换域，正常同Site会话刷新不换域。凭据包整体出站只允许当前域的Admin授权目的地；不能用拆组件或跨调用保存数据规避。
 
 Indexer 只负责获取与解析 Torrent；Check-in 是独立 Plugin 能力，不作为搜索的隐式副作用。内置 Indexer、Downloader、Library 等仍是宿主模块。简单站点优先声明式 profile；必须执行站点逻辑时再编写 WASM。上段凭据域/出站约束作用于后端WASM，不作用于浏览器中已信任的联邦JS；UI是当前Admin账号级信任，不能用声明的SDK能力证明其隔离。
 
@@ -37,7 +38,6 @@ org.example.site-tools-1.0.0.cmplugin        # 有上限的 ZIP；不直接执�
 ├── README.md
 ├── LICENSE
 └── icon.png                               # 可选，宿主重新解码
-org.example.site-tools-1.0.0.cmplugin.minisig # 对包原始字节签名，包外携带
 ```
 
 插件 `version` 是发布版本；`api` 是精确 WIT 包版本。`api = "1.0.0"` 只接受 `crawler:plugin@1.0.0`，不接受 `^1.0`、区间、缺省版本或“尽力兼容”。宿主发行版公布允许的 `(api, world)` 集合，未列入即拒绝安装；不建设双 MAJOR 适配层。新增、删除、修改导出都重新发布精确契约。
@@ -117,7 +117,7 @@ kv_bytes = 1048576
 | `ui` | 可选React联邦声明；精确contract/React版本、remote_name、entry、asset_manifest、capabilities、surfaces，完整闭集见[前端§3](frontend.md#3-包入口和版本) |
 | `limits` | 正整数申请值；执行取宿主默认/封顶与申请的较小值，不得借配置扩大；fuel 是指令预算，示例数值需实测校准，epoch/wall 是墙钟截止而非 CPU 计时 |
 
-`indexers`描述含`{id,name,kind,capabilities,site_schema}`；capabilities是`search/rss/detail/resolve-download/user-stats/categories`的闭集。`maintenance`含`{id,actions}`，actions为`verify-session/check-in`；Site能力目录合并两类已注册能力。`endpoints`含`{id,method,path,auth,input_schema,capabilities}`，capabilities是组件已声明read/command能力的子集，也是API key可获委托的上限；auth只允许`admin/user/apikey`，apikey只接收header token，不接受query token，禁止public。声明中没有Cookie、CDP endpoint、Downloader密码、任意shell、cron或内联JavaScript；前端JS只在声明并验签的UI产物中。
+`indexers`描述含`{id,name,kind,capabilities,site_schema}`；capabilities是`search/rss/detail/resolve-download/user-stats/categories`的闭集。`maintenance`含`{id,actions}`，actions为`verify-session/check-in`；Site能力目录合并两类已注册能力。`endpoints`含`{id,method,path,auth,input_schema,capabilities}`，capabilities是组件已声明read/command能力的子集。auth 只允许 `admin` 或 `user`，由宿主检查登录主体和对象权限，禁止 public。声明中没有Cookie、CDP endpoint、Downloader密码、任意shell、cron或内联JavaScript；前端JS只在声明并校验完整性的UI产物中。
 
 ### 2.2 配置 schema
 
@@ -139,7 +139,7 @@ kv_bytes = 1048576
 
 宿主支持有界 object/array、string、boolean、integer、number、enum、required、长度/数值范围和本地 `$defs/$ref`；拒绝远程引用和递归 schema。`x-ui` 是固定组件提示，不影响权限。后端和前端使用同一校验规则，默认值只在首次创建时显式物化；更新时缺失字段报错，不从旧版本配置补值。Site ID/Downloader ID 选择器只展示已授权范围，保存时再次检查。
 
-秘密值保存在宿主凭据槽位；插件配置仅持有槽位引用，`config.get` 返回非秘密配置。管理 API 写秘密使用 `keep/replace/clear` 显式动作，读取仅返回 `configured`。`format: password` 不是安全能力，也不意味着插件可以读到密码。配置 schema 不匹配的新包不能直接激活。
+插件配置仅包含普通字段，`config.get` 返回按 schema 校验后的值。需要访问 Site 时，由管理员在宿主中选择 Site 并授权，宿主负责注入凭据。配置 schema 不匹配的新包不能直接激活。
 
 ## 3. 权限、主体和调用上下文
 
@@ -147,7 +147,6 @@ kv_bytes = 1048576
 
 后端WASM有效能力 = 包声明 ∩ 组件声明 ∩ Admin实际授权 ∩ 当前主体权限 ∩ 当前调用上下文 ∩ 尚未撤销的scope。前端SDK有效业务能力 = ui.capabilities ∩ Admin业务grant ∩ 当前User ACL ∩ 对象scope/lifecycle；UI-only没有WASM组件，不要求不存在的组件声明。按包 digest 的前端代码信任是独立加载条件，不授予业务能力。插件后台任务使用专属系统主体；endpoint和UI派生命令保留已认证请求主体，不能自报user_id改变身份。
 
-apikey endpoint使用宿主固定的EndpointKey主体（key_id+issuer_user_id），委托记录包含endpoint_ids、capabilities、object_scope和expiry。有效权限还必须与当前issuer权限交集，不能把key调用改成全局system；读取operation只限原key主体，轮换不继承。主体/委托由管理API签发，guest不接收secret或自造issuer。
 
 | 权限族 | scope 与边界 |
 |---|---|
@@ -447,7 +446,7 @@ RSS 使用相同标准输出，默认 HTTP；浏览器路径必须在 descriptor
 2. 将策略、解析、成功判定写成纯函数，覆盖正常/空值/畸形/截断/未知字段；只在导出入口调用宿主能力。
 3. 使用未来 SDK harness 注入 HTTP、Browser、读取视图、时钟和 command 收据，验证可观察输出与副作用，不断言私有函数或 mock 次数。
 4. 用正式精确 WIT 生成组件，检查真实 imports、world 与 manifest；在沙箱实例执行资源/取消/越权测试。
-5. 打包签名，在独立测试数据目录侧载；确认 Gate、unknown 对账、停用和更新代次正确，再发布。
+5. 打包并核对摘要，在独立测试数据目录侧载；确认 Gate、unknown 对账、停用和更新代次正确，再发布。
 
 需要业务UI的作者同时按[React前端合同](frontend.md#8-作者编写开发与实际示例)编写独立工程；完整Config/Page/Dashboard/AppPage可复用宿主SDK。`scaffold --ui react`可与`--world`组合，UI-only省略world；后端任务无需打开页面也能运行。开发者 CLI（`tools/plugin`，集成于 `crawler-media plugin` 子命令）提供如下可执行命令：
 
@@ -458,11 +457,10 @@ crawler-media plugin validate ./traffic-policy
 crawler-media plugin test ./traffic-policy --offline
 crawler-media plugin build ./traffic-policy
 crawler-media plugin pack ./traffic-policy --output /tmp/traffic-policy.cmplugin
-crawler-media plugin sign /tmp/traffic-policy.cmplugin --key /path/to/publisher.key
 crawler-media plugin dev ./traffic-policy --instance http://127.0.0.1:18765
 ```
 
-`dev`必须仍走管理API的认证、开发模式、manifest、权限和包级前端UI信任检查，不能绕过签名政策或扩大后端网络；只发布完整验证后的新generation。UI watch-build产物重新打包，已加载联邦页面需完整刷新，不承诺任意JS热卸载；正式宿主不直连开发服务器。签名私钥不进入仓库、不进入插件包、不进入宿主配置。实现时模板须锁定Rust/WIT及前端工具链，并提供可复现构建记录与包hash。
+`dev`必须仍走管理API的认证、开发模式、manifest、权限和包级前端UI信任检查，不能绕过包校验或扩大后端网络；只发布完整验证后的新generation。UI watch-build产物重新打包，已加载联邦页面需完整刷新，不承诺任意JS热卸载；正式宿主不直连开发服务器。实现时模板须锁定Rust/WIT及前端工具链，并提供可复现构建记录与包hash。
 
 ### 8.2 发布前行为测试矩阵
 
@@ -483,11 +481,11 @@ crawler-media plugin dev ./traffic-policy --instance http://127.0.0.1:18765
 
 普通 cargo 测试使用 fake Browser/HTTP，不访问外网、不启动 Chromium。真实浏览器网络隔离验收放在独立 E2E 环境，不能以 fake 测试代替；仓库 build/test 仍遵守单进程 `/tmp/cm-cargo.lock`、`TMPDIR=/tmp`、`-j8` 与 `--test-threads=8`。
 
-### 8.3 安装、签名、升级和数据
+### 8.3 安装、完整性校验、升级和数据
 
-发布物先计算整个 `.cmplugin` 的 SHA-256；可选使用已钉扎 Ed25519/minisign 发布者密钥签名。仓库索引提供 id/version/hash/download URL（以及可选 signature_url），宿主独立校验包体与 SHA-256；若提供签名，则必须通过已信任公钥验签。若需启用签名校验，首次信任由 Admin 明确导入/核验公钥，不把远程索引自报的新公钥自动当可信；撤销的密钥不再激活对应包。
+发布物先计算整个 `.cmplugin` 的 SHA-256。仓库索引提供 id、version、hash 和下载 URL。宿主校验来源、包体与 SHA-256，摘要不符时拒绝安装。摘要不能证明发布者身份。
 
-解包拒绝绝对路径、`..`、符号链接、重复路径、大小写碰撞与未声明可执行文件；限制条目数、单文件/总解压大小和压缩比。UI 所有 chunks/CSS/资产随包共同校验，不借业务 endpoint 返回脚本。即使签名正确也只证明发布者和完整性，不证明代码安全；后端权限/world/出站策略仍强制执行。已签名包可在安装/升级时按确认自动信任 UI，未签名仓库包与本地上传包必须在安装后由 Admin 经密码重新鉴权（`plugin-ui-trust`）按包 digest 显式授予 UI 执行信任。
+解包拒绝绝对路径、`..`、符号链接、重复路径、大小写碰撞与未声明可执行文件；限制条目数、单文件/总解压大小和压缩比。UI 所有 chunks/CSS/资产随包共同校验，不借业务 endpoint 返回脚本。宿主继续执行后端权限、world 与出站策略检查。所有来源的插件 UI 均需 Admin 经 `plugin-ui-trust` 重新鉴权并按包摘要显式授权。
 
 升级先并排校验新包、精确 API/world、权限差异、配置 schema 与 `state_schema`（即主设计 state-version），再进行明确激活。权限增加必须重新授予。state schema 相同且新配置验证通过可复用已有数据；state schema 不同则拒绝保留 KV 激活，必须由 Admin 导出后明确清空重置或取消升级。没有 `lifecycle.migrate`、自动 DB migration、旧字段 fallback 或静默清空 KV；不通过外置迁移工具形成另一套自动兼容流程。
 

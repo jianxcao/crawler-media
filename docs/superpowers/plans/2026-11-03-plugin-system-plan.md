@@ -1,11 +1,13 @@
 # 插件系统实施计划
 
+> 这份早期计划仅用于追溯。后续开发以 [ADR-0013](../../adr/0013-wasm-plugin-runtime.md#插件不使用密钥) 和[实施状态](../../plugins/implementation-status.md) 为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 > 状态：2026-11-04 P0 已完成实现、验证和源码审查，P1 开始实施；其余阶段待实施。复选框不代表整个插件系统已可用，实际边界及过程偏差见[实施状态](../../plugins/implementation-status.md)。设计时的现存落点以 `52522549` 为基线。
 
 **Goal:** 交付可编写、安装、授权、运行和诊断的插件系统，完整覆盖自定义Site、PT搜索与Subscribe中间干预、CDP搜索/签到、刷流闭环，以及独立React插件UI和宿主前端SDK。
 
-**Architecture:** 后端WASM Component的同步隔离运行时通过类型化port调宿主，业务写走持久command，读写复用现有Store/Jobs边界。前端独立React/Vite产物随签名包发布，通过模块联邦加载四类surface并注入版本化Host SDK；前端是当前Admin明确授权的同页面代码，与WASM隔离分开。第一方签到/刷流同样交付独立UI。
+**Architecture:** 后端WASM Component的同步隔离运行时通过类型化port调宿主，业务写走持久command，读写复用现有Store/Jobs边界。前端独立React/Vite产物随插件包发布，通过模块联邦加载四类surface并注入版本化Host SDK；前端是当前Admin明确授权的同页面代码，与WASM隔离分开。第一方签到/刷流同样交付独立UI。
 
 **Tech Stack:** Rust 2024、SQLite/现有ReaderPool与Writers、Wasmtime/WIT（P0验证并精确锁版本）、现有Browser/CDP、React/Vite/TS/pnpm、`@module-federation/vite`及配套runtime（P6.1验证并锁版本）。
 
@@ -83,10 +85,10 @@ P0 当前可执行 WASM Hook 只有 `search.after`；其他 world/service 的 WI
 - [ ] 实现invoke/input/output校验、grants与subject交集，业务write只T/E返回operation；F/G/N写入返回wrong-context。fake外部副作用在guest结束后由独立worker运行。
 - [ ] Red：凭据域A写入KV/blob/operation/输出，B域及global调用都不能读取；人工换凭据生成新域，正常同域session刷新不换。实现宿主security_scope贯穿全部读取/持久状态/输出，标准候选释放边界与Provider信任限制在授权UI可见。
 - [ ] Red：install在解包/DB登记/active指针各崩溃点可恢复；disable在途返回draining；旧实例卡住不显示disabled；重启先应用禁用意图。
-- [ ] 实现签名/包预检、prepare-consent、配置revision、state_schema一致升级与不一致明确reset、卸载保留业务事实。文件IO与编译全在writer外。
+- [ ] 实现包完整性预检、prepare-consent、配置revision、state_schema一致升级与不一致明确reset、卸载保留业务事实。文件IO与编译全在writer外。
 - [ ] 定向运行`cargo test -j8 -p store --test plugin_operations -- --test-threads=8`与`-p api --test plugin_lifecycle`（均TMPDIR=/tmp且同锁）；green后review/commit。
 
-验收：可离线安装一个默认停用的签名包，授权/配置/启停的持久状态可查询；不确定业务结果不被标成未执行。
+验收：可离线安装一个默认停用的插件包，授权/配置/启停的持久状态可查询；不确定业务结果不被标成未执行。
 
 ## P2：Site Provider、HTTP/CDP与签到插件
 
@@ -158,13 +160,13 @@ P0 当前可执行 WASM Hook 只有 `search.after`；其他 world/service 的 WI
 
 文件：新增`sdk/crawler-plugin-sdk/`、`tools/plugin/`、`examples/plugins/{policy,custom-site,checkin,boost}/`；新增`api/src/http/plugins/`、web的`lib/api/plugins.ts`、`components/plugins/`、`app/(app)/settings/plugins/[id]/page.tsx`；修改`web/src/main.tsx`、settings sections、permissions及相关测试。
 
-- [ ] Red：包缺文件、未知manifest字段、越路径/符号链接/压缩炸弹/签名不对/同版本换hash全被拒；schema不兼容不会悄悄迁移；SDK最小example生成组件可装入宿主。
-- [ ] Red：YAML-only/UI-only有效签名包无需WASM可安装；空包拒绝；正常模式离线上传cmplugin+detached minisig成功，未签名正常模式拒绝。示例ID都符合反向域名规则。
-- [ ] CLI完整实现作者文档的scaffold→validate→test→build→pack→sign→dev命令；正式安装使用管理UI/API，本文不新增未定义的CLI install。dev也必须cmplugin与权限，无裸wasm逃逸；示例仓库不包含秘密。
+- [ ] Red：包缺文件、未知manifest字段、越路径/符号链接/压缩炸弹/摘要不符/同版本换hash全被拒；schema不兼容不会悄悄迁移；SDK最小example生成组件可装入宿主。
+- [ ] Red：YAML-only 和 UI-only 有效包无需 WASM 可安装。拒绝空包和摘要不符的包，支持 Admin 离线上传 `.cmplugin`。示例 ID 符合反向域名规则。
+- [ ] CLI完整实现作者文档的scaffold→validate→test→build→pack→dev命令；正式安装使用管理UI/API，本文不新增未定义的CLI install。dev也必须cmplugin与权限，无裸wasm逃逸；示例仓库不包含秘密。
 - [ ] 按UI文档API逐表实现，包含prepare/confirm、操作轮询、grants、任务schedule/run、config validate、审计、hook catalog、scoped endpoint operation查询。
-- [ ] Red：无repo也能导入经指纹确认的公钥并安装签名包；撤销key后拒新激活。state_schema变化没有明确reset/完整target_config不能升级，确认token不覆盖改变后的reset范围；state导出仅原Admin重新鉴权下载，过期失效，不出现在审计/普通operation JSON。
-- [ ] Red：Member直达管理pathname与?tab=lists都不可见且API403；endpoint user/apikey不能读取Admin操作；CSRF/身份/reauth token按当前认证合同处理。
-- [ ] 实现JSON Schema表单、secret keep/replace/clear、CAS409草稿保留、428缺revision、Idempotency-Key、202操作状态；超时保存key查operation不盲发新请求。
+- [ ] Red：state_schema变化没有明确reset/完整target_config不能升级，确认token不覆盖改变后的reset范围；state导出仅原Admin重新鉴权下载，过期失效，不出现在审计/普通operation JSON。
+- [ ] Red：Member直达管理pathname与?tab=lists都不可见且API403；endpoint user不能读取Admin操作；CSRF/身份/reauth token按当前认证合同处理。
+- [ ] 实现JSON Schema表单、CAS409草稿保留、428缺revision、Idempotency-Key、202操作状态；超时保存key查operation不盲发新请求。
 - [ ] UI准确展示未配置/运行/熔断/draining/unknown/Browser不具隔离；搜索轨迹只给有权用户最小原因，Admin诊断才展示更完整数据。
 - [ ] 定向`pnpm --dir web test`筛选对应公开逻辑测试（以package实际命令传参），再lint/typecheck/build串行；Browser视觉E2E只跑本切片必要页面，review/commit。
 
@@ -179,7 +181,7 @@ P0 当前可执行 WASM Hook 只有 `search.after`；其他 world/service 的 WI
 - [ ] 增加测试所需的`tsx`、`jsdom`、`@testing-library/react`并锁版本；`web/test/plugin-ui-env.ts`只负责DOM测试环境，现有node测试保持。增加`test:plugins`脚本：`node --import tsx --test --test-concurrency=1 test/plugin-ui-*.test.ts test/plugin-ui-*.test.tsx`。
 - [ ] Red：作者公开校验入口拒绝未知contract/React版本、缺expose、重复remote_name、UI声明但无entry、清单缺动态chunk；UI-only有效包被接受，空包拒绝。测试使用真实构建夹具，不能只断言JSON字段等于实现常量。
 - [ ] 编写最小四入口React示例，每个入口可读相同Host SDK主题、点击计数正常更新；先确认宿主尚不能加载的失败，再加入federation配置/共享React和UI Kit使路径通过。
-- [ ] `build`编译guest及UI，自动生成闭集资产清单，`pack`拒绝未声明文件；`sign`覆盖全部产物。每个UI包独立lockfile，服务器安装不执行npm。样例禁止第二份React/私有`@/`依赖/全局reset。
+- [ ] `build`编译guest及UI，自动生成闭集资产清单，`pack`拒绝未声明文件，包摘要覆盖全部产物。每个UI包独立lockfile，服务器安装不执行npm。样例禁止第二份React/私有`@/`依赖/全局reset。
 - [ ] 锁内串行跑`pnpm --dir web exec node --import tsx --test test/plugin-ui-contract.test.ts`、`pnpm --dir examples/plugins/checkin/ui build`和`pnpm --dir web build`；记录真实产物路径/工具版本，review后提交。
 
 ### P6.2：信任、descriptor与所有资产的鉴权
@@ -250,7 +252,7 @@ test("retrying a submitted UI action returns the same operation", async () => {
 
 新增：`web/test/plugin-ui-lifecycle.test.tsx`；修改P6.2–P6.4实现、`web/lib/session.tsx`、现有配置/升级对话框。
 
-- [ ] Red：Config在disabled下保存成功；enabled/draining保存409且草稿保留；新schema不兼容、secret keep/replace/clear和revision冲突均走宿主校验；remote不得得到secret明文回填。
+- [ ] Red：Config在disabled下保存成功；enabled/draining保存409且草稿保留；新schema不兼容和revision冲突均走宿主校验。
 - [ ] Red：加载包A后激活包B、退出/降权/切换账号、当前用户撤销UI信任时旧SDK返回host-disposed，迟到import/选择结果不能挂载或提交。跨标签广播和恢复聚焦必须复核服务器descriptor。
 - [ ] 实现surface dispose清理请求/轮询/注册按钮/弹窗/订阅，只停止观察不取消服务端任务；已执行remote的文档按合同完整重载，不能用删除React节点宣称JS已卸载。后台停用不等待离线浏览器。
 - [ ] Red：Cookie被撤销后动态import下一chunk被拒，宿主显示重新登录；服务繁忙不误判登出；失败不换包静默重试；所有SDK错误具有稳定code和明确恢复动作。
@@ -258,12 +260,12 @@ test("retrying a submitted UI action returns the same operation", async () => {
 
 ### P6.6：签到、刷流与作者交付验收
 
-新增：`examples/plugins/boost/ui/`（与checkin相同四入口）、`docs/plugins/frontend-development.md`（实现后实际命令）、`web/test/plugin-ui-business.test.tsx`。修改：示例签名打包流水线、主实施文档与SDK生成文档。
+新增：`examples/plugins/boost/ui/`（与checkin相同四入口）、`docs/plugins/frontend-development.md`（实现后实际命令）、`web/test/plugin-ui-business.test.tsx`。修改：示例打包流水线、主实施文档与SDK生成文档。
 
 - [ ] Red：签到页展示各Site真实receipt、Browser不足/排队/已签到/Unknown；运行一轮产生唯一operation，打开页面或Dashboard不触发签到。
 - [ ] Red：刷流页显示权威used/reserved/retained/uploaded，不把上传量抵扣磁盘；任务删除后文件仍计占用；清理精确文件需宿主预览/确认且保护/引用失败可见。
 - [ ] 接入P2/P4后台闭环；实现React图表/分页表格/筛选/批量操作/进度、Config和Dashboard；自定义Site及搜索策略示例展示SDK复用与后端Hook独立运行。
-- [ ] 从干净作者目录scaffold→test→build→pack→sign→安装→按用户信任→挂载；无后台WASM的UI-only例子也能加载，无UI的YAML/Hook例子仍能用宿主表单。禁止借用宿主node_modules偶然构建成功。
+- [ ] 从干净作者目录scaffold→test→build→pack→安装→按用户信任→挂载；无后台WASM的UI-only例子也能加载，无UI的YAML/Hook例子仍能用宿主表单。禁止借用宿主node_modules偶然构建成功。
 - [ ] 锁内串行运行业务UI定向测试、所有plugin UI测试、lint/typecheck、两个示例与宿主build；构建进程不得并发。真实浏览器用Rust同源资产服务验收，而非只在Vite开发代理下成功。
 - [ ] 对照前端合同§9逐项记录通过证据；缺JS chunk、失效session、契约不符、双tab升级、离线Unknown、深浅/窄屏/键盘都覆盖后review提交。最终全量测试仍只在P8执行一次。
 
@@ -273,9 +275,9 @@ test("retrying a submitted UI action returns the same operation", async () => {
 
 - [ ] Red：ListSync分页受限、aliases kind隔离、重复榜单不重复创建Subscribe、用户删除后ignored意图阻止再建；suggest不会触发下载。
 - [ ] 实现ListProvider/ListSync，身份不确定进入待确认；auto_subscribe走相同服务与所有Gate，不写Store捷径。
-- [ ] Red：Notify channel递归发送被拒；endpoint HTML/Set-Cookie/外站Location被拒；apikey仅header，跨subject operation查询拒绝。
-- [ ] Red：API key只操作显式capabilities/object_scope，签发者停用或降权后执行拒绝；同一issuer的另一key也不能读原key operation，轮换/撤销后旧key失效。持久key主体按key_id+issuer构造，不能退化为system任务身份。
-- [ ] 实现渠道/endpoint/widget固定schema；图片代理签名绑定plugin/generation，撤权不可继续拉图，原public静态图片路由保持public。
+- [ ] Red：Notify channel递归发送被拒；endpoint HTML/Set-Cookie/外站Location被拒；跨subject operation查询拒绝。
+- [ ] 验证宿主登录用户只能访问明确授权的对象。账号停用或降权后执行受限命令应失败，原调用主体不能被替换为系统任务。
+- [ ] 实现渠道/endpoint/widget固定schema；图片代理由宿主校验来源和 plugin/generation，撤权不可继续拉图，原public静态图片路由保持public。
 - [ ] Red：媒体建议不能覆盖既有冲突alias、未opt-in用户没有Playback事件，用户撤销后下一次投递受阻；progress有界合并。
 - [ ] 实现media识别建议/库刷新命令与用户隐私授权；不要把catalog cache当已采用Media事实；green后review/commit。
 

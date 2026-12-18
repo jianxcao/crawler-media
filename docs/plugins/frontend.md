@@ -25,7 +25,7 @@
 
 ## 2. 信任与生命周期边界
 
-同页面 React 联邦组件是**受信任前端代码**。它与宿主共享 DOM、JavaScript 环境和浏览器登录上下文。SDK 包装、CSS Modules、React ErrorBoundary、代码签名均不构成安全沙箱。恶意 JS 仍可能读取浏览器可见的凭据、直接调用当前用户可调用的原生 API、修改 DOM 或向浏览器允许的目的地联网。后端 WASM 的 fuel、Site egress、credential_epoch 与组件 grants 不会自动约束这段 JS。
+同页面 React 联邦组件是**受信任前端代码**。它与宿主共享 DOM、JavaScript 环境和浏览器登录上下文。SDK 包装、CSS Modules、React ErrorBoundary均不构成安全沙箱。恶意 JS 仍可能读取浏览器可见的凭据、直接调用当前用户可调用的原生 API、修改 DOM 或向浏览器允许的目的地联网。后端 WASM 的 fuel、Site egress、credential_epoch 与组件 grants 不会自动约束这段 JS。
 
 因此区分两项授权：后端能力 grant 限制 WASM/带插件归属的业务调用；前端信任表示允许该包代码在**当前 Admin 的登录权限范围**运行。不能承诺“给 UI SDK 只开放搜索，所以这段同页面 JS 只能搜索”。不可信包可以使用宿主声明式表单而不加载其 JS；本版不提供 iframe 隔离运行模式，不把模块联邦包装成隔离方案。
 
@@ -94,15 +94,15 @@ title = "签到概况"
 
 每个 surface 必须 default export 一个接受 `PluginSurfaceProps` 的 React 组件。manifest 指定 expose 后，缺失导出就是该包不完整；没有 Config 时宿主使用 schema 表单，这是显式可选能力，不是兼容 fallback。已声明但加载失败的 Config 显示错误，用户可主动切回宿主表单修复；不吞掉错误。
 
-`asset-manifest.json` 是构建器生成的闭集 `{version:1,files:[{path,sha256,size,content_type}]}`，path 相对包根，包含 entry 及其所有构建产物、动态 chunks、CSS、字体/图片；自身由包签名覆盖，不递归列自己的 hash。sha256 为64位小写hex。只收 `.js/.mjs/.css/.woff2/.png/.jpg/.webp`；不收 HTML、源映射、源码、npm脚本、符号链接或绝对路径。上限：1024文件、单文件8MiB、UI合计32MiB。打包时检查完整引用图；相对 import、CSS url 与字体必须在清单内。该检查用于保证完整性，不能证明任意 JS 不会在运行时生成其他网络地址。
+`asset-manifest.json` 是构建器生成的闭集 `{version:1,files:[{path,sha256,size,content_type}]}`，path 相对包根，包含 entry 及其所有构建产物、动态 chunks、CSS、字体/图片；清单本身包含在包摘要中，不递归列自己的 hash。sha256 为64位小写hex。只收 `.js/.mjs/.css/.woff2/.png/.jpg/.webp`；不收 HTML、源映射、源码、npm脚本、符号链接或绝对路径。上限：1024文件、单文件8MiB、UI合计32MiB。打包时检查完整引用图；相对 import、CSS url 与字体必须在清单内。该检查用于保证完整性，不能证明任意 JS 不会在运行时生成其他网络地址。
 
-宿主解包后复核每项 hash/MIME/大小，使用不可变目录与目录内解析，不运行 npm、不运行插件构建脚本；整个 `.cmplugin` 的 detached 签名覆盖 UI。正式包仅使用宿主分发的入口，不接受 manifest 中的 CDN、任意 URL 或未经验包的 dev server。
+宿主解包后复核每项 hash/MIME/大小，使用不可变目录与目录内解析，不运行 npm、不运行插件构建脚本；包摘要覆盖 UI 产物。正式包仅使用宿主分发的入口，不接受 manifest 中的 CDN、任意 URL 或未经验包的 dev server。
 
 ## 4. 路由与页面实现
 
 | 入口 | 路由/位置 | 宿主与插件分工 |
 |---|---|---|
-| Config | `/plugin-apps/:pluginId?tab=config` 或 `/settings/plugins/:pluginId?tab=config` | 宿主读取 schema/config/revision；remote 编辑非秘密草稿；保存走 `savePluginConfigLive`（运行中自动停用→CAS 保存→重启并恢复任务），secret 在宿主控件单独编辑 |
+| Config | `/plugin-apps/:pluginId?tab=config` 或 `/settings/plugins/:pluginId?tab=config` | 宿主读取 schema/config/revision；remote 编辑普通配置草稿；保存走 `savePluginConfigLive`（运行中自动停用→CAS 保存→重启并恢复任务） |
 | Page | `/plugin-apps/:pluginId?tab=page&view=:surfaceId` 或 `/settings/plugins/:pluginId?tab=page&view=:surfaceId` | 统一详情页主面板，按 `view` 参数或默认主 surface 挂载，并承载插件通过 `registerAction`/`registerTabs` 注册的动作与子页签 |
 | AppPage | `/plugin-apps/:pluginId` 与 `/plugin-apps/:pluginId/:surfaceId` | 管理员侧栏「插件」分组进入工作台主内容区（另附常驻「插件市场」入口 `/settings/plugins?tab=market`）；宿主保留导航、账号、生命周期与高级管理入口 |
 | Dashboard | `/dashboard` 与工作台卡片 | 宿主提供卡片布局/标题/移除；remote 负责内容，不能因安装自动在所有用户首页执行 |
@@ -111,7 +111,7 @@ title = "签到概况"
 
 Config 可在已安装、已信任且无升级/卸载操作时加载与编辑：停用状态下直接走 CAS `PUT /plugins/:id/config`，运行中保存由前端 `savePluginConfigLive` 编排停用→刷新 revision/generation→保存→重新启用并恢复先前已启用的定时任务（保存或重启失败时保留现场并显式提示）。其他业务 surface 仅 enabled 可挂载。未信任、版本不匹配、停用、熔断、权限不足均显示宿主原因和操作入口，不先下载 JS 再隐藏。准备中的新版本可预先授权，但激活前不允许加载其入口。
 
-核心组件职责：`PluginManagerView` 管安装和生命周期；`PluginDetailView` 管固定tab；`PluginSurfaceHost` 管授权、挂载和错误边界；`PluginConfigHost` 管草稿/CAS/secret；`PluginAppPage` 管整页路由；`PluginDashboardSlot` 管卡片；`PluginSchemaForm` 提供无需 JS 的表单。宿主 UI Kit 提供 Button、Field、Select、SitePicker、DownloaderPicker、DataTable、Stat、Progress、Dialog；复杂交互可用插件自己的 React 组件，不受这份列表限制。
+核心组件职责：`PluginManagerView` 管安装和生命周期；`PluginDetailView` 管固定tab；`PluginSurfaceHost` 管授权、挂载和错误边界；`PluginConfigHost` 管草稿和 CAS；`PluginAppPage` 管整页路由；`PluginDashboardSlot` 管卡片；`PluginSchemaForm` 提供无需 JS 的表单。宿主 UI Kit 提供 Button、Field、Select、SitePicker、DownloaderPicker、DataTable、Stat、Progress、Dialog；复杂交互可用插件自己的 React 组件，不受这份列表限制。
 
 ## 5. 发现、静态文件鉴权与加载
 
@@ -146,7 +146,7 @@ SDK dispose 取消本surface请求、订阅、定时刷新和注册的导航/弹
 
 ## 6. 前端 Host SDK
 
-唯一契约源为待创建的 `sdk/plugin-ui/src/contracts.ts`；发布 `@crawler-media/plugin-ui-sdk` 类型/React辅助函数和 `@crawler-media/plugin-ui-kit`。宿主从同一源实现适配，SDK不携带真实账号、token、配置秘密或宿主内部Store。精确 `contract=1.0.0` 必须匹配，无旧props别名/双SDK主版本；SDK内能力目录对应本实例实际实现并已授予的能力，未实现方法不能显示可用。
+唯一契约源为待创建的 `sdk/plugin-ui/src/contracts.ts`；发布 `@crawler-media/plugin-ui-sdk` 类型/React辅助函数和 `@crawler-media/plugin-ui-kit`。宿主从同一源实现适配，SDK不携带真实账号、token、宿主凭据或宿主内部Store。精确 `contract=1.0.0` 必须匹配，无旧props别名/双SDK主版本；SDK内能力目录对应本实例实际实现并已授予的能力，未实现方法不能显示可用。
 
 ```ts
 type OperationRef = { operation_id: string; state: string };
@@ -233,7 +233,7 @@ UI来源的commands/task/endpoint/operation等既有路由需补统一来源校�
 
 ## 8. 作者编写、开发与实际示例
 
-作者使用独立 `ui/` 工程，模板锁定 SDK/React/Vite/federation 依赖与包管理器。`tools/plugin`（`plugin-cli`）已实现：`scaffold [--world <world>] [--api 1.0.0] [--ui react]` 生成 TSX 入口、mock Host SDK 与构建配置；`build` 校验合同并编译 WASM/UI、生成 `ui/asset-manifest.json`；`pack --output <out.cmplugin>` 打确定性 ZIP 包；`sign --key <key_file>` 生成 minisign/Ed25519 签名；`dev <dir> --instance <url> [--token <token>] [--once|--watch]` 面向开发模式实例热打包/上传/重载。服务器不执行构建步骤。
+作者使用独立 `ui/` 工程，模板锁定 SDK/React/Vite/federation 依赖与包管理器。`tools/plugin`（`plugin-cli`）已实现：`scaffold [--world <world>] [--api 1.0.0] [--ui react]` 生成 TSX 入口、mock Host SDK 与构建配置；`build` 校验合同并编译 WASM/UI、生成 `ui/asset-manifest.json`；`pack --output <out.cmplugin>` 打确定性 ZIP 包；`dev <dir> --instance <url> [--token <token>] [--once|--watch]` 面向开发模式实例热打包/上传/重载。服务器不执行构建步骤。
 
 以下构建配置摘录与宿主共享规则对齐，实际生成模板见 `tools/plugin/src/scaffold_templates.rs`：
 
@@ -256,7 +256,7 @@ federation({
 });
 ```
 
-React与SDK版本升级时重新发布精确契约及示例；不会承诺任意旧包继续运行。本地独立预览提供mock数据/主题/权限/错误/operation，无真实Cookie和CDP；联调使用watch-build→开发模式签入新包→宿主完整刷新，未签名包仍受开发模式规则和包级前端UI信任。正式运行不读取localhost remote URL。
+React与SDK版本升级时重新发布精确契约及示例；不会承诺任意旧包继续运行。本地独立预览提供mock数据/主题/权限/错误/operation，无真实Cookie和CDP；联调使用watch-build→开发模式上传新包→宿主完整刷新，开发包仍受开发模式规则和包级前端UI信任。正式运行不读取localhost remote URL。
 
 第一方也交付同样的独立前端包：
 
@@ -272,10 +272,10 @@ CSS使用Modules或插件根节点命名空间，不导入全局reset、不覆�
 React 插件 UI 与官方市场插件 `cm.checkin` / `cm.boost` 前端包均通过真实 `.cmplugin` 构建产物加载（内置驱动 `builtin.nexusphp-maintenance` 无独立前端页；含 Vite `@module-federation/vite`、`web/test:plugins` 集成测试、Rust `plugin_ui_assets` / `plugin_ui_commands` 与 E2E suite 覆盖以下合同）：
 
 1. 独立编译两个React插件，部署到Rust资产路径，宿主无需重建即可显示四种surface和多个整页；react hook/context行为正确，无第二份React。
-2. 缺chunk、hash不符、无签名、未知expose、契约/React不符、跨包同remote_name、穿越路径都明确失败；未信任/Member在任何路由均不下载入口。
+2. 缺chunk、hash不符、未知expose、契约/React不符、跨包同remote_name、穿越路径都明确失败；未信任/Member在任何路由均不下载入口。
 3. 顶层entry、动态chunk、CSS、字体全用现有同源mc_session；localStorage仅有Bearer而无Cookie时import前提示登录，Cookie/Bearer不同用户不混用信任，撤销会话/降权后资产拒绝；资产不进共享缓存。
-4. Config在disabled时可加载/保存，业务页与命令仍拒绝；CAS409保留草稿，secret不回填remote；加载Config失败仍可主动打开宿主表单。
+4. Config在disabled时可加载/保存，业务页与命令仍拒绝；CAS409保留草稿，仅回填普通配置；加载Config失败仍可主动打开宿主表单。
 5. 双击/断网/202/Unknown/刷新恢复保持同operation；SDK请求保留plugin来源，越权对象、伪造generation、缺grant、废弃scope和迟到选择器都失败。
 6. 路由切换清理观察与UI注册；旧import resolve不挂载；停用/升级/退出/降权跨标签页触发失效与完整重载，服务器不等离线标签页。
-7. 签到和刷流既有后台验收通过后再验证真实React页面；签名前端存在不等于后台可用。模拟真实任务阶段、HR保护、清理失败和Browser隔离不足，页面准确展示。
+7. 签到和刷流既有后台验收通过后再验证真实React页面；前端通过完整性检查不等于后台可用。模拟真实任务阶段、HR保护、清理失败和Browser隔离不足，页面准确展示。
 8. 真实浏览器检查桌面/窄屏、两种主题、键盘交互、加载失败和宿主错误恢复；只读页面访问不启动业务任务，开发报告如实列出未覆盖项。

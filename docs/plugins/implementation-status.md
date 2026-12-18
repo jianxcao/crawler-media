@@ -1,13 +1,25 @@
 # 插件系统实施状态（Phase 1）
 
-更新：2026-11-23（当前开发分支 `plugin_system_development`）。本文准确记录已交付并经验证的 Phase 1 能力、架构约束与仍保持关闭的 Phase 2 范围。
+本文记录 Phase 1 交付基线与后续变动。当前插件契约遵循 [ADR-0013 的无密钥决策](../adr/0013-wasm-plugin-runtime.md#插件不使用密钥)。
+
+## 尚待清理的实现
+
+`15eeb4bd` 已删除内置官方仓库公钥及启动自动写入。以下是待删除的残留，不能据此要求补齐管理界面或恢复相应能力。
+
+| 范围 | 待清理内容 | 验收条件 |
+| --- | --- | --- |
+| 发布与安装 | `plugin-package` 的签名流程、`plugin sign`、仓库和上传签名字段、`/plugin-trust-keys` 及相关存储 | 空库可安装符合要求的包，摘要不符仍拒绝，UI 加载仍须管理员单独授权 |
+| 配置 | `plugin_config_secrets`、配置密钥类型、读写动作、客户端控件与测试夹具 | 配置只读写普通值，默认值校验与运行时一致，卸载说明只列实际数据 |
+| 端点 | 早期设计中的独立密钥委托、身份及相关样例 | 只按宿主登录主体鉴权，匿名请求和越权请求被拒绝 |
+
+本表记录清理目标。实际路由和数据结构在代码清理完成前可能仍包含上述内容。
 
 ## 1. Phase 1 总体交付（#1–#26）
 
 | 阶段 | 交付内容 | 核心代码位置 |
 |---|---|---|
 | P0 | WIT 合同 (`plugin-api`)、Wasmtime 50.0.1 沙箱执行 (`plugin-host`)、共享配额与递归拒绝、类型化 `hooks` 通道 | `crates/plugin-api`、`crates/plugin-host`、`crates/hooks` |
-| P1 | `.cmplugin` 确定性包与 Ed25519/Minisign 验签 (`plugin-package`)、Trust Store 与 Developer Mode、完整生命周期 (`install`/`enable`/`disable`/`upgrade`/`rollback`/`uninstall`/`cancel`/`state-reset`/`dev`)、分阶段包落盘与版本目录切换 (`staging.rs`、`upgrade_switch.rs`)、崩溃/重启清理恢复 (`recovery.rs`)、Scoped KV/Blob 与 CAS 配额、`jobs.db` 任务投影与因果链防环 (`cause_depth <= 4`)、`/api/v1/plugin-*` 管理 HTTP 接口 | `crates/plugin-package`、`crates/store/src/plugins/`、`crates/jobs/`、`crates/api/src/{plugins,http/plugins}/` |
+| P1 | `.cmplugin` 确定性包与完整性检查 (`plugin-package`)、Developer Mode、完整生命周期 (`install`/`enable`/`disable`/`upgrade`/`rollback`/`uninstall`/`cancel`/`state-reset`/`dev`)、分阶段包落盘与版本目录切换 (`staging.rs`、`upgrade_switch.rs`)、崩溃/重启清理恢复 (`recovery.rs`)、Scoped KV/Blob 与 CAS 配额、`jobs.db` 任务投影与因果链防环 (`cause_depth <= 4`)、`/api/v1/plugin-*` 管理 HTTP 接口 | `crates/plugin-package`、`crates/store/src/plugins/`、`crates/jobs/`、`crates/api/src/{plugins,http/plugins}/` |
 | P2 | 原子 `indexer::RegistrySnapshot` 与 YAML 命名空间 (`plugin:<id>/<provider>`)、`net-guard` 出站策略与 `CredentialSlot`、WASM `indexer-plugin` & `maintenance-plugin` 世界与 `SealedRefStore` (`dlref-*`)、窄 `BrowserSession` 三重门禁 (内置/Admin 可信 + `browser:*` Site 授权 + CDP 与站点 opt-in)、`site_maintenance_receipts` 与 `builtin.nexusphp-maintenance`（以及官方市场插件 `cm.checkin`） | `crates/net-guard`、`crates/indexer`、`crates/api/src/plugins/{builtins,browser_adapter,browser_check}.rs`、`crates/api/src/site_maintenance.rs` |
 | P3–P4 | 11 个核心工作流 Hook（`search.before`、`search.site.after`、`search.after`、`filter.after`、`subscribe.score`、`subscribe.select`、`download.before`、`download.after`、`transfer.rename`、`transfer.completed`、`site.checkin.after`）与 `GET /plugin-hook-catalog`、严格 `.torrent` bencode 元信息解析（i64 溢出与 10 MiB 上限，禁止 `urls=` 回退）、`TorrentSource::PluginRef` 跨入口解析、统一 `DownloadSubmitter` 覆盖全部下载入口、所有权与预算预留及 `Unknown` 对账、官方市场插件 `cm.boost` 所需的宿主机刷流接口（`boost.snapshot`、`brush-state`、`cleanup-preview`、`downloader.*`、`boost.run`） | `crates/downloader/`、`crates/api/src/download_service/`、`crates/api/src/plugins/boost/`、`crates/subscribe/`、`crates/api/src/admit.rs` |
 | P5 | `transfer.rename` / `transfer.completed` 移至 `recorder.prepare` 之前且在 `LibraryWorkLease` 之外释放、重命名后基于磁盘身份重校验、ADR-0012 Library 删除取消与孤儿 Media/收藏/进度清理 | `crates/library/`、`crates/api/src/plugins/transfer_rename.rs`、`crates/api/src/worker/transfer/` |
@@ -31,7 +43,6 @@ crawler-media plugin validate <dir-or-.cmplugin>
 crawler-media plugin test <dir> [--offline]
 crawler-media plugin build <dir>
 crawler-media plugin pack <dir> --output <out.cmplugin>
-crawler-media plugin sign <pkg.cmplugin> --key <key_file>
 crawler-media plugin dev <dir> --instance <url> [--token <token>] [--once|--watch]
 ```
 

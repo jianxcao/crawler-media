@@ -1,5 +1,7 @@
 # 插件系统设计：基于 storage-redesign
 
+> 发布、安装、配置和端点均遵循 [ADR-0013](../../adr/0013-wasm-plugin-runtime.md#插件不使用密钥)。宿主统一管理登录和 Site 凭据。
+
 状态：实施中的完整设计；2026-11-04 已验证 P0 运行时与类型化 Hook 基础。完整业务 API、React SDK/UI 与性能目标仍待实施和验收，见[实施状态](../../plugins/implementation-status.md)。
 
 代码基线：`feat/storage-redesign` @ `52522549fbefece002d0354cb4434686939b4f4c`。
@@ -80,19 +82,19 @@ flowchart LR
 
 ### 3.1 前端执行与后端隔离分别授权
 
-React插件独立构建，随签名包发布，宿主动态注册remote并加载明确声明的surface；没有前端入口的插件仍使用宿主schema表单。每个Admin按package hash确认同页面代码信任；其他Admin、Member、新版本均不继承该确认。宿主发现/资产鉴权/SDK/入口/失效流程详见[前端合同](../../plugins/frontend.md)，P6.1–P6.6为必须实现项，不能用widget完成代替。
+React插件独立构建，随插件包发布，宿主动态注册remote并加载明确声明的surface；没有前端入口的插件仍使用宿主schema表单。每个Admin按package hash确认同页面代码信任；其他Admin、Member、新版本均不继承该确认。宿主发现/资产鉴权/SDK/入口/失效流程详见[前端合同](../../plugins/frontend.md)，P6.1–P6.6为必须实现项，不能用widget完成代替。
 
-同页面JS共享用户登录上下文，恶意代码可绕开SDK访问原生端点；SDK权限交集只约束受支持调用路径。后端WASM的Site网络范围、credential_epoch、资源预算不覆盖浏览器JS，整个方案不再承诺加载联邦UI后仍有插件级前端隔离。宿主SDK不传secret、raw HTML或原始CDP，搜索/签到在服务器执行；浏览器加载只负责UI，不在打开页面时启动后台任务。系统grant/重新鉴权/卸载等保留宿主入口。
+同页面JS共享用户登录上下文，恶意代码可绕开SDK访问原生端点；SDK权限交集只约束受支持调用路径。后端WASM的Site网络范围、credential_epoch、资源预算不覆盖浏览器JS，整个方案不再承诺加载联邦UI后仍有插件级前端隔离。宿主SDK不传宿主凭据、raw HTML或原始CDP，搜索/签到在服务器执行；浏览器加载只负责UI，不在打开页面时启动后台任务。系统grant/重新鉴权/卸载等保留宿主入口。
 
 ## 4. 调用上下文与能力
 
 宿主构造不可伪造的 `InvocationContext`：`invocation_id/cause_id/plugin_id/generation/config_revision/subject/site_id?/subscribe_id?/library_id?/deadline/cancellation`。guest 只能读脱敏视图，不能传一个不同的 subject、generation 或 deadline 来提权。
 
-`subject`明确为Admin发起者、Member发起者、系统插件任务或EndpointKey委托主体。系统任务只可操作安装时授予的对象集合；为用户创建Subscribe必须指定并验证owner，默认只能当前安装管理员，不能冒名为任意Member。Member发起endpoint按该用户ACL与插件grants交集。EndpointKey持久绑定key_id、issuer_user_id、plugin_id、endpoint_ids、允许read/command能力和object_scope；subject派生自key_id+issuer，不能混成插件全局system身份。执行权限取key委托∩当前issuer权限∩插件grants∩endpoint声明；issuer删除/停用或降权立即收紧，key轮换不继承旧key的operation读取权。每次import、命令接受和执行都重验，快照授权不是永久通行证。
+`subject`明确为Admin发起者、Member发起者或系统插件任务。系统任务只可操作安装时授予的对象集合；为用户创建Subscribe必须指定并验证owner，默认只能当前安装管理员，不能冒名为任意Member。Member发起endpoint按该用户ACL与插件grants交集。每次import、命令接受和执行都重验，快照授权不是永久通行证。
 
 权限与方法目录见作者文档。统一词形为 `hooks:<id>`、`events:<domain>`、`read:<domain>`、`command:<kind>`、`indexer:provide`、`maintenance:provide`、`list:provide`、`http:site-auth`、`browser:search`、`browser:maintenance`。grants 携带精确 Site/Downloader/Library/Subscribe 范围，默认空集；声明不等于授权。`*` 必须 Admin 单独批准并在新增对象时重新确认范围。
 
-凭据始终在宿主注入；不交付旧设计的明文 `site.get-credentials`。凭据绑定包的调用另外绑定宿主签发的 `security_scope=(site_id,credential_epoch)`；切换Site或人工替换凭据/URL生成不同域，正常同Site会话刷新不改变域。其KV/blob、secret配置、operation结果、response/Browser句柄与任意guest输出都标记此域；不同Site、global任务或低权限endpoint不能读取/转存/导出该域内容。带凭据的调用不能改scope或读取别的Site；多站维护由宿主分发多个独立调用。一个包内组件只能在同一域共享状态，不能先在A调用存token，再在B调用取出送往B。
+凭据始终在宿主注入；不交付旧设计的明文 `site.get-credentials`。凭据绑定包的调用另外绑定宿主签发的 `security_scope=(site_id,credential_epoch)`；切换Site或人工替换凭据/URL生成不同域，正常同Site会话刷新不改变域。其KV/blob、operation结果、response/Browser句柄与任意guest输出都标记此域；不同Site、global任务或低权限endpoint不能读取/转存/导出该域内容。带凭据的调用不能改scope或读取别的Site；多站维护由宿主分发多个独立调用。一个包内组件只能在同一域共享状态，不能先在A调用存token，再在B调用取出送往B。
 
 后端包在该域内的全部出站只能到Site的Admin授权目的地，包括其他WASM component、不带auth的HTTP与受管Browser子资源；此约束不覆盖已信任的浏览器联邦JS。日志/诊断UI仅供获该域权限的Admin；外部通知采用宿主固定模板和已注册事件字段。Provider返回候选经宿主规范化后，仅标准Torrent/Media公开字段允许进入共享业务结果；原始HTML、任意扩展JSON与opaque资源不解密域。**这不是通用信息流证明**：恶意Provider仍可能把秘密编码进获准公开字段，Admin授权Provider等于信任它处理该Site认证内容；WASM/域隔离限制直接能力与跨Site状态，不承诺检测隐写。需要强保密的Site不得授权不可信Provider。
 
@@ -209,7 +211,7 @@ guest trap、非法 patch、超时、busy 默认保持宿主原行为，记明�
 
 | 数据库 | 新增/扩展事实 | 主键、关键索引与生命周期 |
 |---|---|---|
-| app.db | plugins、plugin_versions、plugin_grants、plugin_configs、plugin_trust_keys、plugin_repos | plugin_id；版本以包 digest 标识；插件 revision/generation 单调；授权绑定包版本与范围 |
+| app.db | plugins、plugin_versions、plugin_grants、plugin_configs、plugin_repos | plugin_id；版本以包 digest 标识；插件 revision/generation 单调；授权绑定包版本与范围 |
 | app.db | plugin_ui_trust；plugin_versions内已验证UI manifest/资产清单引用 | 唯一 `(user_id,plugin_id,package_hash,ui_contract)`、独立revision/status；每Admin/包确认；资产复用现有session认证，不增加DB/第二writer |
 | app.db | plugin_operations、plugin_commands、plugin_task_bindings | operation_id；唯一 `(subject,plugin_id,idempotency_key)` 与请求 hash；索引 `(state,next_run_at,id)`；绑定任务含 desired revision 与 Jobs 同步状态 |
 | app.db | plugin_kv、plugin_blobs、plugin_quota | `(plugin_id,security_scope,key)`，非凭据包为global域；KV/blob bytes按域计数并以插件总额封顶，同事务更新；blob 本版≤1MiB/对象、≤50MiB/插件，先用 BLOB，不引入磁盘/DB 双写 |
@@ -270,7 +272,7 @@ net-guard 统一校验 scheme、规范化主机/端口/path、Admin scopes、解
 
 种子 announce/webseed 与 magnet 参数需校验；但 Downloader 自行联网仍可能再次解析或发现 peer，宿主一次 URL 检查**不是** Downloader 网络沙箱。刷流启用需要 Admin 信任 Downloader 的出站边界；有明确限制需求的部署必须给 Downloader 网络层 egress 限制。未知/私网嵌入地址拒绝，不承诺阻止所有 BT peer 通信。
 
-插件图片经来源签名 URL 返回既有 image proxy，签名覆盖 plugin/generation/url/expiry，撤权后拒绝；不扩大全局图片 allowlist。静态图片仍位于 public router，不要求 `<img>` 的 Authorization。网络来源校验不能变成把全站静态端点挪到 admin router。
+插件图片通过既有 image proxy 访问，宿主核对来源、插件代次、URL 与有效期，撤权后拒绝；不扩大全局图片 allowlist。静态图片仍位于 public router，不要求 `<img>` 的 Authorization。网络来源校验不能变成把全站静态端点挪到 admin router。
 
 ### 8.3 Browser 能力与网络边界
 
@@ -348,19 +350,19 @@ Subscribe 写命令调用现有创建/更新/删除服务。创建 Gate在genera
 
 ListProvider 分页输出 kind/aliases/title/year/coverage/rank/rating/poster。宿主 ListSync 限页/限条（每轮最多10页×100项）、识别、去重、suggest/auto_subscribe；新 Subscribe 用相同服务，unique key含owner+Media+coverage。未知身份进待确认。list_ignored记录用户取消/忽略，删除活动Subscribe也写抑制意图，恢复该意图前禁止重新自动创建；插件卸载不删除已有Subscribe。
 
-通知渠道输出经宿主注册，channel自身不能调用notify.send造成递归。自定义endpoint均鉴权、限体积/时间，只JSON/plain text响应；user身份不能读取Admin配置；apikey仅header、可轮换撤销，不接受query token。声明式widget/表单仍由宿主固定组件渲染，React业务UI另按前端合同加载；JS/CSS只来自专用已验包资产路由，不从endpoint返回可执行网页。Playback事件需要用户opt-in与插件grant双重满足，默认不包含观看历史。
+通知渠道输出经宿主注册，channel自身不能调用notify.send造成递归。自定义endpoint均鉴权、限体积/时间，只JSON/plain text响应；user身份不能读取Admin配置。声明式widget/表单仍由宿主固定组件渲染，React业务UI另按前端合同加载；JS/CSS只来自专用已验包资产路由，不从endpoint返回可执行网页。Playback事件需要用户opt-in与插件grant双重满足，默认不包含观看历史。
 
 ## 12. 安装、配置、升级与 ABI
 
-包结构/manifest/作者步骤见作者与前端文档。安装预检包digest/签名/trust key、zip路径/符号链接/炸弹、manifest/schema/world/imports/限额，以及UI合同/共享React版本/全部资产hash/exposes；编译与文件IO均在writer外，不在服务器执行npm脚本。只接受`.cmplugin`，签名包可离线安装；未签名仅Admin开发者模式，关闭后停止全部未签名插件。只有UI的有效包也可安装，不隐式授予后端能力。
+包结构/manifest/作者步骤见作者与前端文档。安装预检包 digest、zip路径/符号链接/炸弹、manifest/schema/world/imports/限额，以及UI合同/共享React版本/全部资产hash/exposes；编译与文件IO均在writer外，不在服务器执行npm脚本。只接受`.cmplugin`，Admin 可以从仓库安装或离线上传，UI 必须按包摘要单独授权。只有UI的有效包也可安装，不隐式授予后端能力。
 
 状态：staged→installed-disabled→enabling→enabled→draining→disabled；failure单独保存原因，不拿一个failed掩盖部分完成。installed版本不可变，运行代generation独立于包version。
 
-配置更新：仅在disabled且drain完成时接受PUT，宿主按JSON Schema验证后CAS提交新revision；enabled/draining时返回409，要求先停用。下次enable才调用无网络/无业务副作用的lifecycle.validate，通过后生成新代并发布registry；失败仍停用并显示配置错误。secret字段使用write-only操作keep/replace/clear，GET只回configured。遵守ADR-0003本地受保护文件/数据库风险，不无依据承诺已有加密密钥管理。
+配置更新：仅在disabled且drain完成时接受PUT，宿主按JSON Schema验证后CAS提交新revision；enabled/draining时返回409，要求先停用。下次enable才调用无网络/无业务副作用的lifecycle.validate，通过后生成新代并发布registry；失败仍停用并显示配置错误。只接受普通配置值，Site 凭据由宿主保管。
 
 升级：旁路安装新包→比较grants/schema/state-version→Admin确认绑定digest+revision→停新调用并drain→验证新代→app提交active version/generation→重建registry/Jobs投影。崩溃后以app active pointer和operation阶段恢复。**不运行guest KV migration**；state-version一致才允许保留KV升级，不同必须管理员导出后明确清空重置，或取消升级。回滚同样检查state-version，不许把新schema数据交旧插件解释。
 
-管理API提供独立trust-key导入/指纹确认/撤销，不依赖在线repo。state导出/重置仅在disabled且drain完成时接受，按security_scope列明范围，需Admin重新鉴权；导出通过受鉴权短期附件流下载，不进普通operation JSON/日志。升级prepare必须包含完整target_config与preserve/reset，consent绑定配置摘要、包digest、当前revision及重置范围；reset与新active指针由同一app持久operation推进，清除KV/blob不清业务receipt/归属。具体路径见UI/API合同，不能让管理员只能手工改数据库才升级。
+state导出/重置仅在disabled且drain完成时接受，按security_scope列明范围，需Admin重新鉴权；导出通过受鉴权短期附件流下载，不进普通operation JSON/日志。升级prepare必须包含完整target_config与preserve/reset，consent绑定配置摘要、包digest、当前revision及重置范围；reset与新active指针由同一app持久operation推进，清除KV/blob不清业务receipt/归属。具体路径见UI/API合同，不能让管理员只能手工改数据库才升级。
 
 停用等待在途真实退出/unknown对账，UI可立即显示“停止接受新任务”；强制取消撤销发布但不谎称撤回已发网络请求。卸载先停用，清理任务定义与投影；可选保留/清空配置KV。用户Subscribe保留；Site引用显示provider unavailable；包清理确认无人引用后执行。审计/业务receipt不随卸载立即消失。
 

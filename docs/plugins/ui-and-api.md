@@ -1,5 +1,6 @@
 # 插件界面与管理 API
 
+> 本文定义[无插件密钥的目标契约](../adr/0013-wasm-plugin-runtime.md#插件不使用密钥)。待删除的现有接口见[实施状态](implementation-status.md)。
 > 状态：Phase 1 已实施并接入（见[实施状态](implementation-status.md)），含插件市场远程仓库（`GET/PUT /api/v1/plugin-repositories`、`GET /api/v1/plugin-repositories/:id/catalog`、`?tab=market`）与在线配置保存；榜单订阅（`/subscriptions?tab=lists`、`/list-subscriptions/:id`）延后至后续阶段。
 > 配套：[系统设计](../superpowers/specs/2026-11-03-plugin-system-design.md)、[编写接口](authoring.md)、[React前端/SDK/资产API](frontend.md)、[实施计划](../superpowers/plans/2026-11-03-plugin-system-plan.md)。
 > 现行基线：`web/src/main.tsx`、`web/lib/permissions.ts`、`web/lib/http.ts`、`crates/api/src/http/routes/` 与 [self 合同](../api-contracts/self.md)。
@@ -43,15 +44,15 @@
 设置 / 插件                         [已安装] [仓库] [开发者]
 [搜索插件________] [状态:全部 v]                   [添加插件]
 名称 / 来源           版本       状态              最近任务        操作
-PT 签到 / 已钉扎仓库  1.2.0      运行中            09:00 成功       [详情]
-刷流 / 已钉扎仓库     2.0.1      等待在途退出      2 项正在结束     [查看操作]
+PT 签到 / 官方仓库  1.2.0      运行中            09:00 成功       [详情]
+刷流 / 官方仓库     2.0.1      等待在途退出      2 项正在结束     [查看操作]
 自定义 Site / 侧载    0.3.0      需授权            未运行           [查看权限]
 更新 1 项；异常 1 项                批量操作也逐插件展示 operation
 ```
 
 首次无插件：说明“安装插件可扩展 Site、签到和工作流”，提供进入仓库按钮；不伪造推荐包或默认远程仓库。
 搜索无匹配与尚未安装分开显示；加载失败保留上次列表并标“状态未刷新”，不变成空列表。
-仓库卡显示 URL、公钥指纹、信任方式、上次同步时间、索引签名状态；首次信任必须显示独立可核对的完整指纹。
+仓库卡显示名称、URL、上次同步时间与同步状态。安装前展示包来源与 SHA-256，管理员单独确认权限和 UI 信任。
 仓库刷新失败不覆盖最后一次验证通过的索引；缓存卡显示时间，无法据此安装被撤销或未验证的新包。
 安装流程：选版本 → 获取准备结果 → 核对来源/包哈希/能力/对象 → 逐项确认新增敏感权限 → 提交 → 跟踪 operation → 配置 → 启用。
 新安装默认停用；“安装成功”只说明包与登记完成，不表示配置可用、任务在跑或 Browser 可用。
@@ -60,7 +61,7 @@ PT 签到 / 已钉扎仓库  1.2.0      运行中            09:00 成功       
 
 ```text
 安装 / 升级 PT 签到                 1.2.0 -> 1.3.0
-来源 已钉扎仓库  指纹 SHA256:...    包 SHA256:...
+来源 官方仓库    包 SHA256:...
 保持  maintenance:provide           Site A、Site B
 新增* browser:maintenance            仅 Site B
 新增* http:site-auth                 仅 Site B 的批准 origin
@@ -88,16 +89,16 @@ Browser：Site A 未选择；Site B 不支持网络隔离          [前往 Site 
 权限目录包括 `hooks:<id>`、`events:<domain>`、`read:<domain>`、`command:<kind>`、`indexer:provide`、`maintenance:provide`、`list:provide`、`http:site-auth`、`browser:search`、`browser:maintenance`；具体闭集、ID 与参数以宿主目录为准。
 撤销预览列出受影响的 Hook、任务与对象；确认后先关闭相应准入，再等待在途退出。未撤销的能力是否可继续由后端状态返回。
 权限撤销可能立即阻断必要能力；界面提示“需重新授权”，不自动放宽 scope、改用匿名 HTTP 或替换其他 Site。
-卸载确认列出关联 Site、榜单、已创建 Subscribe、刷流任务和插件私有数据；业务 Subscribe 保留，来源标为插件已卸载。
+卸载确认列出关联 Site、榜单、已创建 Subscribe 和刷流任务。插件版本、授权、定时任务和配置会删除。复选框只控制 KV、Blob、配额和操作私有数据。业务 Subscribe 保留，来源标为插件已卸载。
 引用插件 Indexer 的 Site 保留并明确“提供者不可用”；不悄悄选内置 Indexer。活动下载的清理按归属/H&R策略另行处理。
-关闭开发者模式也走异步操作：阻止新侧载、停用已加载的未受信任包，直到在途退出后显示完成。
+关闭开发者模式通过异步操作阻止新的开发侧载，并等待开发实例的在途调用退出。普通仓库安装和本地上传仍遵守宿主准入规则。
 
 ### 2.3 配置、签到、刷流与自定义 Site
 
-配置数据一律由服务端 JSON Schema 校验；UI 默认使用宿主生成表单，已声明 Config 且获包级前端信任时可用 React 配置页编辑非秘密草稿。后端 `PUT /plugins/:id/config` 仍要求插件处于停用且 drain 完成状态与 CAS 校验；前端 `savePluginConfigLive` 会在插件运行中保存时自动编排「记录启用任务 → 停用等待 drain → 刷新 revision/generation 并保存 → 重新启用并恢复先前已启用的任务」，secret 仍由宿主控件保存；详情见[前端§4](frontend.md#4-路由与页面实现)。JSON Schema子集：object、string、integer、number、boolean、enum、array；默认拒绝未知字段。
+配置数据一律由服务端 JSON Schema 校验；UI 默认使用宿主生成表单，已声明 Config 且获包级前端信任时可用 React 配置页编辑普通配置草稿。后端 `PUT /plugins/:id/config` 仍要求插件处于停用且 drain 完成状态与 CAS 校验；前端 `savePluginConfigLive` 会在插件运行中保存时自动编排「记录启用任务 → 停用等待 drain → 刷新 revision/generation 并保存 → 重新启用并恢复先前已启用的任务」；详情见[前端§4](frontend.md#4-路由与页面实现)。JSON Schema子集：object、string、integer、number、boolean、enum、array；默认拒绝未知字段。
 允许 `minimum/maximum/minLength/maxLength/pattern/required` 和本地 `$defs`；不抓取远程 `$ref`、不执行表达式。
-`x-ui.widget` 仅允许 `text/textarea/password/select/multi-select/site/downloader/library/subscribe/interval/bytes`；可见条件只比较当前字段常量。
-只读 secret 返回 `{configured:true}`；保存用 `keep|replace|clear` 显式动作，空输入不代表删除。Site Cookie/API key 不存进插件表单副本。
+`x-ui.widget` 仅允许 `text/textarea/select/multi-select/site/downloader/library/subscribe/interval/bytes`；可见条件只比较当前字段常量。
+插件表单只提交普通配置。Site 登录凭据保存在宿主的 Site 配置中，插件通过经过授权的 Site 引用使用宿主服务。禁止把凭据复制到插件表单。
 “验证”只校验 schema、对象存在性、scope 与约束，不访问 Site；“测试连接 / 试运行”是独立有提示的异步任务。
 保存成功更新管理 revision 与独立 config_revision；运行调用固定读取本次 config_revision。409 时保留草稿，展示服务端/草稿差异，由用户重新合并后提交，不能后台覆盖。
 
@@ -197,7 +198,7 @@ Site 登录/Check-in 的中间 Hook 显示 transport 决策、执行前 veto、�
 创建以调用方 UUID 或包内 plugin_id 确定身份，用 `If-Match: "0"` 表示不存在；重复身份409，不能把 POST 当 upsert。
 所有写请求携带 `Idempotency-Key`：同主体、同方法/规范路径/同 body 返回原受理结果；同 key 不同请求体409。
 幂等凭证与结果持久化；命中幂等记录先重验身份权限，再返回原 operation，不用重放时已经过期的旧 If-Match 创建第二次执行。
-持久记录保存规范请求摘要及脱敏结果，不把密码、API key、确认 token 或明文 secret存进一般operation与审计。Endpoint key由宿主Web界面用安全随机源生成并先提供复制，创建接口只保存校验摘要且只返回元数据，因此超时重发无需再次回显secret。
+持久记录只保存规范请求摘要及脱敏结果。密码、站点凭据和确认 token 不进入普通 operation 或审计。
 确认 token 绑定 Admin、包哈希、当前 revision、grant 摘要、精确 scope 与短期 expiry；不能替代最终 CAS 与权限复查。
 启停、安装、升级、卸载、权限撤销、手动任务与插件业务写均 POST，受理返回202 `{operation_id,state}` 与 `Location`。
 operation 权威在 app.db；jobs.db 负责执行及回执，两库不承诺原子提交。只有持久 operation 受理才返回202，恢复机制补齐未入队工作。
@@ -214,16 +215,16 @@ GET operation 纯读不推进工作；轮询页面可见时进行，按服务端
 重新鉴权token绑定当前登录主体、purpose与短期expiry：写请求用reauth_token字段，GET导出下载用`X-Plugin-Reauth`头，不放URL/query。HTTP日志必须遮盖此头。
 `202 Op` 表示受理 operation 引用，`200 T`/`201 T` 均包在标准信封；只读 POST 验证单独进入只读路由组，不能执行插件或联网。
 
-> **Phase 1 实施范围说明**：下表包含完整目标契约；已挂载的远程仓库 API 为 `GET/PUT /plugin-repositories` 与 `GET /plugin-repositories/:id/catalog`（见下表）。其中 `/plugins/:id/state/exports`、`/plugin-operations/:id/export`、`/plugins/:id/widgets`、`/plugin-invocations/:id`、`/plugin-repos*` 细粒度签名仓库端点、`/plugins/:id/endpoint-keys*` 与 `/list-subscriptions*` 属于后续阶段能力，当前未开放挂载（实际挂载路由以 `crates/api/src/http/plugins/mod.rs` 与 [implementation-status.md](implementation-status.md) 为准，含 `/plugin-repositories*`、`/plugins/dev`、`/plugins/:id/events*`、`/plugins/:id/endpoints/*path` 及 `/plugins/:id/ui*`）。
+> **Phase 1 实施范围说明**：下表包含完整目标契约；已挂载的远程仓库 API 为 `GET/PUT /plugin-repositories` 与 `GET /plugin-repositories/:id/catalog`（见下表）。其中 `/plugins/:id/state/exports`、`/plugin-operations/:id/export`、`/plugins/:id/widgets`、`/plugin-invocations/:id`、`/plugin-repos*` 细粒度仓库端点 与 `/list-subscriptions*` 属于后续阶段能力，当前未开放挂载（实际挂载路由以 `crates/api/src/http/plugins/mod.rs` 与 [implementation-status.md](implementation-status.md) 为准，含 `/plugin-repositories*`、`/plugins/dev`、`/plugins/:id/events*`、`/plugins/:id/endpoints/*path` 及 `/plugins/:id/ui*`）。
 
 | 方法与路径 | 输入 | 输出 | 权限 / CAS |
 |---|---|---|---|
 | GET `/plugins` | `state?,cursor?,limit?` | 200 Plugin[] | A |
 | GET `/plugins/:id` | 无 | 200 Plugin + 关联对象摘要 | A |
 | GET `/plugins/:id/config-schema` | 无 | 200 schema、schema_revision | A |
-| GET `/plugins/:id/config` | 无 | 200 values、secret状态、revision/config_revision | A |
+| GET `/plugins/:id/config` | 无 | 200 values、revision/config_revision | A |
 | POST `/plugins/:id/config/validate` | `schema_revision,values` | 200 校验结果/400 FieldError[] | A；只读 |
-| PUT `/plugins/:id/config` | `schema_revision,values,secrets` | 200 脱敏配置与新revision | A / Plugin |
+| PUT `/plugins/:id/config` | `schema_revision,values` | 200 脱敏配置与新revision | A / Plugin |
 | GET `/plugins/:id/permissions` | 无 | 200 requested/effective Grant[]、revision | A |
 | POST `/plugins/:id/permissions/prepare` | `requested_grants[]` | 200 Preparation | A；只读准备 |
 | POST `/plugins/:id/permissions/grant` | `consent_token,grants[]` | 202 Op | A / Plugin |
@@ -259,15 +260,9 @@ GET operation 纯读不推进工作；轮询页面可见时进行，按服务端
 | PUT `/plugin-repositories` | `{repositories: PluginRepositoryView[]}` | 200 `{repositories: PluginRepositoryView[]}` | A；幂等 |
 | GET `/plugin-repositories/:id/catalog` | 无 | 200 `{repo_id,repo_name,plugins[]}`（含已安装版本与可更新标记） | A |
 | GET `/plugin-repos` | `cursor?,limit?` | 200 仓库[]（后续阶段规划） | A |
-| GET `/plugin-trust-keys` | 无 | 200 key_id、公钥指纹、状态、关联包数 | A |
-| POST `/plugin-trust-keys/prepare` | `public_key,label` | 200 规范公钥/计算指纹/短期consent_token；不联网 | A；只读 |
-| POST `/plugin-trust-keys` | `public_key,fingerprint,consent_token,reauth_token` | 201 key元数据；可用于离线包验证，无需repo | A+R / 新建0 |
-| POST `/plugin-trust-keys/:keyId/revoke` | `reason,reauth_token` | 202 Op；阻止新激活并drain该key相关插件 | A+R / Key |
-| GET `/plugin-repos/:id` | 无 | 200 仓库、revision、待核验指纹 | A |
-| POST `/plugin-repos` | `id,url,pinned_key_fingerprint` | 201 仓库 | A / 新建0 |
-| PATCH `/plugin-repos/:id` | `enabled?,url?`；URL变化须重新信任 | 200 仓库 | A / Repo |
-| POST `/plugin-repos/:id/trust/prepare` | 已抓取候选的 `fingerprint` | 200 差异、短期confirmation_token | A；只读，不联网 |
-| POST `/plugin-repos/:id/trust` | `fingerprint,confirmation_token` | 200 仓库 | A+R / Repo |
+| GET `/plugin-repos/:id` | 无 | 200 仓库、revision | A |
+| POST `/plugin-repos` | `id,url` | 201 仓库 | A / 新建0 |
+| PATCH `/plugin-repos/:id` | `enabled?,url?`，URL 变化须重新验证来源 | 200 仓库 | A / Repo |
 | POST `/plugin-repos/:id/refresh` | `{}` | 202 Op | A / Repo |
 | GET `/plugin-repos/:id/index` | `cursor?,limit?` | 200 已验证包条目[]、验证时间 | A |
 | DELETE `/plugin-repos/:id` | 无 | 200 `{removed:true}`；已装包保留来源 | A / Repo |
@@ -275,16 +270,12 @@ GET operation 纯读不推进工作；轮询页面可见时进行，按服务端
 | POST `/plugin-reauth` | `password,purpose` | 200 短期且绑定主体/purpose的reauth_token | A；认证不修改资源revision |
 | POST `/settings/plugins/developer/enable` | `reauth_token` | 200 设置 | A+R / Settings |
 | POST `/settings/plugins/developer/disable` | `{}` | 202 Op | A / Settings |
-| POST `/plugin-uploads` | multipart `upload_id,file:.cmplugin,signature:.minisig?`，摘要头 | 201 `upload_id,hash,signature_status,expires_at` | A / 新建0；允许本地上传未签名 `.cmplugin`（标记 `local`，UI 须经 `plugin-ui-trust` 重新鉴权显式信任）；提供签名时必须通过已信任公钥校验 |
+| POST `/plugin-uploads` | multipart `upload_id,file:.cmplugin`，摘要头 | 201 `upload_id,hash,expires_at` | A / 新建0，UI 须经 `plugin-ui-trust` 重新鉴权显式信任 |
 | GET `/plugins/:id/browser-availability` | `site_id,purpose:search/maintenance` | 200 BrowserAvailability | A |
 | POST `/plugins/:id/browser-checks` | `site_id,purpose` | 202 Op；不导航Site | A / Plugin |
-| GET `/plugins/:id/endpoint-keys` | 无 | 200 key元数据；不回显secret | A |
-| POST `/plugins/:id/endpoint-keys` | `id,secret,endpoint_ids[],capabilities[],object_scope,expires_at`；issuer_user_id由当前Admin固定 | 201 委托key元数据；secret不回显 | A+R / 新建0；默认能力空集只读状态，不默认授权业务数据 |
-| DELETE `/plugins/:id/endpoint-keys/:keyId` | 无 | 200 `{revoked:true}`；立即挡新请求 | A / Key |
 
-权限准备只计算已有 schema/grant 差异，不获取远程包；下载/签名校验的安装或升级准备以异步 operation 执行。
-离线签名包通过同一upload上传包外detached signature，随后prepare核验digest与本地已钉扎公钥；不能因没有仓库URL要求开启开发模式。YAML-only包也必须遵守签名/来源/命名空间/权限检查。
-尚无信任公钥时先调用trust-keys/prepare，界面展示由实际公钥计算的完整指纹，再经重新鉴权确认导入；不信任包/远端索引自报的公钥。撤销key是可观察异步操作，默认拒绝该key包的新调用并排空，不悄悄替换为新key。
+权限准备只计算已有 schema/grant 差异，不获取远程包；下载与完整性校验的安装或升级准备以异步 operation 执行。
+仓库包和本地上传都要核对来源、摘要、命名空间和权限。YAML-only 包同样适用。普通本地上传无需配置远程仓库。
 回滚使用已有版本调用升级准备接口，必须重新校验当前信任、包完整性和权限；没有“跳过确认的本地回退”。
 后端 `PUT /plugins/:id/config` 仅在插件已停用且 drain 完成时保存经过宿主 schema 验证的配置并提升 revision（其他状态返回 409，不暗中在同步请求运行插件）；前端 `PluginConfigHost` 通过 `savePluginConfigLive` 在运行中保存时自动停用→保存→重启并恢复原有定时任务，重启失败时保留已保存配置并显式提示。下次启用时执行组件 lifecycle.validate，失败仍保持停用。
 state_schema改变时升级prepare必须选择reset并提交完整target_config；preserve只适用于相同state_schema。准备结果明确会清除哪些scope/数量/字节，先提供导出入口；确认token同时绑定package hash、当前revision、target_config digest、state_policy和重置范围。缺任何字段或摘要改变都拒绝激活，不能用一次普通升级确认暗含清空。
@@ -311,13 +302,12 @@ state_schema改变时升级prepare必须选择reset并提交完整target_config�
 
 ### 4.1 插件自定义端点
 
-`/plugins/:id/endpoints/*` 只调用 manifest 声明的方法/路径；禁止匿名 `public`（Phase 1 挂载于 Admin 鉴权路由并支持可选 UI 来源头 `X-Plugin-Package` / `X-Plugin-Generation` 核对，`apikey` 委托密钥与 `endpoint-operations` 留待后续阶段）。
-`user` 仍受当前 User 能力/对象归属限制；`admin` 必须 Admin；`apikey` 仅认 `Authorization: Bearer <key>`，禁止 query、cookie、body传key。
-key持久绑定插件、精确endpoint集合、issuer_user_id、capabilities、object_scope、到期时间，派生独立`EndpointKey{key_id,issuer_user_id}`主体；不是全实例API key。capabilities只接受该endpoint声明的read/command子集，object_scope按Site/Downloader/Library/Subscribe精确ID分别授权；空集不等于所有对象，禁止通过key创建自身grants。插件不能读取key明文，日志遮盖认证头。
+`/plugins/:id/endpoints/*` 只调用 manifest 声明的方法和路径，禁止匿名访问。Phase 1 挂载于 Admin 鉴权路由，继续核对可选的 UI 来源头 `X-Plugin-Package` 与 `X-Plugin-Generation`。`endpoint-operations` 留待后续阶段。
+`admin` 要求 Admin 身份。`user` 受当前登录用户的权限和对象归属限制。日志必须遮盖认证头。
 只读端点可返回受限 `application/json` 或 `text/plain` 自定义响应；这类响应不走 `request<T>` 管理信封客户端，也不在 UI 内嵌。
 会产生业务副作用的端点只受理宿主 command，返回标准202 operation信封；不允许同步执行后伪装成只读响应。
-默认业务写仍需Admin；user不隐含写权限，apikey仅在Admin显式委托该command与对象范围时可写。有效权限取key委托∩当前issuer权限∩插件grants∩endpoint声明，issuer被停用/删除/降权后立即收紧，不能保存一份永久Admin权限快照。
-`GET /plugins/:id/endpoint-operations/:operationId`用原endpoint鉴权模式提供该调用者创建的操作摘要；key请求必须匹配原key_id+issuer主体，不能因同一签发者读取另一个key的操作；撤销/到期/轮换后旧key拒绝轮询，Admin可从管理入口处理遗留操作。
+业务写默认要求 Admin。有效权限取当前登录用户权限、插件 grants、端点声明及对象范围的交集。执行时重新检查用户状态与权限。
+`GET /plugins/:id/endpoint-operations/:operationId` 沿用原端点的鉴权要求，只向原调用主体返回其创建的操作摘要。Admin 可通过管理入口处理遗留操作。
 宿主拒绝 `text/html`、JavaScript MIME、`Set-Cookie`、站外 `Location`；设置 `nosniff`，限制大小/耗时/方法，不转发任意响应头。
 原始输入不能直接转成有更高权限的 command；服务端重建 User/插件/grant/object scope后鉴权，并保留 caller与plugin双重审计。
 
@@ -360,11 +350,11 @@ If-Match: "13"
 Idempotency-Key: 62658b65-f7b8-414b-934d-c445192270b9
 Content-Type: application/json
 
-{"schema_revision":2,"values":{"sites":["7d2c4008-c814-4511-b940-a05fd07fca09"],"provider_id":"plugin:org.example.checkin/checkin","interval_secs":86400,"transport":"browser"},"secrets":{}}
+{"schema_revision":2,"values":{"sites":["7d2c4008-c814-4511-b940-a05fd07fca09"],"provider_id":"plugin:org.example.checkin/checkin","interval_secs":86400,"transport":"browser"}}
 ```
 
 ```json
-{"ok":true,"data":{"revision":14,"config_revision":3,"schema_revision":2,"values":{"sites":["7d2c4008-c814-4511-b940-a05fd07fca09"],"provider_id":"plugin:org.example.checkin/checkin","interval_secs":86400,"transport":"browser"},"secrets":{}}}
+{"ok":true,"data":{"revision":14,"config_revision":3,"schema_revision":2,"values":{"sites":["7d2c4008-c814-4511-b940-a05fd07fca09"],"provider_id":"plugin:org.example.checkin/checkin","interval_secs":86400,"transport":"browser"}}}
 ```
 
 同一 schema 的非法间隔返回400，不自动改成默认间隔：
@@ -392,7 +382,7 @@ Content-Type: application/json
 
 | HTTP / code | UI 行为 |
 |---|---|
-| 401 `auth.required` | 沿用登录跳转；保存操作ID与非敏感草稿，不存密码/secret |
+| 401 `auth.required` | 沿用登录跳转；保存操作ID与非敏感草稿，不存密码或站点凭据 |
 | 403 `plugin.forbidden` / `plugin.grant_revoked` | 关闭受限入口/动作，重取会话或权限；不重试业务写 |
 | 404 `plugin.missing` / `plugin.operation_missing` | 显示对象不存在；未知operation不视为失败或已完成 |
 | 409 `plugin.revision_conflict` | 保留草稿并重新加载；显示当前revision，不自动覆盖 |
@@ -416,7 +406,7 @@ Content-Type: application/json
 3. 安装/升级展示真实包hash与权限diff；新权限、scope、revision、expiry任一变化使旧token失效，确认不能复用到另一包。
 4. 双击、刷新、请求超时和并发标签页仅生成一个operation；相同key不同body409；缺少If-Match428，旧revision409且草稿保留。
 5. 停用/撤销/升级期间显示等待与受阻；旧generation command不复活，重启后同operation继续，终态前不出现成功toast。
-6. 配置secret遮盖、keep/clear区别、未知字段、非法schema与远程引用；声明式widget标签/链接/自定义端点不能执行脚本或设置cookie。已授权ReactUI按独立信任合同执行，不能用本条宣称其无JS。
+6. 配置只提交普通字段，拒绝未知字段、非法 schema 与远程引用；声明式widget标签/链接/自定义端点不能执行脚本或设置cookie。已授权ReactUI按独立信任合同执行，不能用本条宣称其无JS。
 7. Browser四重条件逐一缺失、忙、会话过期、导航后超时；UI不展示CDP地址或Cookie、不盲目切HTTP重复签到。
 8. PT搜索每Site独立结果、插件拒绝/重排轨迹、核心淘汰不可恢复、Subscribe中间步骤延后/拒绝可见且成员摘要脱敏。
 9. 刷流完整闭环：额度不足、并发reservation、添加结果未知、重启对账、H&R/hold、文件保留占用、无证据删除被拒绝。
