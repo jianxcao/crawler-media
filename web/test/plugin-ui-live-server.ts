@@ -62,6 +62,7 @@ export function liveServer(t: TestContext) {
     failDisabledReads: 0,
     failEnable: false,
     validationError: "",
+    simulateManualScheduleRegression: false,
     beforeDisable: () => {},
     afterDisable: () => {},
     beforePut: () => {},
@@ -159,7 +160,9 @@ export function liveServer(t: TestContext) {
       detail.revision += 1;
       detail.config_revision += 1;
       const checkIn = server.tasks.find(({ id }) => id === "check-in");
-      if (checkIn && body.values.interval_secs && checkIn.schedule.interval_secs !== body.values.interval_secs) {
+      if (checkIn && body.values.interval_secs &&
+          (checkIn.schedule.interval_secs !== null || server.simulateManualScheduleRegression) &&
+          checkIn.schedule.interval_secs !== body.values.interval_secs) {
         const previous = checkIn.definition_revision++;
         checkIn.schedule.interval_secs = body.values.interval_secs;
         return config({

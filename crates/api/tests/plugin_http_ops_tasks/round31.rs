@@ -757,3 +757,42 @@ async fn round34_generic_cancel_preserves_plugin_due_time() {
     assert_eq!(current(&env), before);
     assert!(capture.0.lock().is_empty());
 }
+
+#[tokio::test]
+async fn round35_keep_manual_check_in_on_config_save_and_replay() {
+    let (env, _) = installed().await;
+    post(
+        &env,
+        "update",
+        "r35-manual",
+        json!({"enabled":true,"schedule":{"interval_secs":null},"config":{}}),
+    )
+    .await;
+    env.disable_plugin(PID, env.get_plugin_rev(PID).await, "r35-disable")
+        .await;
+    let before = binding(&env);
+    assert_eq!(before.definition.interval_secs, None);
+    let path = format!("/api/v1/plugins/{PID}/config");
+    let (status, _, body) = env
+        .send(req_json("GET", &path, Some(TOKEN), &[], None))
+        .await;
+    let cfg = assert_ok(status, &body, StatusCode::OK);
+    let revision = format!("\"{}\"", cfg["revision"]);
+    for _ in 0..2 {
+        let (status, _, body) = env
+            .send(req_json(
+                "PUT",
+                &path,
+                Some(TOKEN),
+                &[("if-match", &revision), ("idempotency-key", "r35-config")],
+                Some(json!({"schema_revision":cfg["schema_revision"],"values":cfg["values"]})),
+            ))
+            .await;
+        let saved = assert_ok(status, &body, StatusCode::OK);
+        let after = binding(&env);
+        assert_eq!(after.definition.interval_secs, None);
+        assert_eq!(after.binding_id, before.binding_id);
+        assert_eq!(after.definition_revision, before.definition_revision);
+        assert!(saved.get("task_revision_change").is_none());
+    }
+}

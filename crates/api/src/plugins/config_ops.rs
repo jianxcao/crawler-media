@@ -146,18 +146,27 @@ fn sync_interval_secs_task_binding_in_app(
         return Ok(None);
     };
     let target = match app.get_plugin_task_binding(&plugin.plugin_id, "check-in")? {
+        Some(binding) if binding.definition.interval_secs.is_none() => return Ok(None),
         Some(binding) => Some(binding),
         None => {
-            let bindings = app
-                .list_plugin_task_bindings(&plugin.plugin_id, None, Some(200))?
-                .items;
-            let mut periodic = bindings
-                .into_iter()
-                .filter(|b| b.definition.interval_secs.is_some());
-            match (periodic.next(), periodic.next()) {
-                (Some(only), None) => Some(only),
-                _ => None,
+            let mut cursor = None;
+            let mut periodic = None;
+            loop {
+                let page =
+                    app.list_plugin_task_bindings(&plugin.plugin_id, cursor.as_deref(), Some(200))?;
+                for binding in page.items {
+                    if binding.definition.interval_secs.is_some()
+                        && periodic.replace(binding).is_some()
+                    {
+                        return Ok(None);
+                    }
+                }
+                let Some(next_cursor) = page.next_cursor else {
+                    break;
+                };
+                cursor = Some(next_cursor);
             }
+            periodic
         }
     };
     let Some(binding) = target else {

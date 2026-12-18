@@ -725,3 +725,26 @@ test("Round 32 a single-task toggle confirms only that its setting was saved", a
   assert.equal(server.tasks[0].enabled, true);
   assert.equal(server.tasks[0].projection_pending, true);
 });
+
+test("Round 35 live save restores manual check-in with an explicit null interval", async (t) => {
+  const server = liveServer(t);
+  server.tasks[0] = task("check-in", true, null);
+  await saveDraft();
+  assert.deepEqual(server.writes, ["/disable", "/config", "/enable", "/tasks/check-in/update"]);
+  assert.equal(server.tasks[0].enabled, true);
+  assert.deepEqual(server.tasks[0].schedule, { interval_secs: null });
+});
+
+test("Round 35 live save refuses to enable an unexpectedly scheduled manual binding", async (t) => {
+  const server = liveServer(t);
+  server.tasks[0] = task("check-in", true, null);
+  server.simulateManualScheduleRegression = true;
+  await assert.rejects(saveDraft(), (error) => {
+    assert.ok(error instanceof PluginConfigRestartError);
+    assert.deepEqual(error.pendingTaskIds, ["check-in"]);
+    assert.equal(error.configSaved, true);
+    return true;
+  });
+  assert.deepEqual(server.writes, ["/disable", "/config", "/enable"]);
+  assert.equal(server.tasks[0].enabled, false);
+});

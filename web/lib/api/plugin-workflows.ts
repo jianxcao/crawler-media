@@ -262,6 +262,12 @@ async function restoreLiveTasks(
       pending.push(previous.id);
       continue;
     }
+    // Config saves may adjust a periodic interval, but must not restore a
+    // previously manual binding as scheduled, even with a valid write receipt.
+    if (previous.schedule?.interval_secs === null && task.schedule?.interval_secs !== null) {
+      pending.push(task.id);
+      continue;
+    }
     if (task.enabled) {
       if (task.projection_pending !== false) pending.push(task.id);
       continue;
