@@ -1,5 +1,7 @@
 //! Dispatch pending probe obligations bounded at 100 entries per round.
 
+use domain::{FileCoverage, FilePresence, FilePublication, MediaKind};
+
 use crate::management::ApiState;
 
 /// Attempt to dispatch up to 100 pending probe obligations.
@@ -98,7 +100,7 @@ fn dispatch_one_obligation(
 fn acknowledge_probe_request_result(
     store: &store::Store,
     ob: &store::ScanProbeObligation,
-    row: &domain::FileCoverage,
+    row: &FileCoverage,
     result: Result<crate::probe_manager::policy::ProbeRequestResult, store::StoreError>,
 ) -> Result<bool, String> {
     use crate::probe_manager::policy::ProbeRequestResult;
@@ -106,9 +108,14 @@ fn acknowledge_probe_request_result(
         Ok(ProbeRequestResult::Queued { job_id }) => store
             .ack_scan_probe_obligation_for_work(ob, Some(&job_id))
             .map_err(|error| error.to_string()),
-        Ok(ProbeRequestResult::AlreadyRunning) => store
-            .ack_scan_probe_obligation_for_work(ob, None)
-            .map_err(|error| error.to_string()),
+        Ok(ProbeRequestResult::AlreadyRunning) => {
+            match store.ack_scan_probe_obligation_for_work(ob, None) {
+                Ok(true) => Ok(true),
+                Ok(false) => acknowledge_completed_scan_probe(store, ob, row)
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
         Ok(
             ProbeRequestResult::Complete
             | ProbeRequestResult::Exhausted
@@ -131,6 +138,66 @@ fn acknowledge_probe_request_result(
             Ok(false)
         }
     }
+}
+
+fn same_scan_source(expected: &FileCoverage, actual: &FileCoverage) -> bool {
+    let left = &expected.file;
+    let right = &actual.file;
+    right.presence == FilePresence::Present
+        && right.publication == FilePublication::Published
+        && left.file_id == right.file_id
+        && left.version == right.version
+        && left.kind == right.kind
+        && left.media_id == right.media_id
+        && left.library_id == right.library_id
+        && left.root_id == right.root_id
+        && left.path == right.path
+        && expected.path_key == actual.path_key
+        && expected.units == actual.units
+}
+
+fn acknowledge_completed_scan_probe(
+    store: &store::Store,
+    ob: &store::ScanProbeObligation,
+    assessed: &FileCoverage,
+) -> Result<bool, store::StoreError> {
+    // A scan of a TV file can also owe fingerprint work. Keep its existing
+    // active-job and dispatcher paths; stream metadata alone cannot clear it.
+    if assessed.file.kind == MediaKind::Tv {
+        return Ok(false);
+    }
+    let observed = crate::fingerprint_job::current_source_version(&assessed.file.path);
+    if observed == library::MISSING_SOURCE_VERSION
+        || observed != assessed.file.version.source_version
+    {
+        return Ok(false);
+    }
+
+    // AlreadyRunning is not durable evidence once the unit has ended. Accept
+    // the finished non-TV probe only if this source and owner still match,
+    // its stream information is live, and this exact receipt was not re-armed.
+    store.library_write(|db| {
+        let live = db.file_coverage_by_id(ob.ledger_id)?;
+        if !live.is_some_and(|live| same_scan_source(assessed, &live)) {
+            return Ok(false);
+        }
+        let Some(media) = db.get_media(assessed.file.media_id)? else {
+            return Ok(false);
+        };
+        if media.kind != assessed.file.kind {
+            return Ok(false);
+        }
+        let cached = db.get_media_info_cache_version(&ob.ledger_id.to_string())?;
+        if !cached.is_some_and(|cached| {
+            cached.source_version == observed
+                && cached
+                    .format_duration_ms
+                    .is_some_and(|duration| duration > 0)
+        }) {
+            return Ok(false);
+        }
+        db.ack_scan_probe_obligation_if_current(ob)
+    })
 }
 
 /// Start background dispatcher task checking obligations every 5 seconds.
@@ -169,6 +236,7 @@ pub fn start_dispatcher(state: ApiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe_manager::policy::{ProbeRequestOrigin, ProbeRequestResult};
     use domain::{Confidence, LedgerId, Media, MediaId, MediaKind, QualitySource, UnitKey};
     use downloader::MemoryDownloader;
     use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
@@ -216,6 +284,188 @@ mod tests {
             )
             .unwrap();
         file_id
+    }
+
+    struct CompletedScanProbe {
+        _directory: tempfile::TempDir,
+        state: ApiState,
+        obligation: store::ScanProbeObligation,
+        row: FileCoverage,
+    }
+
+    fn finish_before_scan_ack(kind: MediaKind) -> CompletedScanProbe {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(dir.path().join("data")).unwrap();
+        let root = dir.path().join("movies");
+        std::fs::create_dir_all(&root).unwrap();
+        store
+            .create_library(
+                kind,
+                "Library",
+                &[root.to_str().unwrap()],
+                "everyone",
+                true,
+                &[],
+            )
+            .unwrap();
+        let media = Media {
+            id: MediaId::new(),
+            kind,
+            title: "Probe acknowledgement".into(),
+            year: None,
+            original_title: None,
+            aliases: Vec::new(),
+            tmdb_id: None,
+            douban_id: None,
+            tvdb_id: None,
+            bangumi_id: None,
+            anilist_id: None,
+        };
+        store.insert_media(&media).unwrap();
+        let path = root.join("movie.mkv");
+        let file_id = insert_pin_file(&store, media.id, &path, 1);
+        let ledger_id = file_id.to_string();
+        let state = ApiState::new(
+            store,
+            "secret".into(),
+            RegistrySnapshot::builtin().unwrap(),
+            Arc::new(NoFetch),
+            Arc::new(MemoryDownloader::new(dir.path().join("stage"))),
+        )
+        .unwrap();
+        let store = state.store();
+        let obligation = store.scan_probe_obligations(10).unwrap().remove(0);
+        let row = store.file_coverage_by_id(file_id).unwrap().unwrap();
+        assert!(
+            store
+                .create_probe_job(
+                    "probe-in-flight",
+                    "media_probe",
+                    &media.id.to_string(),
+                    None,
+                    &format!("ledger:{ledger_id}"),
+                    &[store::ProbeJobUnitSpec {
+                        ledger_id: &ledger_id,
+                        kind: kind.as_str(),
+                        force_fingerprint: false,
+                        reuse_fingerprint_cache: true,
+                        overwrite_markers: false,
+                        reuse_media_info_cache: true,
+                    }],
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .start_probe_unit(
+                    "probe-in-flight",
+                    &ledger_id,
+                    store::ProbeDispatchStage::Metadata
+                )
+                .unwrap()
+        );
+        let observed = state
+            .probe
+            .request_probe(&row, ProbeRequestOrigin::Detail)
+            .unwrap();
+        assert_eq!(observed, ProbeRequestResult::AlreadyRunning);
+
+        // Insert the completion precisely between the dispatch decision and its ACK.
+        let version = crate::fingerprint_job::current_source_version(&path);
+        store
+            .put_file_meta_versioned(
+                &ledger_id,
+                &library::Tracks {
+                    video: Some(library::VideoTrack::default()),
+                    ..Default::default()
+                },
+                Some(&version),
+                Some(24_000),
+            )
+            .unwrap();
+        assert!(
+            store
+                .finish_probe_unit("probe-in-flight", &ledger_id, true, None)
+                .unwrap()
+                .1
+        );
+        CompletedScanProbe {
+            _directory: dir,
+            state,
+            obligation,
+            row,
+        }
+    }
+
+    #[test]
+    fn scan_obligation_accepts_valid_probe_that_finishes_before_acknowledgement() {
+        let f = finish_before_scan_ack(MediaKind::Movie);
+        let store = f.state.store();
+        let ledger_id = f.row.file.file_id.to_string();
+        assert!(
+            acknowledge_probe_request_result(
+                &store,
+                &f.obligation,
+                &f.row,
+                Ok(ProbeRequestResult::AlreadyRunning),
+            )
+            .unwrap(),
+            "the current source already has a completed probe; no later scan tick is required"
+        );
+        assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+
+        // A fresh receipt must survive a late ACK from a previous scan.
+        store
+            .arm_scan_probe_obligation(&ledger_id, 2, "previous scan")
+            .unwrap();
+        let stale = store.scan_probe_obligations(10).unwrap().remove(0);
+        store
+            .arm_scan_probe_obligation(&ledger_id, 3, "current scan")
+            .unwrap();
+        let current = store.scan_probe_obligations(10).unwrap().remove(0);
+        assert!(
+            !acknowledge_probe_request_result(
+                &store,
+                &stale,
+                &f.row,
+                Ok(ProbeRequestResult::AlreadyRunning),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            store.scan_probe_obligations(10).unwrap().as_slice(),
+            std::slice::from_ref(&current),
+        );
+
+        // Even when the ledger has not yet seen a replacement on disk, its
+        // new source is not proved by the old media-info cache.
+        std::fs::write(&f.row.file.path, b"larger replacement fixture").unwrap();
+        assert!(
+            !acknowledge_probe_request_result(
+                &store,
+                &current,
+                &f.row,
+                Ok(ProbeRequestResult::AlreadyRunning),
+            )
+            .unwrap()
+        );
+        assert_eq!(store.scan_probe_obligations(10).unwrap(), [current]);
+    }
+
+    #[test]
+    fn late_tv_probe_does_not_clear_its_scan_obligation_from_metadata_alone() {
+        let f = finish_before_scan_ack(MediaKind::Tv);
+        let store = f.state.store();
+        assert!(
+            !acknowledge_probe_request_result(
+                &store,
+                &f.obligation,
+                &f.row,
+                Ok(ProbeRequestResult::AlreadyRunning),
+            )
+            .unwrap()
+        );
+        assert_eq!(store.scan_probe_obligations(10).unwrap(), [f.obligation]);
     }
 
     #[test]
