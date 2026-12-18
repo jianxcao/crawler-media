@@ -225,7 +225,9 @@ function usePluginTaskActions(args: DetailActionsArgs) {
     try {
       const op = await runPluginTask(pluginId, task.id, {}, task.definition_revision, newIdempotencyKey());
       if (!["failed", "rejected", "cancelled"].includes(op.state)) {
-        toast.info(`已触发任务 ${task.id} (${op.state})`);
+        toast.info(op.state === "succeeded" && op.phase === "dispatched"
+          ? `已派发任务 ${task.id}，尚不代表任务完成`
+          : `已触发任务 ${task.id} (${op.state})`);
       }
       ensureOperationSucceeded(await waitOperationTerminal(op));
       return true;

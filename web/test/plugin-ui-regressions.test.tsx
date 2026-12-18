@@ -685,7 +685,13 @@ test("round 34 task detail retries pagination, manages item 52, and pages recent
     plugin_id: pluginId, binding_id: `binding-${i + 1}`, definition_revision: 1,
     enabled: true, schedule: { interval_secs: 600 }, config: {},
   }));
-  const receipt = (n: number) => ({ operation_id: `op-${n}`, state: "succeeded", phase: `receipt-${n}`, observed_at: "" });
+  const receipt = (n: number) => ({
+    operation_id: `op-${n}`,
+    state: n === 8 ? "failed" : "succeeded",
+    phase: n === 9 ? "task-updated" : n === 10 || n === 8 ? "dispatched" : `receipt-${n}`,
+    job_id: n === 10 ? "job-for-op-10" : null,
+    observed_at: "",
+  });
   let pageUnavailable = true;
   let firstPages = 0;
   let newest = 9;
@@ -739,13 +745,18 @@ test("round 34 task detail retries pagination, manages item 52, and pages recent
     assert.equal(firstPages, 2);
 
     fireEvent.click(screen.getAllByRole("button", { name: "查看回执" }).at(-1)!);
-    await screen.findByText(/receipt-9/);
+    await screen.findByText("任务设置已保存");
+    assert.ok(screen.getByText("failed (dispatched)"));
+    assert.equal(screen.queryByText("succeeded (task-updated)"), null);
     assert.equal(screen.queryByText(/receipt-4/), null);
     fireEvent.click(screen.getByRole("button", { name: "加载更早回执" }));
     await screen.findByText(/receipt-4/);
-    assert.equal(screen.getAllByText(/receipt-9/).length, 1);
+    assert.equal(screen.getAllByText("任务设置已保存").length, 1);
     fireEvent.click(screen.getAllByRole("button", { name: "立即运行" }).at(-1)!);
-    await screen.findByText(/receipt-10/);
+    await screen.findByText("已派发（不代表任务已完成）");
+    assert.ok(screen.getByText("Job ID: job-for-op-10"));
+    assert.ok(screen.getByText("已派发任务 task-52，尚不代表任务完成"));
+    assert.equal(screen.queryByText("succeeded (dispatched)"), null);
     assert.equal(screen.queryByText(/receipt-4/), null);
 
     fireEvent.click(screen.getAllByRole("button", { name: "停用" }).at(-1)!);

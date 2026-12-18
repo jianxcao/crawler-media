@@ -379,6 +379,25 @@ test("PluginConfigHost preserves unsaved edits on 400 validation error and repor
   assert.equal(screen.getAllByText(/配置已保存，但插件重新启动失败/).length, 1);
 });
 
+test("PluginConfigHost does not claim live activation when restart cannot be verified without enabled tasks", async (t) => {
+  const { server, onSaved } = renderConfig(t);
+  const nameInput = (await screen.findByDisplayValue("original")) as HTMLInputElement;
+  server.tasks[0].enabled = false;
+  server.failPostEnableReads = 1;
+  fireEvent.change(nameInput, { target: { value: "draft" } });
+  submitConfig();
+  await screen.findByText(/配置已保存，但无法确认插件重新启动后的状态/);
+  assert.equal(screen.queryByText("配置已保存并自动生效"), null);
+  assert.equal(server.values.name, "draft");
+  assert.deepEqual(server.writes, ["/disable", "/config", "/enable"]);
+  await waitFor(() => assert.equal(onSaved.mock.callCount(), 1));
+  await waitFor(() => assert.equal((screen.getByRole("button", { name: "保存配置" }) as HTMLButtonElement).disabled, false));
+  fireEvent.change(screen.getByDisplayValue("draft"), { target: { value: "next draft" } });
+  submitConfig();
+  await screen.findByText("配置已保存并自动生效");
+  assert.equal(server.values.name, "next draft");
+});
+
 test("Round 31 PluginConfigHost retains a stale draft without reloading", async (t) => {
   const { server, onSaved } = renderConfig(t);
   const nameInput = (await screen.findByDisplayValue("original")) as HTMLInputElement;

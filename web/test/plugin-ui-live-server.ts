@@ -60,6 +60,7 @@ export function liveServer(t: TestContext) {
     failedTask: "",
     projectionPendingTask: "",
     failDisabledReads: 0,
+    failPostEnableReads: 0,
     failEnable: false,
     validationError: "",
     simulateManualScheduleRegression: false,
@@ -104,6 +105,10 @@ export function liveServer(t: TestContext) {
       if (!path) {
         if (!detail.enabled && server.failDisabledReads > 0) {
           server.failDisabledReads -= 1;
+          return error(503, "读取插件状态超时");
+        }
+        if (detail.enabled && server.writes.includes("/enable") && server.failPostEnableReads > 0) {
+          server.failPostEnableReads -= 1;
           return error(503, "读取插件状态超时");
         }
         return jsonResp({ ...detail, task_count: server.tasks.length });

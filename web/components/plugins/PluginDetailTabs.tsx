@@ -384,7 +384,16 @@ export function PluginTasksTab({
                 {receipts.map((r) => (
                   <div key={r.operation_id} className="flex justify-between gap-3">
                     <span>
-                      {r.state} ({r.phase})
+                      <span>
+                        {r.state === "succeeded" && r.phase === "dispatched"
+                          ? "已派发（不代表任务已完成）"
+                          : r.state === "succeeded" && r.phase === "task-updated"
+                            ? "任务设置已保存"
+                            : `${r.state} (${r.phase})`}
+                      </span>
+                      {r.job_id && (
+                        <span className="block break-all text-[var(--text-faint)]">Job ID: {r.job_id}</span>
+                      )}
                     </span>
                     <span className="text-[var(--text-faint)]">{r.observed_at}</span>
                   </div>

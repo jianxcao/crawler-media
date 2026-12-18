@@ -164,7 +164,7 @@ export class PluginConfigRestartError extends Error {
   constructor(
     readonly restartError: unknown,
     readonly savedConfig: PluginConfigView | null,
-    readonly stage: "enable" | "restore-tasks",
+    readonly stage: "enable" | "verify-restart" | "restore-tasks",
     readonly pendingTaskIds: string[],
     saveError?: unknown,
   ) {
@@ -173,7 +173,10 @@ export class PluginConfigRestartError extends Error {
       : saveError instanceof Error ? saveError.message : "配置保存失败";
     const failure = stage === "enable"
       ? savedConfig ? "插件重新启动失败" : "插件未能自动重新启动，请手动启用"
-      : "插件已重新启动，以下任务尚未恢复：" + pendingTaskIds.join("、");
+      : stage === "verify-restart"
+        ? "无法确认插件重新启动后的状态，请刷新核对" +
+          (pendingTaskIds.length ? "，以下任务尚未恢复：" + pendingTaskIds.join("、") : "")
+        : "插件已重新启动，以下任务尚未恢复：" + pendingTaskIds.join("、");
     const reason = restartError instanceof Error ? `（${restartError.message}）` : "";
     super(`${saved}，但${failure}${reason}`);
     this.name = "PluginConfigRestartError";
@@ -365,17 +368,18 @@ export async function savePluginConfigLive(
       throw new PluginConfigRestartError(error, updated, "enable", taskIds, saveError);
     }
 
-    const restarted = await getPluginDetail(pluginId).catch(() => null);
-    if (restarted && !matchesTransition(disabled, restarted, true, updated)) {
+    const restarted = await getPluginDetail(pluginId).catch((error) => {
+      throw new PluginConfigRestartError(error, updated, "verify-restart", taskIds, saveError);
+    });
+    if (!matchesTransition(disabled, restarted, true, updated)) {
       const prefix = updated ? "配置已保存，但" : "";
       const warning = taskIds.length ? `，请核对未恢复的任务：${taskIds.join("、")}` : "";
       throw configConflict(`${prefix}插件或配置已变更，请刷新确认${warning}`);
     }
-    if (updated && restarted) updated = { ...updated, revision: restarted.revision };
+    if (updated) updated = { ...updated, revision: restarted.revision };
     if (enabled.length > 0) {
       let pending: string[];
       try {
-        if (!restarted) throw new Error("无法确认重启后的插件版本");
         pending = await restoreLiveTasks(
           restarted, enabled, await readLiveTasks(pluginId), updated?.task_revision_change,
         );
