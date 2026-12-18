@@ -1,6 +1,11 @@
 use domain::SubscribeFacts;
-use domain::{MediaKind, Subscribe};
-use store::{StoreError, SubscribeLibrarySnapshot};
+use domain::{Coverage, MediaKind, Subscribe};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
+use store::{StoreError, SubscribeLibrarySnapshot, SubscribePathPresence, SubscribeUnit};
 
 use crate::management::ApiState;
 
@@ -28,6 +33,9 @@ pub fn evaluate_subscribe_facts_out_of_lock_with(
 #[derive(Clone, Debug)]
 pub struct SubscribeLibraryObservation {
     pub facts: SubscribeFacts,
+    pub(crate) missing: HashSet<SubscribeUnit>,
+    pub(crate) uncertain: HashSet<SubscribeUnit>,
+    pub(crate) publishing: HashSet<SubscribeUnit>,
     pub fingerprint: store::ReadFingerprint,
     pub snapshot: SubscribeLibrarySnapshot,
     pub library_id: String,
@@ -40,17 +48,6 @@ pub fn observe_subscribe_library_facts(
     state: &ApiState,
     subscribe: &Subscribe,
     kind: MediaKind,
-) -> Result<SubscribeLibraryObservation, String> {
-    observe_subscribe_library_facts_with(state, subscribe, kind, &|path| {
-        state.file_stats.is_file(path)
-    })
-}
-
-pub(crate) fn observe_subscribe_library_facts_with(
-    state: &ApiState,
-    subscribe: &Subscribe,
-    kind: MediaKind,
-    is_file: &dyn Fn(&std::path::Path) -> bool,
 ) -> Result<SubscribeLibraryObservation, String> {
     let snapshot = {
         let store = state.store.as_ref();
@@ -79,8 +76,30 @@ pub(crate) fn observe_subscribe_library_facts_with(
         .cloned()
         .unwrap_or_default();
 
-    let facts = store::resolve_subscribe_facts(&snapshot)
-        .and_then(|resolved| resolved.evaluate(is_file))
+    let seen = RefCell::new(HashMap::<PathBuf, SubscribePathPresence>::new());
+    let presence = |path: &std::path::Path| {
+        *seen
+            .borrow_mut()
+            .entry(path.to_path_buf())
+            .or_insert_with(|| match state.file_stats.metadata(path) {
+                Ok(meta) if meta.is_file() => SubscribePathPresence::Present,
+                Ok(_) => SubscribePathPresence::Missing,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    SubscribePathPresence::Missing
+                }
+                Err(error) => {
+                    tracing::debug!(subscribe_id=%subscribe.id, %error, "无法确认订阅文件是否存在");
+                    SubscribePathPresence::Unknown
+                }
+            })
+    };
+    let store::EvaluatedSubscribeFacts {
+        facts,
+        missing,
+        uncertain,
+        publishing,
+    } = store::resolve_subscribe_facts(&snapshot)
+        .and_then(|resolved| resolved.evaluate_presence(&presence))
         .map_err(|e| e.to_string())?;
 
     {
@@ -95,12 +114,51 @@ pub(crate) fn observe_subscribe_library_facts_with(
 
     Ok(SubscribeLibraryObservation {
         facts,
+        missing,
+        uncertain,
+        publishing,
         fingerprint: snapshot.fingerprint.clone(),
         library_id: target_library_id,
         library_root,
         ownership: snapshot.ownership.clone(),
         snapshot,
     })
+}
+
+impl SubscribeLibraryObservation {
+    pub(crate) fn unconfirmed_units(&self) -> impl Iterator<Item = &SubscribeUnit> {
+        self.uncertain.iter().chain(&self.publishing)
+    }
+
+    pub(crate) fn unit_unconfirmed(&self, unit: &SubscribeUnit) -> bool {
+        self.uncertain.contains(unit) || self.publishing.contains(unit)
+    }
+
+    pub(crate) fn uncertain_in_scope(&self, subscribe: &Subscribe) -> bool {
+        self.unconfirmed_units()
+            .any(|unit| tracks_unit(subscribe, *unit))
+    }
+
+    pub(crate) fn read_failed_in_scope(&self, subscribe: &Subscribe) -> bool {
+        self.uncertain
+            .iter()
+            .any(|unit| tracks_unit(subscribe, *unit))
+    }
+}
+
+pub(crate) fn tracks_unit(subscribe: &Subscribe, unit: SubscribeUnit) -> bool {
+    match (subscribe.coverage.clone(), unit) {
+        (Coverage::Movie, (None, None)) => true,
+        (
+            Coverage::Tv {
+                season,
+                episode_from,
+                episode_to,
+            },
+            (Some(s), Some(ep)),
+        ) => s == season && ep >= episode_from && episode_to.is_none_or(|to| ep <= to),
+        _ => false,
+    }
 }
 
 /// Read subscribe library facts out of the Store lock.

@@ -78,13 +78,21 @@ async fn missing_search_rejects_paused_and_complete_subscribes_and_resets_open_g
 
     let complete = create_api_subscribe(&app, "Complete Movie", "management-secret").await;
     let complete_id = SubscribeId::from_str(complete["id"].as_str().unwrap()).unwrap();
+    let library = store
+        .default_library(domain::MediaKind::Movie)
+        .unwrap()
+        .unwrap();
+    std::fs::create_dir_all(&library.root_paths[0]).unwrap();
+    let file = library.root_paths[0].join("Complete.Movie.mkv");
+    std::fs::write(&file, b"local fixture").unwrap();
+    // Valid saved Transfer target, even without a matching Library ledger row.
     let mut facts = SubscribeFacts::default();
     facts.upsert(
         None,
         None,
         QualityFact {
             score: 100,
-            path: Some("/library/Complete.Movie.mkv".into()),
+            path: Some(file.to_string_lossy().into_owned()),
         },
     );
     store.save_subscribe_facts(complete_id, &facts).unwrap();
@@ -226,7 +234,7 @@ async fn missing_search_releases_subscribe_guard_during_aired_cap_and_rejects_de
     .expect("missing search must reach Catalog::season_episodes");
     let patched = tokio::time::timeout(
         std::time::Duration::from_millis(200),
-        app.oneshot(request(
+        app.clone().oneshot(request(
             "PATCH",
             &format!("/api/v1/subscriptions/{id}"),
             Some("management-secret"),
@@ -238,5 +246,21 @@ async fn missing_search_releases_subscribe_guard_during_aired_cap_and_rejects_de
     .unwrap();
     assert_eq!(patched.status(), StatusCode::OK);
     catalog.release();
-    assert_eq!(search.await.unwrap().status(), StatusCode::OK);
+    let stale = search.await.unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        super::common::json_error(stale).await["code"],
+        "subscription.changed"
+    );
+
+    let fresh = app
+        .oneshot(request(
+            "POST",
+            &format!("/api/v1/subscriptions/{id}/missing-resource-searches"),
+            Some("management-secret"),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fresh.status(), StatusCode::OK);
 }

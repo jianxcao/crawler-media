@@ -9,10 +9,10 @@ use super::common::{json_data, request};
 use super::fake_catalog::{FakeCatalog, date_in, tv_subscribe};
 use super::harness::*;
 
-const E01: &str = "The.Long.Watch.S01E01.1080p.WEB-DL.x264-GRP";
-const E02: &str = "The.Long.Watch.S01E02.1080p.WEB-DL.x264-GRP";
+pub(super) const E01: &str = "The.Long.Watch.S01E01.1080p.WEB-DL.x264-GRP";
+pub(super) const E02: &str = "The.Long.Watch.S01E02.1080p.WEB-DL.x264-GRP";
 
-fn state_of(h: &Harness, id: domain::SubscribeId) -> String {
+pub(super) fn state_of(h: &Harness, id: domain::SubscribeId) -> String {
     h.state
         .store()
         .get_subscribe(id)
@@ -21,7 +21,7 @@ fn state_of(h: &Harness, id: domain::SubscribeId) -> String {
         .tracking_state
 }
 
-fn search_def_enabled(h: &Harness, id: domain::SubscribeId) -> Option<bool> {
+pub(super) fn search_def_enabled(h: &Harness, id: domain::SubscribeId) -> Option<bool> {
     h.state
         .jobs
         .acquire()
@@ -82,6 +82,8 @@ async fn open_window_tv_auto_completes_when_tmdb_ended_and_disables_search_job()
     let yesterday = date_in(-1);
     let catalog =
         FakeCatalog::with_episodes(&[(1, 1, Some(yesterday.clone())), (1, 2, Some(yesterday))]);
+    *catalog.series_counts.lock() = (Some(2), Some(5));
+    *catalog.season_counts.lock() = vec![(1, Some(2)), (2, Some(3))];
     catalog.set_status(Some("Returning Series"));
     let h = Harness::with_catalog(catalog.clone());
     h.create_site().await;
@@ -251,6 +253,8 @@ async fn round34_completion_publishes_notice_from_the_accepted_catalog_observati
         (1, 1, Some(yesterday.clone())),
         (1, 2, Some(yesterday.clone())),
     ]);
+    *catalog.series_counts.lock() = (Some(2), Some(5));
+    *catalog.season_counts.lock() = vec![(1, Some(2)), (2, Some(3))];
     catalog.set_status(Some("Returning Series"));
     let h = Harness::with_catalog(catalog.clone());
     h.create_site().await;
@@ -308,6 +312,18 @@ async fn round34_completion_publishes_notice_from_the_accepted_catalog_observati
 
     *catalog.observe_episodes.lock() = None;
     catalog.episodes.lock().push((1, 3, Some(date_in(-1))));
+    h.scheduled_search(id).await.unwrap();
+    assert_eq!(
+        state_of(&h, id),
+        "completed",
+        "catalog now contradicts its counts"
+    );
+    assert_eq!(
+        h.state.store().get_setting(&marker).unwrap().as_deref(),
+        Some("1")
+    );
+    *catalog.series_counts.lock() = (Some(2), Some(6));
+    *catalog.season_counts.lock() = vec![(1, Some(3)), (2, Some(3))];
     h.scheduled_search(id).await.unwrap();
     assert_eq!(state_of(&h, id), "active");
     assert_eq!(search_def_enabled(&h, id), Some(true));

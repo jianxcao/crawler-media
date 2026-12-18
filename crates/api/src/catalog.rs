@@ -198,6 +198,23 @@ pub trait Catalog: Send + Sync {
     ) -> Result<Option<Vec<media::SeasonEpisode>>, String> {
         Ok(None)
     }
+    /// Only observations that cannot come from stale origin data may support
+    /// closing an open-ended Subscribe. Sources without this contract decline.
+    fn tv_completion_details(
+        &self,
+        _tmdb_id: &str,
+        _cached_only: bool,
+    ) -> Result<Option<media::TvCompletionDetails>, String> {
+        Ok(None)
+    }
+    fn completion_season_episodes(
+        &self,
+        _tmdb_id: &str,
+        _season: u32,
+        _cached_only: bool,
+    ) -> Result<Option<Vec<media::SeasonEpisode>>, String> {
+        Ok(None)
+    }
     /// TMDB episode still file paths. Default: none.
     fn episode_stills(
         &self,
@@ -580,6 +597,25 @@ impl<H: media::CatalogGet + Send + Sync> Catalog for TmdbCatalog<H> {
         self.inner
             .season_episodes(tmdb_id, season)
             .map_err(|err| err.to_string())
+    }
+    fn tv_completion_details(
+        &self,
+        tmdb_id: &str,
+        cached_only: bool,
+    ) -> Result<Option<media::TvCompletionDetails>, String> {
+        self.inner
+            .tv_completion_details(tmdb_id, cached_only)
+            .map_err(|error| error.to_string())
+    }
+    fn completion_season_episodes(
+        &self,
+        tmdb_id: &str,
+        season: u32,
+        cached_only: bool,
+    ) -> Result<Option<Vec<media::SeasonEpisode>>, String> {
+        self.inner
+            .completion_season_episodes(tmdb_id, season, cached_only)
+            .map_err(|error| error.to_string())
     }
     fn tvdb_id(&self, tmdb_id: &str) -> Result<Option<String>, String> {
         self.inner.tvdb_id(tmdb_id).map_err(|err| err.to_string())

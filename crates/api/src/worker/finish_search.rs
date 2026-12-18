@@ -124,6 +124,9 @@ fn load_search_context(
     let obs = crate::subscribe_library_read::observe_subscribe_library_facts(
         state, subscribe, media.kind,
     )?;
+    if obs.uncertain_in_scope(subscribe) {
+        return Err("暂时无法确认订阅现有文件，推迟本轮下载决策".into());
+    }
     let facts = obs.facts;
     let library_id = obs.library_id;
     let snapshot = obs.snapshot;
@@ -333,7 +336,7 @@ fn admit_candidates(
                 .map_err(|error| error.to_string())?;
         }
         ensure_library_active(state, &context.library_id)?;
-        record_wanted_round(state, subscribe, &added, cap, catalog_max)?;
+        record_wanted_round(state, subscribe, &added, &context.facts, cap, catalog_max)?;
     }
     notify_search_additions(state, subscribe, media, &added);
 

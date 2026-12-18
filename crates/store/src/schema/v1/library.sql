@@ -434,6 +434,19 @@ CREATE TABLE library_removal_files (
  PRIMARY KEY(operation_id,file_id)
 );
 CREATE INDEX playback_session_file ON playback_sessions(file_id,user_id,device_id);
+-- Reidentification changes Library ownership before the separate Subscribe database
+-- can revalidate coverage. Keep the original coordinates until that repair commits.
+CREATE TABLE pending_subscribe_coverage_reviews (
+ review_id INTEGER PRIMARY KEY AUTOINCREMENT,
+ file_id TEXT NOT NULL, file_revision INTEGER NOT NULL,
+ media_id TEXT NOT NULL, library_id TEXT NOT NULL,
+ path TEXT NOT NULL, season INTEGER NOT NULL, episode INTEGER NOT NULL,
+ ready_at_ms INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(file_id,file_revision,season,episode),
+ CHECK((season=-1 AND episode=-1) OR (season>=0 AND episode>=0))
+);
+CREATE INDEX subscribe_coverage_review_ready ON pending_subscribe_coverage_reviews(ready_at_ms,review_id);
+CREATE INDEX subscribe_coverage_review_scope ON pending_subscribe_coverage_reviews(media_id,library_id,path,season,episode);
 CREATE TABLE pending_file_deletions (
  path TEXT PRIMARY KEY NOT NULL,
  path_key TEXT NOT NULL,

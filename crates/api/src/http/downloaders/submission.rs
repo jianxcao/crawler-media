@@ -193,11 +193,18 @@ fn slot_taken(
     let observation = crate::subscribe_library_read::observe_subscribe_library_facts(
         state, subscribe, media.kind,
     )?;
+    let slots = subscribe::pending_slots(subscribe, parsed);
+    if observation.unconfirmed_units().any(|unit| {
+        crate::subscribe_library_read::tracks_unit(subscribe, *unit)
+            && (slots.contains(unit) || unit.0.is_some() && slots.contains(&(unit.0, None)))
+    }) {
+        return Err("暂时无法确认订阅当前文件，不能判断是否重复下载".into());
+    }
     let releases = crate::worker::finish_search::pending_releases(&pending);
     let facts = subscribe::facts_with_pending(observation.facts, &releases, subscribe, &media);
-    let taken = subscribe::pending_slots(subscribe, parsed)
+    let taken = slots
         .iter()
-        .any(|(s, e)| facts.get(*s, *e).is_some());
+        .any(|(s, e)| facts.get(*s, *e).is_some() || subscribe::pending_season_pack(&facts, *s));
     Ok((taken, observation.snapshot))
 }
 
@@ -641,7 +648,7 @@ fn pending_slot_taken(
     );
     Ok(subscribe::pending_slots(subscribe, parsed)
         .iter()
-        .any(|(s, e)| facts.get(*s, *e).is_some()))
+        .any(|(s, e)| facts.get(*s, *e).is_some() || subscribe::pending_season_pack(&facts, *s)))
 }
 
 impl SubmissionDelivery {

@@ -98,6 +98,8 @@ mod library_paths;
 pub use library_paths::path_under_root;
 mod library_scope;
 pub use library_scope::{LibraryPathResolver, LibraryPathScope, StrictOwner};
+mod subscribe_coverage_reviews;
+pub use subscribe_coverage_reviews::SubscribeCoverageReview;
 mod subscribe_library_snapshot;
 pub use pending_file_deletions::{
     FileDeletionScope, MAX_FILE_DELETION_ATTEMPTS, QueuedFileDeletion, RequiredDeletionTarget,
@@ -106,7 +108,8 @@ pub use pending_file_deletions::{
 pub use subscribe_library_snapshot::SubscribeLibrarySnapshot;
 mod subscribe_library;
 pub use subscribe_library::{
-    ResolvedSubscribeFacts, resolve_subscribe_facts, resolve_subscribe_facts_with,
+    EvaluatedSubscribeFacts, ResolvedSubscribeFacts, SubscribePathPresence, SubscribeUnit,
+    resolve_subscribe_facts, resolve_subscribe_facts_with,
 };
 mod maps;
 mod media;

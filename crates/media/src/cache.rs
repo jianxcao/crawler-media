@@ -140,6 +140,22 @@ impl CatalogCache {
         }
     }
 
+    /// Trust a durable response only while its cache entry is fresh.
+    /// Use the shared refresh flight in the live path, then read the fresh
+    /// entry: a refresh that served stale display bytes must not supply evidence.
+    pub(crate) fn get_fresh_for_decision<T>(
+        &self,
+        http: &impl crate::client::CatalogGet,
+        key: &str,
+        cached_only: bool,
+        decode: impl Fn(&str) -> Result<T, TmdbError>,
+    ) -> Result<Option<T>, TmdbError> {
+        if !cached_only {
+            self.get_or_fetch(http, key, &decode)?;
+        }
+        self.get_fresh(key)?.as_deref().map(decode).transpose()
+    }
+
     fn get_or_fetch_in_scope<T>(
         &self,
         http: &impl crate::client::CatalogGet,

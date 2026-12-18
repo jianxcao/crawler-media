@@ -21,6 +21,7 @@ impl crate::LibraryConnection<'_> {
             ensure_media_writable(&tx, file.media_id)?;
             super::super::publish_checked::validate_context(&tx, file, Some(file))?;
             ensure_no_placement_or_rename(&tx, file)?;
+            crate::subscribe_coverage_reviews::record_in_tx(&tx, file.file_id)?;
             let key = crate::path_key::canonical_recorded_key(&tx, &file.path.to_string_lossy());
             crate::pending_file_deletions::ensure_path_not_pending_deletion(&tx, &key)?;
             // Keep the file's recorded owner/root, rather than inferring a new owner from disk.

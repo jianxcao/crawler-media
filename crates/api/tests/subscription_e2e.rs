@@ -105,6 +105,8 @@ mod m6_deletion_retry;
 mod m7_abandoned_transfer;
 #[path = "subscription_e2e/n1_probe_before_publish.rs"]
 mod n1_probe_before_publish;
+#[path = "subscription_e2e/round35_coverage.rs"]
+mod round35_coverage;
 #[path = "subscription_e2e/s1_wash_probe_fail.rs"]
 mod s1_wash_probe_fail;
 #[path = "subscription_e2e/subscribe_pending.rs"]

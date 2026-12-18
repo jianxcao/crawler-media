@@ -98,6 +98,7 @@ pub mod user_removal;
 pub mod visible_scope;
 pub mod write_gate;
 pub use poster_fetch::PosterFetch;
+mod subscribe_coverage_review;
 pub mod subscribe_library_read;
 pub use subscribe_library_read::read_subscribe_library_facts;
 pub mod anilist_http;

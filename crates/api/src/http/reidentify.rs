@@ -242,7 +242,7 @@ fn reidentify_inner(state: &ApiState, body: &Value) -> Response {
 
     // 冻结/删除中的 Library 只做拒绝，绝不做来源解析或目录 IO。
     let file_ids: Vec<LedgerId> = parsed.files_to_reassign.iter().map(|(id, _)| *id).collect();
-    let _leases = match acquire_file_leases(state, &file_ids) {
+    let leases = match acquire_file_leases(state, &file_ids) {
         Ok(leases) => leases,
         Err(response) => return response,
     };
@@ -310,7 +310,7 @@ fn reidentify_inner(state: &ApiState, body: &Value) -> Response {
         Err(response) => return response,
     };
 
-    reassign_parsed_files(state, parsed, &target_media, &to_media)
+    reassign_parsed_files(state, parsed, &target_media, &to_media, leases)
 }
 
 /// 执行迁移并落别名与 sidecar 刷新副作用（失败不破坏已完成的迁移）。
@@ -323,6 +323,7 @@ fn reassign_parsed_files(
     parsed: ParsedReidentifyRequest,
     target: &Media,
     to_media: &Media,
+    leases: Vec<LibraryWorkLease>,
 ) -> Response {
     let reassign_req = ReassignFiles {
         files: parsed.files_to_reassign,
@@ -340,32 +341,42 @@ fn reassign_parsed_files(
             }
             Err(e) => return Err(err(StatusCode::CONFLICT, "library.frozen", &e.to_string())),
         };
+        let mut alias_conflict = None;
         if let Some(ext_id) = target.tmdb_id.as_deref() {
             let alias = MediaAlias {
                 source: "tmdb".into(),
                 kind: target.kind,
                 external_id: ext_id.to_string(),
             };
-            if let Err(e) = store.add_media_alias(to_media.id, &alias) {
-                match e {
-                    store::StoreError::Protected(msg) => {
-                        return Err(err(StatusCode::CONFLICT, "reidentify.alias_conflict", &msg));
+            if let Err(error) = store.add_media_alias(to_media.id, &alias) {
+                match error {
+                    store::StoreError::Protected(message) => {
+                        alias_conflict = Some(message);
                     }
-                    _ => tracing::warn!(%e, "无法为目标媒体添加别名"),
+                    _ => tracing::warn!(%error, "无法为目标媒体添加别名"),
                 }
             }
         }
-        Ok(claimed)
+        Ok((claimed, alias_conflict))
     });
-    let claimed = match write_outcome {
-        Ok(Ok(claimed)) => claimed,
+    let (claimed, alias_conflict) = match write_outcome {
+        Ok(Ok(outcome)) => outcome,
         Ok(Err(response)) | Err(response) => return response,
     };
 
-    // 针对已迁移的文件执行元数据刷新（失败不破坏已完成的迁移）
-    refresh_sidecars_for_reassigned(state, to_media, &parsed.rows_to_refresh);
+    if alias_conflict.is_none() {
+        refresh_sidecars_for_reassigned(state, to_media, &parsed.rows_to_refresh);
+    }
+    drop(leases);
+    let files: Vec<_> = reassign_req.files.iter().map(|(id, _)| *id).collect();
+    // Reassign is committed even when a concurrent alias update is rejected.
+    crate::subscribe_coverage_review::for_files(state, &files);
 
-    ok(json!({ "claimed": claimed })).into_response()
+    if let Some(message) = alias_conflict {
+        err(StatusCode::CONFLICT, "reidentify.alias_conflict", &message)
+    } else {
+        ok(json!({ "claimed": claimed })).into_response()
+    }
 }
 
 fn refresh_sidecars_for_reassigned(

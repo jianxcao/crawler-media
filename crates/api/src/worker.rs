@@ -317,14 +317,12 @@ fn record_wanted_round<D: downloader::Downloader + ?Sized>(
     state: &ApiState,
     subscribe: &domain::Subscribe,
     added: &subscribe::Added<'_, D>,
+    facts: &domain::SubscribeFacts,
     cap: Option<u32>,
     catalog_max: Option<u32>,
 ) -> Result<(), String> {
     let now = crate::job_loop::unix_now();
     let store = state.store.as_ref();
-    let facts = store
-        .load_subscribe_facts(subscribe.id)
-        .map_err(|e| e.to_string())?;
     let pending = store
         .load_pending(subscribe.id)
         .map_err(|e| e.to_string())?;
@@ -343,7 +341,7 @@ fn record_wanted_round<D: downloader::Downloader + ?Sized>(
         crate::open_coverage::units_bounded(
             subscribe,
             added.input.media,
-            &facts,
+            facts,
             &pending,
             &history,
             observed,

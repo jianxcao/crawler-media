@@ -24,6 +24,7 @@ impl crate::LibraryConnection<'_> {
         }
         let ended = terminate_bound_playback(&tx, &request.files)?;
         for (file_id, _) in &request.files {
+            crate::subscribe_coverage_reviews::record_in_tx(&tx, *file_id)?;
             move_file_ownership(&tx, *file_id, request.to)?;
         }
         for library in &libraries {

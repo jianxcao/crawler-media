@@ -142,7 +142,7 @@ fn should_take(
     let open: Vec<_> = slots
         .iter()
         .copied()
-        .filter(|(s, e)| !facts.is_in_flight(*s, *e))
+        .filter(|(s, e)| !facts.is_in_flight(*s, *e) && !crate::pending_season_pack(facts, *s))
         .collect();
     should_replace_slots(subscribe, wash_filter, facts, candidate, &open)
 }

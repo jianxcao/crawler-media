@@ -24,6 +24,20 @@ impl crate::SubscribeConnection<'_> {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn list_subscribes_for_media(
+        &self,
+        media_id: MediaId,
+    ) -> Result<Vec<Subscribe>, StoreError> {
+        let mut stmt = self.subscribe.prepare(
+            "SELECT id, user_id, media_id, coverage_kind, season, episode_from, episode_to,
+                    fetch_mode, filter_id, wash_cut, wash_cut_filter_id, full_season_pack, downloader_id,
+                    tracking_state, follow_future, search_interval_secs, keep_old_versions, library_id
+             FROM subscribes WHERE media_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![media_id.to_string()], map_subscribe)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn list_all_subscribes(&self) -> Result<Vec<Subscribe>, StoreError> {
         let mut stmt = self.subscribe.prepare(
             "SELECT id, user_id, media_id, coverage_kind, season, episode_from, episode_to,

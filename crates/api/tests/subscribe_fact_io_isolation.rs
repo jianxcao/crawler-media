@@ -81,12 +81,8 @@ impl FileStatRead for GatedFileStatRead {
     }
 
     fn metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
-        std::fs::metadata(path)
-    }
-
-    fn is_file(&self, path: &Path) -> bool {
         self.gate.enter_and_wait();
-        path.is_file()
+        std::fs::metadata(path)
     }
 }
 

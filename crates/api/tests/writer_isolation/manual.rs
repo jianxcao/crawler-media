@@ -585,16 +585,13 @@ impl api::file_stat_read::FileStatRead for GatedFileStats {
         None
     }
     fn metadata(&self, path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
-        std::fs::metadata(path)
-    }
-    fn is_file(&self, path: &std::path::Path) -> bool {
         if !self
             .blocked_once
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             self.gate.block();
         }
-        path.is_file()
+        std::fs::metadata(path)
     }
 }
 

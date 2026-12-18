@@ -12,7 +12,7 @@ use super::decision::{ActiveTransfer, ensure_current};
 use super::plan::{TransferPlan, resolve_transfer_plan, with_plan_write};
 use super::publication::{observe_transfer_files, publish_transfer_file};
 use super::recorder::{PlannedPublicationRecorder, PublicationRecorder};
-use super::removals::{observe_transfer_removals, queue_transfer_removals};
+use super::removals::{commit_round_removals, observe_round_removals};
 
 fn attach_metadata_and_chapters(state: &ApiState, media: &Media, files: &[FileCoverage]) {
     for coverage in files {
@@ -57,6 +57,7 @@ fn commit_transfer_outcome(
     state: &ApiState,
     subscribe: &Subscribe,
     baseline_facts: &SubscribeFacts,
+    saved_facts: &SubscribeFacts,
     outcome: &RunOutcome,
     observed: &HashMap<String, ObservedPending>,
     lease: &crate::library_lifecycle::LibraryWorkLease,
@@ -69,7 +70,7 @@ fn commit_transfer_outcome(
 
     // Observe transfer modes outside Store lock
     let observations = observe_transfer_files(state, &outcome.files, &default_transfer_mode);
-    let removed = observe_transfer_removals(state, plan, &outcome.removed_paths)?;
+    let removed = observe_round_removals(state, plan, subscribe, saved_facts, outcome)?;
 
     // Commit replacement file/source mapping and facts in a short Store section
     let mut published = Vec::with_capacity(outcome.files.len());
@@ -115,7 +116,7 @@ fn commit_transfer_outcome(
                         .map_err(|e| e.to_string())?,
                     );
                 }
-                queue_transfer_removals(state, db, &removed)?;
+                commit_round_removals(state, db, &plan.library_id, &removed)?;
 
                 for coverage in &outcome.files {
                     let path = coverage.file.path.to_string_lossy().to_string();
@@ -201,6 +202,9 @@ fn load_transfer_context(
     let obs = crate::subscribe_library_read::observe_subscribe_library_facts(
         state, subscribe, media.kind,
     )?;
+    if obs.read_failed_in_scope(subscribe) {
+        return Err("暂时无法确认订阅现有文件，推迟本轮转存".into());
+    }
     Ok((
         media,
         filter,
@@ -618,6 +622,7 @@ fn publish_and_commit_transfer<'a>(
         subscribe,
         media,
         baseline_facts,
+        &recorder.recorder.snapshot.saved,
         &outcome,
         observed,
         library_lease,
@@ -648,6 +653,7 @@ fn commit_transfer_round(
     subscribe: &Subscribe,
     media: &Media,
     baseline_facts: &SubscribeFacts,
+    saved_facts: &SubscribeFacts,
     outcome: &RunOutcome,
     observed: &HashMap<String, ObservedPending>,
     lease: &crate::library_lifecycle::LibraryWorkLease,
@@ -675,6 +681,7 @@ fn commit_transfer_round(
         state,
         subscribe,
         baseline_facts,
+        saved_facts,
         outcome,
         observed,
         lease,

@@ -3,9 +3,7 @@
 //! `SubscribeSearch` JobDef so finished shows stop firing empty search rounds;
 //! editing/resuming or losing a library file reactivates it.
 
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
 
 use domain::{Coverage, MediaId, MediaKind, Subscribe, SubscribeId};
 
@@ -82,21 +80,9 @@ fn completion_units(state: &ApiState, subscribe: &Subscribe, cached_only: bool) 
                 return CompletionUnits::NotComplete;
             };
             // Catalog calls must run without holding any Store lock.
-            let meta = if cached_only {
-                match state.catalog.cached_metadata_with_preferences(
-                    MediaKind::Tv,
-                    tmdb_id,
-                    &[],
-                    &[],
-                ) {
-                    Ok(Some(meta)) => meta,
-                    Ok(None) | Err(_) => return CompletionUnits::Indeterminate,
-                }
-            } else {
-                match state.catalog.metadata(MediaKind::Tv, tmdb_id) {
-                    Ok(Some(meta)) => meta,
-                    Ok(None) | Err(_) => return CompletionUnits::Indeterminate,
-                }
+            let meta = match state.catalog.tv_completion_details(tmdb_id, cached_only) {
+                Ok(Some(meta)) => meta,
+                Ok(None) | Err(_) => return CompletionUnits::Indeterminate,
             };
             let Some(status) = meta
                 .status
@@ -108,39 +94,93 @@ fn completion_units(state: &ApiState, subscribe: &Subscribe, cached_only: bool) 
             if !is_ended_show_status(status) {
                 return CompletionUnits::NotComplete;
             }
-            let episodes = if cached_only {
-                match state.catalog.cached_season_episodes(tmdb_id, season) {
+            let Some(expected) = expected_season_count(&meta, season) else {
+                return CompletionUnits::Indeterminate;
+            };
+            let mut episodes =
+                match state
+                    .catalog
+                    .completion_season_episodes(tmdb_id, season, cached_only)
+                {
                     Ok(Some(episodes)) => episodes,
                     Ok(None) | Err(_) => return CompletionUnits::Indeterminate,
-                }
-            } else {
-                match state.catalog.season_episodes(tmdb_id, season) {
-                    Ok(episodes) => episodes,
-                    Err(_) => return CompletionUnits::Indeterminate,
-                }
-            };
+                };
+            episodes.sort_unstable_by_key(|ep| ep.episode_number);
+            // Verify the whole season before a Subscribe's lower bound removes
+            // portions of the evidence. This rejects duplicates and gaps alike.
+            if episodes.len() != expected as usize
+                || episodes
+                    .iter()
+                    .zip(1..)
+                    .any(|(ep, expected_number)| ep.episode_number != expected_number)
+            {
+                return CompletionUnits::Indeterminate;
+            }
             let today = crate::compact_time::local_date(crate::job_loop::unix_now());
-            let mut units = Vec::new();
-            for ep in episodes {
-                if ep.episode_number < episode_from {
-                    continue;
-                }
-                if ep
-                    .air_date
+            if episodes.iter().any(|ep| {
+                ep.air_date
                     .as_deref()
                     .and_then(|date| date.get(..10))
                     .is_some_and(|date| date > today.as_str())
-                {
-                    return CompletionUnits::NotComplete;
-                }
-                units.push((Some(season), Some(ep.episode_number)));
+            }) {
+                return CompletionUnits::NotComplete;
             }
+            let units: Vec<_> = episodes
+                .into_iter()
+                .filter(|ep| ep.episode_number >= episode_from)
+                .map(|ep| (Some(season), Some(ep.episode_number)))
+                .collect();
             if units.is_empty() {
                 CompletionUnits::NotComplete
             } else {
                 CompletionUnits::Units(units)
             }
         }
+    }
+}
+
+fn expected_season_count(meta: &media::TvCompletionDetails, season: u32) -> Option<u32> {
+    if season == 0
+        || meta
+            .number_of_seasons
+            .is_some_and(|declared| season > declared)
+    {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut season_count = None;
+    let mut known_sum = Some(0u64);
+    for &(number, count) in &meta.season_counts {
+        if number == 0
+            || !seen.insert(number)
+            || meta
+                .number_of_seasons
+                .is_some_and(|declared| number > declared)
+        {
+            return None;
+        }
+        if number == season {
+            season_count = count;
+        }
+        known_sum = known_sum
+            .zip(count)
+            .map(|(sum, count)| sum + u64::from(count));
+    }
+    if meta
+        .number_of_seasons
+        .is_some_and(|number| number as usize == seen.len())
+        && let (Some(sum), Some(total)) = (known_sum, meta.number_of_episodes)
+        && sum != u64::from(total)
+    {
+        return None;
+    }
+    let single_season = season == 1 && meta.number_of_seasons == Some(1);
+    match (season_count, meta.number_of_episodes) {
+        (Some(0), _) => None,
+        (Some(count), Some(total)) if count > total || (single_season && count != total) => None,
+        (Some(count), _) => Some(count),
+        (None, Some(total)) if single_season && total > 0 => Some(total),
+        _ => None,
     }
 }
 
@@ -196,26 +236,8 @@ fn observe_completion(
         Coverage::Movie => MediaKind::Movie,
         Coverage::Tv { .. } => MediaKind::Tv,
     };
-    // Reuse one filesystem result per path, including the selected saved
-    // destinations. Permission/timeouts must not look like confirmed loss.
-    let seen = RefCell::new(HashMap::<PathBuf, bool>::new());
-    let indeterminate = Cell::new(false);
-    let present = |path: &Path| {
-        *seen
-            .borrow_mut()
-            .entry(path.to_path_buf())
-            .or_insert_with(|| match state.file_stats.metadata(path) {
-                Ok(meta) => meta.is_file(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => {
-                    tracing::debug!(subscribe_id=%subscribe.id, %error, "无法确认订阅文件是否存在");
-                    indeterminate.set(true);
-                    false
-                }
-            })
-    };
-    let observation = match crate::subscribe_library_read::observe_subscribe_library_facts_with(
-        state, subscribe, kind, &present,
+    let observation = match crate::subscribe_library_read::observe_subscribe_library_facts(
+        state, subscribe, kind,
     ) {
         Ok(observation) => observation,
         Err(error) => {
@@ -223,24 +245,42 @@ fn observe_completion(
             return CompletionEvidence::without_snapshot(CompletionCheck::Indeterminate);
         }
     };
-    let mut all_present = true;
-    for (season, episode) in units {
-        all_present &= observation
-            .facts
-            .get(season, episode)
-            .and_then(|fact| fact.path.as_deref())
-            .is_some_and(|path| present(Path::new(path)));
+    CompletionEvidence {
+        check: check_observed_units(&units, &observation),
+        snapshot: Some(observation.snapshot),
     }
-    let check = if all_present {
+}
+
+/// Check against the same already observed Library state the caller will use to
+/// decide whether and which missing resources to search for.
+pub(crate) fn completion_for_observed_library(
+    state: &ApiState,
+    subscribe: &Subscribe,
+    observation: &crate::subscribe_library_read::SubscribeLibraryObservation,
+) -> CompletionCheck {
+    if subscribe.wash_cut {
+        return CompletionCheck::Incomplete;
+    }
+    match completion_units(state, subscribe, false) {
+        CompletionUnits::Units(units) => check_observed_units(&units, observation),
+        CompletionUnits::NotComplete => CompletionCheck::Incomplete,
+        CompletionUnits::Indeterminate => CompletionCheck::Indeterminate,
+    }
+}
+
+fn check_observed_units(
+    units: &[store::SubscribeUnit],
+    observation: &crate::subscribe_library_read::SubscribeLibraryObservation,
+) -> CompletionCheck {
+    if units
+        .iter()
+        .all(|&(s, e)| observation.facts.get(s, e).is_some())
+    {
         CompletionCheck::Complete
-    } else if indeterminate.get() {
+    } else if units.iter().any(|unit| observation.unit_unconfirmed(unit)) {
         CompletionCheck::Indeterminate
     } else {
         CompletionCheck::Incomplete
-    };
-    CompletionEvidence {
-        check,
-        snapshot: Some(observation.snapshot),
     }
 }
 
@@ -323,7 +363,7 @@ pub(crate) fn publish_completion(
     }))
 }
 
-fn completion_notice_key(id: SubscribeId) -> String {
+pub(crate) fn completion_notice_key(id: SubscribeId) -> String {
     format!("subscribe.completed:{id}")
 }
 
@@ -381,8 +421,11 @@ fn create_next_season(
         tracing::warn!(subscribe_id = %subscribe.id, season, "无法创建超出季编号范围的订阅");
         return;
     };
-    match state.catalog.season_episodes(tmdb_id, next) {
-        Ok(episodes) if !episodes.is_empty() => {}
+    match state
+        .catalog
+        .completion_season_episodes(tmdb_id, next, false)
+    {
+        Ok(Some(episodes)) if !episodes.is_empty() => {}
         Ok(_) => return,
         Err(error) => {
             tracing::warn!(subscribe_id = %subscribe.id, season = next, %error, "读取下一季目录失败");

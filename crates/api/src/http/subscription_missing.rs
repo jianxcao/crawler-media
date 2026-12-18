@@ -7,8 +7,22 @@ use serde_json::json;
 
 use crate::http::{err, ok};
 use crate::management::ApiState;
+use crate::subscribe_library_read::SubscribeLibraryObservation;
 
-type Unit = (Option<u32>, Option<u32>);
+struct MissingSearchObservation {
+    subscribe: domain::Subscribe,
+    media: domain::Media,
+    cap: Option<u32>,
+    library: SubscribeLibraryObservation,
+}
+
+fn coverage_unavailable() -> Response {
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "subscription.completion_check_unavailable",
+        "暂时无法确认订阅文件状态，请稍后重试",
+    )
+}
 
 pub(crate) async fn run_missing_search(
     State(state): State<ApiState>,
@@ -20,7 +34,7 @@ pub(crate) async fn run_missing_search(
     // the 1s write deadline or wrongly reactivate a legitimately completed show.
     let pre_state = state.clone();
     let pre_id = id.clone();
-    let (prechecked, cap) = match state
+    let prechecked = match state
         .http_work
         .run_to_completion(move || {
             let (subscribe, media) =
@@ -39,8 +53,20 @@ pub(crate) async fn run_missing_search(
                     "订阅已暂停，无法搜索缺失资源",
                 ));
             }
+            let library = crate::subscribe_library_read::observe_subscribe_library_facts(
+                &pre_state, &subscribe, media.kind,
+            )
+            .map_err(|error| {
+                tracing::debug!(subscribe_id=%subscribe.id, %error, "缺失资源搜索无法观察订阅文件");
+                coverage_unavailable()
+            })?;
+            if library.uncertain_in_scope(&subscribe) {
+                return Err(coverage_unavailable());
+            }
             if subscribe.tracking_state == crate::completion::COMPLETED {
-                match crate::completion::library_complete_state(&pre_state, &subscribe, false) {
+                match crate::completion::completion_for_observed_library(
+                    &pre_state, &subscribe, &library,
+                ) {
                     crate::completion::CompletionCheck::Complete => {
                         return Err(err(
                             StatusCode::CONFLICT,
@@ -49,17 +75,18 @@ pub(crate) async fn run_missing_search(
                         ));
                     }
                     crate::completion::CompletionCheck::Indeterminate => {
-                        return Err(err(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "subscription.completion_check_unavailable",
-                            "暂时无法校验订阅完结状态，请稍后重试",
-                        ));
+                        return Err(coverage_unavailable());
                     }
                     crate::completion::CompletionCheck::Incomplete => {}
                 }
             }
             let cap = crate::air_gate::aired_cap(&pre_state, &subscribe, &media);
-            Ok((subscribe, cap))
+            Ok(MissingSearchObservation {
+                subscribe,
+                media,
+                cap,
+                library,
+            })
         })
         .await
     {
@@ -82,14 +109,7 @@ pub(crate) async fn run_missing_search(
     let blocking = state.clone();
     let worker_state = state.clone();
     let response = super::subscriptions::guarded_blocking(&blocking, move || {
-        missing_search_blocking(
-            worker_state,
-            user_id,
-            id,
-            &prechecked,
-            cap,
-            &reactivated_slot,
-        )
+        missing_search_blocking(worker_state, user_id, id, &prechecked, &reactivated_slot)
     })
     .await;
     let reactivated = *reactivated_id.lock();
@@ -103,8 +123,7 @@ fn missing_search_blocking(
     state: ApiState,
     user_id: domain::UserId,
     id: String,
-    prechecked: &domain::Subscribe,
-    cap: Option<u32>,
+    prechecked: &MissingSearchObservation,
     reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
 ) -> Response {
     let (initial, _) = match super::subscriptions::resolve_subscribe(&state, &id, user_id) {
@@ -131,35 +150,50 @@ fn missing_search_blocking(
             "订阅已暂停，无法搜索缺失资源",
         );
     }
-    if subscribe.tracking_state == crate::completion::COMPLETED && subscribe != *prechecked {
-        return err(
-            StatusCode::CONFLICT,
-            "subscription.changed",
-            "订阅状态已变更，请重新搜索",
-        );
-    }
-    if subscribe.media_id != prechecked.media_id
-        || subscribe.coverage != prechecked.coverage
-        || (!subscribe.follow_future && prechecked.follow_future)
+    if subscribe != prechecked.subscribe
+        || media.tmdb_id != prechecked.media.tmdb_id
+        || media.kind != prechecked.media.kind
     {
         return err(
             StatusCode::CONFLICT,
             "subscription.changed",
-            "订阅范围已变更，请重新搜索",
+            "订阅状态或范围已变更，请重新搜索",
         );
     }
-    let effective_cap = if subscribe.follow_future { None } else { cap };
-    queue_missing_search(&state, &subscribe, &media, effective_cap, reactivated_slot)
+    match state
+        .store
+        .subscribe_snapshot_is_current(&prechecked.library.snapshot, &Default::default())
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return err(
+                StatusCode::CONFLICT,
+                "subscription.changed",
+                "媒体库文件已经变更，请重新搜索",
+            );
+        }
+        Err(error) => {
+            tracing::debug!(subscribe_id=%subscribe.id, %error, "缺失资源搜索无法复核订阅文件");
+            return coverage_unavailable();
+        }
+    }
+    queue_missing_search(
+        &state,
+        &prechecked.subscribe,
+        &prechecked.media,
+        prechecked,
+        reactivated_slot,
+    )
 }
 
 fn queue_missing_search(
     state: &ApiState,
     subscribe: &domain::Subscribe,
     media: &domain::Media,
-    cap: Option<u32>,
+    observation: &MissingSearchObservation,
     reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
 ) -> Response {
-    let missing = match missing_units(state, subscribe, media, cap) {
+    let missing = match missing_units(state, subscribe, media, observation) {
         Ok(units) => units,
         Err(error) => {
             return err(
@@ -237,36 +271,46 @@ fn missing_units(
     state: &ApiState,
     subscribe: &domain::Subscribe,
     media: &domain::Media,
-    cap: Option<u32>,
-) -> Result<Vec<Unit>, crate::store::StoreError> {
+    observation: &MissingSearchObservation,
+) -> Result<Vec<store::SubscribeUnit>, crate::store::StoreError> {
     let store = state.store.as_ref();
-    let facts = store.load_subscribe_facts(subscribe.id)?;
+    let facts = &observation.library.facts;
     let pending = store.load_pending(subscribe.id)?;
     let history = store.load_wanted_history(subscribe.id)?;
+    let in_transit = subscribe::facts_with_pending(
+        domain::SubscribeFacts::default(),
+        &crate::worker::finish_search::pending_releases(&pending),
+        subscribe,
+        media,
+    );
     Ok(crate::air_gate::cap_units(
         crate::open_coverage::units(
             subscribe,
             media,
-            &facts,
+            facts,
             &pending,
             &history,
-            std::iter::empty(),
+            observation
+                .library
+                .missing
+                .iter()
+                .copied()
+                .filter(|unit| crate::subscribe_library_read::tracks_unit(subscribe, *unit))
+                .filter_map(|(_, episode)| episode),
         ),
-        cap,
+        observation.cap,
     )
     .into_iter()
-    .filter(|(season, episode)| {
+    .filter(|unit @ (season, episode)| {
+        let prior = history.get(unit);
+        // A durable import followed by absence in the verified Library, or a
+        // confirmed lost path, can be replaced without removing its grab history.
+        let replace_lost = observation.library.missing.contains(unit)
+            || prior.is_some_and(|row| row.imported_at.is_some());
         facts.get(*season, *episode).is_none()
-            && !history
-                .get(&(*season, *episode))
-                .is_some_and(|row| row.grabbed_at.is_some())
-            && !pending.iter().any(|(_, item)| {
-                super::subscription_depth::release_covers_unit(
-                    &item.torrent.title,
-                    *season,
-                    *episode,
-                )
-            })
+            && (replace_lost || !prior.is_some_and(|row| row.grabbed_at.is_some()))
+            && in_transit.get(*season, *episode).is_none()
+            && !subscribe::pending_season_pack(&in_transit, *season)
     })
     .collect())
 }

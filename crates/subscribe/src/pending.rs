@@ -37,6 +37,15 @@ pub fn pending_slots(subscribe: &Subscribe, release: &Release) -> Vec<(Option<u3
     vec![(release.season, None)]
 }
 
+/// A pure season pack covers the whole in-flight season. Open windows only
+/// materialize their initial episode plus this sentinel, not 1000 guessed slots.
+pub fn pending_season_pack(facts: &SubscribeFacts, season: Option<u32>) -> bool {
+    season.is_some()
+        && facts
+            .get(season, None)
+            .is_some_and(|fact| fact.path.is_none())
+}
+
 /// Overlay in-flight pending releases onto owned `facts`: empty slots get a
 /// score-0 placeholder, owned slots are marked as in-flight upgrades (H1).
 pub fn facts_with_pending<'a>(

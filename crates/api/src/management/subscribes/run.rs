@@ -225,7 +225,7 @@ fn admit_after_search(
         )
     };
     let routed = RoutedDownloader::new(state, Some(&context.subscribe));
-    let (outcome, baseline_facts, scrape, library_lease, plan) =
+    let (outcome, baseline, scrape, library_lease, plan) =
         execute(state, id, &context, &routed, torrents, search_keywords)?;
     let completed = outcome.completed;
     let ledger_rows = outcome.files.len();
@@ -239,7 +239,7 @@ fn admit_after_search(
     persist(
         state,
         &context.subscribe,
-        &baseline_facts,
+        &baseline,
         outcome,
         &library_lease,
         &plan,
@@ -294,7 +294,7 @@ fn execute(
 ) -> Result<
     (
         subscribe::RunOutcome,
-        domain::SubscribeFacts,
+        RunFactsObservation,
         bool,
         crate::library_lifecycle::LibraryWorkLease,
         crate::worker::transfer::TransferPlan,
@@ -386,7 +386,7 @@ fn execute(
         &facts,
         &plan,
     )?;
-    Ok((outcome, facts.facts, plan.scrape, library_lease, plan))
+    Ok((outcome, facts, plan.scrape, library_lease, plan))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,20 +509,31 @@ fn load_run_facts(
     context: &RunContext,
 ) -> Result<RunFactsObservation, ApiError> {
     let existing = state.store.as_ref().load_pending(id)?;
-    let snapshot = state
-        .store
-        .as_ref()
-        .subscribe_library_snapshot(&context.subscribe, context.media.kind)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let facts = crate::subscribe_library_read::evaluate_subscribe_facts_out_of_lock_with(
-        &snapshot,
-        state.file_stats.as_ref(),
+    let observed = crate::subscribe_library_read::observe_subscribe_library_facts(
+        state,
+        &context.subscribe,
+        context.media.kind,
     )
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(ApiError::internal)?;
+    if observed.read_failed_in_scope(&context.subscribe) {
+        return Err(ApiError::with(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "subscribe.observation_failed",
+            "暂时无法确认订阅现有文件，请稍后重试".into(),
+        ));
+    }
     // H4: same placeholder rule as the scheduled path (shared in subscribe).
     let releases = crate::worker::finish_search::pending_releases(&existing);
-    let facts = subscribe::facts_with_pending(facts, &releases, &context.subscribe, &context.media);
-    Ok(RunFactsObservation { facts, snapshot })
+    let facts = subscribe::facts_with_pending(
+        observed.facts,
+        &releases,
+        &context.subscribe,
+        &context.media,
+    );
+    Ok(RunFactsObservation {
+        facts,
+        snapshot: observed.snapshot,
+    })
 }
 
 fn validate_facts_observation(
@@ -639,7 +650,7 @@ fn exclude_pending(
 fn persist(
     state: &ApiState,
     expected: &Subscribe,
-    baseline_facts: &domain::SubscribeFacts,
+    baseline: &RunFactsObservation,
     outcome: subscribe::RunOutcome,
     lease: &crate::library_lifecycle::LibraryWorkLease,
     plan: &crate::worker::transfer::TransferPlan,
@@ -655,9 +666,14 @@ fn persist(
         &outcome.files,
         &default_transfer_mode,
     );
-    let removed =
-        crate::worker::transfer::observe_transfer_removals(state, plan, &outcome.removed_paths)
-            .map_err(ApiError::internal)?;
+    let removed = crate::worker::transfer::observe_round_removals(
+        state,
+        plan,
+        expected,
+        &baseline.snapshot.saved,
+        &outcome,
+    )
+    .map_err(ApiError::internal)?;
 
     let (published, exhausted) = {
         let guard = state.subscribe_guard(id);
@@ -674,8 +690,6 @@ fn persist(
                 "目标 Library 正在删除或已不存在",
             ));
         }
-        // The transfer above published this round's file rows; the scoped file
-        // fingerprint legitimately moved. Only publication-independent facts remain.
         crate::worker::transfer::validate_committed_transfer_plan(&store, expected, lease, plan)
             .map_err(ApiError::internal)?;
         let published = crate::worker::transfer::with_plan_write(
@@ -723,7 +737,12 @@ fn persist(
                         .map_err(|error| error.to_string())?,
                     );
                 }
-                crate::worker::transfer::queue_transfer_removals(state, store, &removed)?;
+                crate::worker::transfer::commit_round_removals(
+                    state,
+                    store,
+                    &plan.library_id,
+                    &removed,
+                )?;
                 for coverage in &outcome.files {
                     let path = coverage.file.path.to_string_lossy().to_string();
                     store.clear_ledger_missing(&path).map_err(|error| {
@@ -735,7 +754,7 @@ fn persist(
             },
         )
         .map_err(ApiError::internal)?;
-        persist_pending(store, id, baseline_facts, &outcome)?;
+        persist_pending(store, id, &baseline.facts, &outcome)?;
         let awaiting = outcome.awaiting_probe_enclosures.iter().filter_map(|enc| {
             let owner = outcome.submitted_meta.get(enc)?.operation_id.as_deref()?;
             Some((enc.as_str(), owner))

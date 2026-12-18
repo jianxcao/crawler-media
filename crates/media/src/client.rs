@@ -340,6 +340,38 @@ impl<H: CatalogGet> Tmdb<H> {
         })
     }
 
+    /// Fresh TV-series facts for a completion decision. In cache-only mode
+    /// a miss or expiry is unknown and never triggers an origin request.
+    pub fn tv_completion_details(
+        &self,
+        tmdb_id: &str,
+        cached_only: bool,
+    ) -> Result<Option<crate::TvCompletionDetails>, TmdbError> {
+        let path = &crate::tmdb_keys::tv_details_paths(tmdb_id)[1];
+        let key = crate::tmdb_keys::request_key(path, &self.language);
+        self.cache
+            .get_fresh_for_decision(&self.http, &key, cached_only, |body| {
+                crate::contracts::metadata(body)?;
+                crate::metadata::tv_completion_details(body)
+            })
+    }
+
+    /// Only fresh and structurally sound episode rows may close a Subscribe.
+    pub fn completion_season_episodes(
+        &self,
+        tmdb_id: &str,
+        season: u32,
+        cached_only: bool,
+    ) -> Result<Option<Vec<parse::SeasonEpisode>>, TmdbError> {
+        let path = format!("/tv/{tmdb_id}/season/{season}");
+        let key = crate::tmdb_keys::request_key(&path, &self.language);
+        self.cache
+            .get_fresh_for_decision(&self.http, &key, cached_only, |body| {
+                crate::contracts::object(body, &["episodes", "id", "name", "season_number"])?;
+                crate::metadata::completion_season_episodes(body, season)
+            })
+    }
+
     /// Read adopted-display episode facts from any retained valid cache entry.
     pub fn cached_season_episodes(
         &self,

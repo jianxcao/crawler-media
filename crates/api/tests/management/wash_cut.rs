@@ -116,6 +116,30 @@ async fn wash_cut_deletes_previous_library_file_and_ledger_row() {
 
 #[tokio::test]
 async fn wash_cut_drops_ledger_when_previous_file_is_already_gone() {
+    wash_cut_believes_previous_path_missing(false).await;
+}
+
+#[tokio::test]
+async fn wash_cut_preserves_previous_file_if_the_absent_path_reappears() {
+    wash_cut_believes_previous_path_missing(true).await;
+}
+
+struct EarlierAbsent(std::path::PathBuf);
+impl api::file_stat_read::FileStatRead for EarlierAbsent {
+    fn read_nfo(&self, path: &Path) -> Option<library::NfoMeta> {
+        library::read_nfo(path)
+    }
+
+    fn metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        if path == self.0 {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        } else {
+            std::fs::metadata(path)
+        }
+    }
+}
+
+async fn wash_cut_believes_previous_path_missing(reappeared: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let fetcher = Arc::new(Fixtures {
         requests: Mutex::new(Vec::new()),
@@ -128,7 +152,16 @@ async fn wash_cut_drops_ledger_when_previous_file_is_already_gone() {
     std::fs::write(&better, probed_video(2160, "hevc", true)).unwrap();
     downloader.map_enclosure("https://pt.example/download.php?id=1&passkey=abc", better);
 
-    let app = router(state(tmp.path(), fetcher, downloader));
+    let gone = tmp.path().join("data/library/movies/missing.mkv");
+    let api = state(tmp.path(), fetcher, downloader);
+    let api = if reappeared {
+        std::fs::create_dir_all(gone.parent().unwrap()).unwrap();
+        std::fs::write(&gone, b"returned copy").unwrap();
+        api.with_file_stat_read(Arc::new(EarlierAbsent(gone.clone())))
+    } else {
+        api
+    };
+    let app = router(api);
     create_site(&app).await;
     let mut body = subscribe_payload("search");
     body["wash_cut"] = json!(true);
@@ -146,7 +179,6 @@ async fn wash_cut_drops_ledger_when_previous_file_is_already_gone() {
     .await;
     let subscribe_id = created["id"].as_str().unwrap();
     let media_id = created["media"]["id"].as_str().unwrap();
-    let gone = tmp.path().join("data/library/movies/missing.mkv");
     {
         let store = Store::open(tmp.path().join("data")).unwrap();
         publish_fixture_file(
@@ -203,9 +235,21 @@ async fn wash_cut_drops_ledger_when_previous_file_is_already_gone() {
         .unwrap();
     let rows = json_data(listed).await;
     let rows = rows.as_array().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_ne!(
-        rows[0]["path"].as_str().unwrap(),
-        gone.display().to_string()
-    );
+    let paths: Vec<_> = rows
+        .iter()
+        .map(|row| Path::new(row["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(paths.len(), if reappeared { 2 } else { 1 });
+    let new = paths
+        .iter()
+        .find(|path| **path != gone.as_path())
+        .expect("replacement registered");
+    assert!(new.is_file());
+    if reappeared {
+        assert!(paths.contains(&gone.as_path()));
+        assert_eq!(std::fs::read(&gone).unwrap(), b"returned copy");
+    } else {
+        assert!(!paths.contains(&gone.as_path()));
+        assert!(!gone.exists());
+    }
 }

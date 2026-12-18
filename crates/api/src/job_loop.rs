@@ -421,6 +421,10 @@ pub(crate) fn run_pending_jobs_with_clock(
     source: TickSource,
 ) -> Result<TickRun, JobsMutationError> {
     for (stage, result) in [
+        (
+            "Subscribe coverage review",
+            crate::subscribe_coverage_review::recover_due(state, now.saturating_mul(1000)),
+        ),
         ("Subscribe references", recover_subscribe_references(state)),
         (
             "Collection deletion",

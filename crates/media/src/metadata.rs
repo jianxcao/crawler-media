@@ -539,20 +539,107 @@ pub struct TvSeason {
     pub poster_path: Option<String>,
 }
 
-/// `/tv/{id}/season/{s}` → (episode_number, air_date) 列表。
-pub fn season_episodes(body: &str) -> Result<Vec<SeasonEpisode>, TmdbError> {
+/// Status and counts from one fresh series response, not joined across
+/// separately aged catalog keys. A season's count may legitimately be unknown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TvCompletionDetails {
+    pub status: Option<String>,
+    pub number_of_seasons: Option<u32>,
+    pub number_of_episodes: Option<u32>,
+    pub season_counts: Vec<(u32, Option<u32>)>,
+}
+
+pub(crate) fn tv_completion_details(body: &str) -> Result<TvCompletionDetails, TmdbError> {
     #[derive(Deserialize)]
-    struct EpisodesBody {
+    struct Series {
+        status: Option<String>,
+        number_of_seasons: Option<u32>,
+        number_of_episodes: Option<u32>,
         #[serde(default)]
-        episodes: Vec<EpisodeRow>,
+        seasons: Vec<SeasonCount>,
     }
     #[derive(Deserialize)]
-    struct EpisodeRow {
-        episode_number: i64,
-        #[serde(default)]
+    struct SeasonCount {
+        season_number: u32,
+        episode_count: Option<u32>,
+    }
+    let series: Series = serde_json::from_str(body)?;
+    Ok(TvCompletionDetails {
+        status: series.status,
+        number_of_seasons: series.number_of_seasons,
+        number_of_episodes: series.number_of_episodes,
+        season_counts: series
+            .seasons
+            .into_iter()
+            .filter(|season| season.season_number != 0)
+            .map(|season| (season.season_number, season.episode_count))
+            .collect(),
+    })
+}
+
+/// Unlike display, a malformed coordinate must not silently disappear from
+/// the ordered evidence for a complete season.
+pub(crate) fn completion_season_episodes(
+    body: &str,
+    expected_season: u32,
+) -> Result<Vec<SeasonEpisode>, TmdbError> {
+    #[derive(Deserialize)]
+    struct CompletionSeason {
+        season_number: Option<u32>,
+        episodes: Vec<CompletionEpisode>,
+    }
+    #[derive(Deserialize)]
+    struct CompletionEpisode {
+        season_number: Option<u32>,
+        episode_number: u32,
         air_date: Option<String>,
     }
-    let parsed: EpisodesBody = serde_json::from_str(body)?;
+    let parsed: CompletionSeason = serde_json::from_str(body)?;
+    if parsed
+        .season_number
+        .is_some_and(|season| season != expected_season)
+    {
+        return Err(TmdbError::Parse(
+            "wrong season in completion evidence".into(),
+        ));
+    }
+    parsed
+        .episodes
+        .into_iter()
+        .map(|row| {
+            if row.episode_number == 0
+                || row
+                    .season_number
+                    .is_some_and(|season| season != expected_season)
+            {
+                return Err(TmdbError::Parse(
+                    "wrong episode coordinate in completion evidence".into(),
+                ));
+            }
+            Ok(SeasonEpisode {
+                episode_number: row.episode_number,
+                air_date: row.air_date.filter(|date| !date.is_empty()),
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct SeasonEpisodesBody {
+    #[serde(default)]
+    episodes: Vec<SeasonEpisodeRow>,
+}
+
+#[derive(Deserialize)]
+struct SeasonEpisodeRow {
+    episode_number: i64,
+    #[serde(default)]
+    air_date: Option<String>,
+}
+
+/// `/tv/{id}/season/{s}` → (episode_number, air_date) 列表。
+pub fn season_episodes(body: &str) -> Result<Vec<SeasonEpisode>, TmdbError> {
+    let parsed: SeasonEpisodesBody = serde_json::from_str(body)?;
     Ok(parsed
         .episodes
         .into_iter()

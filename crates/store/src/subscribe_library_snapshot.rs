@@ -1,11 +1,37 @@
 use std::collections::{HashMap, HashSet};
 
 use domain::SubscribeFacts;
-use domain::{FileCoverage, LedgerId, MediaKind, Release, Subscribe};
+use domain::{
+    FileCoverage, FilePublication, LedgerId, LibraryId, MediaId, MediaKind, Release, Subscribe,
+    UnitKey,
+};
 
 use crate::library_ownership::LibraryOwnership;
 use crate::read_freshness::ReadFingerprint;
 use crate::{Store, StoreError};
+
+/// A saved destination may now belong to another Media or be parked as Extras.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SavedPlacement {
+    Registered {
+        media: MediaId,
+        library: LibraryId,
+        publication: FilePublication,
+        units: Vec<UnitKey>,
+    },
+    Parked,
+}
+
+impl From<&FileCoverage> for SavedPlacement {
+    fn from(row: &FileCoverage) -> Self {
+        Self::Registered {
+            media: row.file.media_id,
+            library: row.file.library_id,
+            publication: row.file.publication,
+            units: row.units.clone(),
+        }
+    }
+}
 
 /// Owned database snapshot for out-of-lock Subscribe library evaluation.
 #[derive(Clone, Debug)]
@@ -14,6 +40,8 @@ pub struct SubscribeLibrarySnapshot {
     pub kind: MediaKind,
     pub ownership: LibraryOwnership,
     pub saved: SubscribeFacts,
+    pub(crate) saved_placements: HashMap<String, SavedPlacement>,
+    pub(crate) reclassified_paths: HashSet<(crate::SubscribeUnit, String)>,
     pub rows: Vec<FileCoverage>,
     pub qualities: HashMap<LedgerId, Result<Release, String>>,
     /// Scoped fingerprint of the target Library's configuration and the
@@ -51,6 +79,8 @@ impl Store {
         Ok(same_ownership
             && expected.fingerprint == current.fingerprint
             && expected.saved == current.saved
+            && expected.saved_placements == current.saved_placements
+            && expected.reclassified_paths == current.reclassified_paths
             && expected.rows == current.rows
             && expected.qualities == current.qualities)
     }
@@ -73,6 +103,31 @@ impl Store {
         };
         let fingerprint = self.read_fingerprint(&target_library_id, subscribe.media_id)?;
         let rows = self.file_coverage_for_media(subscribe.media_id)?;
+        let by_path: HashMap<_, _> = rows
+            .iter()
+            .map(|row| (row.file.path.to_string_lossy(), row))
+            .collect();
+        let mut saved_placements = HashMap::new();
+        let reclassified_paths =
+            self.reclassified_subscribe_paths(subscribe.media_id, &target_library_id)?;
+        let mut checked_paths = HashSet::new();
+        for path in saved.entries().filter_map(|(_, fact)| fact.path.as_deref()) {
+            if !checked_paths.insert(path) {
+                continue;
+            }
+            let placement = if let Some(row) = by_path.get(path) {
+                Some(SavedPlacement::from(*row))
+            } else if let Some(row) = self.file_coverage_by_path(path)? {
+                Some(SavedPlacement::from(&row))
+            } else if self.get_unidentified(path)?.is_some() {
+                Some(SavedPlacement::Parked)
+            } else {
+                None
+            };
+            if let Some(placement) = placement {
+                saved_placements.insert(path.to_owned(), placement);
+            }
+        }
         let mut qualities = HashMap::new();
         for coverage in &rows {
             qualities.insert(
@@ -86,6 +141,8 @@ impl Store {
             kind,
             ownership,
             saved,
+            saved_placements,
+            reclassified_paths,
             rows,
             qualities,
             fingerprint,

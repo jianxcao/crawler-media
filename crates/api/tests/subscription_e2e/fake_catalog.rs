@@ -17,6 +17,8 @@ pub struct FakeCatalog {
     pub episodes: Mutex<Vec<(u32, u32, Option<String>)>>,
     /// Optional TMDB series status (e.g. "Ended", "Returning Series").
     pub show_status: Mutex<Option<String>>,
+    pub series_counts: Mutex<(Option<u32>, Option<u32>)>,
+    pub season_counts: Mutex<Vec<(u32, Option<u32>)>>,
     pub observe_episodes: Mutex<Option<Arc<ObserveEpisodes>>>,
 }
 
@@ -25,6 +27,8 @@ impl FakeCatalog {
         Arc::new(Self {
             episodes: Mutex::new(rows.to_vec()),
             show_status: Mutex::new(None),
+            series_counts: Mutex::new((None, None)),
+            season_counts: Mutex::new(Vec::new()),
             observe_episodes: Mutex::new(None),
         })
     }
@@ -52,10 +56,34 @@ impl Catalog for FakeCatalog {
     }
     fn metadata(&self, _: domain::MediaKind, _: &str) -> Result<Option<media::ItemMeta>, String> {
         let status = self.show_status.lock().clone();
+        let (seasons, episodes) = *self.series_counts.lock();
         Ok(status.map(|status| media::ItemMeta {
             status: Some(status),
+            number_of_seasons: seasons,
+            number_of_episodes: episodes,
             ..Default::default()
         }))
+    }
+    fn tv_completion_details(
+        &self,
+        _: &str,
+        _: bool,
+    ) -> Result<Option<media::TvCompletionDetails>, String> {
+        let (seasons, episodes) = *self.series_counts.lock();
+        Ok(Some(media::TvCompletionDetails {
+            status: self.show_status.lock().clone(),
+            number_of_seasons: seasons,
+            number_of_episodes: episodes,
+            season_counts: self.season_counts.lock().clone(),
+        }))
+    }
+    fn completion_season_episodes(
+        &self,
+        id: &str,
+        season: u32,
+        _: bool,
+    ) -> Result<Option<Vec<media::SeasonEpisode>>, String> {
+        self.season_episodes(id, season).map(Some)
     }
     fn season_episodes(&self, _: &str, season: u32) -> Result<Vec<media::SeasonEpisode>, String> {
         let mut episodes = self

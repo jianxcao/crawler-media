@@ -3,10 +3,31 @@ use store::library_write::{WriteScope, demote::FileDemotion};
 
 pub(crate) async fn extras(State(state): State<ApiState>, Json(body): Json<Value>) -> Response {
     let blocking = state.clone();
-    crate::http::subscriptions::guarded_blocking(&blocking, move || detach(&state, body)).await
+    let committed = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let result = committed.clone();
+    let worker = state.clone();
+    let response = crate::http::subscriptions::guarded_blocking(&blocking, move || {
+        detach(&worker, body, &result)
+    })
+    .await;
+    let files = std::mem::take(&mut *committed.lock());
+    if !files.is_empty() {
+        // File leases and foreground write admission have both ended. The
+        // Library transaction already recorded durable retry work.
+        let review = state.clone();
+        let _ = state
+            .http_work
+            .run_to_completion(move || crate::subscribe_coverage_review::for_files(&review, &files))
+            .await;
+    }
+    response
 }
 
-fn detach(state: &ApiState, body: Value) -> Response {
+fn detach(
+    state: &ApiState,
+    body: Value,
+    committed: &parking_lot::Mutex<Vec<LedgerId>>,
+) -> Response {
     let ids: HashSet<_> = body["file_ids"]
         .as_array()
         .into_iter()
@@ -61,7 +82,10 @@ fn detach(state: &ApiState, body: Value) -> Response {
             .demote_files_to_unidentified(&files)
             .map_err(store_error)
     }) {
-        Ok(Ok(detached)) => ok(json!({"detached":detached})).into_response(),
+        Ok(Ok(detached)) => {
+            *committed.lock() = ids;
+            ok(json!({"detached":detached})).into_response()
+        }
         Ok(Err(response)) => response,
         Err(response) => response,
     }

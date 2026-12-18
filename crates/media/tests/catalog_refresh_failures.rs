@@ -179,3 +179,94 @@ fn shared_failures_retain_not_found_or_transport_category_and_allow_recovery() {
         assert!(!recovered.cast.is_empty());
     }
 }
+
+#[derive(Clone)]
+struct CompletionSource(Arc<AtomicUsize>);
+impl CatalogGet for CompletionSource {
+    fn get(&self, key: &str) -> Result<String, TmdbError> {
+        match self.0.load(Ordering::SeqCst) {
+            0 if key.contains("/season/") => Ok(r#"{"season_number":1,"episodes":[{"episode_number":1},{"episode_number":2}]}"#.into()),
+            0 => Ok(r#"{"id":73,"name":"Local fixture","status":"Ended","number_of_seasons":1,"number_of_episodes":3,"seasons":[{"season_number":1,"episode_count":3}]}"#.into()),
+            1 => Err(TmdbError::OriginTimeout),
+            _ => panic!("a cache-only completion check must never contact origin"),
+        }
+    }
+}
+
+#[test]
+fn round35_completion_evidence_never_adopts_stale_display_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let mode = Arc::new(AtomicUsize::new(0));
+    let tmdb = Tmdb::new_at(
+        CompletionSource(mode.clone()),
+        &temp.path().join("cache.db"),
+        1_000_000,
+    )
+    .unwrap();
+    let show = tmdb.tv_completion_details("73", false).unwrap().unwrap();
+    assert_eq!(show.season_counts, [(1, Some(3))]);
+    assert_eq!(
+        tmdb.completion_season_episodes("73", 1, false)
+            .unwrap()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    tmdb.set_now(1_000_000 + media::DEFAULT_TTL_SECS + 1);
+    mode.store(2, Ordering::SeqCst);
+    assert!(tmdb.tv_completion_details("73", true).unwrap().is_none());
+    assert!(
+        tmdb.completion_season_episodes("73", 1, true)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        tmdb.cached_season_episodes("73", 1).unwrap().unwrap().len(),
+        2
+    );
+
+    mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        tmdb.details_with_meta(MediaKind::Tv, "73")
+            .unwrap()
+            .status
+            .as_deref(),
+        Some("Ended")
+    );
+    assert_eq!(tmdb.season_episodes("73", 1).unwrap().len(), 2);
+    assert!(tmdb.tv_completion_details("73", false).unwrap().is_none());
+    assert!(
+        tmdb.completion_season_episodes("73", 1, false)
+            .unwrap()
+            .is_none()
+    );
+}
+
+struct WrongSeason(bool);
+impl CatalogGet for WrongSeason {
+    fn get(&self, _: &str) -> Result<String, TmdbError> {
+        Ok(if self.0 {
+            r#"{"season_number":1,"episodes":[{"episode_number":1},{"episode_number":2}]}"#
+        } else {
+            r#"{"season_number":2,"episodes":[{"season_number":1,"episode_number":1},{"season_number":2,"episode_number":2}]}"#
+        }.into())
+    }
+}
+
+#[test]
+fn round35_completion_rejects_a_wrong_season_even_with_the_right_count() {
+    for wrong_envelope in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let tmdb = Tmdb::new_at(
+            WrongSeason(wrong_envelope),
+            &temp.path().join("cache.db"),
+            1_000_000,
+        )
+        .unwrap();
+        assert!(!matches!(
+            tmdb.completion_season_episodes("73", 2, false),
+            Ok(Some(_))
+        ));
+    }
+}
