@@ -554,3 +554,110 @@ fn current_database_reopens_without_losing_probe_jobs() {
     assert_eq!(job.id, job_id);
     assert_eq!(job.status, "queued");
 }
+
+#[test]
+fn round35_pause_filter_does_not_lease_or_limit_out_earlier_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (_first, a) = create_test_media_and_ledger(&store, "round35-metadata.strm");
+    let (_second, b) = create_test_media_and_ledger(&store, "round35-outro.strm");
+    let metadata = ProbeStageKey {
+        ledger_id: a.file_id.unwrap().to_string(),
+        context_key: "metadata-fixture".into(),
+        stage: ProbeStage::Metadata,
+    };
+    let outro = ProbeStageKey {
+        ledger_id: b.file_id.unwrap().to_string(),
+        context_key: "outro-fixture".into(),
+        stage: ProbeStage::Outro,
+    };
+    for (key, now) in [(&metadata, 1_000_000), (&outro, 1_000_001)] {
+        assert!(store.claim_probe_stage(key, "first", now).unwrap());
+        assert!(
+            store
+                .finish_probe_stage(
+                    key,
+                    "first",
+                    &ProbeStageCompletion::Failed {
+                        error_kind: "fixture".into(),
+                        error: "synthetic failure".into(),
+                    },
+                    now
+                )
+                .unwrap()
+        );
+    }
+    let now = 1_060_001;
+    assert!(
+        store
+            .claim_due_probe_stages_for_queues(now, 600_000, 1, false, false)
+            .unwrap()
+            .is_empty()
+    );
+    let claimed = store
+        .claim_due_probe_stages_for_queues(now, 600_000, 1, false, true)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].key, outro);
+    let claimed = store
+        .claim_due_probe_stages_for_queues(now, 600_000, 1, true, false)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].key, metadata);
+}
+
+#[test]
+fn round35_only_an_explicit_running_metadata_job_can_fail_before_its_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (media, fixture) = create_test_media_and_ledger(&store, "round35-early-failure.strm");
+    let id = fixture.file_id.unwrap();
+    let row = store.file_coverage_by_id(id).unwrap().unwrap();
+    let key = ProbeStageKey {
+        ledger_id: id.to_string(),
+        context_key: row.file.version.source_version,
+        stage: ProbeStage::Metadata,
+    };
+    let failed = ProbeStageCompletion::Failed {
+        error_kind: "fixture".into(),
+        error: "synthetic failure".into(),
+    };
+    assert!(store.claim_probe_stage(&key, "first", 1_000_000).unwrap());
+    assert!(
+        store
+            .finish_probe_stage(&key, "first", &failed, 1_000_000)
+            .unwrap()
+    );
+    store
+        .library_write(|db| {
+            assert!(db.create_probe_job(
+                "current",
+                "media_probe",
+                &media.id.to_string(),
+                Some(1),
+                "round35-explicit-fixture",
+                &[ProbeJobUnitSpec {
+                    ledger_id: &key.ledger_id,
+                    kind: "tv",
+                    force_fingerprint: false,
+                    reuse_fingerprint_cache: true,
+                    overwrite_markers: false,
+                    reuse_media_info_cache: true,
+                }],
+            )?);
+            assert!(db.start_probe_unit(
+                "current",
+                &key.ledger_id,
+                store::ProbeDispatchStage::Metadata
+            )?);
+            assert!(!db.claim_metadata_failure(&key, "current", 1_000_001)?);
+            assert_eq!(db.get_probe_stage(&key)?.unwrap().failure_count, 1);
+            db.mark_explicit_metadata_retry("current")?;
+            assert!(!db.claim_metadata_failure(&key, "wrong-job", 1_000_001)?);
+            assert!(db.claim_metadata_failure(&key, "current", 1_000_001)?);
+            assert!(db.finish_probe_stage(&key, "current", &failed, 1_000_001)?);
+            assert_eq!(db.get_probe_stage(&key)?.unwrap().failure_count, 2);
+            Ok(())
+        })
+        .unwrap();
+}

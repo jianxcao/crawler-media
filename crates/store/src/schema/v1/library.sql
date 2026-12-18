@@ -526,7 +526,7 @@ CREATE TABLE scan_seen (operation_id TEXT NOT NULL,path TEXT NOT NULL,path_key T
 CREATE TABLE probe_jobs (
  id TEXT PRIMARY KEY NOT NULL,kind TEXT NOT NULL,media_id TEXT NOT NULL,season INTEGER,scope_key TEXT NOT NULL,status TEXT NOT NULL,
  total INTEGER NOT NULL,completed INTEGER NOT NULL DEFAULT 0,succeeded INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,partial INTEGER NOT NULL DEFAULT 0,error TEXT,
- created_at_ms INTEGER NOT NULL,started_at_ms INTEGER,finished_at_ms INTEGER,analysis_policy_key TEXT,sampling_mode TEXT
+ created_at_ms INTEGER NOT NULL,started_at_ms INTEGER,finished_at_ms INTEGER,analysis_policy_key TEXT,sampling_mode TEXT,explicit_metadata_retry INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX probe_active_scope ON probe_jobs(scope_key) WHERE status IN ('queued','running');
 CREATE INDEX probe_media_created ON probe_jobs(media_id,created_at_ms DESC);

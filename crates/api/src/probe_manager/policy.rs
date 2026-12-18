@@ -216,18 +216,7 @@ fn retry_gate(
         return ProbeRequestResult::Complete;
     }
     if !metadata_valid {
-        let meta_key = store::ProbeStageKey {
-            ledger_id: ledger_id.to_string(),
-            context_key: source_version.to_string(),
-            stage: store::ProbeStage::Metadata,
-        };
-        if let Ok(Some(stage)) = store.get_probe_stage(&meta_key)
-            && stage.status == store::ProbeStageStatus::Failed
-            && stage.failure_count >= 5
-        {
-            return ProbeRequestResult::Exhausted;
-        }
-        return ProbeRequestResult::Complete;
+        return metadata_retry_gate(store, ledger_id, source_version, now_ms);
     }
     if !fingerprint_enabled || !outro_missing || intro_missing {
         return ProbeRequestResult::Complete;
@@ -237,7 +226,25 @@ fn retry_gate(
         context_key: context_key.to_string(),
         stage: store::ProbeStage::Outro,
     };
-    let Ok(Some(stage)) = store.get_probe_stage(&key) else {
+    failed_stage_gate(store, &key, now_ms)
+}
+
+pub(super) fn metadata_retry_gate(
+    store: &Store,
+    ledger_id: &str,
+    source_version: &str,
+    now_ms: i64,
+) -> ProbeRequestResult {
+    let key = store::ProbeStageKey {
+        ledger_id: ledger_id.to_owned(),
+        context_key: source_version.to_owned(),
+        stage: store::ProbeStage::Metadata,
+    };
+    failed_stage_gate(store, &key, now_ms)
+}
+
+fn failed_stage_gate(store: &Store, key: &store::ProbeStageKey, now_ms: i64) -> ProbeRequestResult {
+    let Ok(Some(stage)) = store.get_probe_stage(key) else {
         return ProbeRequestResult::Complete;
     };
     if stage.status != store::ProbeStageStatus::Failed {

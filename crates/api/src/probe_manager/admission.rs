@@ -3,10 +3,12 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+#[path = "admission_store.rs"]
+mod store_admission;
 #[path = "admission_supersede.rs"]
 mod supersede;
 
-use super::{PauseQueueKind, ProbeManager, ProbeUnit, policy, probe, single_season_opt};
+use super::{PauseQueueKind, ProbeManager, ProbeUnit, policy, probe};
 
 impl ProbeManager {
     pub fn request_probe(
@@ -17,60 +19,24 @@ impl ProbeManager {
         let now_ms = self.clock.lock().now_ms();
         self.assessments.fetch_add(1, Ordering::SeqCst);
         let source_version = crate::fingerprint_job::current_source_version(&row.file.path);
-        // Playback (Web & Jellyfin/Emby) strictly probes media stream info only —
-        // never triggers or promotes intro/outro fingerprint capture.
         if origin == policy::ProbeRequestOrigin::Playback {
-            let (metadata_valid, retry) =
-                policy::assess_playback_metadata(&self.store, row, now_ms, &source_version);
-            let kind = row.file.kind;
-            if matches!(retry, policy::ProbeRequestResult::AlreadyRunning) {
-                if !metadata_valid {
-                    let promoted = self.promote_queued_unit(row, true)?;
-                    if !matches!(promoted, policy::ProbeRequestResult::AlreadyRunning) {
-                        return Ok(promoted);
-                    }
-                }
-                if !metadata_valid
-                    && self.fingerprint_dispatch_paused()
-                    && let Some(job_id) = self.try_supersede_paused_auto_fingerprint_for_metadata(
-                        row,
-                        kind,
-                        true,
-                        "superseded_by_playback_probe",
-                    )?
-                {
-                    return Ok(policy::ProbeRequestResult::Queued { job_id });
-                }
-                return Ok(policy::ProbeRequestResult::AlreadyRunning);
-            }
-            if !matches!(retry, policy::ProbeRequestResult::Complete) {
-                return Ok(retry);
-            }
-            if metadata_valid {
-                return Ok(policy::ProbeRequestResult::Complete);
-            }
-            let unit = ProbeUnit {
-                row: row.clone(),
-                kind,
-                force_fingerprint: false,
-                reuse_fingerprint_cache: true,
-                overwrite_markers: false,
-                reuse_media_info_cache: true,
-                marker_refresh_id: None,
-                job_id: None,
-            };
-            return Ok(
-                match self.try_enqueue_inner(unit, true, "media_probe", true)? {
-                    Some(job_id) => policy::ProbeRequestResult::Queued { job_id },
-                    None => policy::ProbeRequestResult::AlreadyRunning,
-                },
-            );
+            return self.request_playback_metadata(row, now_ms, &source_version);
         }
         let need = policy::assess_probe_need(&self.store, row, origin, now_ms, source_version);
         let allow_when_paused = matches!(
             origin,
             policy::ProbeRequestOrigin::ManualRetry | policy::ProbeRequestOrigin::ManualRefresh
         );
+        let due_retry = origin == policy::ProbeRequestOrigin::BackgroundRetry;
+        if due_retry
+            && if need.metadata_valid {
+                self.fingerprint_dispatch_paused()
+            } else {
+                self.background_is_paused()
+            }
+        {
+            return Ok(policy::ProbeRequestResult::Disabled);
+        }
         if matches!(need.retry, policy::ProbeRequestResult::AlreadyRunning) {
             if allow_when_paused
                 && (self.background_is_paused() || self.fingerprint_dispatch_paused())
@@ -86,7 +52,8 @@ impl ProbeManager {
                 && let Some(job_id) = self.try_supersede_paused_auto_fingerprint_for_metadata(
                     row,
                     need.kind,
-                    allow_when_paused,
+                    &need.source_version,
+                    origin,
                     "superseded_by_metadata_probe",
                 )?
             {
@@ -121,6 +88,7 @@ impl ProbeManager {
                     need.source_version,
                     need.sample_duration_secs,
                     allow_when_paused,
+                    due_retry,
                 )? {
                     Some(job_id) => policy::ProbeRequestResult::Queued { job_id },
                     None => policy::ProbeRequestResult::AlreadyRunning,
@@ -128,7 +96,7 @@ impl ProbeManager {
             );
         }
         let ledger_id = unit.row.file.file_id.to_string();
-        if origin == policy::ProbeRequestOrigin::BackgroundRetry {
+        if due_retry {
             self.last_failure.lock().remove(&ledger_id);
         } else if !allow_when_paused
             && let Some(next_retry_at_ms) = self.failure_backoff_until_ms(&ledger_id, now_ms)
@@ -136,7 +104,86 @@ impl ProbeManager {
             return Ok(policy::ProbeRequestResult::Waiting { next_retry_at_ms });
         }
         Ok(
-            match self.try_enqueue_inner(unit, allow_when_paused, "media_probe", false)? {
+            match self.try_enqueue_inner(
+                unit,
+                allow_when_paused,
+                "media_probe",
+                (Some(&need.source_version), due_retry),
+                false,
+            )? {
+                Some(job_id) => policy::ProbeRequestResult::Queued { job_id },
+                None => policy::ProbeRequestResult::AlreadyRunning,
+            },
+        )
+    }
+
+    fn request_playback_metadata(
+        &self,
+        row: &domain::FileCoverage,
+        now_ms: i64,
+        source_version: &str,
+    ) -> Result<policy::ProbeRequestResult, store::StoreError> {
+        // Playback (Web & Jellyfin/Emby) strictly probes media stream info only —
+        // never triggers or promotes intro/outro fingerprint capture.
+        let (metadata_valid, retry) =
+            policy::assess_playback_metadata(&self.store, row, now_ms, source_version);
+        let kind = row.file.kind;
+        if matches!(retry, policy::ProbeRequestResult::AlreadyRunning) {
+            if !metadata_valid {
+                // Recovery may have requeued a durably failed unit. A Range
+                // request must not promote or supersede it during its backoff.
+                let gate = policy::metadata_retry_gate(
+                    &self.store,
+                    &row.file.file_id.to_string(),
+                    source_version,
+                    now_ms,
+                );
+                if !matches!(gate, policy::ProbeRequestResult::Complete) {
+                    return Ok(gate);
+                }
+                let promoted = self.promote_queued_unit(row, true)?;
+                if !matches!(promoted, policy::ProbeRequestResult::AlreadyRunning) {
+                    return Ok(promoted);
+                }
+            }
+            if !metadata_valid
+                && self.fingerprint_dispatch_paused()
+                && let Some(job_id) = self.try_supersede_paused_auto_fingerprint_for_metadata(
+                    row,
+                    kind,
+                    source_version,
+                    policy::ProbeRequestOrigin::Playback,
+                    "superseded_by_playback_probe",
+                )?
+            {
+                return Ok(policy::ProbeRequestResult::Queued { job_id });
+            }
+            return Ok(policy::ProbeRequestResult::AlreadyRunning);
+        }
+        if !matches!(retry, policy::ProbeRequestResult::Complete) {
+            return Ok(retry);
+        }
+        if metadata_valid {
+            return Ok(policy::ProbeRequestResult::Complete);
+        }
+        let unit = ProbeUnit {
+            row: row.clone(),
+            kind,
+            force_fingerprint: false,
+            reuse_fingerprint_cache: true,
+            overwrite_markers: false,
+            reuse_media_info_cache: true,
+            marker_refresh_id: None,
+            job_id: None,
+        };
+        Ok(
+            match self.try_enqueue_inner(
+                unit,
+                true,
+                "media_probe",
+                (Some(source_version), false),
+                true,
+            )? {
                 Some(job_id) => policy::ProbeRequestResult::Queued { job_id },
                 None => policy::ProbeRequestResult::AlreadyRunning,
             },
@@ -155,6 +202,7 @@ impl ProbeManager {
             media_duration_ms,
             source_version,
             duration_secs,
+            false,
             false,
         ) {
             Ok(job) => job,
@@ -205,6 +253,7 @@ impl ProbeManager {
                     need.source_version,
                     need.sample_duration_secs,
                     false,
+                    false,
                 ),
                 Ok(Some(_))
             );
@@ -212,10 +261,14 @@ impl ProbeManager {
         // Duration not yet cached: create a `fingerprint_probe` job at `stage = 'metadata'`
         // with `overwrite_markers = false` so it enforces automatic optional-work admission,
         // belongs to the independent fingerprint queue, and obtains duration first.
-        self.enqueue_fingerprint_probe_with_metadata(unit)
+        self.enqueue_fingerprint_probe_with_metadata(unit, &need.source_version)
     }
 
-    fn enqueue_fingerprint_probe_with_metadata(&self, mut unit: ProbeUnit) -> bool {
+    fn enqueue_fingerprint_probe_with_metadata(
+        &self,
+        mut unit: ProbeUnit,
+        source_version: &str,
+    ) -> bool {
         let ledger_id = unit.row.file.file_id.to_string();
         let job_id = uuid::Uuid::new_v4().to_string();
         if !self.try_insert_seen(ledger_id.clone(), job_id.clone()) {
@@ -227,6 +280,8 @@ impl ProbeManager {
             "fingerprint_probe",
             store::ProbeDispatchStage::Metadata,
             false,
+            false,
+            (Some(source_version), false),
         ) {
             Ok(true) => {}
             Ok(false) | Err(_) => {
@@ -253,6 +308,7 @@ impl ProbeManager {
         source_version: String,
         duration_secs: u32,
         allow_when_paused: bool,
+        due_retry: bool,
     ) -> Result<Option<String>, store::StoreError> {
         let ledger_id = unit.row.file.file_id.to_string();
         let job_id = uuid::Uuid::new_v4().to_string();
@@ -262,7 +318,14 @@ impl ProbeManager {
         if !self.try_insert_seen(ledger_id.clone(), job_id.clone()) {
             return Ok(None);
         }
-        match self.persist_single_unit_with_id(&unit, &job_id, "fingerprint_probe", false) {
+        match self.persist_single_unit_with_id(
+            &unit,
+            &job_id,
+            "fingerprint_probe",
+            false,
+            allow_when_paused,
+            (None, due_retry),
+        ) {
             Ok(true) => {}
             Ok(false) => {
                 self.remove_seen_if_job(&ledger_id, &job_id);
@@ -313,7 +376,7 @@ impl ProbeManager {
     /// 窗口满只限制内存派发：单元已经持久化，保持数据库排队，等窗口空出后由
     /// [`Self::fill_dispatch_windows`] 重新投递。取消单元会把 durable 积压变成永久丢失。
     pub fn enqueue(&self, unit: ProbeUnit) -> bool {
-        match self.try_enqueue_inner(unit, false, "media_probe", false) {
+        match self.try_enqueue_inner(unit, false, "media_probe", (None, false), false) {
             Ok(job) => job.is_some(),
             Err(error) => {
                 tracing::warn!(%error, "媒体信息请求暂不可入队，保留探测义务等待重试");
@@ -327,6 +390,7 @@ impl ProbeManager {
         mut unit: ProbeUnit,
         allow_when_paused: bool,
         job_kind: &str,
+        retry_admission: (Option<&str>, bool),
         prefer_playback: bool,
     ) -> Result<Option<String>, store::StoreError> {
         unit.reuse_fingerprint_cache = true;
@@ -346,7 +410,15 @@ impl ProbeManager {
         }
         self.last_failure.lock().remove(&ledger_id);
         let job_id = uuid::Uuid::new_v4().to_string();
-        if !self.persist_single_unit_with_id(&unit, &job_id, job_kind, false)? {
+        let explicit = allow_when_paused && !prefer_playback;
+        if !self.persist_single_unit_with_id(
+            &unit,
+            &job_id,
+            job_kind,
+            false,
+            explicit,
+            retry_admission,
+        )? {
             return Ok(None);
         }
         if allow_when_paused {
@@ -425,7 +497,8 @@ impl ProbeManager {
                 return false;
             }
         }
-        match self.persist_single_unit_with_id(&unit, &job_id, job_kind, true) {
+        match self.persist_single_unit_with_id(&unit, &job_id, job_kind, true, true, (None, false))
+        {
             Ok(true) => {}
             Ok(false) => {
                 self.remove_seen_if_job(&ledger_id, &job_id);
@@ -604,111 +677,6 @@ impl ProbeManager {
                 self.wake.notify_waiters();
             }
         }
-    }
-
-    fn persist_single_unit_with_id(
-        &self,
-        unit: &ProbeUnit,
-        job_id: &str,
-        kind: &str,
-        supersede_when_paused: bool,
-    ) -> Result<bool, store::StoreError> {
-        self.persist_single_unit_with_id_at_stage(
-            unit,
-            job_id,
-            kind,
-            store::ProbeDispatchStage::for_job_kind(kind),
-            supersede_when_paused,
-        )
-    }
-
-    fn persist_single_unit_with_id_at_stage(
-        &self,
-        unit: &ProbeUnit,
-        job_id: &str,
-        kind: &str,
-        initial_stage: store::ProbeDispatchStage,
-        supersede_when_paused: bool,
-    ) -> Result<bool, store::StoreError> {
-        let ledger_id = unit.row.file.file_id.to_string();
-        let scope = format!("ledger:{ledger_id}");
-        let spec = crate::store::ProbeJobUnitSpec {
-            ledger_id: &ledger_id,
-            kind: unit.kind.as_str(),
-            force_fingerprint: unit.force_fingerprint,
-            reuse_fingerprint_cache: unit.reuse_fingerprint_cache,
-            overwrite_markers: unit.overwrite_markers,
-            reuse_media_info_cache: unit.reuse_media_info_cache,
-        };
-        // Presence may have changed after policy assessment. Keep this final check and
-        // persistence under the same Store lock that presence writes take: a source
-        // recorded missing must never gain probe work, whichever admission path asked.
-        let (created, cancelled) = self.store.library_write(|store| {
-            if store.ledger_is_missing(&ledger_id)? {
-                tracing::info!(ledger_id, "源文件已标记缺失，拒绝创建探测任务");
-                return Ok((false, Vec::new()));
-            }
-            let include_metadata = self.background_is_paused();
-            let include_fingerprint = self.fingerprint_dispatch_paused();
-            let paused = supersede_when_paused && (include_metadata || include_fingerprint);
-            if !paused {
-                let created = store.create_probe_job_at_stage(
-                    job_id,
-                    kind,
-                    &unit.row.file.media_id.to_string(),
-                    single_season_opt(&unit.row),
-                    &scope,
-                    &[spec],
-                    initial_stage,
-                )?;
-                return Ok((created, Vec::new()));
-            }
-            let exempt_jobs = self.paused_exempt_jobs_for_ledgers(std::slice::from_ref(&ledger_id));
-            enum SingleTxErr {
-                Conflict,
-                Store(store::StoreError),
-            }
-            match store.with_write_tx(SingleTxErr::Store, |store| {
-                let cancelled = store
-                    .cancel_dormant_queued_units_for_ledgers_by_pause(
-                        std::slice::from_ref(&ledger_id),
-                        &exempt_jobs,
-                        include_metadata,
-                        include_fingerprint,
-                        "superseded_by_manual_probe",
-                    )
-                    .map_err(SingleTxErr::Store)?;
-                let created = store
-                    .create_probe_job_at_stage(
-                        job_id,
-                        kind,
-                        &unit.row.file.media_id.to_string(),
-                        single_season_opt(&unit.row),
-                        &scope,
-                        &[spec],
-                        initial_stage,
-                    )
-                    .map_err(SingleTxErr::Store)?;
-                if !created {
-                    return Err(SingleTxErr::Conflict);
-                }
-                for (old, ledger) in &cancelled {
-                    store
-                        .transfer_scan_metadata_ack(old, job_id, ledger)
-                        .map_err(SingleTxErr::Store)?;
-                }
-                Ok(cancelled)
-            }) {
-                Ok(cancelled) => Ok((true, cancelled)),
-                Err(SingleTxErr::Conflict) => Ok((false, Vec::new())),
-                Err(SingleTxErr::Store(err)) => Err(err),
-            }
-        })?;
-        if !created {
-            return Ok(false);
-        }
-        self.finish_superseding_cancelled_units(&cancelled);
-        Ok(true)
     }
 }
 

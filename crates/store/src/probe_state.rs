@@ -140,6 +140,19 @@ impl Store {
 
     /// Retire one stage row (superseded context, or no longer needed). Deleting
     /// it makes a late worker's job+context CAS miss, and a restart cannot revive it.
+    pub fn claim_due_probe_stages_for_queues(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: usize,
+        metadata: bool,
+        fingerprint: bool,
+    ) -> Result<Vec<ProbeStageState>, StoreError> {
+        self.with_library_write(|db| {
+            db.claim_due_probe_stages_for_queues(now_ms, lease_ms, limit, metadata, fingerprint)
+        })
+    }
+
     pub fn retire_probe_stage(&self, key: &ProbeStageKey) -> Result<bool, StoreError> {
         self.with_library_write(|db| db.retire_probe_stage(key))
     }

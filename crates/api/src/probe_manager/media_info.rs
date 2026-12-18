@@ -75,7 +75,9 @@ impl ProbeManager {
                     reuse_media_info_cache: unit.reuse_media_info_cache,
                 }],
             )?;
-            if !created && store.get_probe_job(&job_id)?.is_none() {
+            if created {
+                store.mark_explicit_metadata_retry(&job_id)?;
+            } else if store.get_probe_job(&job_id)?.is_none() {
                 // Keep the skip decision after the covering active work finishes.
                 // An isolated, stable scope also permits normal history retention.
                 store.record_media_info_refresh_skip(

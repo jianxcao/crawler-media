@@ -323,7 +323,7 @@ async fn owner_round(
             }
         }
         // Review L2: 到期阶段派发要读写 probe 表，同样不在执行器上做。
-        if !state.probe.background_is_paused() {
+        {
             let probe = state.probe.clone();
             let now_ms = now.saturating_mul(1000);
             if let Some(Err(error)) =

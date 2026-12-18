@@ -82,6 +82,46 @@ impl crate::LibraryConnection<'_> {
         Ok(claimed)
     }
 
+    pub fn mark_explicit_metadata_retry(&self, job_id: &str) -> Result<(), StoreError> {
+        self.library.execute(
+            "UPDATE probe_jobs SET explicit_metadata_retry = 1 WHERE id = ?1",
+            [job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn claim_metadata_failure(
+        &self,
+        key: &ProbeStageKey,
+        job_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        let explicit: Option<bool> = tx.query_row(
+            "SELECT j.explicit_metadata_retry FROM probe_jobs j JOIN probe_job_units u ON u.job_id = j.id
+             JOIN library_files f ON f.file_id = u.file_id
+             WHERE j.id = ?1 AND u.file_id = ?2 AND u.stage = 'metadata' AND u.status = 'running'
+               AND j.status IN ('queued', 'running') AND u.file_revision = f.file_revision
+               AND u.source_version = f.source_version AND f.source_version = ?3",
+            params![job_id, key.ledger_id, key.context_key], |row| row.get(0),
+        ).optional()?;
+        let Some(explicit) = explicit else {
+            return Ok(false);
+        };
+        if !explicit
+            && self.get_probe_stage(key)?.is_some_and(|stage| {
+                stage.status == ProbeStageStatus::Failed && stage.failure_count >= 5
+            })
+        {
+            return Ok(false);
+        }
+        let claimed = claim_probe_stage_tx(&tx, key, job_id, now_ms, explicit)?;
+        if claimed {
+            tx.commit()?;
+        }
+        Ok(claimed)
+    }
+
     pub fn finish_probe_stage(
         &self,
         key: &ProbeStageKey,
@@ -186,6 +226,20 @@ impl crate::LibraryConnection<'_> {
         lease_ms: i64,
         limit: usize,
     ) -> Result<Vec<ProbeStageState>, StoreError> {
+        self.claim_due_probe_stages_for_queues(now_ms, lease_ms, limit, true, true)
+    }
+
+    pub fn claim_due_probe_stages_for_queues(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: usize,
+        metadata: bool,
+        fingerprint: bool,
+    ) -> Result<Vec<ProbeStageState>, StoreError> {
+        if limit == 0 || (!metadata && !fingerprint) {
+            return Ok(Vec::new());
+        }
         let tx = crate::write_tx(self.library)?;
         let rows = {
             let mut stmt = tx.prepare(
@@ -193,12 +247,21 @@ impl crate::LibraryConnection<'_> {
                  FROM probe_stage_state
                  WHERE status = 'failed' AND next_retry_at_ms IS NOT NULL AND active_job_id IS NULL
                    AND next_retry_at_ms <= ?1
+                   AND ((?3 AND stage = 'metadata') OR (?4 AND stage IN ('intro', 'outro')))
                    AND (dispatched_until_ms IS NULL OR dispatched_until_ms <= ?1)
                  ORDER BY next_retry_at_ms, file_id, context_key, stage
                  LIMIT ?2",
             )?;
-            stmt.query_map(params![now_ms, limit as i64], stage_row)?
-                .collect::<Result<Vec<_>, _>>()?
+            stmt.query_map(
+                params![
+                    now_ms,
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                    metadata,
+                    fingerprint
+                ],
+                stage_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?
         };
         {
             let mut lease = tx.prepare_cached(
@@ -216,6 +279,30 @@ impl crate::LibraryConnection<'_> {
         }
         tx.commit()?;
         Ok(rows)
+    }
+
+    pub fn finish_due_probe_stage_claim(
+        &self,
+        key: &ProbeStageKey,
+        lease_until_ms: i64,
+        retire: bool,
+    ) -> Result<bool, StoreError> {
+        let sql = if retire {
+            "DELETE FROM probe_stage_state WHERE file_id = ?1 AND context_key = ?2
+             AND stage = ?3 AND dispatched_until_ms = ?4 AND status = 'failed' AND active_job_id IS NULL"
+        } else {
+            "UPDATE probe_stage_state SET dispatched_until_ms = NULL WHERE file_id = ?1 AND context_key = ?2
+             AND stage = ?3 AND dispatched_until_ms = ?4 AND status = 'failed' AND active_job_id IS NULL"
+        };
+        Ok(self.library.execute(
+            sql,
+            params![
+                key.ledger_id,
+                key.context_key,
+                key.stage.as_str(),
+                lease_until_ms
+            ],
+        )? > 0)
     }
 
     pub fn retire_probe_stage(&self, key: &ProbeStageKey) -> Result<bool, StoreError> {

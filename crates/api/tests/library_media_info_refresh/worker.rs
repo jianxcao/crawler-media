@@ -350,3 +350,268 @@ fn jellyfin_playback_media_info_precedes_existing_ordinary_backlog() {
         });
     }
 }
+
+#[test]
+fn round35_playback_range_does_not_restart_metadata_during_backoff() {
+    let mut fixture = Fixture::new();
+    let file = fixture.file(1);
+    bind_test_device(&fixture);
+    let tracks = Arc::new(Tracks(AtomicBool::new(true)));
+    let budget = Arc::new(api::blocking_budget::BlockingBudget::new(1));
+    fixture.state = fixture
+        .state
+        .with_probe_engines(
+            Arc::new(marker::ChromaprintEngine),
+            Arc::new(NoCapture),
+            tracks,
+        )
+        .unwrap()
+        .with_http_work(budget.clone());
+    let clock = Arc::new(api::probe_manager::clock::FakeClock::new(1_000_000));
+    fixture.state.probe.set_clock(clock.clone());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        assert!(fixture.state.probe.try_start_workers());
+        let store = fixture.state.store();
+        let app = router(fixture.state.clone());
+        let key = store::ProbeStageKey {
+            ledger_id: file.file_id.to_string(),
+            context_key: api::fingerprint_job::current_source_version(&file.path),
+            stage: store::ProbeStage::Metadata,
+        };
+        let play = || async {
+            let response = app
+                .clone()
+                .oneshot(jellyfin_playback(&fixture, 1, true))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()["content-range"], "bytes 0-3/13");
+            assert_eq!(
+                &axum::body::to_bytes(response.into_body(), 16)
+                    .await
+                    .unwrap()[..],
+                b"fixt"
+            );
+            // The callback reserves this sole permit synchronously when the route
+            // opens the ranged body; it is held until the admission closure returns.
+            drop(
+                budget
+                    .reserve(std::time::Duration::from_secs(2))
+                    .await
+                    .unwrap(),
+            );
+        };
+        play().await;
+        let failed = store
+            .latest_probe_job_for_ledger(&key.ledger_id)
+            .unwrap()
+            .unwrap();
+        wait_for_job(&store, &failed, "failed").await;
+        let stage = store.get_probe_stage(&key).unwrap().unwrap();
+        assert_eq!(stage.failure_count, 1);
+        assert_eq!(stage.next_retry_at_ms, Some(1_060_000));
+
+        clock.set(1_059_999);
+        play().await;
+        assert_eq!(
+            store
+                .latest_probe_job_for_ledger(&key.ledger_id)
+                .unwrap()
+                .as_deref(),
+            Some(failed.as_str())
+        );
+        let unchanged = store.get_probe_stage(&key).unwrap().unwrap();
+        assert_eq!(unchanged.failure_count, 1);
+        assert_eq!(unchanged.next_retry_at_ms, stage.next_retry_at_ms);
+        fixture.state.probe.shutdown_workers().await.unwrap();
+    });
+}
+
+#[test]
+fn round35_pause_retry_tick_dispatches_fingerprint_with_only_metadata_paused() {
+    let mut fixture = Fixture::new();
+    let file = fixture.file(1);
+    fixture.cache(&file, Some(2_400_000));
+    let store = fixture.state.store();
+    store
+        .set_library_intro_settings(&fixture.library, true, true)
+        .unwrap();
+    store
+        .save_raw_scrape_settings(
+            r#"{"fingerprint_sampling_mode":"full_window","fingerprint_duration_secs":180}"#,
+        )
+        .unwrap();
+    fixture.state = fixture
+        .state
+        .with_probe_engines(
+            Arc::new(marker::ChromaprintEngine),
+            Arc::new(NoCapture),
+            Arc::new(Tracks(AtomicBool::new(false))),
+        )
+        .unwrap();
+    let now = api::job_loop::unix_now();
+    let clock = Arc::new(api::probe_manager::clock::FakeClock::new(now * 1000));
+    fixture.state.probe.set_clock(clock);
+    fixture.state.probe.pause_background();
+    assert!(!fixture.state.probe.fingerprint_is_paused());
+    let key = store::ProbeStageKey {
+        ledger_id: file.file_id.to_string(),
+        context_key: api::fingerprint_job::fingerprint_cache_key_with_profile(
+            &file.version.source_version,
+            180,
+            Some(2_400_000),
+            &api::fingerprint_job::profile_for_source(None),
+        ),
+        stage: store::ProbeStage::Intro,
+    };
+    let failure_at = (now - 60) * 1000;
+    assert!(
+        store
+            .claim_probe_stage(&key, "tick-fixture", failure_at)
+            .unwrap()
+    );
+    assert!(
+        store
+            .finish_probe_stage(
+                &key,
+                "tick-fixture",
+                &store::ProbeStageCompletion::Failed {
+                    error_kind: "fixture".into(),
+                    error: "synthetic failure".into(),
+                },
+                failure_at
+            )
+            .unwrap()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let handle = api::job_loop::spawn_job_loop_with(
+            fixture.state.clone(),
+            std::time::Duration::from_millis(10),
+            move || now,
+        );
+        let dispatched = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(id) = store.latest_probe_job_for_ledger(&key.ledger_id).unwrap() {
+                    break id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        handle.shutdown().await.unwrap();
+        let id = dispatched.expect("actual scheduler tick must run eligible fingerprint retries");
+        assert_eq!(
+            store.get_probe_job(&id).unwrap().unwrap().kind,
+            "fingerprint_probe"
+        );
+        assert!(fixture.state.probe.background_is_paused());
+    });
+}
+
+#[test]
+fn round35_playback_does_not_supersede_a_paused_fingerprint_while_metadata_waits() {
+    let fixture = Fixture::new();
+    let file = fixture.file(1);
+    let ledger_id = file.file_id.to_string();
+    let store = fixture.state.store();
+    store
+        .set_library_intro_settings(&fixture.library, true, true)
+        .unwrap();
+    let clock = Arc::new(api::probe_manager::clock::FakeClock::new(1_000_000));
+    fixture.state.probe.set_clock(clock.clone());
+    fixture.state.probe.pause_fingerprint();
+    let row = store.file_coverage_by_id(file.file_id).unwrap().unwrap();
+    assert!(fixture.state.probe.enqueue_auto_fingerprint_for_file(&row));
+    let queued = store
+        .latest_probe_job_for_ledger(&ledger_id)
+        .unwrap()
+        .unwrap();
+    // Crash after the versioned metadata failure commits but before the
+    // worker finishes its durable unit. Recovery requeues the original job.
+    let key = store::ProbeStageKey {
+        ledger_id: ledger_id.clone(),
+        context_key: api::fingerprint_job::current_source_version(&file.path),
+        stage: store::ProbeStage::Metadata,
+    };
+    assert!(
+        store
+            .start_probe_unit(&queued, &ledger_id, store::ProbeDispatchStage::Metadata)
+            .unwrap()
+    );
+    assert!(
+        store
+            .library_write(|db| db.claim_metadata_failure(&key, &queued, 1_000_000))
+            .unwrap()
+    );
+    assert!(
+        store
+            .finish_probe_stage(
+                &key,
+                &queued,
+                &store::ProbeStageCompletion::Failed {
+                    error_kind: "network".into(),
+                    error: "fixture failure".into(),
+                },
+                1_000_000,
+            )
+            .unwrap()
+    );
+    store.reset_running_probe_units().unwrap();
+    let due = store
+        .get_probe_stage(&key)
+        .unwrap()
+        .unwrap()
+        .next_retry_at_ms
+        .unwrap();
+    bind_test_device(&fixture);
+    let budget = Arc::new(api::blocking_budget::BlockingBudget::new(1));
+    let app = router(fixture.state.clone().with_http_work(budget.clone()));
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let play = || async {
+            let response = app
+                .clone()
+                .oneshot(jellyfin_playback(&fixture, 1, true))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            let _ = axum::body::to_bytes(response.into_body(), 16)
+                .await
+                .unwrap();
+            drop(
+                budget
+                    .reserve(std::time::Duration::from_secs(2))
+                    .await
+                    .unwrap(),
+            );
+        };
+        clock.set(due - 1);
+        play().await;
+        assert_eq!(
+            store
+                .latest_probe_job_for_ledger(&ledger_id)
+                .unwrap()
+                .as_deref(),
+            Some(queued.as_str())
+        );
+        assert_eq!(
+            store.get_probe_job(&queued).unwrap().unwrap().status,
+            "queued"
+        );
+        clock.set(due);
+        play().await;
+        let playback = store
+            .latest_probe_job_for_ledger(&ledger_id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(playback, queued);
+        assert_eq!(
+            store.get_probe_job(&playback).unwrap().unwrap().kind,
+            "media_probe"
+        );
+        assert_eq!(
+            store.get_probe_job(&queued).unwrap().unwrap().status,
+            "cancelled"
+        );
+        assert!(fixture.state.probe.fingerprint_is_paused());
+    });
+}

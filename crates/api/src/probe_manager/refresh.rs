@@ -249,6 +249,9 @@ impl ProbeManager {
                     if !created {
                         return Err(RefreshPersistErr::Conflict);
                     }
+                    store
+                        .mark_explicit_metadata_retry(job_id)
+                        .map_err(RefreshPersistErr::Store)?;
                     for (old, ledger) in &cancelled {
                         store
                             .transfer_scan_metadata_ack(old, job_id, ledger)
@@ -471,6 +474,9 @@ impl ProbeManager {
                             &specs,
                         ) {
                             Ok(true) => {
+                                store
+                                    .mark_explicit_metadata_retry(&batch.job_id)
+                                    .map_err(map_store_err)?;
                                 for (old, ledger) in &cancelled {
                                     if ledger_ids.iter().any(|id| id == ledger) {
                                         store

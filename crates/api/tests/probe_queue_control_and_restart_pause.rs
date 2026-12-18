@@ -559,13 +559,21 @@ async fn metadata_ffprobe_failure_persists_backoff_across_restarts_until_exhaust
     );
     restarted.set_clock(clock.clone());
     assert!(restarted.try_start_workers());
-    // Restart drops in-memory failure cooldown while preserving durable failure_count (1/5).
-    assert!(matches!(
+    // A restart may clear in-memory cooldown, but never changes the durable
+    // deadline or attempts another metadata read before it is due.
+    clock.set(1_059_999);
+    assert_eq!(
         restarted
             .request_probe(&row, ProbeRequestOrigin::Detail)
             .unwrap(),
-        ProbeRequestResult::Queued { .. }
-    ));
+        ProbeRequestResult::Waiting {
+            next_retry_at_ms: 1_060_000
+        }
+    );
+    assert_eq!(restarted.dispatch_due(1_059_999, 32).unwrap(), 0);
+    assert_eq!(tracks.calls(), 1);
+    clock.set(1_060_000);
+    assert_eq!(restarted.dispatch_due(1_060_000, 32).unwrap(), 1);
     poll_until(|| {
         store
             .active_probe_unit_for_ledger(&file_id.to_string())

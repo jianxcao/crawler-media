@@ -1,13 +1,21 @@
-use super::{PauseQueueKind, ProbeManager, ProbeUnit, single_season_opt};
+use super::policy::ProbeRequestOrigin;
+use super::{PauseQueueKind, ProbeManager, ProbeUnit};
+use crate::probe_manager::single_season_opt;
 
 impl ProbeManager {
     pub(super) fn try_supersede_paused_auto_fingerprint_for_metadata(
         &self,
         row: &domain::FileCoverage,
         kind: domain::MediaKind,
-        exempt_when_paused: bool,
+        source_version: &str,
+        origin: ProbeRequestOrigin,
         reason: &str,
     ) -> Result<Option<String>, store::StoreError> {
+        let explicit = matches!(
+            origin,
+            ProbeRequestOrigin::ManualRetry | ProbeRequestOrigin::ManualRefresh
+        );
+        let exempt_when_paused = explicit || origin == ProbeRequestOrigin::Playback;
         let ledger_id = row.file.file_id.to_string();
         let existing = self.seen.lock().get(&ledger_id).cloned();
         if existing
@@ -37,18 +45,13 @@ impl ProbeManager {
             reuse_media_info_cache: true,
         };
         let (created, cancelled) = self.store.library_write(|store| {
-            if store.ledger_is_missing(&ledger_id)? {
-                return Ok((false, Vec::new()));
-            }
-            let Some(active) = store.active_probe_unit_for_ledger(&ledger_id)? else {
-                return Ok((false, Vec::new()));
-            };
-            let is_dormant_auto_fp = active.status == "queued"
-                && !active.overwrite_markers
-                && store
-                    .get_probe_job(&active.job_id)?
-                    .is_some_and(|job| job.kind == "fingerprint_probe");
-            if !is_dormant_auto_fp || !self.fingerprint_dispatch_paused() {
+            if !self.can_replace_with_metadata(
+                store,
+                &ledger_id,
+                source_version,
+                explicit,
+                origin,
+            )? {
                 return Ok((false, Vec::new()));
             }
             let exempt_jobs = self.paused_exempt_jobs_for_ledgers(std::slice::from_ref(&ledger_id));
@@ -82,6 +85,11 @@ impl ProbeManager {
                     .map_err(SupersedeErr::Store)?;
                 if !created {
                     return Err(SupersedeErr::Conflict);
+                }
+                if explicit {
+                    store
+                        .mark_explicit_metadata_retry(&job_id)
+                        .map_err(SupersedeErr::Store)?;
                 }
                 for (old, ledger) in &cancelled {
                     store
@@ -118,5 +126,41 @@ impl ProbeManager {
             self.wake.notify_waiters();
         }
         Ok(Some(job_id))
+    }
+
+    fn can_replace_with_metadata(
+        &self,
+        store: &store::LibraryConnection<'_>,
+        ledger_id: &str,
+        source_version: &str,
+        explicit: bool,
+        origin: ProbeRequestOrigin,
+    ) -> Result<bool, store::StoreError> {
+        if store.ledger_is_missing(ledger_id)? || !self.fingerprint_dispatch_paused() {
+            return Ok(false);
+        }
+        let Some(active) = store.active_probe_unit_for_ledger(ledger_id)? else {
+            return Ok(false);
+        };
+        let is_dormant_auto = active.status == "queued"
+            && !active.overwrite_markers
+            && store
+                .get_probe_job(&active.job_id)?
+                .is_some_and(|job| job.kind == "fingerprint_probe");
+        if !is_dormant_auto {
+            return Ok(false);
+        }
+        // A crash can requeue the older fingerprint unit after its metadata
+        // failure was committed. Replacing it is a new metadata admission.
+        self.metadata_retry_allowed(
+            store,
+            ledger_id,
+            store::ProbeDispatchStage::Metadata,
+            explicit,
+            (
+                Some(source_version),
+                origin == ProbeRequestOrigin::BackgroundRetry,
+            ),
+        )
     }
 }
