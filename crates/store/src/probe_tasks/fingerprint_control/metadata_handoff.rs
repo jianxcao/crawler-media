@@ -132,7 +132,11 @@ impl crate::LibraryConnection<'_> {
                    JOIN library_files f ON f.file_id = old.file_id
                    WHERE old.job_id = ?1 AND old.file_id = next.file_id
                      AND old.stage = 'metadata' AND old.status = 'cancelled'
-                     AND old.error = 'superseded_by_manual_probe'
+                     AND old.error IN (
+                         'superseded_by_manual_probe',
+                         'superseded_by_playback_probe',
+                         'superseded_by_metadata_probe'
+                     )
                      AND old.file_revision = next.file_revision AND old.source_version = next.source_version
                      AND f.file_revision = next.file_revision AND f.source_version = next.source_version
                      AND json_extract(old.analysis_context_json, '$.marker_target_retired') IS NULL

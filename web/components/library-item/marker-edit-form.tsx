@@ -39,7 +39,7 @@ export function MarkerEditForm({
                 if (isDisabled) return;
                 setEditing((prev) => (prev ? { ...prev, introStart: e.target.value } : prev));
               }}
-              className="mt-1 block w-full rounded-lg border border-white/15 bg-black/40 px-2 py-1 text-white disabled:opacity-50"
+              className="mt-1 block w-full rounded-lg border border-[var(--line)] bg-[var(--surface-inset)] px-2 py-1 text-[var(--text)] disabled:opacity-50"
             />
           </label>
           <label className="text-white/70">
@@ -53,7 +53,7 @@ export function MarkerEditForm({
                 if (isDisabled) return;
                 setEditing((prev) => (prev ? { ...prev, introEnd: e.target.value } : prev));
               }}
-              className="mt-1 block w-full rounded-lg border border-white/15 bg-black/40 px-2 py-1 text-white disabled:opacity-50"
+              className="mt-1 block w-full rounded-lg border border-[var(--line)] bg-[var(--surface-inset)] px-2 py-1 text-[var(--text)] disabled:opacity-50"
             />
           </label>
           <label className="text-white/70">
@@ -67,7 +67,7 @@ export function MarkerEditForm({
                 if (isDisabled) return;
                 setEditing((prev) => (prev ? { ...prev, outroStart: e.target.value } : prev));
               }}
-              className="mt-1 block w-full rounded-lg border border-white/15 bg-black/40 px-2 py-1 text-white disabled:opacity-50"
+              className="mt-1 block w-full rounded-lg border border-[var(--line)] bg-[var(--surface-inset)] px-2 py-1 text-[var(--text)] disabled:opacity-50"
             />
           </label>
           <label className="text-white/70">
@@ -81,7 +81,7 @@ export function MarkerEditForm({
                 if (isDisabled) return;
                 setEditing((prev) => (prev ? { ...prev, outroEnd: e.target.value } : prev));
               }}
-              className="mt-1 block w-full rounded-lg border border-white/15 bg-black/40 px-2 py-1 text-white disabled:opacity-50"
+              className="mt-1 block w-full rounded-lg border border-[var(--line)] bg-[var(--surface-inset)] px-2 py-1 text-[var(--text)] disabled:opacity-50"
             />
           </label>
         </div>

@@ -22,6 +22,7 @@ struct Snapshot {
     history: std::collections::HashMap<(Option<u32>, Option<u32>), crate::store::WantedHistory>,
     target_score: i32,
     target_label: String,
+    reactivated: bool,
 }
 
 fn capture(
@@ -100,6 +101,7 @@ fn capture(
             media,
             target_score,
             target_label,
+            reactivated,
         })
     })?
 }
@@ -130,8 +132,7 @@ fn upgrade_blocking(
         Err(response) => return response,
     };
     let evaluation = evaluate(&snapshot);
-    let was_completed = initial.tracking_state == crate::completion::COMPLETED;
-    if was_completed && snapshot.subscribe.tracking_state == "active" {
+    if snapshot.reactivated {
         crate::subscribe_job_sync::sync_held_best_effort(&state, snapshot.subscribe.id);
     }
     if evaluation.counts["upgradable"].as_i64().unwrap_or(0) > 0
@@ -146,6 +147,20 @@ fn upgrade_blocking(
             .and_then(|_| state.require_write_admitted())
         {
             return response;
+        }
+        if snapshot.reactivated
+            && let Err(error) = crate::http::subscribe_schedule::sync_search_job(
+                &queue,
+                snapshot.subscribe.id,
+                false,
+            )
+        {
+            tracing::error!(%error, subscribe_id=%snapshot.subscribe.id, "Subscribe upgrade job re-enable failed");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "job.seed_failed",
+                &error.to_string(),
+            );
         }
         if let Err(error) = crate::jobs_api::seed_subscribe_search(
             &queue,
@@ -181,6 +196,7 @@ fn evaluate(snapshot: &Snapshot) -> Evaluation {
         history,
         target_score,
         target_label,
+        reactivated: _,
     } = snapshot;
     let mut units: Vec<Value> = Vec::new();
     let mut counts: std::collections::HashMap<&str, i64> = [

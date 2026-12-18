@@ -283,9 +283,9 @@ fn subscription_search_blocking(state: &ApiState, user_id: UserId, id: &str) -> 
             "订阅已暂停，无法搜索",
         );
     }
-    let mut subscribe = subscribe;
     if subscribe.tracking_state == crate::completion::COMPLETED {
-        // Release the per-subscribe guard around live catalog evaluation, then re-check.
+        // Release the per-subscribe guard around live catalog evaluation, then reload
+        // and verify under the lock before mutating or queueing a search job.
         drop(_guard);
         let still_complete = crate::completion::library_complete(&state, &subscribe);
         let _guard = guard.lock();
@@ -296,38 +296,67 @@ fn subscription_search_blocking(state: &ApiState, user_id: UserId, id: &str) -> 
                 "订阅正在删除，无法搜索",
             );
         }
-        if still_complete {
+        let (mut current, media) = match resolve_subscribe(&state, &id, user_id) {
+            Ok(pair) => pair,
+            Err(response) => return response,
+        };
+        if current.tracking_state == "paused" {
             return err(
                 StatusCode::CONFLICT,
-                "subscription.completed",
-                "订阅已完成，无需继续搜索",
+                "subscription.paused",
+                "订阅已暂停，无法搜索",
             );
         }
-        subscribe.tracking_state = "active".into();
-        if let Err(error) = state.store.as_ref().update_subscribe(&subscribe) {
-            if matches!(error, store::StoreError::WriteBusy) {
-                return crate::http::store_wait::busy_response();
+        let mut reactivated = false;
+        if current.tracking_state == crate::completion::COMPLETED {
+            if current != subscribe {
+                return err(
+                    StatusCode::CONFLICT,
+                    "subscription.changed",
+                    "订阅配置已变更，请重新搜索",
+                );
             }
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store.error",
-                &error.to_string(),
-            );
+            if still_complete {
+                return err(
+                    StatusCode::CONFLICT,
+                    "subscription.completed",
+                    "订阅已完成，无需继续搜索",
+                );
+            }
+            current.tracking_state = "active".into();
+            if let Err(error) = state.store.as_ref().update_subscribe(&current) {
+                if matches!(error, store::StoreError::WriteBusy) {
+                    return crate::http::store_wait::busy_response();
+                }
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store.error",
+                    &error.to_string(),
+                );
+            }
+            let _ = state
+                .store
+                .as_ref()
+                .delete_setting(&format!("subscribe.completed:{}", current.id));
+            crate::subscribe_job_sync::sync_held_best_effort(&state, current.id);
+            reactivated = true;
         }
-        let _ = state
-            .store
-            .as_ref()
-            .delete_setting(&format!("subscribe.completed:{}", subscribe.id));
-        crate::subscribe_job_sync::sync_held_best_effort(&state, subscribe.id);
         let queue = match state.jobs.acquire() {
             Ok(queue) => queue,
             Err(error) => return crate::http::jobs::jobs_acquire_response(error),
         };
-        return match crate::jobs_api::seed_subscribe_search(
-            &queue,
-            subscribe.id,
-            Some(&media.title),
-        ) {
+        if reactivated
+            && let Err(error) =
+                crate::http::subscribe_schedule::sync_search_job(&queue, current.id, false)
+        {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "job.seed_failed",
+                &error.to_string(),
+            );
+        }
+        return match crate::jobs_api::seed_subscribe_search(&queue, current.id, Some(&media.title))
+        {
             Ok(_) => ok(json!({ "queued": true })).into_response(),
             Err(error) => err(
                 StatusCode::INTERNAL_SERVER_ERROR,

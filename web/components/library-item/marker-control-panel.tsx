@@ -432,7 +432,7 @@ export function MarkerControlPanel({
               aria-label="检测季选择"
               value={season}
               onChange={(e) => setSeason(Number(e.target.value))}
-              className="rounded-lg border border-white/10 bg-black/40 px-2.5 py-1 text-white/85"
+              className="rounded-lg border border-[var(--line)] bg-[var(--surface-inset)] px-2.5 py-1 text-[var(--text)]"
             >
               {seasons.map((s) => (
                 <option key={s} value={s}>
@@ -445,7 +445,7 @@ export function MarkerControlPanel({
             aria-label="片头片尾检测策略"
             value={effectiveMode}
             onChange={(e) => setMode(e.target.value as MarkerDetectMode)}
-            className="rounded-lg border border-white/10 bg-black/40 px-2.5 py-1 text-white/85"
+            className="rounded-lg border border-[var(--line)] bg-[var(--surface-inset)] px-2.5 py-1 text-[var(--text)]"
           >
             {isTv && <option value="reuse_valid">复用缓存重算（快速本地比对）</option>}
             {isTv && <option value="recapture">重新采样声纹（覆盖旧音频缓存）</option>}

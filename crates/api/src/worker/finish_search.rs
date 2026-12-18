@@ -93,7 +93,7 @@ pub(super) fn finish_search(
         torrents,
         search_keywords,
     )?;
-    notify_subscription_complete(state, &subscribe, &media, false)?;
+    notify_subscription_complete(state, &subscribe, &media, true)?;
     if !add_errors.is_empty() {
         return Err(format!(
             "{} torrent submission failure(s): {}",

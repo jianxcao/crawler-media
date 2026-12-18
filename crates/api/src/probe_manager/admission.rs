@@ -675,6 +675,11 @@ impl ProbeManager {
                 if !created {
                     return Err(SingleTxErr::Conflict);
                 }
+                for (old, ledger) in &cancelled {
+                    store
+                        .transfer_scan_metadata_ack(old, job_id, ledger)
+                        .map_err(SingleTxErr::Store)?;
+                }
                 Ok(cancelled)
             }) {
                 Ok(cancelled) => Ok((true, cancelled)),
