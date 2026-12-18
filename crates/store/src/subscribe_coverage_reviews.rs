@@ -1,7 +1,7 @@
 //! Recover the Subscribe consequences of a committed Library reclassification.
 
 use crate::{Store, StoreError, SubscribeUnit};
-use domain::{LedgerId, LibraryId, MediaId, Subscribe, SubscribeId};
+use domain::{LedgerId, LibraryId, MediaId, Subscribe};
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
 
@@ -26,6 +26,21 @@ pub(crate) fn record_in_tx(tx: &Connection, file_id: LedgerId) -> Result<(), Sto
         [file_id.to_string()],
     )?;
     Ok(())
+}
+
+/// Move one batch before the merge publishes its Library phase successor.
+/// Both identities are frozen, so the loser cannot accrue new reviews.
+pub(crate) fn move_media_batch_in_tx(
+    tx: &Connection,
+    survivor: MediaId,
+    loser: MediaId,
+) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        "UPDATE pending_subscribe_coverage_reviews SET media_id=?1
+         WHERE review_id IN (SELECT review_id FROM pending_subscribe_coverage_reviews
+                              WHERE media_id=?2 LIMIT 64)",
+        params![survivor.to_string(), loser.to_string()],
+    )?)
 }
 
 fn coordinates(season: i64, episode: i64) -> SubscribeUnit {
@@ -84,11 +99,26 @@ impl Store {
         })
     }
 
-    pub fn acknowledge_subscribe_coverage_review(&self, id: i64) -> Result<(), StoreError> {
+    pub fn subscribe_coverage_review_frozen(&self, media: MediaId) -> Result<bool, StoreError> {
+        self.with_read(crate::Db::Library, |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media WHERE media_id=?1 AND identity_state='merging')",
+                [media.to_string()],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub fn acknowledge_subscribe_coverage_review(
+        &self,
+        review: &SubscribeCoverageReview,
+    ) -> Result<(), StoreError> {
         self.with_writer(crate::Db::Library, |conn| {
+            // A caller may still hold the pre-merge scope it originally read.
             conn.execute(
-                "DELETE FROM pending_subscribe_coverage_reviews WHERE review_id=?1",
-                [id],
+                "DELETE FROM pending_subscribe_coverage_reviews WHERE review_id=?1 AND media_id=?2
+                 AND NOT EXISTS(SELECT 1 FROM media WHERE media_id=?2 AND identity_state='merging')",
+                params![review.id, review.media_id.to_string()],
             )?;
             Ok(())
         })
@@ -96,14 +126,14 @@ impl Store {
 
     pub fn defer_subscribe_coverage_review(
         &self,
-        id: i64,
+        review: &SubscribeCoverageReview,
         retry_at_ms: i64,
     ) -> Result<(), StoreError> {
         self.with_writer(crate::Db::Library, |conn| {
             conn.execute(
                 "UPDATE pending_subscribe_coverage_reviews
-                    SET ready_at_ms=MAX(ready_at_ms,?2) WHERE review_id=?1",
-                params![id, retry_at_ms],
+                    SET ready_at_ms=MAX(ready_at_ms,?3) WHERE review_id=?1 AND media_id=?2",
+                params![review.id, review.media_id.to_string(), retry_at_ms],
             )?;
             Ok(())
         })
@@ -126,19 +156,44 @@ impl Store {
         })
     }
 
-    /// Delete only the exact old coverage fact, never a path installed by a
-    /// different import, a different slot, or a different Subscribe.
-    pub fn invalidate_reclassified_subscribe_fact(
+    /// Apply the decision while the original Subscribe scope still owns the row.
+    /// The merge driver takes this database's fence before moving Library facts.
+    pub fn apply_subscribe_coverage_review(
         &self,
-        id: SubscribeId,
+        expected: &Subscribe,
         review: &SubscribeCoverageReview,
+        invalidate: bool,
+        reactivate: bool,
     ) -> Result<(), StoreError> {
         self.with_writer(crate::Db::Subscribe, |conn| {
-            let (season, episode) = review.unit;
-            conn.execute(
-                "DELETE FROM subscribe_facts WHERE subscribe_id=?1 AND season=?2 AND episode=?3 AND path=?4",
-                params![id.to_string(), season.map_or(-1, i64::from), episode.map_or(-1, i64::from), review.path],
+            let tx = crate::write_tx(conn)?;
+            let db = crate::SubscribeConnection { subscribe: &tx };
+            let merging: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM subscribe_merge_fences WHERE media_id=?1)",
+                [review.media_id.to_string()],
+                |row| row.get(0),
             )?;
+            if merging || expected.media_id != review.media_id
+                || db.get_subscribe(expected.id)?.as_ref() != Some(expected)
+            {
+                return Err(StoreError::Conflict(
+                    "Subscribe scope changed during coverage review".into(),
+                ));
+            }
+            if invalidate {
+                let (season, episode) = review.unit;
+                tx.execute(
+                    "DELETE FROM subscribe_facts WHERE subscribe_id=?1 AND season=?2 AND episode=?3 AND path=?4",
+                    params![expected.id.to_string(), season.map_or(-1, i64::from),
+                        episode.map_or(-1, i64::from), review.path],
+                )?;
+            }
+            if reactivate {
+                let mut active = expected.clone();
+                active.tracking_state = "active".into();
+                db.update_subscribe(&active)?;
+            }
+            tx.commit()?;
             Ok(())
         })
     }

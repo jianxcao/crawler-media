@@ -621,3 +621,89 @@ async fn round35_reclassification_keeps_review_when_a_subscribe_delete_aborts() 
     );
     assert_eq!(search_def_enabled(&h, id), Some(true));
 }
+
+#[tokio::test]
+async fn round38_reclassification_progresses_past_a_deleting_sibling() {
+    let h = Harness::new();
+    let id = round35_completed_pair(&h).await;
+    let store = h.state.store();
+    let mut sibling = store.get_subscribe(id).unwrap().unwrap();
+    sibling.id = domain::SubscribeId::new();
+    sibling.user_id = domain::UserId::new();
+    store.insert_subscribe(&sibling).unwrap();
+
+    // Hold the first candidate so that the old early-return path never reaches the second.
+    let candidates = store.list_subscribes_for_media(sibling.media_id).unwrap();
+    assert_eq!(candidates.len(), 2);
+    let mut unrelated = sibling.clone();
+    unrelated.id = domain::SubscribeId::new();
+    unrelated.coverage = domain::Coverage::Tv {
+        season: 1,
+        episode_from: 1,
+        episode_to: Some(1),
+    };
+    store.insert_subscribe(&unrelated).unwrap();
+
+    let blocked = candidates[0].id;
+    let ready = candidates[1].id;
+    {
+        let guard = h.state.subscribe_guard(blocked);
+        let _lock = guard.lock();
+        h.state.mark_subscribe_deleting(blocked);
+    }
+    let path = round35_second_path(&h);
+    let file = store
+        .file_coverage_by_path(&path.to_string_lossy())
+        .unwrap()
+        .unwrap()
+        .file;
+    let response = h
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/reidentify/extras",
+            Some(TOKEN),
+            json!({"file_ids":[file.file_id.to_string()]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(state_of(&h, blocked), "completed");
+    assert_eq!(state_of(&h, ready), "active");
+    assert_eq!(search_def_enabled(&h, ready), Some(true));
+    let deferred = store
+        .due_subscribe_coverage_reviews(i64::MAX, 16, None)
+        .unwrap();
+    assert_eq!(
+        deferred.len(),
+        1,
+        "review must remain durable while the first candidate is blocked"
+    );
+    assert_eq!(deferred[0].unit, (Some(1), Some(2)));
+    assert_eq!(deferred[0].path, path.to_string_lossy());
+    assert_eq!(state_of(&h, unrelated.id), "completed");
+
+    {
+        let guard = h.state.subscribe_guard(blocked);
+        let _lock = guard.lock();
+        h.state.clear_subscribe_deleting(blocked);
+    }
+    let now = api::job_loop::unix_now() + 31;
+    tick_coverage_recovery(&h, now, false).await;
+    assert_eq!(state_of(&h, blocked), "active");
+    assert_eq!(search_def_enabled(&h, blocked), Some(true));
+    assert_eq!(state_of(&h, ready), "active");
+    assert!(
+        store
+            .due_subscribe_coverage_reviews(i64::MAX, 16, None)
+            .unwrap()
+            .is_empty(),
+        "review is acknowledged only after the blocked candidate recovers"
+    );
+    tick_coverage_recovery(&h, now + 1, false).await;
+    assert_eq!(state_of(&h, unrelated.id), "completed");
+}
+
+#[path = "round38_merge_coverage.rs"]
+mod merge_coverage;
