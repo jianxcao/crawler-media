@@ -66,7 +66,8 @@ impl ProbeManager {
         mut units: Vec<ProbeUnit>,
         capture_policy: crate::fingerprint_job::CapturePolicy,
     ) -> MarkerDetectEnqueue {
-        let pause_epoch = self.pause_epoch();
+        let pause_epoch =
+            self.pause_epoch_for(super::pause_exemptions::PauseQueueKind::Fingerprint);
         let reuse = capture_policy == crate::fingerprint_job::CapturePolicy::ReuseValid;
         let Some(first) = units.first() else {
             return MarkerDetectEnqueue::Conflict;
@@ -196,17 +197,17 @@ impl ProbeManager {
                 reuse_media_info_cache: true,
             })
             .collect::<Vec<_>>();
-        let include_fingerprint = self.fingerprint_dispatch_paused();
-        let include_metadata = self.background_is_paused();
-        let paused = include_metadata || include_fingerprint;
-        let exempt_jobs = if paused {
-            self.paused_exempt_jobs_for_ledgers(&ledger_ids)
-        } else {
-            HashSet::new()
-        };
         let outcome = self
             .store
             .library_write_with_error(RefreshPersistErr::Store, |store| {
+                let include_fingerprint = self.fingerprint_dispatch_paused();
+                let include_metadata = self.background_is_paused();
+                let paused = include_metadata || include_fingerprint;
+                let exempt_jobs = if paused {
+                    self.paused_exempt_jobs_for_ledgers(&ledger_ids)
+                } else {
+                    HashSet::new()
+                };
                 store.with_write_tx(RefreshPersistErr::Store, |store| {
                     for unit in units {
                         if !super::fingerprint_control::marker_target_is_current(store, unit)
@@ -313,24 +314,28 @@ impl ProbeManager {
             return Err(ProbeEnqueueError::Persistence);
         }
 
-        let pause_epoch = self.pause_epoch();
+        let metadata_pause_epoch =
+            self.pause_epoch_for(super::pause_exemptions::PauseQueueKind::Metadata);
+        let fingerprint_pause_epoch =
+            self.pause_epoch_for(super::pause_exemptions::PauseQueueKind::Fingerprint);
         let is_tv = kind == MediaKind::Tv;
         let batches = build_item_refresh_batches(media_id, is_tv, units);
         self.persist_item_refresh_batches(media_id, &batches, admitted)?;
         let mut batch_exempt = Vec::with_capacity(batches.len());
-        let mut any_exempt = false;
         for batch in &batches {
-            let queue = if batch.is_marker {
-                super::pause_exemptions::PauseQueueKind::Fingerprint
+            let (queue, epoch) = if batch.is_marker {
+                (
+                    super::pause_exemptions::PauseQueueKind::Fingerprint,
+                    fingerprint_pause_epoch,
+                )
             } else {
-                super::pause_exemptions::PauseQueueKind::Metadata
+                (
+                    super::pause_exemptions::PauseQueueKind::Metadata,
+                    metadata_pause_epoch,
+                )
             };
-            let exempt = self.mark_explicit_if_current(&batch.job_id, pause_epoch, queue);
-            any_exempt |= exempt;
+            let exempt = self.mark_explicit_if_current(&batch.job_id, epoch, queue);
             batch_exempt.push(exempt);
-        }
-        if !any_exempt && self.background_is_paused() {
-            return Ok(0);
         }
 
         let mut queued = 0;
@@ -338,7 +343,12 @@ impl ProbeManager {
         let mut overflowed = false;
         let mut seasons = HashSet::new();
         for (mut batch, exempt) in batches.into_iter().zip(batch_exempt) {
-            if !exempt && self.background_is_paused() {
+            let batch_queue_paused = if batch.is_marker {
+                self.fingerprint_dispatch_paused()
+            } else {
+                self.background_is_paused()
+            };
+            if !exempt && batch_queue_paused {
                 continue;
             }
             let refresh_id = batch
@@ -390,9 +400,6 @@ impl ProbeManager {
         batches: &[ItemRefreshBatch],
         admitted: impl FnOnce() -> Result<(), ProbeEnqueueError>,
     ) -> Result<(), ProbeEnqueueError> {
-        let include_fingerprint = self.fingerprint_dispatch_paused();
-        let include_metadata = self.background_is_paused();
-        let paused = include_metadata || include_fingerprint;
         let target_ids: Vec<String> = batches
             .iter()
             .flat_map(|batch| {
@@ -402,11 +409,6 @@ impl ProbeManager {
                     .map(|unit| unit.row.file.file_id.to_string())
             })
             .collect();
-        let exempt_jobs = if paused {
-            self.paused_exempt_jobs_for_ledgers(&target_ids)
-        } else {
-            HashSet::new()
-        };
         let map_store_err = |error: crate::store::StoreError| {
             if super::store_access::is_busy(&error) {
                 ProbeEnqueueError::Admission(crate::http::store_wait::busy_response())
@@ -419,6 +421,14 @@ impl ProbeManager {
             .store
             .library_write_with_error(map_store_err, |store| {
                 admitted()?;
+                let include_fingerprint = self.fingerprint_dispatch_paused();
+                let include_metadata = self.background_is_paused();
+                let paused = include_metadata || include_fingerprint;
+                let exempt_jobs = if paused {
+                    self.paused_exempt_jobs_for_ledgers(&target_ids)
+                } else {
+                    HashSet::new()
+                };
                 store.with_write_tx(map_store_err, |store| {
                     let cancelled = if paused {
                         store

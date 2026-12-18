@@ -226,3 +226,92 @@ fn pause_toggle_clears_only_own_queue_exemptions_in_memory() {
     assert!(!manager.was_unit_promoted("meta-job", "meta-file"));
     assert!(manager.is_job_paused_exempt("fp-job-2"));
 }
+
+#[test]
+fn per_queue_pause_epochs_keep_metadata_resume_and_fingerprint_exemption_independent() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let store = Arc::new(crate::Store::open(base.join("data")).unwrap());
+    let manager = ProbeManager::new_paused(store).unwrap();
+
+    // Capturing metadata pause epoch and pausing fingerprint must NOT abort metadata resume.
+    let meta_epoch = manager.pause_epoch();
+    manager.publish_fingerprint_settings(crate::probe_settings::FingerprintProbeSettings {
+        workers: 1,
+        paused: true,
+    });
+    assert!(
+        manager.resume_background_if_epoch(meta_epoch),
+        "pausing fingerprint queue must not invalidate metadata resume epoch"
+    );
+    assert!(!manager.background_is_paused());
+
+    // Capturing fingerprint pause epoch and pausing metadata must NOT drop explicit fingerprint exemption.
+    let fp_epoch = manager.pause_epoch_for(PauseQueueKind::Fingerprint);
+    manager.pause_background();
+    assert!(
+        manager.mark_explicit_if_current("fp-explicit-job", fp_epoch, PauseQueueKind::Fingerprint),
+        "pausing metadata queue must not invalidate fingerprint pause epoch"
+    );
+    assert!(manager.is_job_paused_exempt("fp-explicit-job"));
+}
+
+#[test]
+fn unpaused_detail_request_supersedes_paused_auto_fingerprint_at_metadata_stage() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let store = Arc::new(crate::Store::open(base.join("data")).unwrap());
+    let root = base.join("tv");
+    std::fs::create_dir_all(&root).unwrap();
+    let lib = store
+        .create_library(
+            MediaKind::Tv,
+            "TV",
+            &[root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap();
+    store
+        .set_library_intro_settings(&lib.id, true, true)
+        .unwrap();
+
+    let row = seed_tv_row(&store, &root, 2, false);
+    let manager = ProbeManager::new(store.clone()).unwrap();
+    manager.publish_fingerprint_settings(crate::probe_settings::FingerprintProbeSettings {
+        workers: 1,
+        paused: true,
+    });
+    assert!(manager.enqueue_auto_fingerprint_for_file(&row));
+    let fp_unit = store
+        .active_probe_unit_for_ledger(&row.file.file_id.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.get_probe_job(&fp_unit.job_id).unwrap().unwrap().kind,
+        "fingerprint_probe"
+    );
+
+    let detail = manager
+        .request_probe(&row, policy::ProbeRequestOrigin::Detail)
+        .unwrap();
+    let media_job_id = match detail {
+        policy::ProbeRequestResult::Queued { job_id } => job_id,
+        other => panic!(
+            "expected Detail on unpaused metadata queue to supersede paused auto fingerprint, got {other:?}"
+        ),
+    };
+    assert_eq!(
+        store
+            .get_probe_job(&fp_unit.job_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "cancelled"
+    );
+    assert_eq!(
+        store.get_probe_job(&media_job_id).unwrap().unwrap().kind,
+        "media_probe"
+    );
+}

@@ -174,7 +174,7 @@ export function PluginMarketTab({
       </div>
 
       {error && (
-        <div role="alert" className="rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 px-4 py-3 text-sub text-[#ff6b6b]">
+        <div role="alert" className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-4 py-3 text-sub text-[var(--danger)]">
           {error}
         </div>
       )}

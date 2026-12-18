@@ -512,7 +512,7 @@ export function PluginSchemaForm({
       )}
 
       {(localError || externalError) && (
-        <div role="alert" className="rounded-lg border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 px-3 py-2 text-caption text-[#ff6b6b]">
+        <div role="alert" className="rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-3 py-2 text-caption text-[var(--danger)]">
           {localError || externalError}
         </div>
       )}

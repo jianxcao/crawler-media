@@ -71,8 +71,8 @@ pub(super) fn apply(
 }
 
 static AUTO_FINGERPRINT_ENQUEUE_ACTIVE: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashSet<domain::LibraryId>>,
-> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
+    parking_lot::Mutex<std::collections::HashMap<domain::LibraryId, bool>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
 struct AutoFingerprintEnqueueGuard(domain::LibraryId);
 
@@ -83,25 +83,51 @@ impl Drop for AutoFingerprintEnqueueGuard {
 }
 
 fn spawn_library_auto_fingerprint_enqueue(state: ApiState, library_id: domain::LibraryId) {
-    if !AUTO_FINGERPRINT_ENQUEUE_ACTIVE.lock().insert(library_id) {
-        return;
+    {
+        let mut active = AUTO_FINGERPRINT_ENQUEUE_ACTIVE.lock();
+        if let Some(rerun_pending) = active.get_mut(&library_id) {
+            *rerun_pending = true;
+            return;
+        }
+        active.insert(library_id, false);
     }
     let guard = AutoFingerprintEnqueueGuard(library_id);
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        enqueue_library_auto_fingerprints_blocking(&state, library_id);
-        drop(guard);
+        run_auto_fingerprint_enqueue_loop(&state, library_id, guard);
         return;
     };
     handle.spawn(async move {
         let worker = state.clone();
-        let _ = state
+        if let Err(error) = state
             .fs_work
             .run_to_completion(move || {
-                let _guard = guard;
-                enqueue_library_auto_fingerprints_blocking(&worker, library_id);
+                run_auto_fingerprint_enqueue_loop(&worker, library_id, guard);
             })
-            .await;
+            .await
+        {
+            tracing::warn!(%library_id, %error, "开启片头片尾后后台补入队任务调度失败");
+        }
     });
+}
+
+fn run_auto_fingerprint_enqueue_loop(
+    state: &ApiState,
+    library_id: domain::LibraryId,
+    guard: AutoFingerprintEnqueueGuard,
+) {
+    loop {
+        enqueue_library_auto_fingerprints_blocking(state, library_id);
+        let mut active = AUTO_FINGERPRINT_ENQUEUE_ACTIVE.lock();
+        if let Some(rerun_pending) = active.get_mut(&library_id)
+            && *rerun_pending
+        {
+            *rerun_pending = false;
+            continue;
+        }
+        active.remove(&library_id);
+        std::mem::forget(guard);
+        return;
+    }
 }
 
 fn enqueue_library_auto_fingerprints_blocking(state: &ApiState, library_id: domain::LibraryId) {

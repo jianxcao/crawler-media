@@ -167,7 +167,7 @@ fn search(
         // Even when air-date gate skips site search, check whether an ended show's
         // open-window subscription is already complete so it converges to `completed`
         // (and disables its scheduled search job or auto-deletes if enabled).
-        notify_subscription_complete(state, &subscribe, &media)?;
+        notify_subscription_complete(state, &subscribe, &media, false)?;
         return Ok(());
     }
     let (mut torrents, search_keywords, succeeded, failures) =
@@ -289,6 +289,7 @@ pub(crate) fn notify_subscription_complete(
     state: &ApiState,
     subscribe: &domain::Subscribe,
     media: &domain::Media,
+    caller_holds_active_transfer: bool,
 ) -> Result<(), String> {
     let Some(subscribe) = crate::completion::mark_if_complete(state, subscribe) else {
         return Ok(());
@@ -331,7 +332,11 @@ pub(crate) fn notify_subscription_complete(
         );
     }
     if subscribe.tracking_state == crate::completion::COMPLETED {
-        crate::completion::auto_delete_completed_if_enabled(state, &subscribe);
+        crate::completion::auto_delete_completed_if_enabled(
+            state,
+            &subscribe,
+            caller_holds_active_transfer,
+        );
     }
     Ok(())
 }

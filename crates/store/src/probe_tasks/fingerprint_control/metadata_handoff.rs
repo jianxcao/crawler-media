@@ -22,7 +22,7 @@ pub(crate) fn record_scan_metadata_ack(
                        AND f.file_revision = u.file_revision AND f.source_version = u.source_version)
            AND EXISTS (SELECT 1 FROM probe_jobs j WHERE j.id = u.job_id
                        AND j.status IN ('queued', 'running')
-                       AND j.kind IN ('marker_refresh', 'media_probe'))",
+                       AND j.kind IN ('marker_refresh', 'media_probe', 'fingerprint_probe'))",
         params![file_id, job_id, SCAN_ACK],
     )?;
     Ok(())

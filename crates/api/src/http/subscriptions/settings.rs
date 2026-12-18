@@ -88,7 +88,12 @@ fn cleanup_completed_blocking(state: &ApiState, user_id: UserId) -> Response {
     };
     let mut deleted_ids = Vec::new();
     for subscribe in candidates {
-        match crate::completion::delete_completed_subscription_only(state, subscribe.id, None) {
+        match crate::completion::delete_completed_subscription_only(
+            state,
+            subscribe.id,
+            None,
+            false,
+        ) {
             Ok(true) => deleted_ids.push(subscribe.id.to_string()),
             Ok(false) => {}
             Err(store::StoreError::WriteBusy) => {

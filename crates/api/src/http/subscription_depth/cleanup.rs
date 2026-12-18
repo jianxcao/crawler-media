@@ -51,31 +51,39 @@ pub(crate) async fn season_cleanup(
         Ok(result) => result,
         Err(response) => return response,
     };
-    let binned = if body.delete_library_files {
-        match cleanup_library_files(&state, sid, rows, &body.seasons, &kept_seasons).await {
-            Ok(binned) => binned,
-            Err(response) => return response,
-        }
+    let (binned, file_err) = if body.delete_library_files {
+        cleanup_library_files(&state, sid, rows, &body.seasons, &kept_seasons).await
     } else {
-        0
+        (0, None)
     };
+    let media_id = snapshot.media.id;
+    let reactivate_if_binned = |state: ApiState, binned: usize| async move {
+        if binned > 0 {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::completion::reactivate_completed_for_media(&state, &[media_id]);
+            })
+            .await;
+        }
+    };
+    if let Some(response) = file_err {
+        drop(_reservation);
+        reactivate_if_binned(state.clone(), binned).await;
+        return response;
+    }
     let (removed_len, pending_cleared) = if body.delete_torrents {
         match cleanup_torrents(&state, snapshot.pending, &body.seasons).await {
             Ok(result) => result,
-            Err(response) => return response,
+            Err(response) => {
+                drop(_reservation);
+                reactivate_if_binned(state.clone(), binned).await;
+                return response;
+            }
         }
     } else {
         (0, 0)
     };
-    let media_id = snapshot.media.id;
     drop(_reservation);
-    if binned > 0 {
-        let reactivate_state = state.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::completion::reactivate_completed_for_media(&reactivate_state, &[media_id]);
-        })
-        .await;
-    }
+    reactivate_if_binned(state.clone(), binned).await;
     ok(json!({
         "queued": true,
         "binned": binned,
@@ -311,8 +319,13 @@ async fn cleanup_library_files(
     rows: Vec<domain::FileCoverage>,
     seasons: &[u32],
     kept_seasons: &HashSet<u32>,
-) -> Result<usize, Response> {
-    let report = crate::http::file_delete::delete_coverages(state, rows, "season_cleanup").await?;
+) -> (usize, Option<Response>) {
+    let report =
+        match crate::http::file_delete::delete_coverages(state, rows, "season_cleanup").await {
+            Ok(report) => report,
+            Err(response) => return (0, Some(response)),
+        };
+    let removed = report.removed;
     let clean_seasons: Vec<u32> = if report.errors.is_empty() {
         seasons
             .iter()
@@ -324,7 +337,7 @@ async fn cleanup_library_files(
     };
     let paths = report.paths;
     if !paths.is_empty() || !clean_seasons.is_empty() {
-        crate::http::store_wait::store_write(state, move |store| {
+        match crate::http::store_wait::store_write(state, move |store| {
             store
                 .delete_subscribe_facts_for_paths(subscribe_id, &paths)
                 .map_err(store_error)?;
@@ -333,16 +346,23 @@ async fn cleanup_library_files(
                 .map_err(store_error)?;
             Ok::<_, Response>(())
         })
-        .await??;
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(response)) | Err(response) => return (removed, Some(response)),
+        }
     }
     if !report.errors.is_empty() {
-        return Err(err(
-            StatusCode::CONFLICT,
-            "subscription.file_cleanup_failed",
-            &report.errors.join("；"),
-        ));
+        return (
+            removed,
+            Some(err(
+                StatusCode::CONFLICT,
+                "subscription.file_cleanup_failed",
+                &report.errors.join("；"),
+            )),
+        );
     }
-    Ok(report.removed)
+    (removed, None)
 }
 
 async fn cleanup_torrents(

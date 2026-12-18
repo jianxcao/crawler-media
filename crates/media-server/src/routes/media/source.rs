@@ -26,7 +26,13 @@ pub(in crate::routes) async fn media_source(
     } else {
         path.to_string_lossy().into_owned()
     };
-    let protocol = if source_path.starts_with("http://") || source_path.starts_with("https://") {
+    let protocol = if source_path
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || source_path
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         "Http"
     } else {
         "File"

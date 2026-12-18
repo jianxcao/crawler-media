@@ -231,7 +231,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                     <div className="mt-1 flex flex-wrap items-center gap-2">
                       {pluginManaged ? (
                         <>
-                          <span className="rounded bg-indigo-500/20 px-2 py-0.5 text-xs font-medium text-indigo-300">
+                          <span className="rounded bg-violet-500/20 px-2 py-0.5 text-xs font-medium text-violet-300">
                             插件
                           </span>
                           <span className="rounded bg-white/10 px-2 py-0.5 text-xs text-white/90">

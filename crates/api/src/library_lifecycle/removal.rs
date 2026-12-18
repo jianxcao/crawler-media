@@ -81,6 +81,11 @@ pub(super) async fn drain(state: &ApiState, id: &str) -> Result<(), String> {
         library_id = library,
         "Library 索引清理完成，删除操作成功"
     );
+    let reactivate_state = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::completion::reactivate_all_completed(&reactivate_state);
+    })
+    .await;
     Ok(())
 }
 

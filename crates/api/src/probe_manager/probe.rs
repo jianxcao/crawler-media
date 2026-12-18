@@ -106,16 +106,19 @@ async fn probe_metadata_inner(
         );
         return MetadataOutcome::Complete;
     }
-    let should_fingerprint = unit.force_fingerprint
-        || unit.job_id.as_deref().is_some_and(|job_id| {
-            mgr.store
-                .get_probe_job(job_id)
-                .ok()
-                .flatten()
-                .is_some_and(|job| {
-                    matches!(job.kind.as_str(), "marker_refresh" | "fingerprint_probe")
-                })
-        });
+    let should_fingerprint = if unit.force_fingerprint {
+        true
+    } else if let Some(job_id) = unit.job_id.clone() {
+        mgr.store_access()
+            .read_async(move |store| store.get_probe_job(&job_id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .is_some_and(|job| matches!(job.kind.as_str(), "marker_refresh" | "fingerprint_probe"))
+    } else {
+        false
+    };
     if !should_fingerprint {
         // Pure metadata jobs (`force_fingerprint: false`, e.g. Playback and manual
         // media-info refresh) always complete at the metadata stage.

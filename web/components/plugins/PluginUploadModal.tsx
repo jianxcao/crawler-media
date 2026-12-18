@@ -372,7 +372,7 @@ function UploadForm({ open, onClose, installedPlugins, initialUpgradePlugin, onC
             </div>
 
             {error && (
-              <div role="alert" className="space-y-2 rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 px-3.5 py-2.5 text-caption text-[#ff6b6b]">
+              <div role="alert" className="space-y-2 rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-3.5 py-2.5 text-caption text-[var(--danger)]">
                 <p>{error}</p>
                 {upgradeRetryActions}
               </div>

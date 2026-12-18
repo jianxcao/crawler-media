@@ -275,16 +275,22 @@ pub fn read_strm_url(path: &Path) -> Option<String> {
     content
         .lines()
         .map(|line| line.trim().trim_start_matches('\u{feff}').trim())
-        .find(|line| {
-            !line.is_empty()
-                && (line
-                    .get(..7)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-                    || line
-                        .get(..8)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+        .find_map(|line| {
+            if line.is_empty() {
+                return None;
+            }
+            if let Some(prefix) = line.get(..7)
+                && prefix.eq_ignore_ascii_case("http://")
+            {
+                return Some(format!("http://{}", &line[7..]));
+            }
+            if let Some(prefix) = line.get(..8)
+                && prefix.eq_ignore_ascii_case("https://")
+            {
+                return Some(format!("https://{}", &line[8..]));
+            }
+            None
         })
-        .map(|s| s.to_string())
 }
 
 #[cfg(test)]
@@ -298,7 +304,7 @@ mod tests {
         std::fs::write(&strm, "\u{feff}HTTPS://nas.example/video.mkv\n").unwrap();
         assert_eq!(
             read_strm_url(&strm).as_deref(),
-            Some("HTTPS://nas.example/video.mkv")
+            Some("https://nas.example/video.mkv")
         );
     }
 }

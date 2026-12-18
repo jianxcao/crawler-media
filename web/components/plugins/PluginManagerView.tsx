@@ -34,7 +34,7 @@ const STATUS_BADGE: Record<string, { text: string; cls: string }> = {
   enabled: { text: "运行中", cls: "border-emerald-400/30 bg-emerald-400/15 text-emerald-300" },
   disabled: { text: "已停用", cls: "border-white/15 bg-white/[0.06] text-[var(--text-muted)]" },
   "installed-disabled": { text: "已停用", cls: "border-white/15 bg-white/[0.06] text-[var(--text-muted)]" },
-  failed: { text: "异常", cls: "border-[#ff6b6b]/30 bg-[#ff6b6b]/15 text-[#ff6b6b]" },
+  failed: { text: "异常", cls: "border-[var(--danger)]/30 bg-[var(--danger)]/15 text-[var(--danger)]" },
   draining: { text: "处理中", cls: "border-amber-400/30 bg-amber-400/15 text-amber-300" },
   enabling: { text: "启动中", cls: "border-amber-400/30 bg-amber-400/15 text-amber-300" },
 };
@@ -224,7 +224,7 @@ export function PluginManagerView() {
       {tab === "installed" ? (
         <>
           {error && (
-            <div role="alert" className="rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 px-4 py-3 text-sub text-[#ff6b6b]">
+            <div role="alert" className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-4 py-3 text-sub text-[var(--danger)]">
               {error}
             </div>
           )}
@@ -268,7 +268,7 @@ export function PluginManagerView() {
                         )}
                       </div>
                       {plugin.lifecycle === "failed" && plugin.failure_reason && (
-                        <p className="text-caption text-[#ff6b6b]">{plugin.failure_reason}</p>
+                        <p className="text-caption text-[var(--danger)]">{plugin.failure_reason}</p>
                       )}
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-2">

@@ -283,6 +283,59 @@ fn subscription_search_blocking(state: &ApiState, user_id: UserId, id: &str) -> 
             "订阅已暂停，无法搜索",
         );
     }
+    let mut subscribe = subscribe;
+    if subscribe.tracking_state == crate::completion::COMPLETED {
+        // Release the per-subscribe guard around live catalog evaluation, then re-check.
+        drop(_guard);
+        let still_complete = crate::completion::library_complete(&state, &subscribe);
+        let _guard = guard.lock();
+        if state.subscribe_is_deleting(subscribe.id) {
+            return err(
+                StatusCode::CONFLICT,
+                "subscription.deleting",
+                "订阅正在删除，无法搜索",
+            );
+        }
+        if still_complete {
+            return err(
+                StatusCode::CONFLICT,
+                "subscription.completed",
+                "订阅已完成，无需继续搜索",
+            );
+        }
+        subscribe.tracking_state = "active".into();
+        if let Err(error) = state.store.as_ref().update_subscribe(&subscribe) {
+            if matches!(error, store::StoreError::WriteBusy) {
+                return crate::http::store_wait::busy_response();
+            }
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store.error",
+                &error.to_string(),
+            );
+        }
+        let _ = state
+            .store
+            .as_ref()
+            .delete_setting(&format!("subscribe.completed:{}", subscribe.id));
+        crate::subscribe_job_sync::sync_held_best_effort(&state, subscribe.id);
+        let queue = match state.jobs.acquire() {
+            Ok(queue) => queue,
+            Err(error) => return crate::http::jobs::jobs_acquire_response(error),
+        };
+        return match crate::jobs_api::seed_subscribe_search(
+            &queue,
+            subscribe.id,
+            Some(&media.title),
+        ) {
+            Ok(_) => ok(json!({ "queued": true })).into_response(),
+            Err(error) => err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "job.seed_failed",
+                &error.to_string(),
+            ),
+        };
+    }
     let queue = match state.jobs.acquire() {
         Ok(queue) => queue,
         Err(error) => return crate::http::jobs::jobs_acquire_response(error),

@@ -91,7 +91,7 @@ export function useRepositoryReview(onChanged: () => Promise<void> | void, plugi
           <p role="status">正在检查插件兼容性…</p>
         ) : (
           <>
-            <p role="alert" className="text-caption text-[#ff6b6b]">{review.error}</p>
+            <p role="alert" className="text-caption text-[var(--danger)]">{review.error}</p>
             <div className="flex flex-wrap gap-2">
               <button type="button" onClick={() => void prepare(review, "reset", review.useDefaults)}
                 className="btn-glass px-3 py-1.5 text-caption">以重置状态模式重试</button>

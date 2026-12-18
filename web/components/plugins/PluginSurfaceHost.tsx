@@ -84,7 +84,7 @@ class PluginErrorBoundary extends Component<
       return (
         <div
           role="alert"
-          className="space-y-3 rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 p-4 text-sub text-[#ff6b6b]"
+          className="space-y-3 rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 p-4 text-sub text-[var(--danger)]"
         >
           <div>
             <p className="font-semibold">插件界面渲染异常</p>

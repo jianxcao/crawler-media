@@ -45,7 +45,7 @@ const STATUS_LABEL: Record<string, { text: string; cls: string }> = {
   enabled: { text: "运行中", cls: "border-emerald-400/30 bg-emerald-400/15 text-emerald-300" },
   disabled: { text: "已停用", cls: "border-white/15 bg-white/[0.06] text-[var(--text-muted)]" },
   "installed-disabled": { text: "已停用", cls: "border-white/15 bg-white/[0.06] text-[var(--text-muted)]" },
-  failed: { text: "异常", cls: "border-[#ff6b6b]/30 bg-[#ff6b6b]/15 text-[#ff6b6b]" },
+  failed: { text: "异常", cls: "border-[var(--danger)]/30 bg-[var(--danger)]/15 text-[var(--danger)]" },
   draining: { text: "处理中", cls: "border-amber-400/30 bg-amber-400/15 text-amber-300" },
   enabling: { text: "启动中", cls: "border-amber-400/30 bg-amber-400/15 text-amber-300" },
 };
@@ -139,7 +139,7 @@ function PluginPageHeader({
             type="button"
             disabled={busyAction !== null}
             onClick={() => onRunLifecycle("uninstall")}
-            className="btn-glass px-3.5 py-1.5 text-sub font-medium text-[#ff6b6b] disabled:opacity-50"
+            className="btn-glass btn-glass--danger px-3.5 py-1.5 text-sub font-medium disabled:opacity-50"
           >
             卸载
           </button>
@@ -299,7 +299,7 @@ export function PluginDetailView({
         <Link to="/settings/plugins" className="btn-glass inline-flex px-3.5 py-1.5 text-sub">
           返回插件管理
         </Link>
-        <div role="alert" className="rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 p-4 text-sub text-[#ff6b6b]">
+        <div role="alert" className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 p-4 text-sub text-[var(--danger)]">
           {state.error ?? "插件不存在"}
         </div>
       </div>
@@ -372,7 +372,7 @@ export function PluginDetailView({
         />
 
         {state.detail.lifecycle === "failed" && state.detail.failure_reason && (
-          <div role="alert" className="rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 px-4 py-3 text-sub text-[#ff6b6b]">
+          <div role="alert" className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-4 py-3 text-sub text-[var(--danger)]">
             {state.detail.failure_reason}
           </div>
         )}

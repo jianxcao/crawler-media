@@ -701,7 +701,7 @@ fn commit_transfer_round(
             &format!("「{}」{} 个文件已整理进媒体库", media.title, ledger_count),
         );
     }
-    crate::worker::notify_subscription_complete(state, subscribe, media)?;
+    crate::worker::notify_subscription_complete(state, subscribe, media, true)?;
     let transfer_errors: Vec<String> = outcome
         .collection_errors
         .iter()

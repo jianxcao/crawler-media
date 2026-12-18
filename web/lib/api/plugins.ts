@@ -428,7 +428,6 @@ export interface ExecuteUpgradeRequest {
   state_policy: "preserve" | "reset"; target_config_digest: string; reauth_token?: string;
   trust_ui?: boolean; expected_tasks?: PluginTaskRevision[];
 }
-export interface PluginSettingsView { developer_mode: boolean; revision: number; updated_at: string | null; updated_by: string | null }
 
 /**
  * Cookie-only preflight check BEFORE loading remote federation assets.
@@ -696,18 +695,6 @@ export function preparePluginUpgrade(pluginId: string, body: PrepareUpgradeReque
 
 export function executePluginUpgrade(pluginId: string, body: ExecuteUpgradeRequest, expectedRevision: number | string): Promise<OperationAdminView> {
   return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/upgrade`, body, { expectedRevision, timeoutMs: 60_000 });
-}
-
-export function getPluginSettings(init?: RequestInit): Promise<PluginSettingsView> {
-  return unwrap(request<ApiEnvelope<PluginSettingsView>>("/settings/plugins", init));
-}
-
-export function enableDeveloperMode(reauthToken: string, expectedRevision: number | string): Promise<PluginSettingsView> {
-  return writeJson("POST", "/settings/plugins/developer/enable", { reauth_token: reauthToken }, { expectedRevision });
-}
-
-export function disableDeveloperMode(expectedRevision: number | string): Promise<OperationAdminView> {
-  return writeJson("POST", "/settings/plugins/developer/disable", {}, { expectedRevision });
 }
 
 const TERMINAL_OPERATION_STATES = ["succeeded", "failed", "rejected", "cancelled"];

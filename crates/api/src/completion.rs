@@ -426,8 +426,8 @@ fn reactivate_completed_subscribe(state: &ApiState, subscribe: &Subscribe) -> Op
 }
 
 /// Re-evaluate `completed` subscriptions for `media_ids` after library files are
-/// deleted or marked missing. Any subscription that is no longer complete returns
-/// to `active` and re-enables its scheduled `SubscribeSearch` JobDef.
+/// deleted or marked missing. Any subscription that is no longer provably complete
+/// returns to `active` and re-enables its scheduled `SubscribeSearch` JobDef.
 pub(crate) fn reactivate_completed_for_media(state: &ApiState, media_ids: &[MediaId]) {
     let targets: HashSet<MediaId> = media_ids.iter().copied().collect();
     if targets.is_empty() {
@@ -443,10 +443,32 @@ pub(crate) fn reactivate_completed_for_media(state: &ApiState, media_ids: &[Medi
             return;
         }
     };
+    reactivate_completed_candidates(state, candidates);
+}
+
+/// Re-evaluate all `completed` subscriptions after a Library removal clears its files.
+pub(crate) fn reactivate_all_completed(state: &ApiState) {
+    let candidates: Vec<Subscribe> = match state.store.list_all_subscribes() {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|sub| sub.tracking_state == COMPLETED)
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "媒体库删除后检查已完成订阅失败");
+            return;
+        }
+    };
+    reactivate_completed_candidates(state, candidates);
+}
+
+fn reactivate_completed_candidates(state: &ApiState, candidates: Vec<Subscribe>) {
     for subscribe in candidates {
-        // Use cached catalog only so file-delete/presence paths never perform
-        // external HTTP IO; indeterminate cache/snapshot misses stay completed.
-        if library_complete_state(state, &subscribe, true) == CompletionCheck::Incomplete {
+        // After a confirmed file deletion / missing event or library removal, use
+        // cached catalog only (no external HTTP IO). If local cache cannot prove the
+        // subscription is still complete (Incomplete or Indeterminate), reactivate to
+        // `active` so the next search round re-verifies with live catalog instead of
+        // remaining permanently stuck `completed` with its search job disabled.
+        if library_complete_state(state, &subscribe, true) != CompletionCheck::Complete {
             let _ = reactivate_completed_subscribe(state, &subscribe);
         }
     }
@@ -455,12 +477,21 @@ pub(crate) fn reactivate_completed_for_media(state: &ApiState, media_ids: &[Medi
 /// When `subscribe.auto_delete_completed` is enabled, remove ONLY the completed
 /// subscription's records and its scheduled `SubscribeSearch` JobDef, leaving
 /// library files and downloader torrents untouched.
-pub(crate) fn auto_delete_completed_if_enabled(state: &ApiState, subscribe: &Subscribe) -> bool {
+pub(crate) fn auto_delete_completed_if_enabled(
+    state: &ApiState,
+    subscribe: &Subscribe,
+    caller_holds_active_transfer: bool,
+) -> bool {
     if subscribe.tracking_state != COMPLETED || !auto_delete_completed_enabled(state.store.as_ref())
     {
         return false;
     }
-    match delete_completed_subscription_only(state, subscribe.id, Some(subscribe)) {
+    match delete_completed_subscription_only(
+        state,
+        subscribe.id,
+        Some(subscribe),
+        caller_holds_active_transfer,
+    ) {
         Ok(deleted) => deleted,
         Err(error) => {
             tracing::warn!(subscribe_id = %subscribe.id, %error, "自动清理已完成订阅失败");
@@ -475,15 +506,16 @@ pub(crate) fn delete_completed_subscription_only(
     state: &ApiState,
     id: SubscribeId,
     expected: Option<&Subscribe>,
+    caller_holds_active_transfer: bool,
 ) -> Result<bool, store::StoreError> {
     let guard = state.subscribe_guard(id);
     let _guard = guard.lock();
     if state.subscribe_is_deleting(id) {
         return Ok(false);
     }
-    // External cleanup (`expected == None`) must never delete a subscription while
-    // a Transfer round is actively placing files for it.
-    if expected.is_none() && state.active_transfers.lock().contains(&id) {
+    // Unless the caller itself holds the `ActiveTransfer` guard for `id`, never
+    // delete a subscription while a Transfer round is actively placing files for it.
+    if !caller_holds_active_transfer && state.active_transfers.lock().contains(&id) {
         return Ok(false);
     }
     let store = state.store.as_ref();

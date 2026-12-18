@@ -18,7 +18,7 @@ impl ProbeManager {
         queue: PauseQueueKind,
     ) -> bool {
         let _guard = self.pause_state_lock.lock();
-        if self.pause_epoch() != epoch {
+        if self.pause_epoch_for(queue) != epoch {
             return false;
         }
         self.mark_job_paused_exempt(job_id.to_owned(), queue);

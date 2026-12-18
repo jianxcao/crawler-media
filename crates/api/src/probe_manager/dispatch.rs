@@ -250,7 +250,8 @@ impl ProbeManager {
                 let parent = {
                     let _guard = self.pause_state_lock.lock();
                     MetadataPauseHandoff {
-                        epoch: self.pause_epoch(),
+                        epoch: self
+                            .pause_epoch_for(super::pause_exemptions::PauseQueueKind::Fingerprint),
                         job_exempt: self.is_job_paused_exempt(current_job_id),
                         unit_exempt: self.is_unit_paused_exempt(current_job_id, ledger_id),
                         promoted: self.was_unit_promoted(current_job_id, ledger_id),
@@ -349,7 +350,9 @@ impl ProbeManager {
         if parent.job_exempt {
             self.unmark_job_paused_exempt(old_id);
         }
-        if self.pause_epoch() != parent.epoch {
+        if self.pause_epoch_for(super::pause_exemptions::PauseQueueKind::Fingerprint)
+            != parent.epoch
+        {
             return;
         }
         if parent.job_exempt {
@@ -573,6 +576,7 @@ impl ProbeManager {
             return;
         };
 
+        let query_hit_limit = ids.len() > METADATA_WINDOW;
         let mut remaining_unseen = false;
         let mut seen = self.seen.lock();
         for id in ids {
@@ -595,7 +599,7 @@ impl ProbeManager {
             free -= 1;
         }
         self.metadata_overflowed
-            .store(remaining_unseen, Ordering::Release);
+            .store(remaining_unseen || query_hit_limit, Ordering::Release);
     }
 
     fn fill_fingerprint(&self) {
@@ -609,6 +613,7 @@ impl ProbeManager {
             return;
         };
 
+        let query_hit_limit = ids.len() > FINGERPRINT_WINDOW;
         let mut ready = Vec::new();
         let mut remaining_unseen = false;
         for id in ids {
@@ -636,7 +641,7 @@ impl ProbeManager {
             }
         }
         self.fingerprint_overflowed
-            .store(remaining_unseen, Ordering::Release);
+            .store(remaining_unseen || query_hit_limit, Ordering::Release);
     }
 
     pub(super) fn load_dispatch_unit(

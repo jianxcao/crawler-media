@@ -111,7 +111,7 @@ export function PluginOverviewSection({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={onRevokeTrust}
-                  className="btn-glass px-3.5 py-1.5 text-caption font-medium text-[#ff6b6b]"
+                  className="btn-glass btn-glass--danger px-3.5 py-1.5 text-caption font-medium"
                 >
                   撤销 UI 信任
                 </button>
@@ -144,7 +144,7 @@ export function TrustGrantModal({
   onConfirm: (e: React.FormEvent) => void;
 }) {
   return (
-    <Modal open onClose={trustBusy ? () => {} : onClose} label="授予插件 UI 信任" width="lg">
+    <Modal open topmost onClose={trustBusy ? () => {} : onClose} label="授予插件 UI 信任" width="lg">
       <form onSubmit={onConfirm} className="space-y-4 p-6">
         <h2 className="text-title font-bold text-[var(--text)]">确认授予 UI 信任</h2>
         <p className="text-sub text-[var(--text-muted)]">
@@ -248,7 +248,7 @@ export function PluginPermissionsTab({
                     sensitive: g.sensitive,
                   })
                 }
-                className="text-caption text-[#ff6b6b] hover:underline disabled:opacity-50"
+                className="text-caption text-[var(--danger)] hover:underline disabled:opacity-50"
               >
                 撤销
               </button>
@@ -311,14 +311,18 @@ export function PluginTasksTab({
 }) {
   const [loadingTaskId, setLoadingTaskId] = useState<string | null>(null);
   const [localBusy, setLocalBusy] = useState<string | null>(null);
+  const [taskError, setTaskError] = useState<string | null>(null);
   const isBusy = busyAction !== null || localBusy !== null;
 
   async function trigger(task: PluginTaskView, kind: "toggle" | "run") {
+    setTaskError(null);
     if (kind === "toggle" && onToggleTask) return onToggleTask(task);
     if (kind === "run" && onRunTask) return onRunTask(task);
     setLocalBusy(`${kind}:${task.id}`);
     try {
       await runDefaultTaskAction(pluginId, task, kind, onTasksChanged);
+    } catch (e) {
+      setTaskError(e instanceof Error ? e.message : "执行任务操作失败");
     } finally {
       setLocalBusy(null);
     }
@@ -326,6 +330,14 @@ export function PluginTasksTab({
 
   return (
     <div className="space-y-4">
+      {taskError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-4 py-3 text-caption text-[var(--danger)]"
+        >
+          {taskError}
+        </div>
+      )}
       {tasks.map((task) => {
         const receipts = receiptsByTask[task.id] ?? [];
         return (
@@ -350,10 +362,13 @@ export function PluginTasksTab({
                   type="button"
                   disabled={loadingTaskId === task.id}
                   onClick={async () => {
+                    setTaskError(null);
                     setLoadingTaskId(task.id);
                     try {
                       const rc = await listPluginTaskReceipts(pluginId, task.id);
                       onReceiptsLoaded(task.id, rc.items);
+                    } catch (e) {
+                      setTaskError(e instanceof Error ? e.message : "加载任务回执失败");
                     } finally {
                       setLoadingTaskId(null);
                     }
@@ -425,7 +440,7 @@ export function PluginAuditTab({
                   <span className="ml-2 text-[var(--text-muted)]">
                     status: {ev.status} · attempts: {ev.attempt_count}
                   </span>
-                  {ev.last_error && <p className="text-[#ff6b6b]">{ev.last_error}</p>}
+                  {ev.last_error && <p className="text-[var(--danger)]">{ev.last_error}</p>}
                 </div>
                 {(ev.status === "dead_letter" || ev.status === "failed") && (
                   <button

@@ -96,10 +96,36 @@ fn queue_missing_search(
             "订阅当前没有可搜索的缺失资源",
         );
     }
+    if subscribe.tracking_state == crate::completion::COMPLETED {
+        let mut active = subscribe.clone();
+        active.tracking_state = "active".into();
+        if let Err(error) = state.store.as_ref().update_subscribe(&active) {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store.error",
+                &error.to_string(),
+            );
+        }
+        let _ = state
+            .store
+            .as_ref()
+            .delete_setting(&format!("subscribe.completed:{}", subscribe.id));
+        crate::subscribe_job_sync::sync_held_best_effort(state, subscribe.id);
+    }
     let queue = match state.jobs.acquire() {
         Ok(queue) => queue,
         Err(error) => return crate::http::jobs::jobs_acquire_response(error),
     };
+    if subscribe.tracking_state == crate::completion::COMPLETED
+        && let Err(error) =
+            crate::http::subscribe_schedule::sync_search_job(&queue, subscribe.id, false)
+    {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "job.seed_failed",
+            &error.to_string(),
+        );
+    }
     if let Err(error) =
         crate::jobs_api::seed_subscribe_search(&queue, subscribe.id, Some(&media.title))
     {

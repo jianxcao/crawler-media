@@ -265,7 +265,13 @@ fn validate_caller_headers(headers: &[Header]) -> Result<Vec<(String, String)>, 
     Ok(out)
 }
 
-fn base_policy(ctx: &ActiveInvocation) -> TargetPolicy {
+fn base_policy(
+    ctx: &ActiveInvocation,
+    extra_site_cdp: Option<&str>,
+) -> (
+    TargetPolicy,
+    super::super::browser_adapter::BlockedCdpTargets,
+) {
     let mut policy = ctx
         .deps
         .plugin_http_policy_override
@@ -274,7 +280,13 @@ fn base_policy(ctx: &ActiveInvocation) -> TargetPolicy {
     if let Some(self_addr) = ctx.deps.self_listen {
         policy = policy.with_blocked_self(self_addr);
     }
-    super::super::browser_adapter::block_cdp_endpoints_in_policy(policy, &ctx.deps.browser, None)
+    super::super::browser_adapter::block_cdp_endpoints_in_policy(
+        policy,
+        &ctx.deps.browser,
+        Some(ctx.deps.store.as_ref()),
+        extra_site_cdp,
+        &net_guard::SystemDnsResolver,
+    )
 }
 
 fn prepare_public_url(
@@ -288,8 +300,15 @@ fn prepare_public_url(
             .validate_plugin_state_authority(authority)
             .map_err(map_store_error)?;
     }
-    let policy = attach_manifest_http_policies(ctx, base_policy(ctx));
+    let (base, blocked_cdp) = base_policy(ctx, None);
+    let policy = attach_manifest_http_policies(ctx, base);
     let target = resolve_public_target(ctx, &policy, method, raw_url)?;
+    if blocked_cdp.matches_target(&target) {
+        return Err(map_net_guard_error(NetGuardError::BlockedAddress(format!(
+            "CDP endpoint `{}:{}` is blocked",
+            target.origin.host, target.port
+        ))));
+    }
 
     if let Some(ip) = target.host_is_ip {
         let sock = std::net::SocketAddr::new(ip, target.port);
@@ -620,11 +639,14 @@ fn prepare_site_relative(
     )?;
     let url = build_site_target_url(&site_norm, &site_origin, target);
 
-    let mut policy = super::super::browser_adapter::block_cdp_endpoints_in_policy(
-        base_policy(ctx).with_allowed_origin(site_origin.clone(), vec!["/".into()]),
-        &ctx.deps.browser,
-        obs.site().cdp_url.as_deref(),
-    );
+    let (base, blocked_cdp) = base_policy(ctx, obs.site().cdp_url.as_deref());
+    if blocked_cdp.matches_target(&site_norm) {
+        return Err(map_net_guard_error(NetGuardError::BlockedAddress(format!(
+            "CDP endpoint `{}:{}` is blocked",
+            site_norm.origin.host, site_norm.port
+        ))));
+    }
+    let mut policy = base.with_allowed_origin(site_origin.clone(), vec!["/".into()]);
     if let Some(ip) = site_norm.host_is_ip
         && !is_cloud_metadata_ip(ip)
         && ctx.deps.plugin_http_policy_override.is_none()
@@ -716,62 +738,5 @@ fn map_net_guard_error(err: NetGuardError) -> ApiError {
 }
 
 #[cfg(test)]
-mod security_tests {
-    use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-
-    #[test]
-    fn cdp_endpoints_are_blocked_in_plugin_http_policy() {
-        let cfg = indexer::BrowserConfig {
-            enabled: true,
-            endpoint: Some("http://127.0.0.1:9222".into()),
-            managed_endpoint: Some("http://localhost:9333".into()),
-        };
-        let browser = indexer::Browser::new(cfg);
-        let policy = super::super::super::browser_adapter::block_cdp_endpoints_in_policy(
-            TargetPolicy::production(),
-            &browser,
-            Some("http://192.168.10.20:9444"),
-        );
-        assert!(policy.is_self_blocked(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9222)));
-        assert!(policy.is_self_blocked(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9222)));
-        assert!(policy.is_self_blocked(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9333)));
-        assert!(policy.is_self_blocked(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9333)));
-        assert!(policy.is_self_blocked(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(192, 168, 10, 20)),
-            9444
-        )));
-    }
-
-    #[test]
-    fn manifest_http_cannot_get_private_exception_for_blocked_cdp_endpoints() {
-        let cfg = indexer::BrowserConfig {
-            enabled: true,
-            endpoint: Some("http://127.0.0.1:9222".into()),
-            managed_endpoint: Some("http://localhost:9333".into()),
-        };
-        let browser = indexer::Browser::new(cfg);
-        let policy = super::super::super::browser_adapter::block_cdp_endpoints_in_policy(
-            TargetPolicy::production().with_benchmark_fake_ip_domains(true),
-            &browser,
-            Some("http://192.168.10.20:9444"),
-        );
-        for raw in [
-            "http://127.0.0.1:9222",
-            "http://127.0.0.1:9333",
-            "http://[::1]:9333",
-            "http://192.168.10.20:9444",
-        ] {
-            let dest_norm = normalize_url(raw, true).unwrap();
-            assert!(
-                crate::http_fetcher::private_endpoint_exception_for_norm(
-                    &dest_norm,
-                    &policy,
-                    vec!["/".into()],
-                )
-                .is_none(),
-                "CDP endpoint `{raw}` must never receive a PrivateEndpointException"
-            );
-        }
-    }
-}
+#[path = "http_security_tests.rs"]
+mod security_tests;

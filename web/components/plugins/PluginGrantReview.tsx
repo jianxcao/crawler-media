@@ -179,7 +179,7 @@ function ReviewForm(props: ReviewProps & { rows: ReturnType<typeof grantCandidat
           </label>
         )}
       </fieldset>
-      {error && <p role="alert" className="text-caption text-[#ff6b6b]">{error}</p>}
+      {error && <p role="alert" className="text-caption text-[var(--danger)]">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" disabled={busy} onClick={onCancel} className="btn-glass px-4 py-2 text-sub">
           {props.local ? "返回" : "取消"}

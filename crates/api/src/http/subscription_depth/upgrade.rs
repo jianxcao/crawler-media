@@ -75,8 +75,17 @@ fn capture(
             subscribe.wash_cut = true;
             dirty = true;
         }
+        let mut reactivated = false;
+        if subscribe.tracking_state == crate::completion::COMPLETED && subscribe.wash_cut {
+            subscribe.tracking_state = "active".into();
+            dirty = true;
+            reactivated = true;
+        }
         if dirty {
             store.update_subscribe(&subscribe).map_err(store_error)?;
+            if reactivated {
+                let _ = store.delete_setting(&format!("subscribe.completed:{}", subscribe.id));
+            }
         }
         let (target_score, target_label) = wash_target(store, &subscribe);
         Ok(Snapshot {
@@ -121,6 +130,10 @@ fn upgrade_blocking(
         Err(response) => return response,
     };
     let evaluation = evaluate(&snapshot);
+    let was_completed = initial.tracking_state == crate::completion::COMPLETED;
+    if was_completed && snapshot.subscribe.tracking_state == "active" {
+        crate::subscribe_job_sync::sync_held_best_effort(&state, snapshot.subscribe.id);
+    }
     if evaluation.counts["upgradable"].as_i64().unwrap_or(0) > 0
         || evaluation.counts["missing"].as_i64().unwrap_or(0) > 0
     {

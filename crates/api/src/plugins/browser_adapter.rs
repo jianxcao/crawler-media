@@ -244,11 +244,30 @@ fn blocked_browser_addr(msg: impl Into<String>) -> ApiError {
     }
 }
 
+pub(super) struct BlockedCdpTargets {
+    pub(super) host_ports: Vec<(String, u16)>,
+}
+
+impl BlockedCdpTargets {
+    pub(super) fn matches_target(&self, target: &net_guard::NormalizedTarget) -> bool {
+        let host_lc = target
+            .origin
+            .host
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        self.host_ports
+            .iter()
+            .any(|(cdp_host, cdp_port)| *cdp_port == target.port && *cdp_host == host_lc)
+    }
+}
+
 pub(super) fn block_cdp_endpoints_in_policy(
     mut policy: net_guard::TargetPolicy,
     browser: &indexer::Browser,
-    site_cdp: Option<&str>,
-) -> net_guard::TargetPolicy {
+    store: Option<&store::Store>,
+    extra_site_cdp: Option<&str>,
+    resolver: &dyn net_guard::DnsResolver,
+) -> (net_guard::TargetPolicy, BlockedCdpTargets) {
     let mut raw_endpoints: Vec<String> = Vec::new();
     if let Ok(cfg) = browser.effective_config() {
         if let Some(ep) = cfg.endpoint.as_deref()
@@ -262,11 +281,28 @@ pub(super) fn block_cdp_endpoints_in_policy(
             raw_endpoints.push(ep.to_string());
         }
     }
-    if let Some(ep) = site_cdp
+    if let Some(store) = store {
+        match store.list_sites() {
+            Ok(sites) => {
+                for site in sites {
+                    if let Some(ep) = site.cdp_url.as_deref()
+                        && !ep.trim().is_empty()
+                    {
+                        raw_endpoints.push(ep.to_string());
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "读取站点列表以屏蔽 CDP 端点失败，继续屏蔽全局与当前站点 CDP");
+            }
+        }
+    }
+    if let Some(ep) = extra_site_cdp
         && !ep.trim().is_empty()
     {
         raw_endpoints.push(ep.to_string());
     }
+    let mut host_ports: Vec<(String, u16)> = Vec::new();
     for raw in raw_endpoints {
         let Some(cdp_norm) = normalize_cdp_endpoint(&raw) else {
             continue;
@@ -276,30 +312,42 @@ pub(super) fn block_cdp_endpoints_in_policy(
             .host
             .trim_end_matches('.')
             .to_ascii_lowercase();
+        let hp = (cdp_host_lc.clone(), cdp_norm.port);
+        if !host_ports.contains(&hp) {
+            host_ports.push(hp);
+        }
         if let Some(cdp_ip) = cdp_norm.host_is_ip {
-            policy = policy.with_blocked_self(SocketAddr::new(cdp_ip, cdp_norm.port));
-            if cdp_ip.is_loopback() {
-                policy = policy.with_blocked_self(SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    cdp_norm.port,
-                ));
-                policy = policy.with_blocked_self(SocketAddr::new(
-                    IpAddr::V6(Ipv6Addr::LOCALHOST),
-                    cdp_norm.port,
-                ));
-            }
+            policy = block_cdp_ip(policy, cdp_ip, cdp_norm.port);
         } else if cdp_host_lc == "localhost" || cdp_host_lc.ends_with(".localhost") {
-            policy = policy.with_blocked_self(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                cdp_norm.port,
-            ));
-            policy = policy.with_blocked_self(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-                cdp_norm.port,
-            ));
+            policy = block_loopback_port(policy, cdp_norm.port);
+        } else if let Ok(ips) = resolver.resolve(
+            &cdp_norm.host_ascii,
+            cdp_norm.port,
+            std::time::Duration::from_millis(500),
+        ) {
+            for ip in ips {
+                policy = block_cdp_ip(policy, ip, cdp_norm.port);
+            }
         }
     }
+    (policy, BlockedCdpTargets { host_ports })
+}
+
+fn block_cdp_ip(
+    mut policy: net_guard::TargetPolicy,
+    ip: IpAddr,
+    port: u16,
+) -> net_guard::TargetPolicy {
+    policy = policy.with_blocked_self(SocketAddr::new(ip, port));
+    if ip.is_loopback() {
+        policy = block_loopback_port(policy, port);
+    }
     policy
+}
+
+fn block_loopback_port(mut policy: net_guard::TargetPolicy, port: u16) -> net_guard::TargetPolicy {
+    policy = policy.with_blocked_self(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    policy.with_blocked_self(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port))
 }
 
 fn normalize_cdp_endpoint(raw: &str) -> Option<net_guard::NormalizedTarget> {
@@ -354,20 +402,16 @@ fn validate_browser_site_target_with_resolver(
     if let Some(self_addr) = ctx.deps.self_listen {
         policy = policy.with_blocked_self(self_addr);
     }
-    policy =
-        block_cdp_endpoints_in_policy(policy, &ctx.deps.browser, obs.site().cdp_url.as_deref());
-    if let Ok(cfg) = ctx.deps.browser.effective_config()
-        && let Ok(Some((cdp_raw, _))) = cfg.resolve(obs.site().cdp_url.as_deref())
-        && let Some(cdp_norm) = normalize_cdp_endpoint(&cdp_raw)
-    {
-        let cdp_host_lc = cdp_norm
-            .origin
-            .host
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if cdp_norm.port == site_norm.port && cdp_host_lc == host_lc {
-            return Err(blocked_browser_addr("browser target matches CDP endpoint"));
-        }
+    let (next_policy, blocked_cdp) = block_cdp_endpoints_in_policy(
+        policy,
+        &ctx.deps.browser,
+        Some(ctx.deps.store.as_ref()),
+        obs.site().cdp_url.as_deref(),
+        resolver,
+    );
+    policy = next_policy;
+    if blocked_cdp.matches_target(&site_norm) {
+        return Err(blocked_browser_addr("browser target matches CDP endpoint"));
     }
 
     policy.validate_target(&site_norm).map_err(|e| match e {

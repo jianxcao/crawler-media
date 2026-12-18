@@ -404,7 +404,7 @@ export function PluginConfigHost({
     typeof schemaView.schema !== "object"
   ) {
     return (
-      <div className="rounded-xl border border-[#ff6b6b]/30 bg-[#ff6b6b]/10 p-4 text-sub text-[#ff6b6b]">
+      <div className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 p-4 text-sub text-[var(--danger)]">
         {data.error ?? "无法读取插件配置"}
       </div>
     );

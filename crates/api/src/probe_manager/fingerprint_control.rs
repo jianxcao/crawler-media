@@ -86,7 +86,7 @@ impl ProbeManager {
         let newly_paused = settings.paused && !was_paused;
         if settings.paused && explicit_pause && !newly_paused {
             let _guard = self.pause_state_lock.lock();
-            self.pause_epoch.fetch_add(1, Ordering::AcqRel);
+            self.fingerprint_pause_epoch.fetch_add(1, Ordering::AcqRel);
             self.analysis_schedule.lock().clear_unstarted();
             self.clear_queue_exemptions(super::pause_exemptions::PauseQueueKind::Fingerprint);
         }
@@ -104,7 +104,7 @@ impl ProbeManager {
         self.fingerprint_capacity.notify_waiters();
         if settings.paused && !was_paused {
             let _guard = self.pause_state_lock.lock();
-            self.pause_epoch.fetch_add(1, Ordering::AcqRel);
+            self.fingerprint_pause_epoch.fetch_add(1, Ordering::AcqRel);
             self.analysis_schedule.lock().clear_unstarted();
             self.clear_queue_exemptions(super::pause_exemptions::PauseQueueKind::Fingerprint);
         } else if !settings.paused && was_paused {
@@ -249,7 +249,8 @@ impl ProbeManager {
         if units.is_empty() {
             return MarkerDetectEnqueue::Conflict;
         }
-        let pause_epoch = self.pause_epoch();
+        let pause_epoch =
+            self.pause_epoch_for(super::pause_exemptions::PauseQueueKind::Fingerprint);
         let sample_duration_secs = match self.store.get_scrape_config() {
             Ok(cfg) => cfg.effective.fingerprint_duration_secs,
             Err(err) => return MarkerDetectEnqueue::Failed(err),
@@ -314,16 +315,18 @@ impl ProbeManager {
                 first_created_id = Some(target.job_id.clone());
             }
             target.unit.job_id = Some(target.job_id.clone());
-            self.dispatch_single_episode_marker_job(
-                target.unit,
-                &target.ledger_id,
-                &target.job_id,
-                target.job_kind,
-                target.media_duration_ms,
-                target.actual_version,
-                sample_duration_secs,
-            );
-            dispatched += 1;
+            if !self.fingerprint_dispatch_paused() || self.is_job_paused_exempt(&target.job_id) {
+                self.dispatch_single_episode_marker_job(
+                    target.unit,
+                    &target.ledger_id,
+                    &target.job_id,
+                    target.job_kind,
+                    target.media_duration_ms,
+                    target.actual_version,
+                    sample_duration_secs,
+                );
+                dispatched += 1;
+            }
         }
         if let Some(job_id) = first_created_id {
             return MarkerDetectEnqueue::Queued { job_id, dispatched };
@@ -340,18 +343,18 @@ impl ProbeManager {
         reuse_cache: bool,
         pause_epoch: u64,
     ) -> Result<BatchPersistSuccess, BatchPersistErr> {
-        let include_fingerprint = self.fingerprint_dispatch_paused();
-        let include_metadata = self.background_is_paused();
-        let paused = include_metadata || include_fingerprint;
         let ledger_ids: Vec<String> = prepared.iter().map(|t| t.ledger_id.clone()).collect();
-        let exempt_jobs = if paused {
-            self.paused_exempt_jobs_for_ledgers(&ledger_ids)
-        } else {
-            HashSet::new()
-        };
         self.store.reserve_episode_marker_batch(
             BatchPersistErr::Store,
             |store| {
+                let include_fingerprint = self.fingerprint_dispatch_paused();
+                let include_metadata = self.background_is_paused();
+                let paused = include_metadata || include_fingerprint;
+                let exempt_jobs = if paused {
+                    self.paused_exempt_jobs_for_ledgers(&ledger_ids)
+                } else {
+                    HashSet::new()
+                };
                 let mut created_indices = Vec::new();
                 let mut reused_ids = Vec::new();
                 let mut cancelled_dormant = Vec::new();

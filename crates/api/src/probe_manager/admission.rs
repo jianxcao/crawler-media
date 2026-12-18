@@ -3,6 +3,9 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+#[path = "admission_supersede.rs"]
+mod supersede;
+
 use super::{PauseQueueKind, ProbeManager, ProbeUnit, policy, probe, single_season_opt};
 
 impl ProbeManager {
@@ -36,8 +39,12 @@ impl ProbeManager {
                 }
                 if !need.metadata_valid
                     && self.fingerprint_dispatch_paused()
-                    && let Some(job_id) =
-                        self.try_supersede_paused_fingerprint_for_playback(row, need.kind)?
+                    && let Some(job_id) = self.try_supersede_paused_auto_fingerprint_for_metadata(
+                        row,
+                        need.kind,
+                        true,
+                        "superseded_by_playback_probe",
+                    )?
                 {
                     return Ok(policy::ProbeRequestResult::Queued { job_id });
                 }
@@ -64,11 +71,28 @@ impl ProbeManager {
                 None => policy::ProbeRequestResult::AlreadyRunning,
             });
         }
-        if allow_when_paused
-            && matches!(need.retry, policy::ProbeRequestResult::AlreadyRunning)
-            && (self.background_is_paused() || self.fingerprint_dispatch_paused())
-        {
-            return self.promote_paused_queued_unit(row, false);
+        if matches!(need.retry, policy::ProbeRequestResult::AlreadyRunning) {
+            if allow_when_paused
+                && (self.background_is_paused() || self.fingerprint_dispatch_paused())
+            {
+                let promoted = self.promote_paused_queued_unit(row, false)?;
+                if !matches!(promoted, policy::ProbeRequestResult::AlreadyRunning) {
+                    return Ok(promoted);
+                }
+            }
+            if !need.metadata_valid
+                && self.fingerprint_dispatch_paused()
+                && (allow_when_paused || !self.background_is_paused())
+                && let Some(job_id) = self.try_supersede_paused_auto_fingerprint_for_metadata(
+                    row,
+                    need.kind,
+                    allow_when_paused,
+                    "superseded_by_metadata_probe",
+                )?
+            {
+                return Ok(policy::ProbeRequestResult::Queued { job_id });
+            }
+            return Ok(policy::ProbeRequestResult::AlreadyRunning);
         }
         if !matches!(need.retry, policy::ProbeRequestResult::Complete) {
             return Ok(need.retry);
@@ -220,114 +244,6 @@ impl ProbeManager {
             self.wake.notify_waiters();
         }
         true
-    }
-
-    fn try_supersede_paused_fingerprint_for_playback(
-        &self,
-        row: &domain::FileCoverage,
-        kind: domain::MediaKind,
-    ) -> Result<Option<String>, store::StoreError> {
-        let ledger_id = row.file.file_id.to_string();
-        let existing = self.seen.lock().get(&ledger_id).cloned();
-        if existing
-            .as_deref()
-            .is_some_and(|jid| self.is_dispatch_paused_exempt(jid, &ledger_id))
-        {
-            return Ok(None);
-        }
-        let mut unit = ProbeUnit {
-            row: row.clone(),
-            kind,
-            force_fingerprint: false,
-            reuse_fingerprint_cache: true,
-            overwrite_markers: false,
-            reuse_media_info_cache: true,
-            marker_refresh_id: None,
-            job_id: None,
-        };
-        let job_id = uuid::Uuid::new_v4().to_string();
-        let scope = format!("ledger:{ledger_id}");
-        let spec = crate::store::ProbeJobUnitSpec {
-            ledger_id: &ledger_id,
-            kind: unit.kind.as_str(),
-            force_fingerprint: false,
-            reuse_fingerprint_cache: true,
-            overwrite_markers: false,
-            reuse_media_info_cache: true,
-        };
-        let (created, cancelled) = self.store.library_write(|store| {
-            if store.ledger_is_missing(&ledger_id)? {
-                return Ok((false, Vec::new()));
-            }
-            let Some(active) = store.active_probe_unit_for_ledger(&ledger_id)? else {
-                return Ok((false, Vec::new()));
-            };
-            let is_dormant_auto_fp = active.status == "queued"
-                && !active.overwrite_markers
-                && store
-                    .get_probe_job(&active.job_id)?
-                    .is_some_and(|job| job.kind == "fingerprint_probe");
-            if !is_dormant_auto_fp || !self.fingerprint_dispatch_paused() {
-                return Ok((false, Vec::new()));
-            }
-            let exempt_jobs = self.paused_exempt_jobs_for_ledgers(std::slice::from_ref(&ledger_id));
-            enum PlaybackSupersedeErr {
-                Conflict,
-                Store(store::StoreError),
-            }
-            match store.with_write_tx(PlaybackSupersedeErr::Store, |store| {
-                let cancelled = store
-                    .cancel_dormant_queued_units_for_ledgers_by_pause(
-                        std::slice::from_ref(&ledger_id),
-                        &exempt_jobs,
-                        false,
-                        true,
-                        "superseded_by_playback_probe",
-                    )
-                    .map_err(PlaybackSupersedeErr::Store)?;
-                if cancelled.is_empty() {
-                    return Err(PlaybackSupersedeErr::Conflict);
-                }
-                let created = store
-                    .create_probe_job_at_stage(
-                        &job_id,
-                        "media_probe",
-                        &unit.row.file.media_id.to_string(),
-                        single_season_opt(&unit.row),
-                        &scope,
-                        &[spec],
-                        store::ProbeDispatchStage::Metadata,
-                    )
-                    .map_err(PlaybackSupersedeErr::Store)?;
-                if !created {
-                    return Err(PlaybackSupersedeErr::Conflict);
-                }
-                Ok(cancelled)
-            }) {
-                Ok(cancelled) => Ok((true, cancelled)),
-                Err(PlaybackSupersedeErr::Conflict) => Ok((false, Vec::new())),
-                Err(PlaybackSupersedeErr::Store(err)) => Err(err),
-            }
-        })?;
-        if !created {
-            return Ok(None);
-        }
-        self.finish_superseding_cancelled_units(&cancelled);
-        self.mark_job_paused_exempt(job_id.clone(), PauseQueueKind::Metadata);
-        unit.job_id = Some(job_id.clone());
-        if self.should_defer_remote_dispatch(&unit.row.file.path) {
-            tracing::info!(
-                ledger_id,
-                job_id,
-                "远程读取已暂停，播放替代探测任务保持数据库排队"
-            );
-        } else if self.try_insert_seen(ledger_id.clone(), job_id.clone())
-            && self.queue_metadata(unit).is_err()
-        {
-            self.remove_seen_if_job(&ledger_id, &job_id);
-            self.wake.notify_waiters();
-        }
-        Ok(Some(job_id))
     }
 
     fn try_enqueue_direct_fingerprint_inner(

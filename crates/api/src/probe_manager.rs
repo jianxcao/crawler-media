@@ -138,7 +138,8 @@ pub struct ProbeManager {
     workers_started: AtomicBool,
     background_paused: AtomicBool,
     fingerprint_paused: AtomicBool,
-    pause_epoch: AtomicU64,
+    metadata_pause_epoch: AtomicU64,
+    fingerprint_pause_epoch: AtomicU64,
     pause_state_lock: Mutex<()>,
     paused_exempt_jobs: std::sync::Mutex<HashMap<String, pause_exemptions::PauseQueueKind>>,
     paused_exempt_units: Mutex<HashMap<(String, String), pause_exemptions::PauseQueueKind>>,
@@ -314,7 +315,8 @@ impl ProbeManager {
             workers_started: AtomicBool::new(false),
             background_paused: AtomicBool::new(initial_background_paused),
             fingerprint_paused: AtomicBool::new(fingerprint_settings.paused),
-            pause_epoch: AtomicU64::new(0),
+            metadata_pause_epoch: AtomicU64::new(0),
+            fingerprint_pause_epoch: AtomicU64::new(0),
             pause_state_lock: Mutex::new(()),
             paused_exempt_jobs: std::sync::Mutex::new(HashMap::new()),
             paused_exempt_units: Mutex::new(HashMap::new()),
@@ -540,7 +542,7 @@ impl ProbeManager {
     pub fn pause_background(&self) {
         {
             let _guard = self.pause_state_lock.lock();
-            self.pause_epoch.fetch_add(1, Ordering::AcqRel);
+            self.metadata_pause_epoch.fetch_add(1, Ordering::AcqRel);
             self.background_paused.store(true, Ordering::Release);
             // Pure in-memory update under `pause_state_lock`: keeps active fingerprint
             // exemptions intact with zero SQLite IO and no TOCTOU window.
@@ -550,13 +552,24 @@ impl ProbeManager {
     }
 
     pub(crate) fn pause_epoch(&self) -> u64 {
-        self.pause_epoch.load(Ordering::Acquire)
+        self.metadata_pause_epoch.load(Ordering::Acquire)
+    }
+
+    fn pause_epoch_for(&self, queue: pause_exemptions::PauseQueueKind) -> u64 {
+        match queue {
+            pause_exemptions::PauseQueueKind::Metadata => {
+                self.metadata_pause_epoch.load(Ordering::Acquire)
+            }
+            pause_exemptions::PauseQueueKind::Fingerprint => {
+                self.fingerprint_pause_epoch.load(Ordering::Acquire)
+            }
+        }
     }
 
     pub(crate) fn resume_background_if_epoch(&self, epoch: u64) -> bool {
         {
             let _guard = self.pause_state_lock.lock();
-            if self.pause_epoch.load(Ordering::Acquire) != epoch {
+            if self.metadata_pause_epoch.load(Ordering::Acquire) != epoch {
                 return false;
             }
             self.background_paused.store(false, Ordering::Release);
@@ -570,7 +583,7 @@ impl ProbeManager {
             let _guard = self.pause_state_lock.lock();
             self.background_paused.store(false, Ordering::Release);
             self.clear_queue_exemptions(pause_exemptions::PauseQueueKind::Metadata);
-            self.pause_epoch.load(Ordering::Acquire)
+            self.metadata_pause_epoch.load(Ordering::Acquire)
         };
         let _ = self.finish_resume_after_epoch(epoch);
     }
