@@ -98,6 +98,8 @@ mod library_paths;
 pub use library_paths::path_under_root;
 mod library_scope;
 pub use library_scope::{LibraryPathResolver, LibraryPathScope, StrictOwner};
+mod subscribe_completion;
+pub use subscribe_completion::{SubscribeCompletionCatalog, SubscribeCompletionEvent};
 mod subscribe_coverage_reviews;
 pub use subscribe_coverage_reviews::SubscribeCoverageReview;
 mod subscribe_library_snapshot;
@@ -144,8 +146,8 @@ pub mod schema;
 pub use scan_operations::{ScanOperation, ScanOperationStatus};
 pub use scan_probe_obligations::ScannedLedger;
 pub use scan_probe_obligations::{
-    MAX_SCAN_BATCH, ScanProbeObligation, WATCH_INTAKE_PUBLICATION_REVISION, WatchIntakeProof,
-    WatchIntakeReservation, WatchIntakeSource,
+    MAX_SCAN_BATCH, ScanProbeFingerprint, ScanProbeObligation, WATCH_INTAKE_PUBLICATION_REVISION,
+    WatchIntakeProof, WatchIntakeReservation, WatchIntakeSource,
 };
 mod search_history;
 pub use search_history::{HistoryDeleteOutcome, HistoryDeletePlan};
@@ -209,8 +211,8 @@ pub use playback::{
     WatchMember, WatchReport, WatchTotals, WatchWindow,
 };
 pub use probe_state::{
-    ProbeStage, ProbeStageCompletion, ProbeStageKey, ProbeStageState, ProbeStageStatus,
-    retry_delay_ms,
+    ProbeRetryCursor, ProbeStage, ProbeStageCompletion, ProbeStageKey, ProbeStageState,
+    ProbeStageStatus, retry_delay_ms,
 };
 pub use probe_tasks::{
     BatchMarkerDiagnostics, DIAGNOSTICS_BATCH_CHUNK, FingerprintCancelScope,

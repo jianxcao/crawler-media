@@ -95,7 +95,7 @@ async fn config_schema_and_validate_fields() {
                 ("if-match", &format!("\"{}\"", cfg0["revision"])),
                 ("idempotency-key", "cfgv-values"),
             ],
-            Some(json!({"schema_revision": schema_rev, "values": values})),
+            Some(json!({"schema_revision": schema_rev, "values": values, "expected_tasks": cfg0["tasks"]})),
         ))
         .await;
     assert_eq!(assert_ok(st_put, &b_put, StatusCode::OK)["values"], values);
@@ -122,7 +122,7 @@ async fn config_put_enforces_if_match_428_400_409() {
         .unwrap()
         .to_string();
     let put_body = json!({
-        "schema_revision": schema_rev, "values": { "mode": "one", "profile":"main" }
+        "schema_revision": schema_rev, "expected_tasks": [], "values": { "mode": "one", "profile":"main" }
     });
 
     let (st_428, _, b_428) = env
@@ -214,7 +214,7 @@ async fn config_put_rejects_enabled_plugin_with_409_not_drained() {
                 ("if-match", &format!("\"{rev}\"")),
                 ("idempotency-key", "cfg-en-put"),
             ],
-            Some(json!({ "schema_revision": srev, "values": { "mode": "x" } })),
+            Some(json!({ "schema_revision": srev, "expected_tasks": cfg["tasks"], "values": { "mode": "x" } })),
         ))
         .await;
     assert_err(st_put, &b_put, StatusCode::CONFLICT, "plugin.not_drained");
@@ -392,7 +392,7 @@ async fn if_match_rejects_signed_revisions_and_scope_rejects_unknown_fields() {
                     ("if-match", bad_im),
                     ("idempotency-key", &format!("im-{bad_im}")),
                 ],
-                Some(json!({ "schema_revision": schema_rev, "values": { "mode": "ok" } })),
+                Some(json!({ "schema_revision": schema_rev, "expected_tasks": [], "values": { "mode": "ok" } })),
             ))
             .await;
         assert_err(st, &body, StatusCode::BAD_REQUEST, "plugin.invalid_input");
@@ -574,7 +574,7 @@ async fn disabled_config_surface_allows_assets_and_config_attribution() {
                 ("x-plugin-package", &cfg_hash),
                 ("x-plugin-generation", &gen1.to_string()),
             ],
-            Some(json!({ "schema_revision": srev, "values": { "label": "saved-dis" } })),
+            Some(json!({ "schema_revision": srev, "expected_tasks": b_cur["data"]["tasks"], "values": { "label": "saved-dis" } })),
         ))
         .await;
     assert_ok(st_put, &b_put, StatusCode::OK);

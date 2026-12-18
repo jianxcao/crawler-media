@@ -101,6 +101,7 @@ pub struct ApiState {
     pub(crate) media_refs_retry_at: Arc<Mutex<(u64, Option<std::time::Instant>)>>,
     pub(crate) subscribe_cleanup_cursor: Arc<Mutex<Option<domain::SubscribeId>>>,
     pub(crate) subscribe_jobs_cursor: Arc<Mutex<Option<domain::SubscribeId>>>,
+    pub(crate) subscribe_completion_sweep: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) active_job_attempts: Arc<Mutex<HashMap<domain::JobId, jobs::Job>>>,
     pub(crate) job_attempt_coordinator: Arc<Mutex<()>>,
     /// Serializes a Subscribe pause/update against a worker's final add step.

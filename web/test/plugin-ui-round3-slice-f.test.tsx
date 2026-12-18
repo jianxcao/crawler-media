@@ -74,7 +74,7 @@ test("Round 3 Slice F: clearing optional integer / site_id / downloader_id omits
               revision: currentRev,
               config_revision: 1,
               schema_revision: "s-r3",
-              values: storedValues,
+              tasks: [], values: storedValues,
             },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
@@ -93,7 +93,7 @@ test("Round 3 Slice F: clearing optional integer / site_id / downloader_id omits
               revision: currentRev,
               config_revision: 2,
               schema_revision: "s-r3",
-              values: storedValues,
+              tasks: [], values: storedValues,
             },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
@@ -140,7 +140,7 @@ test("Round 3 Slice F: clearing optional integer / site_id / downloader_id omits
     await waitFor(() => assert.equal(putBodies.length, 1));
     const sentValues = putBodies[0].values as Record<string, unknown>;
     assert.deepEqual(sentValues, { title: "keep-me" });
-    assert.deepEqual(putBodies[0], { schema_revision: "s-r3", values: { title: "keep-me" } });
+    assert.deepEqual(putBodies[0], { schema_revision: "s-r3", expected_tasks: [], values: { title: "keep-me" } });
     assert.equal("max_retries" in sentValues, false);
     assert.equal("ratio_floor" in sentValues, false);
     assert.equal("site_id" in sentValues, false);
@@ -148,10 +148,12 @@ test("Round 3 Slice F: clearing optional integer / site_id / downloader_id omits
 
     await updatePluginConfig("org.example.round3", {
       schema_revision: "s-r3",
+      expected_tasks: [],
       values: { title: "keep-me", site_id: "site-1" },
     }, currentRev);
     assert.deepEqual(putBodies[1], {
       schema_revision: "s-r3",
+      expected_tasks: [],
       values: { title: "keep-me", site_id: "site-1" },
     });
   } finally {

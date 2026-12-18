@@ -186,7 +186,7 @@ test("PluginMarketTab supports repo switching, filtering, reviewed install, and 
       return jsonResp({ ...installed.find((p) => p.id === "cm.boost"), task_count: 0 });
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/config")) {
-      return jsonResp({ plugin_id: "cm.boost", schema_revision: "s1", revision: 2, config_revision: 1, values: { dry_run: true } });
+      return jsonResp({ plugin_id: "cm.boost", schema_revision: "s1", revision: 2, config_revision: 1, tasks: [], values: { dry_run: true } });
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/upgrades/prepare")) {
       prepareUpgradeAttempts += 1;
@@ -351,7 +351,7 @@ test("PluginUploadModal stages local .cmplugin multipart upload and supports swi
       return jsonResp(makeSummary({ id: "cm.checkin", version: "1.0.0", revision: 4 }));
     }
     if (url.endsWith("/api/v1/plugins/cm.checkin/config")) {
-      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 4, config_revision: 1, values: { interval_secs: 86400 } });
+      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 4, config_revision: 1, tasks: [], values: { interval_secs: 86400 } });
     }
     if (url.endsWith("/api/v1/plugins/cm.checkin/upgrades/prepare")) {
       return jsonResp({
@@ -464,7 +464,7 @@ test("PluginMarketTab clears loading state when all repos are disabled mid-fetch
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/config") && method === "GET") {
       return Promise.resolve(
-        jsonResp({ plugin_id: "cm.boost", schema_revision: "s1", revision: 2, config_revision: 1, values: {} }),
+        jsonResp({ plugin_id: "cm.boost", schema_revision: "s1", revision: 2, config_revision: 1, tasks: [], values: {} }),
       );
     }
     if (url.endsWith("/api/v1/plugins/cm.boost/upgrades/prepare") && method === "POST") {
@@ -630,7 +630,7 @@ const upgradeSource = { repo_id: "official", version: "2.0.0" };
 
 function savedConfigServer(t: TestContext) {
   const saved = { plugin_id: "cm.checkin", revision: 15, config_revision: 4, schema_revision: "s1",
-    values: { interval_secs: 3600 } };
+    tasks: [], values: { interval_secs: 3600 } };
   const server = {
     detail: makeSummary({ revision: 15, config_revision: 4 }),
     config: { ...saved } as Record<string, unknown> | null,

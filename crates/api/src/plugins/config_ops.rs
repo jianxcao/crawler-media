@@ -1,13 +1,15 @@
 use plugin_package::{ValidatedConfigSchema, validate_config_schema};
-use store::plugins::{PluginError, PluginLifecycle, PluginSubject};
+use store::plugins::{PluginError, PluginLifecycle, PluginPage, PluginSubject, PluginTaskBinding};
 use store::{App, StoreError};
 
 use super::idempotency::{check_idempotent_replay, validate_idempotency_input};
+use super::lifecycle_ops::matches_task_snapshot;
 use super::service::{PluginService, run_app_read, run_app_write};
 use super::task_ops::{PLUGIN_TASK_MAX_INTERVAL_SECS, PLUGIN_TASK_MIN_INTERVAL_SECS};
 use super::types::{
     ConfigValidationView, PluginConfigSchemaView, PluginConfigTaskChange, PluginConfigView,
-    PluginServiceError, UpdateConfigInput, ValidateConfigInput, map_package_err,
+    PluginServiceError, PluginTaskRevision, UpdateConfigInput, ValidateConfigInput,
+    map_package_err,
 };
 use crate::management::ApiState;
 
@@ -192,6 +194,25 @@ fn sync_interval_secs_task_binding_in_app(
     Ok(Some((saved, change)))
 }
 
+fn task_revisions(
+    mut read: impl FnMut(Option<&str>) -> Result<PluginPage<PluginTaskBinding>, StoreError>,
+) -> Result<Vec<PluginTaskRevision>, StoreError> {
+    let mut cursor = None;
+    let mut tasks = Vec::new();
+    loop {
+        let page = read(cursor.as_deref())?;
+        tasks.extend(page.items.into_iter().map(|task| PluginTaskRevision {
+            task_id: task.task_id,
+            binding_id: task.binding_id,
+            definition_revision: task.definition_revision,
+        }));
+        let Some(next) = page.next_cursor else {
+            return Ok(tasks);
+        };
+        cursor = Some(next);
+    }
+}
+
 fn apply_config_update_tx(
     app: &App<'_>,
     pid: &str,
@@ -227,6 +248,12 @@ fn apply_config_update_tx(
         ));
     }
     let public_values = checked_values(app, &schema, &input.values)?;
+    if !matches_task_snapshot(app, pid, &input.expected_tasks)? {
+        return Err(PluginServiceError::conflict(
+            "plugin.revision_conflict",
+            "plugin task definitions changed before config save",
+        ));
+    }
     let updated = app.save_plugin_config(
         pid,
         input.expected_revision,
@@ -240,6 +267,7 @@ fn apply_config_update_tx(
         };
     Ok((
         PluginConfigView {
+            tasks: task_revisions(|cursor| app.list_plugin_task_bindings(pid, cursor, Some(200)))?,
             plugin_id: pid.to_string(),
             revision: updated.revision,
             config_revision: updated.config_revision,
@@ -337,6 +365,9 @@ impl PluginService {
                 .map(|c| c.values.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
             Ok(PluginConfigView {
+                tasks: task_revisions(|cursor| {
+                    store.list_plugin_task_bindings(&pid, cursor, Some(200))
+                })?,
                 plugin_id: pid,
                 revision: summary.revision,
                 config_revision: summary.config_revision,

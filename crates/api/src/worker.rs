@@ -288,27 +288,11 @@ fn payload_exclude_enclosure(payload: &str) -> Option<String> {
 pub(crate) fn notify_subscription_complete(
     state: &ApiState,
     subscribe: &domain::Subscribe,
-    media: &domain::Media,
+    _media: &domain::Media,
     caller_holds_active_transfer: bool,
 ) -> Result<(), String> {
-    let Some(completion) = crate::completion::publish_completion(state, subscribe)
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(());
-    };
-    if completion.should_notify {
-        notify(
-            state,
-            "订阅已完成",
-            &format!("「{}」已全部入库，订阅目标达成", media.title),
-        );
-    }
-    crate::completion::auto_delete_completed_if_enabled(
-        state,
-        &completion,
-        caller_holds_active_transfer,
-    );
-    Ok(())
+    crate::completion::publish_completion(state, subscribe, caller_holds_active_transfer)
+        .map_err(|error| error.to_string())
 }
 
 /// 一轮搜索后物化工单历史：仍在追踪的单元累加 search_attempts，

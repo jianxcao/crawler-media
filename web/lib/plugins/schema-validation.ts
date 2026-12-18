@@ -104,6 +104,23 @@ export function parseArrayInputText(
     .map((tok) => parsePrimitiveArrayToken(tok, items));
 }
 
+function isHandleSelect(prop: JsonSchemaProperty, key: string): boolean {
+  return prop["x-ui"]?.widget === "site" ||
+    prop["x-ui"]?.widget === "downloader" ||
+    key === "site_id" || key === "downloader_id";
+}
+
+function isSavedBlankString(
+  prop: JsonSchemaProperty,
+  key: string,
+  value: unknown,
+  initial: Record<string, unknown> | undefined,
+): boolean {
+  return value === "" && prop.type === "string" &&
+    !Array.isArray(prop.enum) && !isHandleSelect(prop, key) &&
+    initial !== undefined && Object.hasOwn(initial, key) && initial[key] === "";
+}
+
 function isChildFieldEmpty(
   cv: unknown,
   cp: JsonSchemaProperty,
@@ -264,7 +281,8 @@ function isEffectivelyEmptyOptionalObject(
       (!hasClearedField || nonBoolReqKeys.length === 0) &&
       initialObj !== undefined &&
       Object.hasOwn(initialObj, ck) &&
-      ((cp.type === "boolean" && cv === false) ||
+      (isSavedBlankString(cp, ck, cv, initialObj) ||
+        (cp.type === "boolean" && cv === false) ||
         (cp.type === "array" && Array.isArray(cv) && cv.length === 0 && jsonValuesEqual(cv, initVal)))
     ) {
       return false;
@@ -609,19 +627,16 @@ export function validateAndNormalizeObject(
       continue;
     }
 
-    const isHandleSelect =
-      prop["x-ui"]?.widget === "site" ||
-      prop["x-ui"]?.widget === "downloader" ||
-      key === "site_id" ||
-      key === "downloader_id";
+    const handleSelect = isHandleSelect(prop, key);
+    const savedBlankString = isSavedBlankString(prop, key, val, initialObj);
     const emptyStringAllowed =
       val === "" &&
       ((Array.isArray(prop.enum) && prop.enum.includes("")) ||
         (!Array.isArray(prop.enum) &&
-          !isHandleSelect &&
+          !handleSelect &&
           prop.type === "string" &&
           (prop.minLength ?? 0) === 0 &&
-          (fromJsonLiteral || prop.default === "" || initialObj?.[key] === "")));
+          (fromJsonLiteral || prop.default === "" || savedBlankString)));
     if (
       isReq &&
       (val === undefined || val === null || (val === "" && !emptyStringAllowed))
@@ -644,7 +659,7 @@ export function validateAndNormalizeObject(
     if (
       !fromJsonLiteral &&
       !isReq &&
-      isHandleSelect &&
+      handleSelect &&
       (val === "" || val === null)
     ) {
       delete out[key];
@@ -673,7 +688,8 @@ export function validateAndNormalizeObject(
       prop.type === "string" &&
       !isReq &&
       val === "" &&
-      !(Array.isArray(prop.enum) && prop.enum.includes("")) &&
+      !emptyStringAllowed &&
+      !savedBlankString &&
       ((prop.minLength ?? 0) > 0 ||
         prop.pattern !== undefined ||
         (prop.patterns?.length ?? 0) > 0 ||

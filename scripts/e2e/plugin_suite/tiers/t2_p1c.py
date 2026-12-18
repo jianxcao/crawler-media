@@ -241,6 +241,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 f"/api/v1/plugins/{pkg.plugin_id}/config",
                 json_body={
                     "schema_revision": cfg["schema_revision"],
+                    "expected_tasks": cfg["tasks"],
                     "values": {"threshold": 999999, "extra": 1},
 
                 },
@@ -489,7 +490,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             lambda: ctx.call_phase1(
                 "PUT",
                 f"/api/v1/plugins/{pkg.plugin_id}/config",
-                json_body={"schema_revision": cfg["schema_revision"], "values": {"dry_run": False}},
+                json_body={"schema_revision": cfg["schema_revision"], "expected_tasks": cfg["tasks"], "values": {"dry_run": False}},
                 if_match=str(cfg["revision"]),
                 idempotency_key=uniq("ndcfg"),
             ),
@@ -954,7 +955,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         assert_api_error(
             lambda: ctx.call_phase1(
                 "PUT", path,
-                json_body={"schema_revision": cfg["schema_revision"], "values": {}, "secrets": {}},
+                json_body={"schema_revision": cfg["schema_revision"], "expected_tasks": cfg["tasks"], "values": {}, "secrets": {}},
                 if_match=str(cfg["revision"]), idempotency_key=uniq("cfg-old"),
             ),
             (400,),

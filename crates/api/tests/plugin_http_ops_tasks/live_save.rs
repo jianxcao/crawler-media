@@ -166,9 +166,12 @@ async fn round31_live_save_config_receipt_proves_exact_task_revision_and_replays
     assert!(cfg.get("task_revision_change").is_none());
     let put_body = json!({
         "schema_revision": cfg["schema_revision"],
+        "expected_tasks": cfg["tasks"],
         "values": { "interval_secs": 7200, "sites": [] }
     });
-    let write = |revision: &Value, key: &str| {
+    let write = |revision: &Value, key: &str, tasks: &Value| {
+        let mut body = put_body.clone();
+        body["expected_tasks"] = tasks.clone();
         req_json(
             "PUT",
             CONFIG,
@@ -177,11 +180,11 @@ async fn round31_live_save_config_receipt_proves_exact_task_revision_and_replays
                 ("if-match", &format!("\"{revision}\"")),
                 ("idempotency-key", key),
             ],
-            Some(put_body.clone()),
+            Some(body),
         )
     };
     let (status, _, body) = env
-        .send(write(&cfg["revision"], "live-save-interval"))
+        .send(write(&cfg["revision"], "live-save-interval", &cfg["tasks"]))
         .await;
     let saved = assert_ok(status, &body, StatusCode::OK);
     let after = store
@@ -200,7 +203,11 @@ async fn round31_live_save_config_receipt_proves_exact_task_revision_and_replays
     assert_eq!(after.definition_revision, closed.definition_revision + 1);
     assert_eq!(after.definition.interval_secs, Some(7200));
     let (status, _, body) = env
-        .send(write(&saved["revision"], "live-save-identical-interval"))
+        .send(write(
+            &saved["revision"],
+            "live-save-identical-interval",
+            &saved["tasks"],
+        ))
         .await;
     assert!(
         assert_ok(status, &body, StatusCode::OK)
@@ -208,7 +215,7 @@ async fn round31_live_save_config_receipt_proves_exact_task_revision_and_replays
             .is_none()
     );
     let (status, _, replay) = env
-        .send(write(&cfg["revision"], "live-save-interval"))
+        .send(write(&cfg["revision"], "live-save-interval", &cfg["tasks"]))
         .await;
     assert_eq!(assert_ok(status, &replay, StatusCode::OK), saved);
     assert_eq!(

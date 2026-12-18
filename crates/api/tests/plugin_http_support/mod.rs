@@ -61,6 +61,16 @@ pub struct HttpEnv {
 }
 
 impl HttpEnv {
+    pub async fn config_task_revisions(&self, plugin_id: &str) -> serde_json::Value {
+        let path = format!("/api/v1/plugins/{plugin_id}/config");
+        let (status, _, response) = self
+            .send(req_json("GET", &path, Some(TOKEN), &[], None))
+            .await;
+        let config = assert_ok(status, &response, axum::http::StatusCode::OK);
+        assert!(config["tasks"].is_array());
+        config["tasks"].clone()
+    }
+
     pub async fn new() -> Self {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let state = build_state(dir.path());

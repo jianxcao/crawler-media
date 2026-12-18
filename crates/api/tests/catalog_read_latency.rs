@@ -34,7 +34,17 @@ impl Source {
     fn section(&self, label: &str) -> Result<Vec<CatalogHit>, String> {
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(active, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(40));
+        // Keep the full synthetic delay, without relying on one coalesced OS
+        // timer to wake precisely. A single 40ms sleep can spend far longer
+        // parked on macOS, which measures the timer rather than the wall.
+        let complete_at = Instant::now() + Duration::from_millis(40);
+        loop {
+            let remaining = complete_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(3)));
+        }
         self.active.fetch_sub(1, Ordering::SeqCst);
         Ok(vec![hit(label)])
     }
@@ -258,9 +268,10 @@ fn discover_sections_have_bounded_parallelism_and_complete_results() {
         "independent section latency accumulated serially: {:?}",
         start.elapsed()
     );
+    let peak = source.peak.load(Ordering::SeqCst);
     assert!(
-        source.peak.load(Ordering::SeqCst) <= 4,
-        "section execution must stay bounded"
+        (2..=4).contains(&peak),
+        "section execution must be parallel and bounded, observed peak={peak}"
     );
 }
 #[test]

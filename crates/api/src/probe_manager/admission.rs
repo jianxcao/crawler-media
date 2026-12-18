@@ -23,6 +23,45 @@ impl ProbeManager {
             return self.request_playback_metadata(row, now_ms, &source_version);
         }
         let need = policy::assess_probe_need(&self.store, row, origin, now_ms, source_version);
+        self.request_assessed_probe(row, origin, now_ms, need)
+    }
+
+    pub(crate) fn request_scan_probe(
+        &self,
+        row: &domain::FileCoverage,
+    ) -> (
+        Result<policy::ProbeRequestResult, store::StoreError>,
+        store::ScanProbeFingerprint,
+    ) {
+        let now_ms = self.clock.lock().now_ms();
+        self.assessments.fetch_add(1, Ordering::SeqCst);
+        let source_version = crate::fingerprint_job::current_source_version(&row.file.path);
+        let origin = policy::ProbeRequestOrigin::Detail;
+        let need = policy::assess_probe_need(&self.store, row, origin, now_ms, source_version);
+        let fingerprint = if !need.fingerprint_enabled {
+            store::ScanProbeFingerprint::NotRequired
+        } else if !need.metadata_valid || need.intro_missing || need.outro_missing {
+            // A saved intro alone does not prove that this file is too short
+            // to need an outro. The fingerprint key intentionally survives
+            // duration corrections; wait for current playback metadata before
+            // deciding whether the saved fingerprints cover the scan.
+            store::ScanProbeFingerprint::Required
+        } else {
+            store::ScanProbeFingerprint::AlreadyCovered
+        };
+        (
+            self.request_assessed_probe(row, origin, now_ms, need),
+            fingerprint,
+        )
+    }
+
+    fn request_assessed_probe(
+        &self,
+        row: &domain::FileCoverage,
+        origin: policy::ProbeRequestOrigin,
+        now_ms: i64,
+        need: policy::ProbeNeed,
+    ) -> Result<policy::ProbeRequestResult, store::StoreError> {
         let allow_when_paused = matches!(
             origin,
             policy::ProbeRequestOrigin::ManualRetry | policy::ProbeRequestOrigin::ManualRefresh

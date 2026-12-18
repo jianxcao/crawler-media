@@ -87,6 +87,9 @@ test("savePluginConfigLive happy path refreshes generation attribution, restores
   assert.deepEqual(server.tasks[0].config, { region: "preserve" });
   assert.equal(server.tasks[1].enabled, false);
   assert.equal(result.revision, 15);
+  assert.deepEqual(result.tasks, server.tasks.map(({ id, binding_id, definition_revision }) => ({
+    task_id: id, binding_id, definition_revision,
+  })), "the snapshot advances to this save’s confirmed restored revisions");
   assert.equal(server.changedEvents, 1);
 });
 
@@ -325,8 +328,9 @@ test("savePluginConfigLive recovers when post-disable getPluginDetail fails and 
   assert.equal(server.enableRevision, '"16"');
 });
 
-function renderConfig(t: TestContext) {
+function renderConfig(t: TestContext, setup?: (server: ReturnType<typeof liveServer>) => void) {
   const server = liveServer(t);
+  setup?.(server);
   const onSaved = t.mock.fn();
   function HostHarness() {
     const [reloadKey, setReloadKey] = React.useState(0);
@@ -396,6 +400,21 @@ test("PluginConfigHost does not claim live activation when restart cannot be ver
   submitConfig();
   await screen.findByText("配置已保存并自动生效");
   assert.equal(server.values.name, "next draft");
+});
+
+test("Round 39 PluginConfigHost refuses to adopt a task edit made after opening a draft", async (t) => {
+  const { server, onSaved } = renderConfig(t, (setup) => { setup.values.interval_secs = 600; });
+  const input = (await screen.findByDisplayValue("original")) as HTMLInputElement;
+  fireEvent.change(input, { target: { value: "draft" } });
+  server.tasks[0].schedule.interval_secs = 3600;
+  server.tasks[0].definition_revision += 1;
+  submitConfig();
+  await waitFor(() => assert.ok(screen.queryByText(/任务.*已变更/) || server.writes.length !== 0));
+  assert.equal(server.tasks[0].schedule.interval_secs, 3600, "an old config draft may not overwrite the newer task interval");
+  assert.deepEqual(server.writes, []);
+  assert.equal(server.values.name, "original");
+  assert.equal(input.value, "draft");
+  assert.equal(onSaved.mock.callCount(), 0);
 });
 
 test("Round 31 PluginConfigHost retains a stale draft without reloading", async (t) => {
@@ -539,7 +558,9 @@ test("Round 31 a disabled plugin still saves with the original CAS and no lifecy
   server.detail.lifecycle = "disabled";
   const updated = await savePluginConfigLive(
     "cm.checkin", { schema_revision: "schema-1", values: { name: "offline" } },
-    { expectedRevision: 10, isRunning: false },
+    { expectedRevision: 10, isRunning: false, expectedTasks: server.tasks.map((item) => ({
+      task_id: item.id, binding_id: item.binding_id, definition_revision: item.definition_revision,
+    })) },
   );
   assert.equal(updated.values.name, "offline");
   assert.deepEqual(server.writes, ["/config"]);
@@ -570,7 +591,7 @@ for (const index of [0, 1]) {
   });
 }
 
-for (const at of ["beforePut", "afterEnable"] as const) {
+for (const at of ["afterEnable"] as const) {
   test("Round 31 atomic live save does not restore over another task edit " + at, async (t) => {
     const server = liveServer(t);
     server[at] = () => {

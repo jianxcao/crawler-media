@@ -186,6 +186,9 @@ async fn production_effect_adapter_executes_schedule_commands_and_queries() {
     assert_plugin_admin_queries(&state, "org.example.sched").await;
 }
 
+#[path = "plugin_p1c_operations/round39.rs"]
+mod round39;
+
 async fn assert_plugin_admin_queries(state: &api::ApiState, plugin_id: &str) {
     assert!(
         !state

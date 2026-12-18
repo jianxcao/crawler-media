@@ -133,6 +133,7 @@ pub struct ProbeManager {
     clock: Mutex<Arc<dyn clock::ProbeClock>>,
     pub comparison_runs: std::sync::atomic::AtomicUsize,
     deferred_cursor: Mutex<Option<String>>,
+    retry_cursor: Mutex<Option<store::ProbeRetryCursor>>,
     analysis_schedule: Mutex<season_schedule::SeasonAnalysisSchedule>,
     /// Times `request_probe` assessed a row. Selection must not assess rows
     /// that are not on the selected page.
@@ -312,6 +313,7 @@ impl ProbeManager {
             clock: Mutex::new(Arc::new(clock::SystemClock)),
             comparison_runs: std::sync::atomic::AtomicUsize::new(0),
             deferred_cursor: Mutex::new(None),
+            retry_cursor: Mutex::new(None),
             analysis_schedule: Mutex::new(season_schedule::SeasonAnalysisSchedule::new(
                 2_000, 10_000,
             )),

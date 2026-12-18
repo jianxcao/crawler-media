@@ -31,7 +31,7 @@ async fn unauthenticated_requests_return_401_across_plugin_routes() {
         (
             "PUT",
             "/api/v1/plugins/org.example.p/config",
-            Some(json!({ "schema_revision": "1", "values": {} })),
+            Some(json!({ "schema_revision": "1", "values": {}, "expected_tasks": [] })),
         ),
     ];
     for (method, path, body) in routes {
@@ -194,7 +194,7 @@ async fn write_gate_read_only_blocks_mutating_routes_including_prepares() {
             "PUT",
             "/api/v1/plugins/org.example.gatew/config",
             &if_match,
-            json!({ "schema_revision": schema_rev, "values": { "mode": "ok" } }),
+            json!({ "schema_revision": schema_rev, "values": { "mode": "ok" }, "expected_tasks": [] }),
         ),
     ];
     for (method, path, em, body) in blocked_writes {

@@ -519,7 +519,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             lambda: ctx.call_phase1(
                 "PUT",
                 f"/api/v1/plugins/{pkg.plugin_id}/config",
-                json_body={"schema_revision": cfg["schema_revision"], "values": {"dry_run": False}},
+                json_body={"schema_revision": cfg["schema_revision"], "expected_tasks": cfg["tasks"], "values": {"dry_run": False}},
                 if_match=str(cfg["revision"]),
                 idempotency_key=uniq("lkp"),
             ),
@@ -689,6 +689,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 f"/api/v1/plugins/{pid}/config",
                 json_body={
                     "schema_revision": cfg["schema_revision"],
+                    "expected_tasks": cfg["tasks"],
                     "values": {"interval_secs": 10, "transport": "ftp", "sites": []},
 
                 },

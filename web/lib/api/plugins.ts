@@ -222,6 +222,7 @@ export interface PluginConfigView {
   config_revision: number;
   schema_revision: string;
   values: Record<string, unknown>;
+  tasks: PluginTaskRevision[];
   task_revision_change?: PluginTaskRevision & { previous_definition_revision: number };
 }
 
@@ -467,6 +468,7 @@ export function updatePluginConfig(
   body: {
     schema_revision: string;
     values: Record<string, unknown>;
+    expected_tasks: PluginTaskRevision[];
   },
   expectedRevision: number | string,
   attribution?: { packageHash: string; generation: number },
@@ -474,6 +476,7 @@ export function updatePluginConfig(
   const payload: Record<string, unknown> = {
     schema_revision: body.schema_revision,
     values: body.values,
+    expected_tasks: body.expected_tasks,
   };
   return writeJson("PUT", `/plugins/${encodeURIComponent(pluginId)}/config`, payload, {
     expectedRevision,

@@ -217,3 +217,68 @@ async fn round35_pause_retry_only_metadata_does_not_block_due_outro() {
     assert_eq!(s.intro_reads(8), 0);
     assert_eq!(s.outro_reads(8), 2);
 }
+
+#[test]
+fn retry_progresses_past_disabled_prefix() {
+    let s = ProbeScenario::cached_season_with_episodes(33);
+    for (i, row) in s.ledgers.iter().enumerate() {
+        let ledger_id = row.file.file_id.to_string();
+        let (stage, context_key) = if i == 32 {
+            let source = row.file.version.source_version.clone();
+            s.store
+                .put_file_meta_versioned(
+                    &ledger_id,
+                    &library::Tracks::default(),
+                    Some(&source),
+                    None,
+                )
+                .unwrap();
+            (store::ProbeStage::Metadata, source)
+        } else {
+            let cache = s.store.get_fingerprint_cache(&ledger_id).unwrap().unwrap();
+            (store::ProbeStage::Outro, cache.cache_key)
+        };
+        let key = store::ProbeStageKey {
+            ledger_id,
+            context_key,
+            stage,
+        };
+        let at = 1_000_000 + i as i64;
+        assert!(s.store.claim_probe_stage(&key, "synthetic", at).unwrap());
+        assert!(
+            s.store
+                .finish_probe_stage(
+                    &key,
+                    "synthetic",
+                    &store::ProbeStageCompletion::Failed {
+                        error_kind: "fixture".into(),
+                        error: "synthetic retry".into()
+                    },
+                    at,
+                )
+                .unwrap()
+        );
+    }
+    s.set_intro_settings(false, false);
+    let dispatched: Vec<_> = [1_061_000, 1_066_000, 1_071_000, 1_700_000]
+        .into_iter()
+        .map(|at| {
+            s.set_time_ms(at);
+            s.manager.dispatch_due(at, 1).unwrap()
+        })
+        .collect();
+    assert!(
+        dispatched.contains(&1),
+        "later metadata should get a dispatch turn: {dispatched:?}"
+    );
+    let latest = &s.ledgers[32].file.file_id.to_string();
+    let unit = s
+        .store
+        .active_probe_unit_for_ledger(latest)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s.store.get_probe_job(&unit.job_id).unwrap().unwrap().kind,
+        "media_probe"
+    );
+}

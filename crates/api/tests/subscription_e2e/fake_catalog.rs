@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::harness::{Harness, TOKEN};
 
+type OnCompletion = dyn FnOnce(&str, u32) + Send;
 type ObserveEpisodes = dyn Fn(&mut Vec<media::SeasonEpisode>) -> Result<(), String> + Send + Sync;
 
 #[derive(Default)]
@@ -20,6 +21,8 @@ pub struct FakeCatalog {
     pub series_counts: Mutex<(Option<u32>, Option<u32>)>,
     pub season_counts: Mutex<Vec<(u32, Option<u32>)>>,
     pub observe_episodes: Mutex<Option<Arc<ObserveEpisodes>>>,
+    pub on_completion: Mutex<Option<(u32, Box<OnCompletion>)>>,
+    pub completion_missing_id: Mutex<Option<String>>,
 }
 
 impl FakeCatalog {
@@ -30,6 +33,8 @@ impl FakeCatalog {
             series_counts: Mutex::new((None, None)),
             season_counts: Mutex::new(Vec::new()),
             observe_episodes: Mutex::new(None),
+            on_completion: Mutex::new(None),
+            completion_missing_id: Mutex::new(None),
         })
     }
 
@@ -66,9 +71,12 @@ impl Catalog for FakeCatalog {
     }
     fn tv_completion_details(
         &self,
-        _: &str,
+        id: &str,
         _: bool,
     ) -> Result<Option<media::TvCompletionDetails>, String> {
+        if self.completion_missing_id.lock().as_deref() == Some(id) {
+            return Ok(None);
+        }
         let (seasons, episodes) = *self.series_counts.lock();
         Ok(Some(media::TvCompletionDetails {
             status: self.show_status.lock().clone(),
@@ -83,7 +91,15 @@ impl Catalog for FakeCatalog {
         season: u32,
         _: bool,
     ) -> Result<Option<Vec<media::SeasonEpisode>>, String> {
-        self.season_episodes(id, season).map(Some)
+        let result = self.season_episodes(id, season)?;
+        let on_completion = self
+            .on_completion
+            .lock()
+            .take_if(|(target, _)| *target == season);
+        if let Some((_, on_completion)) = on_completion {
+            on_completion(id, season);
+        }
+        Ok(Some(result))
     }
     fn season_episodes(&self, _: &str, season: u32) -> Result<Vec<media::SeasonEpisode>, String> {
         let mut episodes = self
@@ -172,4 +188,49 @@ pub async fn tv_subscribe(h: &Harness, coverage: Value, extra: Value) -> Subscri
         .unwrap()
         .parse()
         .unwrap()
+}
+
+/// Select the alias in the fixture's SQLite library, rather than adding a
+/// non-target alias (which deliberately leaves the live TMDB ID alone).
+pub fn retarget_tv_catalog(store: &store::Store, media: domain::MediaId, target: &str) {
+    store
+        .add_media_alias(
+            media,
+            &domain::MediaAlias {
+                source: "tmdb".into(),
+                kind: domain::MediaKind::Tv,
+                external_id: target.into(),
+            },
+        )
+        .unwrap();
+    let mut conn = rusqlite::Connection::open(store.data_dir().join("library.db")).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "UPDATE media_aliases SET is_refresh_target=0
+         WHERE media_id=?1 AND source='tmdb' AND kind='tv' AND is_refresh_target=1",
+        [media.to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        tx.execute(
+            "UPDATE media_aliases SET is_refresh_target=1
+         WHERE media_id=?1 AND source='tmdb' AND kind='tv' AND external_id=?2",
+            rusqlite::params![media.to_string(), target],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        tx.execute(
+            "UPDATE media SET metadata_revision=metadata_revision+1 WHERE media_id=?1",
+            [media.to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    tx.commit().unwrap();
+    assert_eq!(
+        store.get_media(media).unwrap().unwrap().tmdb_id.as_deref(),
+        Some(target)
+    );
 }

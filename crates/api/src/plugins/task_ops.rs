@@ -650,7 +650,7 @@ fn map_jobs_read_error(err: LibraryReadError) -> PluginServiceError {
     }
 }
 
-fn validate_task_declared_and_input_sync(
+pub(super) fn validate_task_declared_and_input_sync(
     data_dir: &std::path::Path,
     version: &store::plugins::PluginVersionMetadata,
     task_id: &str,
@@ -676,7 +676,7 @@ fn validate_task_declared_and_input_sync(
     if allow_null && input.is_null() {
         return Ok(());
     }
-    if version.package_source == "builtin" || version.artifact_path.trim().is_empty() {
+    if version.package_source == "builtin" {
         let json_val: serde_json::Value =
             serde_json::from_str(&task_decl.input_schema).map_err(|e| {
                 PluginServiceError::invalid(
@@ -696,36 +696,40 @@ fn validate_task_declared_and_input_sync(
     } else {
         data_dir.join(base)
     };
-    if root.is_dir() {
-        let schema_path = super::staging::safe_rel_path(&root, &task_decl.input_schema)?;
-        let raw = std::fs::read(&schema_path).map_err(|e| {
-            tracing::warn!(
-                task_id,
-                schema_path = %schema_path.display(),
-                error = %e,
-                "task input schema file unreadable"
-            );
-            PluginServiceError::invalid(
-                "plugin.invalid_package",
-                format!(
-                    "task `{task_id}` input schema `{}` unavailable",
-                    task_decl.input_schema
-                ),
-            )
-        })?;
-        let json_val: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
-            PluginServiceError::invalid(
-                "plugin.invalid_package",
-                format!(
-                    "task `{task_id}` input schema `{}` invalid JSON: {e}",
-                    task_decl.input_schema
-                ),
-            )
-        })?;
-        let schema = validate_config_schema(&json_val).map_err(map_package_err)?;
-        schema
-            .validate_values(input, false)
-            .map_err(|fields| PluginServiceError::config_invalid("invalid task input", fields))?;
+    if version.artifact_path.trim().is_empty() || !root.is_dir() {
+        return Err(PluginServiceError::invalid(
+            "plugin.invalid_package",
+            "installed task package directory unavailable",
+        ));
     }
+    let schema_path = super::staging::safe_rel_path(&root, &task_decl.input_schema)?;
+    let raw = std::fs::read(&schema_path).map_err(|e| {
+        tracing::warn!(
+            task_id,
+            schema_path = %schema_path.display(),
+            error = %e,
+            "task input schema file unreadable"
+        );
+        PluginServiceError::invalid(
+            "plugin.invalid_package",
+            format!(
+                "task `{task_id}` input schema `{}` unavailable",
+                task_decl.input_schema
+            ),
+        )
+    })?;
+    let json_val: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
+        PluginServiceError::invalid(
+            "plugin.invalid_package",
+            format!(
+                "task `{task_id}` input schema `{}` invalid JSON: {e}",
+                task_decl.input_schema
+            ),
+        )
+    })?;
+    let schema = validate_config_schema(&json_val).map_err(map_package_err)?;
+    schema
+        .validate_values(input, false)
+        .map_err(|fields| PluginServiceError::config_invalid("invalid task input", fields))?;
     Ok(())
 }

@@ -613,9 +613,17 @@ impl<H: media::CatalogGet + Send + Sync> Catalog for TmdbCatalog<H> {
         season: u32,
         cached_only: bool,
     ) -> Result<Option<Vec<media::SeasonEpisode>>, String> {
-        self.inner
+        match self
+            .inner
             .completion_season_episodes(tmdb_id, season, cached_only)
-            .map_err(|error| error.to_string())
+        {
+            Ok(episodes) => Ok(episodes),
+            // A confirmed absent next season is a terminal empty response.
+            // For open-window completion of the target season, it still cannot
+            // satisfy the independently verified nonzero expected count.
+            Err(media::TmdbError::NotFound(_)) => Ok(Some(Vec::new())),
+            Err(error) => Err(error.to_string()),
+        }
     }
     fn tvdb_id(&self, tmdb_id: &str) -> Result<Option<String>, String> {
         self.inner.tvdb_id(tmdb_id).map_err(|err| err.to_string())

@@ -313,7 +313,7 @@ test("P2 #11a: PluginManagerView and PluginDetailView open password confirmation
     if (pathname === "/api/v1/plugins" && method === "GET") return jsonResp([makeSummary()]);
     if (pathname === "/api/v1/plugins/cm.checkin" && method === "GET") return jsonResp(makeDetail());
     if (pathname === "/api/v1/plugins/cm.checkin/config" && method === "GET") {
-      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 2, config_revision: 1, values: {} });
+      return jsonResp({ plugin_id: "cm.checkin", schema_revision: "s1", revision: 2, config_revision: 1, tasks: [], values: {} });
     }
     if (pathname === "/api/v1/plugins/cm.checkin/ui" && method === "GET") {
       return new Response(JSON.stringify({ ok: false, error: { code: "plugin.no_ui", message: "none" } }), {

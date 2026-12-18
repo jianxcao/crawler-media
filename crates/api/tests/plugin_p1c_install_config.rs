@@ -131,6 +131,7 @@ async fn config_validates_required_values_and_enforces_not_drained() {
             &state,
             "org.example.cfg",
             UpdateConfigInput {
+                expected_tasks: state.plugins().get_config(&state, "org.example.cfg").await.unwrap().tasks,
                 actor_user_id: actor,
                 schema_revision: schema.schema_revision.clone(),
                 values: serde_json::json!({"mode": "prod", "profile":"main", "enabled":false, "count":0, "label":""}),
@@ -159,6 +160,12 @@ async fn config_validates_required_values_and_enforces_not_drained() {
             &state,
             "org.example.cfg",
             UpdateConfigInput {
+                expected_tasks: state
+                    .plugins()
+                    .get_config(&state, "org.example.cfg")
+                    .await
+                    .unwrap()
+                    .tasks,
                 actor_user_id: actor,
                 schema_revision: schema.schema_revision,
                 values: serde_json::json!({"mode": "nope"}),
@@ -392,6 +399,12 @@ async fn persistent_idempotency_replay_and_redaction_for_upload_and_config() {
         .unwrap();
     let (ck, cr) = req_ctx("PUT", "/plugins/org.example.idem6/config", "idem-cfg", 23);
     let cfg_in = UpdateConfigInput {
+        expected_tasks: state
+            .plugins()
+            .get_config(&state, &installed.id)
+            .await
+            .unwrap()
+            .tasks,
         actor_user_id: actor,
         schema_revision: schema.schema_revision,
         values: serde_json::json!({"mode": "prod", "profile":"main", "enabled":false, "count":0, "label":""}),

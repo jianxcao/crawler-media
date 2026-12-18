@@ -32,7 +32,11 @@ fn accepted_metadata(
     }
     assert!(
         store
-            .ack_scan_probe_obligation_for_work(&old, (kind == "media_probe").then_some(job))
+            .ack_scan_probe_obligation_for_work(
+                &old,
+                (kind == "media_probe").then_some(job),
+                store::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
     assert!(obligation(store, file).is_none());
@@ -48,13 +52,21 @@ fn complete_handoff(store: &Store, old: ScanProbeObligation, file: &str, media: 
     // arrive after the new target already has a job.
     assert!(
         !store
-            .ack_scan_probe_obligation_for_work(&old, None)
+            .ack_scan_probe_obligation_for_work(
+                &old,
+                None,
+                store::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
     assert!(!store.ack_scan_probe_obligation_if_current(&old).unwrap());
     assert!(
         store
-            .ack_scan_probe_obligation_for_work(&new, Some("new"))
+            .ack_scan_probe_obligation_for_work(
+                &new,
+                Some("new"),
+                store::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
     assert!(obligation(store, file).is_none());
@@ -187,7 +199,11 @@ fn round29_metadata_handoff_consumed_receipt_cannot_ack_the_next_assignment() {
     enqueue(&f.store, "middle", "media_probe", target, &f.loser_file);
     assert!(
         f.store
-            .ack_scan_probe_obligation_for_work(&previous, Some("middle"))
+            .ack_scan_probe_obligation_for_work(
+                &previous,
+                Some("middle"),
+                store::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
     f.store.rebind_scanned_ledger(fid, f.survivor).unwrap();
@@ -199,12 +215,20 @@ fn round29_metadata_handoff_consumed_receipt_cannot_ack_the_next_assignment() {
     enqueue(&f.store, "latest", "media_probe", f.survivor, &f.loser_file);
     assert!(
         !f.store
-            .ack_scan_probe_obligation_for_work(&previous, None)
+            .ack_scan_probe_obligation_for_work(
+                &previous,
+                None,
+                store::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
     assert!(
         f.store
-            .ack_scan_probe_obligation_for_work(&current, Some("latest"))
+            .ack_scan_probe_obligation_for_work(
+                &current,
+                Some("latest"),
+                store::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
 }
@@ -281,7 +305,11 @@ fn round29_metadata_handoff_source_replacement_keeps_unchanged_refresh_sibling()
     let old = obligation(store, sibling).unwrap();
     assert!(
         store
-            .ack_scan_probe_obligation_for_work(&old, None)
+            .ack_scan_probe_obligation_for_work(
+                &old,
+                None,
+                store::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
     assert!(obligation(store, sibling).is_none());

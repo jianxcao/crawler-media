@@ -389,6 +389,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 f"/api/v1/plugins/{pid}/config",
                 json_body={
                     "schema_revision": schema_rev,
+                    "expected_tasks": cfg0["tasks"],
                     "values": {"profile_label": "prod-1", "dry_run": False, "threshold": 42},
 
                 },
@@ -409,6 +410,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                     f"/api/v1/plugins/{pid}/config",
                     json_body={
                         "schema_revision": schema_rev,
+                        "expected_tasks": cfg0["tasks"],
                         "values": {"profile_label": "prod-2", "dry_run": True, "threshold": 10},
 
                     },
@@ -426,6 +428,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 f"/api/v1/plugins/{pid}/config",
                 json_body={
                     "schema_revision": schema_rev,
+                    "expected_tasks": cfg2["tasks"],
                     "values": {"profile_label": "prod-2", "dry_run": True, "threshold": 10},
 
                 },
@@ -710,6 +713,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 f"/api/v1/plugins/{pid}/config",
                 json_body={
                     "schema_revision": cfg0["schema_revision"],
+                    "expected_tasks": cfg0["tasks"],
                     "values": {"profile_label": "init", "dry_run": True, "threshold": 10},
 
                 },
@@ -2092,7 +2096,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             ctx.call_phase1(
                 "PUT",
                 f"/api/v1/plugins/{pid}/config",
-                json_body={"schema_revision": cfg0["schema_revision"], "values": {"dry_run": False, "threshold": 15}},
+                json_body={"schema_revision": cfg0["schema_revision"], "expected_tasks": cfg0["tasks"], "values": {"dry_run": False, "threshold": 15}},
                 if_match=str(cfg0["revision"]),
                 idempotency_key=uniq("t3p25cfg"),
             )
@@ -2112,7 +2116,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 lambda: ctx.call_phase1(
                     "PUT",
                     f"/api/v1/plugins/{pid}/config",
-                    json_body={"schema_revision": cfg1["schema_revision"], "values": {"dry_run": True, "threshold": 20}},
+                    json_body={"schema_revision": cfg1["schema_revision"], "expected_tasks": cfg1["tasks"], "values": {"dry_run": True, "threshold": 20}},
                     if_match=str(cfg1["revision"]),
                     idempotency_key=uniq("t3p25lock"),
                 ),

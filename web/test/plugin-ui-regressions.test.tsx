@@ -607,7 +607,7 @@ test("PluginDetailView refreshes PluginConfigHost editable & revision when disab
             revision: rev,
             config_revision: 1,
             schema_revision: "s1",
-            values: { endpoint: "https://example.test" },
+            tasks: [], values: { endpoint: "https://example.test" },
           },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },

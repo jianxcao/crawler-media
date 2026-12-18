@@ -627,6 +627,73 @@ test("round35_preserve_explicit_values on unrelated edits and resave", async () 
   }
 });
 
+test("preserve_explicit_blank_string_on_unrelated_edit", async () => {
+  const schema = {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      label: { type: "string" },
+      prefix: { type: "string", default: "abc" },
+      opts: { type: "object", properties: { suffix: { type: "string", default: "abc" } } },
+    },
+  };
+  const initial = { label: "old", prefix: "", opts: { suffix: "" } };
+  const saves: Array<Record<string, unknown>> = [];
+  const form = (values: Record<string, unknown>) => (
+    <PluginSchemaForm
+      schema={schema}
+      values={values}
+      editable
+      sites={[]}
+      downloaders={[]}
+      onSave={async (next) => { saves.push(next); }}
+    />
+  );
+  try {
+    const view = render(form(initial));
+    fireEvent.change(screen.getByLabelText("label"), { target: { value: "new" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => assert.equal(saves.length, 1));
+    assert.deepEqual(saves[0], { ...initial, label: "new" });
+    view.rerender(form(saves[0]));
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => assert.equal(saves.length, 2));
+    assert.deepEqual(saves[1], saves[0]);
+
+    fireEvent.click(screen.getByRole("button", { name: "清除 opts" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => assert.equal(saves.length, 3));
+    assert.deepEqual(saves[2], { label: "new", prefix: "" });
+
+    view.rerender(form({ label: "other", prefix: "explicit nonempty" }));
+    fireEvent.change(screen.getByLabelText("prefix"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => assert.equal(saves.length, 4));
+    assert.deepEqual(saves[3], { label: "other" });
+
+    const constrained = {
+      ...schema,
+      properties: {
+        ...schema.properties,
+        opts: { type: "object", properties: { suffix: { type: "string", pattern: "^abc$" } } },
+      },
+    };
+    view.rerender(<PluginSchemaForm
+      schema={constrained}
+      values={{ label: "must check", opts: { suffix: "" } }}
+      editable
+      sites={[]}
+      downloaders={[]}
+      onSave={async (next) => { saves.push(next); }}
+    />);
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await screen.findByText(/opts.suffix.*格式不匹配/);
+    assert.equal(saves.length, 4);
+  } finally {
+    cleanup();
+  }
+});
+
 test("round35_clear_optional_sibling preserves explicit values until the whole object is removed", async () => {
   const schema = {
     type: "object",

@@ -251,6 +251,10 @@ fn cached_episode(store: &Arc<Store>, media_id: MediaId, root: &Path, ep: u32) -
 
 impl ProbeScenario {
     pub fn cached_season() -> Self {
+        Self::cached_season_with_episodes(8)
+    }
+
+    pub fn cached_season_with_episodes(episodes: u32) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(tmp.path()).unwrap());
         store
@@ -305,7 +309,7 @@ impl ProbeScenario {
         };
         store.as_ref().insert_media(&media).unwrap();
 
-        let ledgers = (1..=8)
+        let ledgers = (1..=episodes)
             .map(|ep| cached_episode(&store, media_id, &root, ep))
             .collect();
 

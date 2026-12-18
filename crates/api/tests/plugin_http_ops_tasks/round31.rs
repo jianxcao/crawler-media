@@ -1,3 +1,5 @@
+#[path = "round39_config.rs"]
+mod round39_config;
 use std::sync::Arc;
 
 use api::plugins::{PluginTaskInvocation, PluginTaskRunner};
@@ -785,7 +787,7 @@ async fn round35_keep_manual_check_in_on_config_save_and_replay() {
                 &path,
                 Some(TOKEN),
                 &[("if-match", &revision), ("idempotency-key", "r35-config")],
-                Some(json!({"schema_revision":cfg["schema_revision"],"values":cfg["values"]})),
+                Some(json!({"schema_revision":cfg["schema_revision"],"values":cfg["values"],"expected_tasks":cfg["tasks"]})),
             ))
             .await;
         let saved = assert_ok(status, &body, StatusCode::OK);

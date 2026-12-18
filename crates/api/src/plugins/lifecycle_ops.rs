@@ -28,7 +28,7 @@ use super::types::{
 use super::wasm_runner::validate_installed_components;
 use crate::management::ApiState;
 
-// This runs only on the App writer of the disable or upgrade-drain transaction. It must
+// This runs on the App writer in the same transaction as the guarded mutation. It must
 // match the complete binding set (including disabled tasks), not just the
 // caller's previously enabled subset. Pagination bounds each SQLite query.
 pub(super) fn matches_task_snapshot(

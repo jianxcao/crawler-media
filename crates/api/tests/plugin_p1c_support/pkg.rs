@@ -216,3 +216,21 @@ seconds = 300
         ("components/worker.wasm", task_wasm()),
     ])
 }
+
+pub fn build_required_task_input_package(id: &str) -> Vec<u8> {
+    let manifest = task_manifest_with_options(
+        id,
+        "1.0.0",
+        1,
+        false,
+        &["command:schedule.set", "command:schedule.disable"],
+    );
+    let config_schema = sample_schema(false, None);
+    let task_schema = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","minLength":1}}}"#;
+    build_stored_zip(&[
+        ("plugin.toml", manifest.as_bytes()),
+        ("schemas/config.schema.json", config_schema.as_bytes()),
+        ("schemas/task.schema.json", task_schema.as_bytes()),
+        ("components/worker.wasm", task_wasm()),
+    ])
+}

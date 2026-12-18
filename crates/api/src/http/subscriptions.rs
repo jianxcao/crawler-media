@@ -266,26 +266,20 @@ pub(crate) async fn run_subscription_search(
                 ));
             }
             if subscribe.tracking_state == crate::completion::COMPLETED {
-                match crate::completion::library_complete_state(&precheck_state, &subscribe, false)
-                {
-                    crate::completion::CompletionCheck::Complete => {
-                        return Err(err(
-                            StatusCode::CONFLICT,
-                            "subscription.completed",
-                            "订阅已完成，无需继续搜索",
-                        ));
+                return match crate::completion::ManualSearchPrecheck::observe(
+                    &precheck_state,
+                    subscribe,
+                ) {
+                    Ok(precheck) => Ok(Some(precheck)),
+                    Err(crate::completion::ManualSearchPrecheckError::AlreadyComplete) => Err(err(
+                        StatusCode::CONFLICT,
+                        "subscription.completed",
+                        "订阅已完成，无需继续搜索",
+                    )),
+                    Err(crate::completion::ManualSearchPrecheckError::Unavailable) => {
+                        Err(completion_precheck_unavailable())
                     }
-                    crate::completion::CompletionCheck::Indeterminate => {
-                        return Err(err(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "subscription.completion_check_unavailable",
-                            "暂时无法校验订阅完结状态，请稍后重试",
-                        ));
-                    }
-                    crate::completion::CompletionCheck::Incomplete => {
-                        return Ok(Some(subscribe));
-                    }
-                }
+                };
             }
             Ok(None)
         })
@@ -343,11 +337,19 @@ pub(crate) async fn finish_reactivated_subscribe(state: &ApiState, sub_id: domai
         .await;
 }
 
+fn completion_precheck_unavailable() -> Response {
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "subscription.completion_check_unavailable",
+        "暂时无法校验订阅完结状态，请稍后重试",
+    )
+}
+
 fn subscription_search_blocking(
     state: &ApiState,
     user_id: UserId,
     id: &str,
-    prechecked_completed: Option<&domain::Subscribe>,
+    prechecked_completed: Option<&crate::completion::ManualSearchPrecheck>,
     reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
 ) -> Response {
     let state = state.clone();
@@ -378,12 +380,19 @@ fn subscription_search_blocking(
     }
     let mut reactivated = false;
     if current.tracking_state == crate::completion::COMPLETED {
-        if prechecked_completed != Some(&current) {
-            return err(
-                StatusCode::CONFLICT,
-                "subscription.changed",
-                "订阅状态已变更，请重新搜索",
-            );
+        match prechecked_completed.map_or(Ok(false), |proof| proof.is_current(&state, &current)) {
+            Ok(true) => {}
+            Ok(false) => {
+                return err(
+                    StatusCode::CONFLICT,
+                    "subscription.changed",
+                    "订阅或完成证据已变更，请重新搜索",
+                );
+            }
+            Err(error) => {
+                tracing::warn!(subscribe_id=%current.id, %error, "复核手动搜索的完成证据失败");
+                return completion_precheck_unavailable();
+            }
         }
         current.tracking_state = "active".into();
         if let Err(error) = state.store.as_ref().update_subscribe(&current) {

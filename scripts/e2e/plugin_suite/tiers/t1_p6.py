@@ -513,6 +513,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             f"/api/v1/plugins/{pkg.plugin_id}/config",
             json_body={
                 "schema_revision": cfg0["schema_revision"],
+                "expected_tasks": cfg0["tasks"],
                 "values": {"profile_label": "s1", "dry_run": False, "threshold": 50},
 
             },

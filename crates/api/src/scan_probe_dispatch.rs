@@ -90,26 +90,24 @@ fn dispatch_one_obligation(
             };
         }
     };
-    let result = probe.request_probe(
-        &row,
-        crate::probe_manager::policy::ProbeRequestOrigin::Detail,
-    );
-    acknowledge_probe_request_result(shared, ob, &row, result)
+    let (result, fingerprint) = probe.request_scan_probe(&row);
+    acknowledge_probe_request_result(shared, ob, &row, fingerprint, result)
 }
 
 fn acknowledge_probe_request_result(
     store: &store::Store,
     ob: &store::ScanProbeObligation,
     row: &FileCoverage,
+    fingerprint: store::ScanProbeFingerprint,
     result: Result<crate::probe_manager::policy::ProbeRequestResult, store::StoreError>,
 ) -> Result<bool, String> {
     use crate::probe_manager::policy::ProbeRequestResult;
     match result {
         Ok(ProbeRequestResult::Queued { job_id }) => store
-            .ack_scan_probe_obligation_for_work(ob, Some(&job_id))
+            .ack_scan_probe_obligation_for_work(ob, Some(&job_id), fingerprint)
             .map_err(|error| error.to_string()),
         Ok(ProbeRequestResult::AlreadyRunning) => {
-            match store.ack_scan_probe_obligation_for_work(ob, None) {
+            match store.ack_scan_probe_obligation_for_work(ob, None, fingerprint) {
                 Ok(true) => Ok(true),
                 Ok(false) => acknowledge_completed_scan_probe(store, ob, row)
                     .map_err(|error| error.to_string()),
@@ -407,6 +405,7 @@ mod tests {
                 &store,
                 &f.obligation,
                 &f.row,
+                store::ScanProbeFingerprint::NotRequired,
                 Ok(ProbeRequestResult::AlreadyRunning),
             )
             .unwrap(),
@@ -428,6 +427,7 @@ mod tests {
                 &store,
                 &stale,
                 &f.row,
+                store::ScanProbeFingerprint::NotRequired,
                 Ok(ProbeRequestResult::AlreadyRunning),
             )
             .unwrap()
@@ -445,6 +445,7 @@ mod tests {
                 &store,
                 &current,
                 &f.row,
+                store::ScanProbeFingerprint::NotRequired,
                 Ok(ProbeRequestResult::AlreadyRunning),
             )
             .unwrap()
@@ -461,6 +462,7 @@ mod tests {
                 &store,
                 &f.obligation,
                 &f.row,
+                store::ScanProbeFingerprint::NotRequired,
                 Ok(ProbeRequestResult::AlreadyRunning),
             )
             .unwrap()
@@ -514,6 +516,7 @@ mod tests {
             &store,
             &ob,
             &row,
+            store::ScanProbeFingerprint::NotRequired,
             Ok(crate::probe_manager::policy::ProbeRequestResult::Disabled),
         )
         .unwrap();
@@ -534,6 +537,7 @@ mod tests {
             &store,
             &ob2,
             &row2,
+            store::ScanProbeFingerprint::NotRequired,
             Ok(crate::probe_manager::policy::ProbeRequestResult::Cancelled),
         )
         .unwrap();

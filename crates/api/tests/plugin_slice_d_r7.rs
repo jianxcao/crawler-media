@@ -558,6 +558,7 @@ async fn config_validation_accepts_empty_optional_site_id_and_trimmed_sites_arra
         "r7-cfg-put",
         json!({
             "schema_revision": pkg_srev,
+            "expected_tasks": pkg_cfg["data"]["tasks"],
             "values": {
                 "site_id": "   ",
                 "sites": [format!("  {site_id}  "), format!("site:{site_id}")]

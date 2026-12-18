@@ -308,6 +308,7 @@ export function PluginConfigHost({
           {
             expectedRevision: configView.revision,
             isRunning,
+            expectedTasks: configView.tasks,
             attribution:
               opts?.attachAttribution && usingFederatedConfig && uiDesc
                 ? { packageHash: uiDesc.package_hash, generation: uiDesc.generation }

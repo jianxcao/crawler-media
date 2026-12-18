@@ -103,6 +103,7 @@ async fn slice_d_r6_item3d_enable_plugin_checks_object_grants_and_rechecks_confi
         "r6-en-cfg1",
         json!({
             "schema_revision": srev,
+            "expected_tasks": env.config_task_revisions(pid).await,
             "values": { "site_id": site_del, "downloader_id": dl_race },
         }),
     )
@@ -121,6 +122,7 @@ async fn slice_d_r6_item3d_enable_plugin_checks_object_grants_and_rechecks_confi
         "r6-en-cfg2",
         json!({
             "schema_revision": srev,
+            "expected_tasks": env.config_task_revisions(pid).await,
             "values": { "site_id": site_del, "downloader_id": dl_pre },
         }),
     )
@@ -166,6 +168,7 @@ async fn assert_enable_in_tx_resource_removal_race(
         "r6-en-cfg3",
         json!({
             "schema_revision": srev,
+            "expected_tasks": env.config_task_revisions(pid).await,
             "values": { "site_id": site_del, "downloader_id": dl_race },
         }),
     )

@@ -161,6 +161,7 @@ def register_cases(registry: SuiteRegistry) -> None:
                 f"/api/v1/plugins/{pid}/config",
                 json_body={
                     "schema_revision": _require_dict_key(cfg0, "schema_revision", "GET /config"),
+                    "expected_tasks": cfg0["tasks"],
                     "values": values_v1,
 
                 },

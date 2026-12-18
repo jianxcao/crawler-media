@@ -198,6 +198,7 @@ pub struct PluginConfigSchemaView {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PluginConfigView {
+    pub tasks: Vec<PluginTaskRevision>,
     pub plugin_id: String,
     pub revision: i64,
     pub config_revision: i64,
@@ -216,7 +217,7 @@ pub struct PluginConfigTaskChange {
     pub definition_revision: i64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginTaskRevision {
     pub task_id: String,
@@ -246,6 +247,7 @@ pub struct ConfigValidationView {
 
 #[derive(Clone)]
 pub struct UpdateConfigInput {
+    pub expected_tasks: Vec<PluginTaskRevision>,
     pub actor_user_id: UserId,
     pub schema_revision: String,
     pub values: serde_json::Value,

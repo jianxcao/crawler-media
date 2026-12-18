@@ -28,6 +28,14 @@ struct Fixture {
 }
 
 fn fixture(duration: Option<i64>) -> Fixture {
+    fixture_with_source(duration, "strm", Arc::new(NoMediaReads))
+}
+
+fn fixture_with_source(
+    duration: Option<i64>,
+    extension: &str,
+    probe: Arc<dyn api::marker_resolver::ChapterProbe>,
+) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(api::Store::open(tmp.path().join("data")).unwrap());
     let media = store
@@ -45,7 +53,7 @@ fn fixture(duration: Option<i64>) -> Fixture {
             anilist_id: None,
         })
         .unwrap();
-    let root = tmp.path().join("strm");
+    let root = tmp.path().join(extension);
     std::fs::create_dir_all(&root).unwrap();
     store
         .create_library(
@@ -57,8 +65,13 @@ fn fixture(duration: Option<i64>) -> Fixture {
             &[],
         )
         .unwrap();
-    let path = root.join("S01E02.strm");
-    std::fs::write(&path, "https://fixture.invalid/video.mkv").unwrap();
+    let path = root.join(format!("S01E02.{extension}"));
+    let fixture_contents = if extension == "strm" {
+        "https://fixture.invalid/video.mkv"
+    } else {
+        "synthetic local video"
+    };
+    std::fs::write(&path, fixture_contents).unwrap();
     let file = store::test_support::publish_fixture_file_units(
         &store,
         &store::test_support::FixtureFile {
@@ -96,7 +109,7 @@ fn fixture(duration: Option<i64>) -> Fixture {
         }),
         Arc::new(downloader::MemoryDownloader::new(tmp.path().join("stage"))),
     )
-    .with_chapter_probe(Arc::new(NoMediaReads));
+    .with_chapter_probe(probe);
     Fixture {
         _tmp: tmp,
         store,

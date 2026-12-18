@@ -915,6 +915,7 @@ def ensure_plugin_enabled(ctx: TestContext, plugin_id: str) -> Dict[str, Any]:
                 "/api/v1/plugins/cm.boost/config",
                 json_body={
                     "schema_revision": cfg["schema_revision"],
+                    "expected_tasks": cfg["tasks"],
                     "values": vals,
 
                 },

@@ -219,6 +219,7 @@ where
         media_refs_retry_at: Arc::new(Mutex::new((0, None))),
         subscribe_cleanup_cursor: Arc::new(Mutex::new(None)),
         subscribe_jobs_cursor: Arc::new(Mutex::new(None)),
+        subscribe_completion_sweep: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         active_job_attempts: Arc::new(Mutex::new(HashMap::new())),
         job_attempt_coordinator: Arc::new(Mutex::new(())),
         subscribe_guards: Arc::new(Mutex::new(HashMap::new())),

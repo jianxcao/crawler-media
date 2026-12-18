@@ -590,17 +590,17 @@ fn round35_pause_filter_does_not_lease_or_limit_out_earlier_metadata() {
     let now = 1_060_001;
     assert!(
         store
-            .claim_due_probe_stages_for_queues(now, 600_000, 1, false, false)
+            .claim_due_probe_stages_for_queues(now, 600_000, 1, false, false, None)
             .unwrap()
             .is_empty()
     );
     let claimed = store
-        .claim_due_probe_stages_for_queues(now, 600_000, 1, false, true)
+        .claim_due_probe_stages_for_queues(now, 600_000, 1, false, true, None)
         .unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].key, outro);
     let claimed = store
-        .claim_due_probe_stages_for_queues(now, 600_000, 1, true, false)
+        .claim_due_probe_stages_for_queues(now, 600_000, 1, true, false, None)
         .unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].key, metadata);
@@ -660,4 +660,68 @@ fn round35_only_an_explicit_running_metadata_job_can_fail_before_its_deadline() 
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn retry_cursor_does_not_repeat_same_deadline_stages_after_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (_, row) = create_test_media_and_ledger(&store, "retry-cursor.strm");
+    let id = row.file_id.unwrap().to_string();
+    let key = |context: &str, stage| ProbeStageKey {
+        ledger_id: id.clone(),
+        context_key: context.into(),
+        stage,
+    };
+    let expected = [
+        key("a", ProbeStage::Intro),
+        key("a", ProbeStage::Outro),
+        key("b", ProbeStage::Metadata),
+    ];
+    let at = 1_000_000;
+    let now = at + 60_000;
+    for stage in &expected {
+        assert!(store.claim_probe_stage(stage, "failed", at).unwrap());
+        assert!(
+            store
+                .finish_probe_stage(
+                    stage,
+                    "failed",
+                    &ProbeStageCompletion::Failed {
+                        error_kind: "fixture".into(),
+                        error: "synthetic".into()
+                    },
+                    at,
+                )
+                .unwrap()
+        );
+    }
+
+    let mut after = None;
+    for expected in expected {
+        let page = store
+            .claim_due_probe_stages_for_queues(now, 600_000, 1, true, true, after.as_ref())
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].key, expected);
+        assert!(
+            store
+                .library_write(|db| db.finish_due_probe_stage_claim(
+                    &expected,
+                    now + 600_000,
+                    false
+                ))
+                .unwrap()
+        );
+        after = Some(store::ProbeRetryCursor {
+            next_retry_at_ms: now,
+            key: expected,
+        });
+    }
+    assert!(
+        store
+            .claim_due_probe_stages_for_queues(now, 600_000, 1, true, true, after.as_ref())
+            .unwrap()
+            .is_empty()
+    );
 }

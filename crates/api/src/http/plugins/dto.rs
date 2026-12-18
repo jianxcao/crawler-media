@@ -52,6 +52,7 @@ pub(super) struct ValidateConfigRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UpdateConfigRequest {
+    pub expected_tasks: Vec<PluginTaskRevision>,
     pub schema_revision: String,
     pub values: serde_json::Value,
 }

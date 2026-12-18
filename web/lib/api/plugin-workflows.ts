@@ -256,7 +256,7 @@ async function restoreLiveTasks(
   enabled: PluginTaskView[],
   current: Map<string, PluginTaskView>,
   change: PluginConfigView["task_revision_change"],
-): Promise<string[]> {
+): Promise<{ pending: string[]; restored: Map<string, PluginTaskRevision> }> {
   const pending: string[] = [];
   const updated: PluginTaskView[] = [];
   for (const previous of enabled) {
@@ -288,7 +288,12 @@ async function restoreLiveTasks(
       pending.push(previous.id);
     }
   }
-  return [...pending, ...await unconfirmedTaskProjections(restarted.id, updated)];
+  const unconfirmed = new Set(await unconfirmedTaskProjections(restarted.id, updated));
+  const restored = new Map(updated.filter(({ id }) => !unconfirmed.has(id)).map((task) => [
+    task.id, { ...taskRevision(task), definition_revision: task.definition_revision + 1 },
+  ]));
+  return { pending: [...pending, ...unconfirmed], restored };
+
 }
 
 export async function savePluginConfigLive(
@@ -300,11 +305,15 @@ export async function savePluginConfigLive(
   opts: {
     expectedRevision: number | string;
     isRunning: boolean;
+    expectedTasks?: PluginTaskRevision[];
     attribution?: { packageHash: string; generation: number };
   },
 ): Promise<PluginConfigView> {
   if (!opts.isRunning) {
-    return updatePluginConfig(pluginId, body, opts.expectedRevision, opts.attribution);
+    if (!opts.expectedTasks) throw configConflict("无法确认草稿中的插件任务版本，请先刷新核对");
+    return updatePluginConfig(
+      pluginId, { ...body, expected_tasks: opts.expectedTasks }, opts.expectedRevision, opts.attribution,
+    );
   }
   const detail = await getPluginDetail(pluginId);
   if (detail.id !== pluginId || String(detail.revision) !== String(opts.expectedRevision) ||
@@ -317,6 +326,17 @@ export async function savePluginConfigLive(
   // Detail counts one capped page, so this is a lower bound, not an exact total.
   if (tasks.size < detail.task_count) throw new Error("插件任务列表不完整，请刷新重试");
   const expectedTasks = Array.from(tasks.values(), taskRevision);
+  if (opts.expectedTasks) {
+    const draft = new Map(opts.expectedTasks.map((record) => [record.task_id, record]));
+    if (draft.size !== opts.expectedTasks.length || draft.size !== tasks.size ||
+        expectedTasks.some((record) => {
+          const old = draft.get(record.task_id);
+          return old?.binding_id !== record.binding_id || old.definition_revision !== record.definition_revision;
+        })) {
+      throw configConflict("打开草稿后任务已变更，未停用插件，请刷新并核对周期");
+    }
+  }
+
   const enabled = Array.from(tasks.values()).filter((task) => task.enabled);
   const taskIds = enabled.map((task) => task.id);
 
@@ -349,13 +369,15 @@ export async function savePluginConfigLive(
       try {
         updated = await updatePluginConfig(
           pluginId,
-          body,
+          { ...body, expected_tasks: expectedTasks.map((row) => ({
+            ...row, definition_revision: row.definition_revision + 1,
+          })) },
           disabled.revision,
           opts.attribution ? { packageHash: disabled.package_hash, generation: disabled.generation } : undefined,
         );
       } catch (error) {
         if (isPluginConfigConflict(error)) {
-          throw configConflict("插件配置已变更，未写入草稿，请核对插件和任务状态");
+          throw configConflict("插件已停用，但配置或任务已变更，未写入草稿，请核对插件和任务状态");
         }
         saveError = error instanceof Error ? error : new Error("配置保存失败");
       }
@@ -378,16 +400,23 @@ export async function savePluginConfigLive(
     }
     if (updated) updated = { ...updated, revision: restarted.revision };
     if (enabled.length > 0) {
-      let pending: string[];
+      let recovery: Awaited<ReturnType<typeof restoreLiveTasks>>;
       try {
-        pending = await restoreLiveTasks(
+        recovery = await restoreLiveTasks(
           restarted, enabled, await readLiveTasks(pluginId), updated?.task_revision_change,
         );
       } catch (error) {
         throw new PluginConfigRestartError(error, updated, "restore-tasks", taskIds, saveError);
       }
-      if (pending.length > 0) {
-        throw new PluginConfigRestartError(null, updated, "restore-tasks", pending, saveError);
+      if (updated) {
+        // Advance only task versions confirmed to come from our own restore,
+        // not an arbitrary later observation that may contain another edit.
+        updated = { ...updated, tasks: updated.tasks.map((task) =>
+          recovery.restored.get(task.task_id) ?? task,
+        ) };
+      }
+      if (recovery.pending.length > 0) {
+        throw new PluginConfigRestartError(null, updated, "restore-tasks", recovery.pending, saveError);
       }
     }
     if (!updated) throw saveError;

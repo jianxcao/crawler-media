@@ -539,6 +539,25 @@ impl crate::SubscribeConnection<'_> {
                 subscribe.library_id.map(|id| id.to_string()),
             ],
         )?;
+        // Retain unfulfilled actions after a compatible completed edit, but
+        // invalidate in-flight snapshots by advancing the same policy revision.
+        // An edit that changes coverage, binding, wash mode, or tracking state
+        // cannot inherit the old event.
+        self.subscribe.execute(
+            "DELETE FROM subscribe_completion_pending AS p WHERE subscribe_id=?1
+              AND NOT EXISTS(
+                SELECT 1 FROM subscribes s WHERE s.id=p.subscribe_id AND s.tracking_state='completed'
+                  AND s.wash_cut=0 AND s.media_id=p.media_id AND s.library_id IS p.library_id
+                  AND s.season IS p.season AND s.episode_from IS p.episode_from
+                  AND s.episode_to IS p.episode_to
+              )",
+            [subscribe.id.to_string()],
+        )?;
+        self.subscribe.execute(
+            "UPDATE subscribe_completion_pending SET policy_revision=(SELECT policy_revision
+               FROM subscribes WHERE id=?1) WHERE subscribe_id=?1",
+            [subscribe.id.to_string()],
+        )?;
         self.subscribe.execute(
             "UPDATE subscribe_deferred_candidates
              SET state = 'invalidated', revision = revision + 1, updated_at = ?2

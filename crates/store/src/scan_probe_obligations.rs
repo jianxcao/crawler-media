@@ -55,6 +55,15 @@ pub struct ScanProbeObligation {
     pub reason: String,
 }
 
+/// The fingerprint coverage assessed alongside scan probe admission.
+/// The acknowledgement checks that the switch state still matches this assessment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanProbeFingerprint {
+    NotRequired,
+    AlreadyCovered,
+    Required,
+}
+
 /// How many files one batch published for a single media, keeping the file id and units
 /// only while the media is still at exactly one changed file.
 #[derive(Default)]
@@ -158,8 +167,11 @@ impl Store {
         &self,
         obligation: &ScanProbeObligation,
         job_id: Option<&str>,
+        fingerprint: ScanProbeFingerprint,
     ) -> Result<bool, StoreError> {
-        self.with_library_write(|db| db.ack_scan_probe_obligation_for_work(obligation, job_id))
+        self.with_library_write(|db| {
+            db.ack_scan_probe_obligation_for_work(obligation, job_id, fingerprint)
+        })
     }
 
     /// Queued/running probe units whose source presence is already recorded missing.

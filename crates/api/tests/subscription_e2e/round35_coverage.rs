@@ -707,3 +707,6 @@ async fn round38_reclassification_progresses_past_a_deleting_sibling() {
 
 #[path = "round38_merge_coverage.rs"]
 mod merge_coverage;
+
+#[path = "round39_completion.rs"]
+mod round39_completion;

@@ -332,6 +332,9 @@ async fn owner_round(
                 tracing::error!(%error, now, "【媒体探测】派发到期阶段失败");
             }
         }
+        // Completion can wait on the catalog. A single independently tracked
+        // sweep cannot block normal Jobs from claiming work.
+        crate::completion::spawn_recovery(state, now.saturating_mul(1_000));
         // tick 内 runner 会同步执行 worker（订阅搜索 → Indexer 抓 PT 站点，
         // 同步 ureq 阻塞 1-8s）。直接在 async 任务里跑会占满 tokio 工作
         // 线程，导致所有 HTTP 请求（含无锁的 /health）排队超时——
@@ -420,6 +423,11 @@ pub(crate) fn run_pending_jobs_with_clock(
     completion_clock: impl Fn() -> i64,
     source: TickSource,
 ) -> Result<TickRun, JobsMutationError> {
+    if source == TickSource::DevHttp
+        && let Err(error) = crate::completion::recover_due(state, now.saturating_mul(1_000))
+    {
+        tracing::warn!(%error, "订阅完成后续任务延后");
+    }
     for (stage, result) in [
         (
             "Subscribe coverage review",

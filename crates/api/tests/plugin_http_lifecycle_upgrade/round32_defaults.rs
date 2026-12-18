@@ -19,7 +19,7 @@ async fn installed_with_custom_config() -> HttpEnv {
         &format!("/api/v1/plugins/{PID}/config"),
         Some(TOKEN),
         &[("if-match", &format!("\"{}\"", detail["revision"])), ("idempotency-key", "custom")],
-        Some(json!({ "schema_revision": schema_rev(false, None), "values": { "mode": "personal" } })),
+        Some(json!({ "schema_revision": schema_rev(false, None), "expected_tasks": env.config_task_revisions(PID).await, "values": { "mode": "personal" } })),
     )).await;
     assert_ok(status, &body, StatusCode::OK);
     env

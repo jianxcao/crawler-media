@@ -34,6 +34,8 @@ struct FlightTarget {
 #[derive(Default)]
 pub(crate) struct InFlight(Mutex<std::collections::HashSet<FlightTarget>>);
 
+pub(crate) struct InFlightSnapshot(std::collections::HashSet<FlightTarget>);
+
 impl InFlight {
     fn insert(&self, target: FlightTarget) -> bool {
         self.0.lock().insert(target)
@@ -43,21 +45,29 @@ impl InFlight {
         self.0.lock().remove(target);
     }
 
-    pub(crate) fn is_active(
+    /// Capture the bounded in-flight set before admitting the Store read. A
+    /// publisher may leave the live set while the poll still has its old SQLite snapshot.
+    pub(crate) fn snapshot(&self) -> InFlightSnapshot {
+        InFlightSnapshot(self.0.lock().clone())
+    }
+
+    pub(crate) fn was_or_is_active(
         &self,
+        before_read: &InFlightSnapshot,
         file_id: LedgerId,
         version: &FileVersion,
         unit: UnitKey,
         media_id: domain::MediaId,
         tmdb_id: &str,
     ) -> bool {
-        self.0.lock().contains(&FlightTarget {
+        let target = FlightTarget {
             file_id,
             version: version.clone(),
             unit,
             media_id,
             tmdb_id: tmdb_id.to_string(),
-        })
+        };
+        before_read.0.contains(&target) || self.0.lock().contains(&target)
     }
 }
 

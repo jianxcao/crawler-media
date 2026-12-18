@@ -329,3 +329,92 @@ async fn round34_completion_publishes_notice_from_the_accepted_catalog_observati
     assert_eq!(search_def_enabled(&h, id), Some(true));
     assert_eq!(h.state.store().get_setting(&marker).unwrap(), None);
 }
+
+#[tokio::test]
+async fn manual_search_rejects_completion_proof_stale_between_http_workers() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let episodes = [(1, 1, Some(date_in(-1))), (1, 2, Some(date_in(-1)))];
+    let catalog = FakeCatalog::with_episodes(&episodes);
+    *catalog.series_counts.lock() = (Some(1), Some(2));
+    *catalog.season_counts.lock() = vec![(1, Some(2))];
+    catalog.set_status(Some("Returning Series"));
+    let h = Harness::with_catalog(catalog.clone());
+    h.create_site().await;
+    let id = tv_subscribe(
+        &h,
+        json!({"kind":"tv","season":1,"episode_from":1,"episode_to":null}),
+        json!({"follow_future":false}),
+    )
+    .await;
+    let video = probed_video(1080, "h264", false);
+    h.set_search_rows(&[(E01, 1), (E02, 2)]);
+    h.scheduled_search(id).await.unwrap();
+    h.qb.complete(0, E01, &[(&format!("{E01}.mkv"), &video)]);
+    h.qb.complete(1, E02, &[(&format!("{E02}.mkv"), &video)]);
+    h.transfer(id).await.unwrap();
+    catalog.set_status(Some("Ended"));
+    h.scheduled_search(id).await.unwrap();
+    assert_eq!(state_of(&h, id), "completed");
+
+    // The old catalog now says episode 3 is wanted but not owned.
+    *catalog.series_counts.lock() = (Some(1), Some(3));
+    *catalog.season_counts.lock() = vec![(1, Some(3))];
+    catalog.episodes.lock().push((1, 3, Some(date_in(-1))));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let checkpoint = parking_lot::Mutex::new(Some((entered_tx, release_rx)));
+    *catalog.observe_episodes.lock() = Some(Arc::new(move |_| {
+        if let Some((entered, release)) = checkpoint.lock().take() {
+            let _ = entered.send(());
+            release
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }));
+    let budget = Arc::new(api::blocking_budget::BlockingBudget::new(1));
+    let app = api::router(h.state.clone().with_http_work(budget.clone()));
+    let path = format!("/api/v1/subscriptions/{id}/search");
+    let call = || request("POST", &path, Some(TOKEN), json!(null));
+    let inflight = app.clone().oneshot(call());
+    tokio::pin!(inflight);
+    tokio::select! {
+        entered = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+            entered.expect("manual search must observe the catalog").unwrap();
+        }
+        response = &mut inflight => panic!("manual search finished before catalog inspection: {:?}", response.unwrap().status()),
+    }
+    release_tx.send(()).unwrap();
+    // Wait for the single worker permit to be returned without polling the
+    // HTTP future, so the precheck has completed but the write has not started.
+    let permit = budget.reserve(Duration::from_secs(5)).await.unwrap();
+    let store = h.state.store();
+    let mid = store.get_subscribe(id).unwrap().unwrap().media_id;
+    super::fake_catalog::retarget_tv_catalog(&store, mid, "200");
+    *catalog.observe_episodes.lock() = None;
+    *catalog.series_counts.lock() = (Some(1), Some(2));
+    *catalog.season_counts.lock() = vec![(1, Some(2))];
+    *catalog.episodes.lock() = episodes.to_vec();
+    drop(permit);
+
+    let response = inflight.await.unwrap();
+    assert_eq!(
+        state_of(&h, id),
+        "completed",
+        "old TMDB evidence must not reopen search"
+    );
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        super::common::json_error(response).await["code"],
+        "subscription.changed"
+    );
+    assert_eq!(search_def_enabled(&h, id), Some(false));
+    let current = app.oneshot(call()).await.unwrap();
+    assert_eq!(current.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        super::common::json_error(current).await["code"],
+        "subscription.completed"
+    );
+}

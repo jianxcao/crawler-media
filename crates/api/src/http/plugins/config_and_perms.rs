@@ -75,6 +75,7 @@ pub(super) async fn update_config(
             &state,
             &id,
             UpdateConfigInput {
+                expected_tasks: w.body.expected_tasks,
                 actor_user_id: user_id,
                 schema_revision: w.body.schema_revision,
                 values: w.body.values,

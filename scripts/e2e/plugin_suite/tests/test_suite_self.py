@@ -2078,7 +2078,7 @@ def _make_sweep_broken_handler(smart: bool):
                 with self.state_lock:
                     self._ok(list(self.plugins.values()))
             elif path.startswith("/api/v1/plugins/") and path.endswith("/config"):
-                self._ok({"schema_revision": "1", "revision": 1, "config_revision": 1, "values": {}})
+                self._ok({"schema_revision": "1", "revision": 1, "config_revision": 1, "tasks": [], "values": {}})
             elif path.startswith("/api/v1/plugins/") and path.endswith("/config-schema"):
                 self._ok({"schema_revision": "1", "schema": {"type": "object"}})
             elif path.startswith("/api/v1/plugins/") and path.endswith("/permissions"):
@@ -2435,6 +2435,7 @@ def _make_sweep_broken_handler(smart: bool):
                         "revision": 2,
                         "config_revision": 2,
                         "schema_revision": "1",
+                        "tasks": [],
                         "values": vals,
 
                     }
@@ -3772,6 +3773,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                             "revision": 1,
                             "config_revision": 1,
                             "schema_revision": "1",
+                            "tasks": [],
                             "values": {},
 
                         }
@@ -3846,6 +3848,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                             "revision": 1,
                             "config_revision": 1,
                             "schema_revision": "1",
+                            "tasks": [],
                             "values": {},
 
                         }
@@ -3881,6 +3884,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
                             "revision": int(cur["revision"]) + 1,
                             "config_revision": int(cur["config_revision"]) + 1,
                             "schema_revision": cur["schema_revision"],
+                            "tasks": cur["tasks"],
                             "values": vals,
 
                         }
@@ -3927,7 +3931,7 @@ class TestIteration2IntegrityAndRegressions(unittest.TestCase):
             err = assert_api_error(
                 lambda: cli.put(
                     f"/api/v1/plugins/{any_pid}/config",
-                    json_body={"schema_revision": "1", "values": {"site_id": "non-uuid-demo"}},
+                    json_body={"schema_revision": "1", "expected_tasks": [], "values": {"site_id": "non-uuid-demo"}},
                     if_match=str(cur_cfg["revision"]),
                     idempotency_key="bad-site-id",
                 ),
@@ -4830,7 +4834,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                 elif path.startswith("/api/v1/plugins/") and path.endswith("/config"):
                     pid = path.split("/")[4]
                     with self.state_lock:
-                        cfg = self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "values": {}})
+                        cfg = self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "tasks": [], "values": {}})
                     self._ok(cfg)
                 elif path.startswith("/api/v1/plugins/") and path.endswith("/brush-state"):
                     qs = urllib.parse.parse_qs(parsed.query)
@@ -5117,7 +5121,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                         if p["lifecycle"] == "enabled":
                             self._send_json(409, {"ok": False, "error": {"code": "plugin.not_drained", "message": "enabled"}})
                             return
-                        cfg = self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "values": {}})
+                        cfg = self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "tasks": [], "values": {}})
                         cfg["revision"] = int(cfg["revision"]) + 1
                         cfg["values"] = req.get("values", {})
                     self._ok(cfg)
@@ -5771,7 +5775,7 @@ class TestE2EM3Tier3AndTier4(unittest.TestCase):
                         self._ok(list(self.plugins.values()))
                 elif path.startswith("/api/v1/plugins/") and path.endswith("/config"):
                     pid = path.split("/")[4]
-                    self._ok(self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "values": {}}))
+                    self._ok(self.configs.setdefault(pid, {"plugin_id": pid, "revision": 1, "schema_revision": "1", "tasks": [], "values": {}}))
                 elif path.startswith("/api/v1/plugins/") and path.endswith("/audit"):
                     self._ok([{"operation_id": "op-1", "state": "succeeded"}])
                 elif path.startswith("/api/v1/plugins/"):

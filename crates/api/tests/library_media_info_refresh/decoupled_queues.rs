@@ -388,3 +388,113 @@ fn jellyfin_playback_info_enqueues_metadata_probe_even_when_paused() {
         "Jellyfin playback metadata probe must be exempt from background metadata pause"
     );
 }
+
+#[test]
+fn auto_fingerprint_resumes_after_separate_locale_patch() {
+    assert_locale_interruption_outcome(false);
+}
+
+#[test]
+fn auto_fingerprint_does_not_resume_if_disabled_during_locale_patch() {
+    assert_locale_interruption_outcome(true);
+}
+
+fn assert_locale_interruption_outcome(disable_automation: bool) {
+    let fixture = Fixture::new();
+    let existing: Vec<_> = (1..=120)
+        .map(|episode| {
+            let file = fixture.file(episode);
+            fixture.cache(&file, Some(2_400_000));
+            file
+        })
+        .collect();
+    let work = fixture
+        .state
+        .acquire_library_work(&fixture.library)
+        .unwrap();
+    let store = fixture.state.store();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let app = router(fixture.state.clone());
+            let path = format!("/api/v1/libraries/{}", fixture.library);
+            let response = app
+                .clone()
+                .oneshot(request(
+                    "PATCH",
+                    &path,
+                    Some("management-secret"),
+                    json!({ "detect_intros": true, "enable_fingerprint": true }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let pending = store.fingerprint_queue_counts().unwrap().total_pending;
+                    if pending > 0 {
+                        assert!(pending < 120, "the initial pass must still have work");
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let response = app
+                .oneshot(request(
+                    "PATCH",
+                    &path,
+                    Some("management-secret"),
+                    if disable_automation {
+                        json!({ "display_locale": "en-US", "enable_fingerprint": false })
+                    } else {
+                        json!({ "display_locale": "en-US" })
+                    },
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            drop(work);
+            let expected = if disable_automation { 0 } else { 120 };
+            let filled = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                loop {
+                    if store.library_lifecycle_state(&fixture.library).unwrap() == "ready"
+                        && store.fingerprint_queue_counts().unwrap().total_pending == expected
+                        && fixture.state.library_work_idle_for_test()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(
+                filled.is_ok(),
+                "locale reindex did not converge to {expected} queued tasks: {} remain queued",
+                store.fingerprint_queue_counts().unwrap().total_pending,
+            );
+            if disable_automation {
+                assert!(
+                    !store
+                        .get_library(&fixture.library)
+                        .unwrap()
+                        .unwrap()
+                        .enable_fingerprint
+                );
+                return;
+            }
+            for file in &existing {
+                let unit = store
+                    .active_probe_unit_for_ledger(&file.file_id.to_string())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    store.get_probe_job(&unit.job_id).unwrap().unwrap().kind,
+                    "fingerprint_probe"
+                );
+            }
+        });
+}

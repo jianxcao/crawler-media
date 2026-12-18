@@ -223,6 +223,20 @@ impl PluginTaskRunner for WasmTaskRunner {
             version.as_ref(),
             &invocation.binding.task_id,
         )?;
+        let effective_input = invocation
+            .input_override
+            .as_ref()
+            .unwrap_or(&invocation.binding.definition.public_config);
+        if let Some(version) = &version {
+            super::task_ops::validate_task_declared_and_input_sync(
+                state.store.data_dir(),
+                version,
+                &invocation.binding.task_id,
+                effective_input,
+                false,
+            )
+            .map_err(|err| format!("plugin task input rejected: {}", err.status_and_code().1))?;
+        }
         let host = state.plugins.wasm_host().map_err(|e| e.to_string())?;
         let compiled = state.plugins.cache().get_or_load_task(
             state,
@@ -230,10 +244,6 @@ impl PluginTaskRunner for WasmTaskRunner {
             &invocation.plugin,
             comp_entry.as_deref(),
         )?;
-        let effective_input = invocation
-            .input_override
-            .as_ref()
-            .unwrap_or(&invocation.binding.definition.public_config);
         let validated_input = serde_json::to_string(effective_input).map_err(|e| e.to_string())?;
         let subject = PluginSubject::Task {
             plugin_id: invocation.plugin.plugin_id.clone(),

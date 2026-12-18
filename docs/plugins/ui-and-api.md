@@ -95,12 +95,12 @@ Browser：Site A 未选择；Site B 不支持网络隔离          [前往 Site 
 
 ### 2.3 配置、签到、刷流与自定义 Site
 
-配置数据一律由服务端 JSON Schema 校验；UI 默认使用宿主生成表单，已声明 Config 且获包级前端信任时可用 React 配置页编辑普通配置草稿。后端 `PUT /plugins/:id/config` 仍要求插件处于停用且 drain 完成状态与 CAS 校验；前端 `savePluginConfigLive` 会在插件运行中保存时自动编排「记录启用任务 → 停用等待 drain → 刷新 revision/generation 并保存 → 重新启用并恢复先前已启用的任务」；详情见[前端§4](frontend.md#4-路由与页面实现)。JSON Schema子集：object、string、integer、number、boolean、enum、array；默认拒绝未知字段。
+配置数据一律由服务端 JSON Schema 校验；UI 默认使用宿主生成表单，已声明 Config 且获包级前端信任时可用 React 配置页编辑普通配置草稿。后端 `PUT /plugins/:id/config` 仍要求插件处于停用且 drain 完成状态与 CAS 校验；前端 `savePluginConfigLive` 会在插件运行中保存时自动编排「记录全部绑定 → 按原任务快照停用并等待 drain → 用这次停用后的任务版本保存 → 重新启用并恢复先前已启用的任务」；详情见[前端§4](frontend.md#4-路由与页面实现)。JSON Schema子集：object、string、integer、number、boolean、enum、array；默认拒绝未知字段。
 允许 `minimum/maximum/minLength/maxLength/pattern/required` 和本地 `$defs`；不抓取远程 `$ref`、不执行表达式。
 `x-ui.widget` 仅允许 `text/textarea/select/multi-select/site/downloader/library/subscribe/interval/bytes`；可见条件只比较当前字段常量。
 插件表单只提交普通配置。Site 登录凭据保存在宿主的 Site 配置中，插件通过经过授权的 Site 引用使用宿主服务。禁止把凭据复制到插件表单。
 “验证”只校验 schema、对象存在性、scope 与约束，不访问 Site；“测试连接 / 试运行”是独立有提示的异步任务。
-保存成功更新管理 revision 与独立 config_revision；运行调用固定读取本次 config_revision。409 时保留草稿，展示服务端/草稿差异，由用户重新合并后提交，不能后台覆盖。
+配置 GET 和 PUT 返回同一次 App 快照中的全部任务绑定版本 `tasks`（含已停用的任务）。PUT 必须提交用于保存的 `expected_tasks`，每项含 `task_id`、`binding_id` 和 `definition_revision`；没有任务时提交 `[]`。同一 App 事务检查任务集合与版本并保存配置；缺失、重复、替换或并发修改均拒绝。保存成功更新管理 revision 与独立 config_revision；运行调用固定读取本次 config_revision。409 时保留草稿，由用户重新核对后提交，不能后台覆盖或自动恢复发生冲突的任务。
 
 签到表单 schema 示例；`site` 选择器只列出 Admin 当前可授权的 Site，不把名称作为持久键：
 
@@ -222,9 +222,9 @@ GET operation 纯读不推进工作；轮询页面可见时进行，按服务端
 | GET `/plugins` | `state?,cursor?,limit?` | 200 Plugin[] | A |
 | GET `/plugins/:id` | 无 | 200 Plugin + 关联对象摘要 | A |
 | GET `/plugins/:id/config-schema` | 无 | 200 schema、schema_revision | A |
-| GET `/plugins/:id/config` | 无 | 200 values、revision/config_revision | A |
+| GET `/plugins/:id/config` | 无 | 200 values、revision/config_revision、tasks | A |
 | POST `/plugins/:id/config/validate` | `schema_revision,values` | 200 校验结果/400 FieldError[] | A；只读 |
-| PUT `/plugins/:id/config` | `schema_revision,values` | 200 脱敏配置与新revision | A / Plugin |
+| PUT `/plugins/:id/config` | `schema_revision,values,expected_tasks[]` | 200 脱敏配置、新 revision 与 tasks | A / Plugin |
 | GET `/plugins/:id/permissions` | 无 | 200 requested/effective Grant[]、revision | A |
 | POST `/plugins/:id/permissions/prepare` | `requested_grants[]` | 200 Preparation | A；只读准备 |
 | POST `/plugins/:id/permissions/grant` | `consent_token,grants[]` | 202 Op | A / Plugin |
@@ -350,11 +350,11 @@ If-Match: "13"
 Idempotency-Key: 62658b65-f7b8-414b-934d-c445192270b9
 Content-Type: application/json
 
-{"schema_revision":2,"values":{"sites":["7d2c4008-c814-4511-b940-a05fd07fca09"],"provider_id":"plugin:org.example.checkin/checkin","interval_secs":86400,"transport":"browser"}}
+{"schema_revision":"abc123","expected_tasks":[{"task_id":"check-in","binding_id":"8dbeba91-291e-418e-8dd2-fa4154dac97c","definition_revision":5}],"values":{"sites":["7d2c4008-c814-4511-b940-a05fd07fca09"],"provider_id":"plugin:org.example.checkin/checkin","interval_secs":86400,"transport":"browser"}}
 ```
 
 ```json
-{"ok":true,"data":{"revision":14,"config_revision":3,"schema_revision":2,"values":{"sites":["7d2c4008-c814-4511-b940-a05fd07fca09"],"provider_id":"plugin:org.example.checkin/checkin","interval_secs":86400,"transport":"browser"}}}
+{"ok":true,"data":{"revision":14,"config_revision":3,"schema_revision":"abc123","tasks":[{"task_id":"check-in","binding_id":"8dbeba91-291e-418e-8dd2-fa4154dac97c","definition_revision":6}],"values":{"sites":["7d2c4008-c814-4511-b940-a05fd07fca09"],"provider_id":"plugin:org.example.checkin/checkin","interval_secs":86400,"transport":"browser"}}}
 ```
 
 同一 schema 的非法间隔返回400，不自动改成默认间隔：

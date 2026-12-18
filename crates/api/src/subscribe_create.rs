@@ -100,12 +100,21 @@ pub(crate) fn create(
 /// Persist its Jobs intent now so it can be synchronized outside that guard.
 pub(crate) fn create_followup_with_pending_jobs(
     store: &crate::Store,
-    incoming: Media,
-    mut subscribe: Subscribe,
-) -> Result<Subscribe, CreateError> {
-    let (_media, creation, _) = stage_store_creation(store, incoming, &mut subscribe, None)?;
-    store.finalize_subscribe_creation(&creation)?;
-    Ok(subscribe)
+    subscribe: &Subscribe,
+) -> Result<(), StoreError> {
+    // Follow the existing Media ID without rewriting its catalog identity from
+    // an old Media object. The Store handles references and overlap atomically
+    // at the boundaries of each database.
+    let previous = crate::up_next_dismissed::clear_dismissed_media(
+        store,
+        subscribe.user_id,
+        subscribe.media_id,
+    )?;
+    if let Err(error) = store.insert_nonoverlapping_subscribe(subscribe) {
+        restore_if_dismissed(store, subscribe.user_id, subscribe.media_id, previous);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn stage_store_creation(

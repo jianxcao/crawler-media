@@ -225,7 +225,7 @@ function consentServer(t: TestContext, updating = true) {
     if (path === "plugins/cm.checkin") return jsonResp({ ...installed, task_count: server.tasks.length });
     if (path === "plugins/cm.checkin/config") return jsonResp({
       plugin_id: installed.id, revision: installed.revision, config_revision: installed.config_revision,
-      values: { interval_secs: 3600 }, schema_revision: "s1",
+      values: { interval_secs: 3600 }, tasks: [], schema_revision: "s1",
     });
     if (path === "plugin-reauth") return jsonResp({ reauth_token: "token-" + payload.purpose });
     if (path === "plugin-uploads") return jsonResp({

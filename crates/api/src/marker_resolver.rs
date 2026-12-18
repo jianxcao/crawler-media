@@ -58,26 +58,21 @@ pub(crate) fn unit_marker(
     store: &crate::Store,
     row: &FileCoverage,
     unit: UnitKey,
-) -> Option<StoredFileMarker> {
-    store
-        .library_read_snapshot(|store| unit_marker_on(store, row, unit))
-        .ok()
-        .flatten()
+) -> Result<Option<StoredFileMarker>, store::StoreError> {
+    store.library_read_snapshot(|store| unit_marker_on(store, row, unit))?
 }
 
 fn unit_marker_on(
     store: &store::LibraryConnection<'_>,
     row: &FileCoverage,
     unit: UnitKey,
-) -> Option<StoredFileMarker> {
+) -> Result<Option<StoredFileMarker>, store::StoreError> {
     if !row.units.contains(&unit) {
-        return None;
+        return Ok(None);
     }
-    store
-        .get_file_marker(row.file.file_id, unit)
-        .ok()
-        .flatten()
-        .filter(|marker| marker.version == row.file.version)
+    Ok(store
+        .get_file_marker(row.file.file_id, unit)?
+        .filter(|marker| marker.version == row.file.version))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -105,15 +100,13 @@ pub fn stored_item_chapters(
     if !row.units.contains(&unit) {
         return Ok(Vec::new());
     }
-    let mut chapters = store
-        .get_cached_chapters(&row.file.file_id.to_string())?
-        .unwrap_or_default();
-    let marker = store
-        .get_file_marker(row.file.file_id, unit)?
-        .filter(|marker| marker.version == row.file.version);
-    append_marker_chapters(&mut chapters, marker.as_ref(), row.file.duration_ms);
-    chapters.sort_by_key(|chapter| chapter.start_ms);
-    Ok(chapters)
+    let cached = store.get_cached_chapters(&row.file.file_id.to_string())?;
+    let marker = unit_marker_on(store, row, unit)?;
+    Ok(project_chapters(
+        cached,
+        marker.as_ref(),
+        row.file.duration_ms,
+    ))
 }
 
 /// Clear persisted results for one mapped unit, then resolve it again.
@@ -169,7 +162,9 @@ fn clear_for_refresh(
                             store
                                 .clear_cached_chapters(&row.file.file_id.to_string())
                                 .map_err(|error| ChapterRefreshError::Storage(error.to_string()))?;
-                            if !unit_marker_on(store, row, unit).is_some_and(|marker| marker.locked)
+                            if !unit_marker_on(store, row, unit)
+                                .map_err(|error| ChapterRefreshError::Storage(error.to_string()))?
+                                .is_some_and(|marker| marker.locked)
                             {
                                 store.delete_file_marker(row.file.file_id, unit).map_err(
                                     |error| ChapterRefreshError::Storage(error.to_string()),
@@ -355,7 +350,7 @@ fn overlay_latest_unit_marker(
     unit: UnitKey,
     chapters: &mut Vec<ChapterMarker>,
 ) {
-    if let Some(latest) = unit_marker(store, row, unit) {
+    if let Ok(Some(latest)) = unit_marker(store, row, unit) {
         let duration_ms = store
             .file_coverage_by_id(row.file.file_id)
             .ok()
@@ -406,7 +401,10 @@ fn publish_resolved(
         }
     }
     // Publications made during HTTP keep their priority, including a new manual lock.
-    let markers = if unit_marker_on(store, row, unit).is_none() {
+    let markers = if unit_marker_on(store, row, unit)
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
         output.markers.as_slice()
     } else {
         &[]
@@ -439,7 +437,7 @@ fn snapshot(
         .get_cached_chapters(&row.file.file_id.to_string())
         .ok()
         .flatten();
-    let existing_marker = unit_marker(&store, row, unit);
+    let existing_marker = unit_marker(&store, row, unit).ok().flatten();
     let duration_ms = store
         .file_coverage_by_id(row.file.file_id)
         .ok()
@@ -610,7 +608,19 @@ fn marker_from_chapter_ranges(
     })
 }
 
-pub(crate) fn append_marker_chapters(
+/// Combine physical and formal chapters without modifying either persisted source.
+pub(crate) fn project_chapters(
+    cached: Option<Vec<ChapterMarker>>,
+    marker: Option<&StoredFileMarker>,
+    duration_ms: Option<i64>,
+) -> Vec<ChapterMarker> {
+    let mut chapters = cached.unwrap_or_default();
+    append_marker_chapters(&mut chapters, marker, duration_ms);
+    chapters.sort_by_key(|chapter| chapter.start_ms);
+    chapters
+}
+
+fn append_marker_chapters(
     chapters: &mut Vec<ChapterMarker>,
     marker: Option<&StoredFileMarker>,
     duration_ms: Option<i64>,

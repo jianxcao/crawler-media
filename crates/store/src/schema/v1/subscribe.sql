@@ -8,6 +8,23 @@ CREATE INDEX pending_downloads_sub_state_idx ON pending_downloads(subscribe_id,s
 
 CREATE INDEX subscribes_jobs_sync ON subscribes(id) WHERE jobs_sync_pending=1;
 
+-- A Subscribe state transition and its unfulfilled side effects commit together.
+CREATE TABLE subscribe_completion_pending(
+  subscribe_id TEXT PRIMARY KEY NOT NULL REFERENCES subscribes(id) ON DELETE CASCADE,
+  event_id TEXT NOT NULL UNIQUE,
+  policy_revision INTEGER NOT NULL,
+  media_id TEXT NOT NULL,
+  library_id TEXT,
+  season INTEGER,
+  episode_from INTEGER,
+  episode_to INTEGER,
+  catalog_revision INTEGER,
+  catalog_tmdb_id TEXT,
+  ready_at_ms INTEGER NOT NULL,
+  CHECK((catalog_revision IS NULL)=(catalog_tmdb_id IS NULL))
+);
+CREATE INDEX subscribe_completion_due ON subscribe_completion_pending(ready_at_ms,subscribe_id);
+
 CREATE TABLE subscribe_jobs_cleanup(id TEXT PRIMARY KEY NOT NULL,generation TEXT NOT NULL);
 
 CREATE TABLE subscribe_reference_ops(epoch INTEGER PRIMARY KEY AUTOINCREMENT,subscribe_id TEXT NOT NULL,generation TEXT NOT NULL UNIQUE,media_id TEXT NOT NULL,release_mode TEXT NOT NULL CHECK(release_mode IN ('ordinary','compensate')),compensation_json TEXT,state TEXT NOT NULL CHECK(state IN ('creating','retained','committed','aborting','releasing','done')));

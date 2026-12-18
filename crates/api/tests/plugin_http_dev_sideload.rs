@@ -503,7 +503,7 @@ async fn config_options_and_attributed_put_config_reject_draining_and_disabled_p
                 ("x-plugin-package", pg_hash.as_str()),
                 ("x-plugin-generation", pg_gen.as_str()),
             ],
-            Some(json!({ "schema_revision": "1", "values": {} })),
+            Some(json!({ "schema_revision": "1", "values": {}, "expected_tasks": [] })),
         ))
         .await;
     assert_err(st_put, &b_put, StatusCode::FORBIDDEN, "plugin.not_enabled");

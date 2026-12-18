@@ -94,16 +94,6 @@ async fn boost_disabled_downloader_returns_unavailable_disk_and_skips_submission
 
     // 2. Configuring `cm.boost` with disabled `downloader_id` must reject/skip boost cycle
     let site_id = env.insert_site("R9-Boost-Site");
-    let (_, _, cfg_get) = env
-        .send(req_json(
-            "GET",
-            "/api/v1/plugins/cm.boost/config",
-            Some(TOKEN),
-            &[],
-            None,
-        ))
-        .await;
-    let srev = cfg_get["data"]["schema_revision"].as_str().unwrap();
     let rev_pre = env.get_plugin_rev("cm.boost").await;
     let (st_dis, _, b_dis) = env
         .send(req_json(
@@ -119,7 +109,18 @@ async fn boost_disabled_downloader_returns_unavailable_disk_and_skips_submission
         .await;
     assert_ok(st_dis, &b_dis, StatusCode::ACCEPTED);
 
-    let rev0 = env.get_plugin_rev("cm.boost").await;
+    let (cfg_status, _, cfg_get) = env
+        .send(req_json(
+            "GET",
+            "/api/v1/plugins/cm.boost/config",
+            Some(TOKEN),
+            &[],
+            None,
+        ))
+        .await;
+    let cfg = assert_ok(cfg_status, &cfg_get, StatusCode::OK);
+    let srev = cfg["schema_revision"].as_str().unwrap();
+    let rev0 = cfg["revision"].as_i64().unwrap();
     let (st_cfg, _, b_cfg) = env
         .send(req_json(
             "PUT",
@@ -131,6 +132,7 @@ async fn boost_disabled_downloader_returns_unavailable_disk_and_skips_submission
             ],
             Some(json!({
                 "schema_revision": srev,
+                "expected_tasks": cfg["tasks"],
                 "values": {
                     "downloader_id": disabled_dl.to_string(),
                     "sites": [site_id.to_string()],

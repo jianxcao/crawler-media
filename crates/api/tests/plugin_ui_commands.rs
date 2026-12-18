@@ -624,7 +624,7 @@ async fn enabled_config_not_editable_put_409_and_checkin_invalid_config_400() {
             ],
             Some(json!({
                 "schema_revision": schema_rev,
-                "values": { "interval_secs": 7200 }
+                "expected_tasks": cfg["tasks"], "values": { "interval_secs": 7200 }
             })),
         ))
         .await;
@@ -661,6 +661,7 @@ async fn enabled_config_not_editable_put_409_and_checkin_invalid_config_400() {
             ],
             Some(json!({
                 "schema_revision": schema_rev,
+                "expected_tasks": env.config_task_revisions("cm.checkin").await,
                 "values": { "interval_secs": 10, "transport": "ftp", "sites": [] }
             })),
         ))
@@ -706,8 +707,7 @@ async fn checkin_config_update_syncs_interval_secs_to_task_binding() {
         cfg["revision"].as_i64().unwrap(),
         cfg["schema_revision"].as_str().unwrap(),
     );
-    let put_body =
-        json!({ "schema_revision": srev, "values": { "interval_secs": 7200, "sites": [] } });
+    let put_body = json!({ "schema_revision": srev, "expected_tasks": cfg["tasks"], "values": { "interval_secs": 7200, "sites": [] } });
     let (st_ok, _, b_ok) = env
         .send(req_json(
             "PUT",
@@ -750,6 +750,7 @@ async fn checkin_config_update_syncs_interval_secs_to_task_binding() {
     let rev_after = env.get_plugin_rev("cm.checkin").await;
     let over_body = json!({
         "schema_revision": srev,
+        "expected_tasks": env.config_task_revisions("cm.checkin").await,
         "values": { "interval_secs": 172_800, "sites": [] }
     });
     let (st_over, _, b_over) = env

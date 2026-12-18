@@ -52,7 +52,7 @@ export function task(id: string, enabled = true, interval: number | null = 3600)
 export function liveServer(t: TestContext) {
   const server = {
     detail: makeDetail(),
-    values: { name: "original" },
+    values: { name: "original" } as { name: string; interval_secs?: number },
     tasks: [task("check-in"), task("disabled", false)],
     pageSize: 50,
     truncateSnapshot: false,
@@ -76,6 +76,14 @@ export function liveServer(t: TestContext) {
     changedEvents: 0,
   };
   const { detail } = server;
+  const taskRevisions = () => server.tasks.map((item) => ({
+    task_id: item.id, binding_id: item.binding_id, definition_revision: item.definition_revision,
+  }));
+  const matchesTaskRevisions = (expected: ReturnType<typeof taskRevisions>) =>
+    expected.length === server.tasks.length && taskRevisions().every(
+      (item) => expected.some((row) => row.task_id === item.task_id &&
+        row.binding_id === item.binding_id && row.definition_revision === item.definition_revision),
+    );
   const config = (task_revision_change?: {
     task_id: string; binding_id: string; previous_definition_revision: number; definition_revision: number;
   }) => jsonResp({
@@ -84,6 +92,7 @@ export function liveServer(t: TestContext) {
     config_revision: detail.config_revision,
     schema_revision: "schema-1",
     values: server.values,
+    tasks: taskRevisions(),
     task_revision_change,
   });
   const error = (status: number, message: string) => Response.json(
@@ -119,6 +128,7 @@ export function liveServer(t: TestContext) {
         schema_revision: "schema-1",
         schema: { type: "object", properties: {
           name: { type: "string", title: "名称" },
+          interval_secs: { type: "integer", title: "周期" },
         } },
       });
       if (path === "/tasks") {
@@ -160,6 +170,7 @@ export function liveServer(t: TestContext) {
     if (method === "PUT" && path === "/config") {
       server.putHeaders = headers;
       if (detail.enabled) return error(409, "插件未停用");
+      if (body.expected_tasks && !matchesTaskRevisions(body.expected_tasks)) return error(409, "插件任务已变更");
       if (server.validationError) return error(400, server.validationError);
       server.values = body.values;
       detail.revision += 1;

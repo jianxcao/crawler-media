@@ -254,6 +254,7 @@ async fn configure_checkin_site_a_and_enable_task(env: &HttpEnv, site_a: SiteId)
             ],
             Some(json!({
                 "schema_revision": cfg["schema_revision"],
+                "expected_tasks": cfg["tasks"],
                 "values": { "site_id": site_a.to_string() }
             })),
         ))

@@ -341,7 +341,11 @@ fn acknowledge_ordinary_scan(
     );
     assert!(
         store
-            .ack_scan_probe_obligation_for_work(&receipt, Some("round30-ordinary"))
+            .ack_scan_probe_obligation_for_work(
+                &receipt,
+                Some("round30-ordinary"),
+                store::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
     assert!(

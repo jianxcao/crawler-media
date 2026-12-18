@@ -222,7 +222,7 @@ fn insert_tv_with_failed_outro(
     tv_root: &std::path::Path,
     index: usize,
     failures: i64,
-) {
+) -> FileCoverage {
     let store = fix.state.store();
     let path = tv_root.join(format!("Show.S01E{index:02}.mkv"));
     std::fs::write(&path, b"tv-bytes").unwrap();
@@ -330,6 +330,210 @@ fn insert_tv_with_failed_outro(
                 .unwrap()
         );
     }
+    row
+}
+
+struct PlayingTv {
+    fix: PresenceFixture,
+    row: FileCoverage,
+    job_id: String,
+}
+
+fn playing_tv_with_pending_scan() -> PlayingTv {
+    use api::probe_manager::policy::ProbeRequestResult;
+    let fix = fixture_without_workers();
+    let store = fix.state.store();
+    let root = fix.dir.path().join("playing-tv");
+    std::fs::create_dir_all(&root).unwrap();
+    let lib = store
+        .create_library(
+            MediaKind::Tv,
+            "Playing TV",
+            &[root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap();
+    store
+        .set_library_intro_settings(&lib.id, true, true)
+        .unwrap();
+    let row = insert_tv_with_failed_outro(&fix, &root, 0, 0);
+    let id = ledger_id(&row);
+    let source = &row.file.version.source_version;
+    store
+        .put_file_meta_versioned(&id, &library::Tracks::default(), Some(source), None)
+        .unwrap();
+    let ProbeRequestResult::Queued { job_id } = fix
+        .state
+        .probe
+        .request_probe(&row, ProbeRequestOrigin::Playback)
+        .unwrap()
+    else {
+        panic!("the selected file needs media information");
+    };
+    assert!(
+        store
+            .start_probe_unit(&job_id, &id, store::ProbeDispatchStage::Metadata)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_probe_job(&job_id).unwrap().unwrap().kind,
+        "media_probe"
+    );
+    PlayingTv { fix, row, job_id }
+}
+
+#[tokio::test]
+async fn tv_scan_waits_for_fingerprint_after_playback() {
+    let PlayingTv {
+        mut fix,
+        row,
+        job_id,
+    } = playing_tv_with_pending_scan();
+    let store = fix.state.store();
+    let id = ledger_id(&row);
+    let source = &row.file.version.source_version;
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        0,
+        "metadata-only playback cannot cover the scan's fingerprint obligation",
+    );
+    assert_eq!(store.scan_probe_obligations(10).unwrap().len(), 1);
+
+    store
+        .put_file_meta_versioned(
+            &id,
+            &library::Tracks {
+                video: Some(Default::default()),
+                ..Default::default()
+            },
+            Some(source),
+            Some(2_400_000),
+        )
+        .unwrap();
+    store.finish_probe_unit(&job_id, &id, true, None).unwrap();
+    // The replacement dispatcher has no in-memory playback ownership.
+    fix.state.probe = std::sync::Arc::new(ProbeManager::new(store.clone()).unwrap());
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    let unit = store.active_probe_unit_for_ledger(&id).unwrap().unwrap();
+    assert_eq!(
+        store.get_probe_job(&unit.job_id).unwrap().unwrap().kind,
+        "fingerprint_probe"
+    );
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tv_scan_preserves_pending_work_when_metadata_playback_fails() {
+    let PlayingTv {
+        mut fix,
+        row,
+        job_id,
+    } = playing_tv_with_pending_scan();
+    let store = fix.state.store();
+    let id = ledger_id(&row);
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.scan_probe_obligations(10).unwrap().len(), 1);
+    store
+        .finish_probe_unit(&job_id, &id, false, Some("synthetic read failure"))
+        .unwrap();
+    fix.state.probe = std::sync::Arc::new(ProbeManager::new(store.clone()).unwrap());
+
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    let unit = store.active_probe_unit_for_ledger(&id).unwrap().unwrap();
+    assert_ne!(unit.job_id, job_id);
+    assert!(
+        unit.force_fingerprint,
+        "the next task must own metadata and fingerprinting"
+    );
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tv_scan_can_use_playback_metadata_after_automatic_fingerprinting_is_disabled() {
+    let PlayingTv { fix, row, job_id } = playing_tv_with_pending_scan();
+    let store = fix.state.store();
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        0
+    );
+    store
+        .set_library_intro_settings(&row.file.library_id.to_string(), true, false)
+        .unwrap();
+
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+    assert_eq!(
+        store
+            .active_probe_unit_for_ledger(&ledger_id(&row))
+            .unwrap()
+            .unwrap()
+            .job_id,
+        job_id
+    );
+}
+
+#[tokio::test]
+async fn tv_scan_can_use_playback_metadata_with_a_complete_short_file_fingerprint() {
+    let PlayingTv { fix, row, job_id } = playing_tv_with_pending_scan();
+    let store = fix.state.store();
+    let id = ledger_id(&row);
+    // The worker has published current, short media information, but has not
+    // yet ended. Its previously saved intro now proves complete coverage: a
+    // two-minute file does not need a distinct outro sample.
+    store
+        .put_file_meta_versioned(
+            &id,
+            &library::Tracks {
+                video: Some(Default::default()),
+                ..Default::default()
+            },
+            Some(&row.file.version.source_version),
+            Some(120_000),
+        )
+        .unwrap();
+
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        1,
+    );
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+    assert_eq!(
+        store
+            .active_probe_unit_for_ledger(&id)
+            .unwrap()
+            .unwrap()
+            .job_id,
+        job_id
+    );
+    assert_eq!(store.fingerprint_queue_counts().unwrap().total_pending, 0);
 }
 
 #[tokio::test]

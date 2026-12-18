@@ -1,6 +1,6 @@
 use super::ProbeManager;
 use super::policy::{ProbeRequestOrigin, ProbeRequestResult};
-use store::ProbeStage;
+use store::{ProbeRetryCursor, ProbeStage};
 
 enum RetryDispatch {
     Queued,
@@ -20,9 +20,9 @@ impl ProbeManager {
     /// Candidates are claimed transactionally (leased) in deadline order and
     /// classified before they count against `limit`: superseded contexts and
     /// stages no longer needed are retired durably; current ones are queued once
-    /// per file. Skipped leases stay held only for the current call so they
-    /// cannot consume its window repeatedly; total work is bounded by
-    /// `limit * SCAN_BUDGET_FACTOR` rows.
+    /// per file. Skipped leases stay held only for the current call. If they
+    /// exhaust its bounded budget, the next tick starts after the last row so
+    /// an ineligible prefix cannot indefinitely starve newer stages.
     pub fn dispatch_due(&self, now_ms: i64, limit: usize) -> Result<usize, store::StoreError> {
         let mut queued = 0usize;
         let mut scanned = 0usize;
@@ -32,6 +32,12 @@ impl ProbeManager {
         // batch's slots, then release them only if we still own the claim.
         let mut skipped = Vec::new();
         let mut seen_files = std::collections::HashSet::new();
+        if limit == 0 {
+            return Ok(0);
+        }
+        let mut after = self.retry_cursor.lock().clone();
+        let mut can_wrap = after.is_some();
+        let mut attempted = false;
         let result = (|| {
             while queued < limit && scanned < budget {
                 let metadata = !self.background_is_paused();
@@ -39,6 +45,7 @@ impl ProbeManager {
                 if !metadata && !fingerprint {
                     break;
                 }
+                attempted = true;
                 let batch = self.store.library_write(|store| {
                     store.claim_due_probe_stages_for_queues(
                         now_ms,
@@ -46,12 +53,24 @@ impl ProbeManager {
                         (limit - queued).min(budget - scanned),
                         metadata,
                         fingerprint,
+                        after.as_ref(),
                     )
                 })?;
                 if batch.is_empty() {
+                    if can_wrap {
+                        after = None;
+                        can_wrap = false;
+                        continue;
+                    }
                     break;
                 }
                 scanned += batch.len();
+                after = batch.last().and_then(|stage| {
+                    Some(ProbeRetryCursor {
+                        next_retry_at_ms: stage.next_retry_at_ms?,
+                        key: stage.key.clone(),
+                    })
+                });
                 for stage in batch {
                     if seen_files.contains(&stage.key.ledger_id) {
                         skipped.push(stage.key);
@@ -69,6 +88,13 @@ impl ProbeManager {
             }
             Ok(queued)
         })();
+        if attempted && result.is_ok() {
+            *self.retry_cursor.lock() = if scanned >= budget && queued < limit {
+                after
+            } else {
+                None
+            };
+        }
         if skipped.is_empty() {
             return result;
         }

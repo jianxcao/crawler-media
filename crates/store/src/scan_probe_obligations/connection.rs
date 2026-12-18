@@ -240,25 +240,45 @@ impl crate::LibraryConnection<'_> {
         &self,
         obligation: &ScanProbeObligation,
         job_id: Option<&str>,
+        fingerprint: ScanProbeFingerprint,
     ) -> Result<bool, StoreError> {
         let tx = crate::write_tx(self.library)?;
         let file_id = obligation.ledger_id.to_string();
         let changed = tx.execute(
             "DELETE FROM file_probe_obligations
              WHERE file_id = ?1 AND created_at_ms = ?2 AND reason = ?3
-               AND EXISTS (SELECT 1 FROM library_files f
-                           WHERE f.file_id = ?1 AND f.missing_at IS NULL)
                AND EXISTS (
-                   SELECT 1 FROM probe_job_units u JOIN probe_jobs j ON j.id = u.job_id
-                   WHERE u.file_id = ?1 AND (
-                       (?4 IS NOT NULL AND u.job_id = ?4
-                        AND u.status IN ('queued', 'running', 'succeeded', 'failed', 'partial')
-                        AND j.status IN ('queued', 'running', 'succeeded', 'failed', 'partial'))
-                       OR (?4 IS NULL AND u.status IN ('queued', 'running')
-                           AND j.status IN ('queued', 'running'))
-                   )
+                   SELECT 1 FROM probe_job_units u
+                   JOIN probe_jobs j ON j.id = u.job_id
+                   JOIN library_files f ON f.file_id = u.file_id
+                   JOIN libraries l ON l.library_id = f.library_id
+                   WHERE u.file_id = ?1 AND f.missing_at IS NULL
+                     AND u.file_revision = f.file_revision AND u.source_version = f.source_version
+                     AND json_extract(u.analysis_context_json, '$.marker_target_retired') IS NULL
+                     AND j.media_id = f.media_id
+                     AND (f.kind = 'tv' AND l.detect_intros <> 0 AND l.enable_fingerprint <> 0
+                          AND (SELECT COUNT(*) FROM library_file_units lu
+                               WHERE lu.file_id = f.file_id) = 1) = ?5
+                     AND (?6 = 0 OR u.stage IN ('fingerprint', 'analysis') OR (
+                         u.stage = 'metadata' AND u.status IN ('queued', 'running')
+                         AND (u.force_fingerprint <> 0 OR j.kind IN ('marker_refresh', 'fingerprint_probe'))
+                     ))
+                     AND (
+                         (?4 IS NOT NULL AND u.job_id = ?4
+                          AND u.status IN ('queued', 'running', 'succeeded', 'failed', 'partial')
+                          AND j.status IN ('queued', 'running', 'succeeded', 'failed', 'partial'))
+                         OR (?4 IS NULL AND u.status IN ('queued', 'running')
+                             AND j.status IN ('queued', 'running'))
+                     )
                )",
-            params![file_id, obligation.created_at_ms, obligation.reason, job_id],
+            params![
+                file_id,
+                obligation.created_at_ms,
+                obligation.reason,
+                job_id,
+                fingerprint != ScanProbeFingerprint::NotRequired,
+                fingerprint == ScanProbeFingerprint::Required,
+            ],
         )?;
         if changed > 0 {
             crate::probe_tasks::record_scan_metadata_ack(&tx, &file_id, job_id)?;

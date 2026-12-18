@@ -82,9 +82,11 @@ fn round1_audit_forced_item_refresh_transfers_scan_ack_and_respects_pause_epoch(
         .expect("armed scan probe obligation should be listed");
     assert!(
         store
-            .library_write(
-                |db| db.ack_scan_probe_obligation_for_work(&obligation, Some("dormant-scan"))
-            )
+            .library_write(|db| db.ack_scan_probe_obligation_for_work(
+                &obligation,
+                Some("dormant-scan"),
+                store::ScanProbeFingerprint::NotRequired
+            ))
             .unwrap()
     );
 

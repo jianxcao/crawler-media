@@ -6,10 +6,12 @@ use plugin_package::PluginManifest;
 use serde::Deserialize;
 use store::Store;
 use store::plugins::{
-    PluginCommandCause, PluginGrantScope, PluginLifecycle, PluginReconciliationOutcome,
-    PluginRecord, PluginStateAuthority, PluginSubject, PluginTaskBinding, PluginTaskDefinition,
+    PluginCommandCause, PluginError, PluginGrantScope, PluginLifecycle,
+    PluginReconciliationOutcome, PluginRecord, PluginStateAuthority, PluginSubject,
+    PluginTaskBinding, PluginTaskDefinition,
 };
 
+use super::task_ops::validate_task_declared_and_input_sync;
 use super::tasks::sync_task_binding_with_handles;
 use crate::JobsWriter;
 use crate::management::ApiState;
@@ -221,19 +223,47 @@ fn execute_schedule_set(
             };
         }
     };
-    let expected_rev = req
+    let expected_rev = existing.as_ref().map_or(0, |b| b.definition_revision);
+    if req
         .expected_revision
-        .unwrap_or_else(|| existing.as_ref().map_or(0, |b| b.definition_revision));
+        .is_some_and(|revision| revision != expected_rev)
+    {
+        return ExternalEffectStep::Rejected {
+            phase: "binding-conflict".into(),
+        };
+    }
     let public_config = existing
         .as_ref()
         .map(|b| b.definition.public_config.clone())
         .unwrap_or_else(|| serde_json::json!({}));
+    if req.enabled
+        && let Err(err) = validate_task_declared_and_input_sync(
+            store.data_dir(),
+            &version,
+            &req.task_id,
+            &public_config,
+            false,
+        )
+    {
+        let (_, code) = err.status_and_code();
+        tracing::warn!(plugin_id, task_id = %req.task_id, code, "scheduled plugin task input rejected");
+        return ExternalEffectStep::Rejected {
+            phase: "invalid-task-input".into(),
+        };
+    }
     let def = PluginTaskDefinition {
         enabled: req.enabled,
         interval_secs: Some(req.interval_secs),
         public_config,
     };
-    let saved = match store.save_plugin_task_binding(&plugin, &req.task_id, expected_rev, &def) {
+    let expected_binding = existing.as_ref().map(|binding| binding.binding_id);
+    let saved = match store.app_write(|app| {
+        let binding = app.get_plugin_task_binding(plugin_id, &req.task_id)?;
+        if binding.as_ref().map(|row| row.binding_id) != expected_binding {
+            return Err(PluginError::Conflict.into());
+        }
+        app.save_plugin_task_binding(&plugin, &req.task_id, expected_rev, &def)
+    }) {
         Ok(b) => b,
         Err(_) => {
             return ExternalEffectStep::Rejected {

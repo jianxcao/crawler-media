@@ -78,6 +78,13 @@ pub struct ProbeStageKey {
     pub stage: ProbeStage,
 }
 
+/// Strict lower bound in the same order as due-stage admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeRetryCursor {
+    pub next_retry_at_ms: i64,
+    pub key: ProbeStageKey,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProbeStageState {
     pub key: ProbeStageKey,
@@ -138,8 +145,7 @@ impl Store {
         self.with_library_write(|db| db.claim_due_probe_stages(now_ms, lease_ms, limit))
     }
 
-    /// Retire one stage row (superseded context, or no longer needed). Deleting
-    /// it makes a late worker's job+context CAS miss, and a restart cannot revive it.
+    /// Claim the selected queues' due stages strictly after the previous page.
     pub fn claim_due_probe_stages_for_queues(
         &self,
         now_ms: i64,
@@ -147,12 +153,22 @@ impl Store {
         limit: usize,
         metadata: bool,
         fingerprint: bool,
+        after: Option<&ProbeRetryCursor>,
     ) -> Result<Vec<ProbeStageState>, StoreError> {
         self.with_library_write(|db| {
-            db.claim_due_probe_stages_for_queues(now_ms, lease_ms, limit, metadata, fingerprint)
+            db.claim_due_probe_stages_for_queues(
+                now_ms,
+                lease_ms,
+                limit,
+                metadata,
+                fingerprint,
+                after,
+            )
         })
     }
 
+    /// Retire one stage row (superseded context, or no longer needed). Deleting
+    /// it makes a late worker's job+context CAS miss, and a restart cannot revive it.
     pub fn retire_probe_stage(&self, key: &ProbeStageKey) -> Result<bool, StoreError> {
         self.with_library_write(|db| db.retire_probe_stage(key))
     }

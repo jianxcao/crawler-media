@@ -394,7 +394,7 @@ test("PluginConfigHost refuses federation remote and stays read-only while drain
               revision: 4,
               config_revision: 1,
               schema_revision: "s1",
-              values: { note: "hello" },
+              tasks: [], values: { note: "hello" },
             },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },

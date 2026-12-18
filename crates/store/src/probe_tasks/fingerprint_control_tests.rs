@@ -220,6 +220,7 @@ fn cancelling_queued_fingerprint_preserves_acknowledged_metadata_without_optiona
                 .ack_scan_probe_obligation_for_work(
                     &obligation,
                     (kind == "media_probe").then_some("original"),
+                    crate::ScanProbeFingerprint::NotRequired
                 )
                 .unwrap()
         );
@@ -317,7 +318,11 @@ fn cancelling_queued_fingerprint_preserves_unacknowledged_obligation_without_sta
     );
     assert!(
         !store
-            .ack_scan_probe_obligation_for_work(&stale, Some("explicit"))
+            .ack_scan_probe_obligation_for_work(
+                &stale,
+                Some("explicit"),
+                crate::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
     assert_eq!(
@@ -374,7 +379,11 @@ fn cancelling_queued_fingerprint_does_not_duplicate_current_metadata() {
     let obligation = arm_scan_receipt(&store, file, 1000, "publish");
     assert!(
         store
-            .ack_scan_probe_obligation_for_work(&obligation, Some("already-described"))
+            .ack_scan_probe_obligation_for_work(
+                &obligation,
+                Some("already-described"),
+                crate::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
     assert_eq!(
@@ -416,7 +425,11 @@ fn create_round30_scan_job(store: &Store, media: MediaId, file: &str, acknowledg
     if acknowledge {
         assert!(
             store
-                .ack_scan_probe_obligation_for_work(&receipt, Some("scan-ordinary"))
+                .ack_scan_probe_obligation_for_work(
+                    &receipt,
+                    Some("scan-ordinary"),
+                    crate::ScanProbeFingerprint::NotRequired
+                )
                 .unwrap()
         );
     }

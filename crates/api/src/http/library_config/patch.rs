@@ -184,11 +184,14 @@ fn enqueue_library_auto_fingerprints_blocking(
     };
     let mut cursor = None;
     let mut queued = 0usize;
-    loop {
-        if lease.control().is_cancelled()
+    let interrupted = || {
+        lease.control().is_cancelled()
+            || state.library_work.is_cancelled(&lib_str)
             || !state.instance_writable()
-            || !state.store.library_accepts_work(&lib_str).unwrap_or(false)
-        {
+            || state.job_loop_control().is_stopping()
+    };
+    'pages: loop {
+        if interrupted() {
             break;
         }
         let still_enabled = state
@@ -213,8 +216,8 @@ fn enqueue_library_auto_fingerprints_blocking(
         cursor = page.last().map(|row| row.file.file_id);
         let has_more = page.len() == 100;
         for row in page {
-            if lease.control().is_cancelled() || !state.instance_writable() {
-                break;
+            if interrupted() {
+                break 'pages;
             }
             if row.file.publication != domain::FilePublication::Published
                 || row.file.presence != domain::FilePresence::Present
@@ -233,7 +236,36 @@ fn enqueue_library_auto_fingerprints_blocking(
     if queued > 0 {
         tracing::info!(%library_id, queued, "媒体库已开启片头片尾探测，已将未检测剧集加入独立片头片尾队列");
     }
+    if interrupted() {
+        return interrupted_pass(state, &lib_str);
+    }
     AutoFingerprintPass::Finished
+}
+
+fn interrupted_pass(state: &ApiState, library_id: &str) -> AutoFingerprintPass {
+    if !state.instance_writable() || state.job_loop_control().is_stopping() {
+        return AutoFingerprintPass::Finished;
+    }
+    // A cancelled lease may outlive the operation that interrupted it. Retry
+    // the same accepted pass if the Library and both switches are still live,
+    // even when the reconfiguration already cleared its registry block.
+    let still_enabled = state.store.library_read_snapshot(|store| {
+        Ok::<_, StoreError>(
+            store.library_accepts_work(library_id)?
+                && store
+                    .get_library(library_id)?
+                    .is_some_and(|library| library.detect_intros && library.enable_fingerprint),
+        )
+    });
+    match still_enabled {
+        Ok(Ok(true)) => AutoFingerprintPass::Reconfiguring,
+        Ok(Ok(false)) => AutoFingerprintPass::Finished,
+        Ok(Err(error)) | Err(error) => {
+            tracing::warn!(%library_id, %error, "重配置后无法确认自动片头片尾开关");
+            // Reacquisition will recheck both lifecycle and switch state.
+            AutoFingerprintPass::Reconfiguring
+        }
+    }
 }
 
 fn patch_error(state: &ApiState, id: &str, error: StoreError) -> StorageOperationError {

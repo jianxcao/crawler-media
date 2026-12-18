@@ -303,7 +303,7 @@ def register_cases(registry: SuiteRegistry) -> None:
         cfg = ctx.call_phase1("GET", path)
         values = {"profile_label": "fixture", "dry_run": False, "threshold": 0}
         saved = ctx.call_phase1(
-            "PUT", path, json_body={"schema_revision": cfg["schema_revision"], "values": values},
+            "PUT", path, json_body={"schema_revision": cfg["schema_revision"], "expected_tasks": cfg["tasks"], "values": values},
             if_match=str(cfg["revision"]), idempotency_key=uniq("falsy"),
         )
         assert saved["values"] == values
@@ -1056,6 +1056,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             f"/api/v1/plugins/{pkg.plugin_id}/config",
             json_body={
                 "schema_revision": cfg["schema_revision"],
+                "expected_tasks": cfg["tasks"],
                 "values": {"profile_label": "alpha", "dry_run": False, "threshold": 77},
 
             },
@@ -1101,6 +1102,7 @@ def register_cases(registry: SuiteRegistry) -> None:
             f"/api/v1/plugins/{pkg.plugin_id}/config",
             json_body={
                 "schema_revision": cfg["schema_revision"],
+                "expected_tasks": cfg["tasks"],
                 "values": {"profile_label": "beta", "dry_run": True, "threshold": 5},
 
             },

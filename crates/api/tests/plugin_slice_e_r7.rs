@@ -55,7 +55,7 @@ async fn install_and_prepare_v2(env: &HttpEnv, pid: &str, tag: u8) -> (Value, Op
                 ),
                 ("idempotency-key", &format!("r7-cfg-v1-{tag}")),
             ],
-            Some(json!({ "schema_revision": srev, "values": { "mode": "fast" } })),
+            Some(json!({ "schema_revision": srev, "expected_tasks": cfg_get["data"]["tasks"], "values": { "mode": "fast" } })),
         ))
         .await;
     assert_ok(st_cfg, &b_cfg, StatusCode::OK);

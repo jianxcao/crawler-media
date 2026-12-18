@@ -226,7 +226,7 @@ impl crate::LibraryConnection<'_> {
         lease_ms: i64,
         limit: usize,
     ) -> Result<Vec<ProbeStageState>, StoreError> {
-        self.claim_due_probe_stages_for_queues(now_ms, lease_ms, limit, true, true)
+        self.claim_due_probe_stages_for_queues(now_ms, lease_ms, limit, true, true, None)
     }
 
     pub fn claim_due_probe_stages_for_queues(
@@ -236,33 +236,13 @@ impl crate::LibraryConnection<'_> {
         limit: usize,
         metadata: bool,
         fingerprint: bool,
+        after: Option<&ProbeRetryCursor>,
     ) -> Result<Vec<ProbeStageState>, StoreError> {
         if limit == 0 || (!metadata && !fingerprint) {
             return Ok(Vec::new());
         }
         let tx = crate::write_tx(self.library)?;
-        let rows = {
-            let mut stmt = tx.prepare(
-                "SELECT file_id, context_key, stage, status, failure_count, next_retry_at_ms, error_kind, error, active_job_id
-                 FROM probe_stage_state
-                 WHERE status = 'failed' AND next_retry_at_ms IS NOT NULL AND active_job_id IS NULL
-                   AND next_retry_at_ms <= ?1
-                   AND ((?3 AND stage = 'metadata') OR (?4 AND stage IN ('intro', 'outro')))
-                   AND (dispatched_until_ms IS NULL OR dispatched_until_ms <= ?1)
-                 ORDER BY next_retry_at_ms, file_id, context_key, stage
-                 LIMIT ?2",
-            )?;
-            stmt.query_map(
-                params![
-                    now_ms,
-                    i64::try_from(limit).unwrap_or(i64::MAX),
-                    metadata,
-                    fingerprint
-                ],
-                stage_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?
-        };
+        let rows = select_due_probe_stages(&tx, now_ms, limit, metadata, fingerprint, after)?;
         {
             let mut lease = tx.prepare_cached(
                 "UPDATE probe_stage_state SET dispatched_until_ms = ?4
@@ -357,4 +337,51 @@ impl crate::LibraryConnection<'_> {
         )?;
         Ok(())
     }
+}
+
+fn select_due_probe_stages(
+    tx: &rusqlite::Connection,
+    now_ms: i64,
+    limit: usize,
+    metadata: bool,
+    fingerprint: bool,
+    after: Option<&ProbeRetryCursor>,
+) -> Result<Vec<ProbeStageState>, StoreError> {
+    // Keep the indexable tuple bound out of an OR expression: when resuming,
+    // SQLite can seek the new page rather than walking the blocked prefix.
+    let cursor = if after.is_some() {
+        "AND (next_retry_at_ms, file_id, context_key, stage) > (?5, ?6, ?7, ?8)"
+    } else {
+        ""
+    };
+    let mut stmt = tx.prepare_cached(&format!(
+        "SELECT file_id, context_key, stage, status, failure_count, next_retry_at_ms, error_kind, error, active_job_id
+         FROM probe_stage_state
+         WHERE status = 'failed' AND next_retry_at_ms IS NOT NULL AND active_job_id IS NULL
+           AND next_retry_at_ms <= ?1
+           AND ((?3 AND stage = 'metadata') OR (?4 AND stage IN ('intro', 'outro')))
+           AND (dispatched_until_ms IS NULL OR dispatched_until_ms <= ?1)
+           {cursor}
+         ORDER BY next_retry_at_ms, file_id, context_key, stage
+         LIMIT ?2",
+    ))?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut rows = match after {
+        None => stmt.query(params![now_ms, limit, metadata, fingerprint])?,
+        Some(after) => stmt.query(params![
+            now_ms,
+            limit,
+            metadata,
+            fingerprint,
+            after.next_retry_at_ms,
+            after.key.ledger_id,
+            after.key.context_key,
+            after.key.stage.as_str(),
+        ])?,
+    };
+    let mut selected = Vec::new();
+    while let Some(row) = rows.next()? {
+        selected.push(stage_row(row)?);
+    }
+    Ok(selected)
 }
