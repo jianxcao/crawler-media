@@ -113,7 +113,7 @@ export function usePlayerSession({
   const [resume, setResume] = useState<PlaybackWatchState | null>(null);
   const [chapterCache, setChapterCache] = useState<{
     unitKey: string;
-    fileId: string;
+    session: PlaybackSession;
     chapters: PlaybackChapterMark[];
   } | null>(null);
   const [selectedSubtitle, setSelectedSubtitle] = useState<string | null>(null);
@@ -152,7 +152,6 @@ export function usePlayerSession({
     let active = true;
     let attempts = 0;
     let timer: number | null = null;
-    const fileId = session.file_id;
     const playSessionId = session.play_session_id;
     const poll = async () => {
       attempts += 1;
@@ -160,7 +159,7 @@ export function usePlayerSession({
         const result = await fetchPlaybackChapters(playSessionId, apiRef.current);
         if (!active) return;
         if (result.ready) {
-          setChapterCache({ unitKey, fileId, chapters: result.chapters });
+          setChapterCache({ unitKey, session, chapters: result.chapters });
           return;
         }
       } catch {
@@ -176,7 +175,8 @@ export function usePlayerSession({
   }, [apiRef, state.session, unitKey]);
 
   const chapters = useMemo(() => {
-    if (chapterCache?.unitKey === unitKey && chapterCache.fileId === state.session?.file_id) {
+    // A replacement grant can include updated chapters even for the same file.
+    if (chapterCache?.unitKey === unitKey && chapterCache.session === state.session) {
       return chapterCache.chapters;
     }
     return state.session?.chapters ?? [];
