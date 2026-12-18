@@ -93,19 +93,42 @@ fn spawn_library_auto_fingerprint_enqueue(state: ApiState, library_id: domain::L
     }
     let guard = AutoFingerprintEnqueueGuard(library_id);
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        run_auto_fingerprint_enqueue_loop(&state, library_id, guard);
+        let _ = run_auto_fingerprint_enqueue_loop(&state, library_id, guard);
         return;
     };
     handle.spawn(async move {
-        let worker = state.clone();
-        if let Err(error) = state
-            .fs_work
-            .run_to_completion(move || {
-                run_auto_fingerprint_enqueue_loop(&worker, library_id, guard);
-            })
-            .await
-        {
-            tracing::warn!(%library_id, %error, "开启片头片尾后后台补入队任务调度失败");
+        let lib_str = library_id.to_string();
+        let mut guard = guard;
+        loop {
+            if !state.instance_writable() || state.job_loop_control().is_stopping() {
+                return;
+            }
+            // This is accepted background work, not a new foreground request.
+            // A busy filesystem budget delays it; it must not discard it.
+            let reservation = match state.fs_work.reserve_until_available().await {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    tracing::warn!(%library_id, %error, "开启片头片尾后后台补入队准入关闭");
+                    return;
+                }
+            };
+            let worker = state.clone();
+            match reservation
+                .run_to_completion(move || {
+                    run_auto_fingerprint_enqueue_loop(&worker, library_id, guard)
+                })
+                .await
+            {
+                Ok(None) => return,
+                Ok(Some(pending)) => guard = pending,
+                Err(error) => {
+                    tracing::warn!(%library_id, %error, "开启片头片尾后后台补入队任务调度失败");
+                    return;
+                }
+            }
+            // The same PATCH can also own a root or locale reconfiguration.
+            // Wait without holding a filesystem slot the driver needs.
+            state.library_work.wait_reconfiguration(&lib_str).await;
         }
     });
 }
@@ -114,9 +137,14 @@ fn run_auto_fingerprint_enqueue_loop(
     state: &ApiState,
     library_id: domain::LibraryId,
     guard: AutoFingerprintEnqueueGuard,
-) {
+) -> Option<AutoFingerprintEnqueueGuard> {
     loop {
-        enqueue_library_auto_fingerprints_blocking(state, library_id);
+        if matches!(
+            enqueue_library_auto_fingerprints_blocking(state, library_id),
+            AutoFingerprintPass::Reconfiguring
+        ) {
+            return Some(guard);
+        }
         let mut active = AUTO_FINGERPRINT_ENQUEUE_ACTIVE.lock();
         if let Some(rerun_pending) = active.get_mut(&library_id)
             && *rerun_pending
@@ -126,11 +154,19 @@ fn run_auto_fingerprint_enqueue_loop(
         }
         active.remove(&library_id);
         std::mem::forget(guard);
-        return;
+        return None;
     }
 }
 
-fn enqueue_library_auto_fingerprints_blocking(state: &ApiState, library_id: domain::LibraryId) {
+enum AutoFingerprintPass {
+    Finished,
+    Reconfiguring,
+}
+
+fn enqueue_library_auto_fingerprints_blocking(
+    state: &ApiState,
+    library_id: domain::LibraryId,
+) -> AutoFingerprintPass {
     let lib_str = library_id.to_string();
     let lease = match state.library_work.acquire_optional(
         &state.store,
@@ -138,9 +174,12 @@ fn enqueue_library_auto_fingerprints_blocking(state: &ApiState, library_id: doma
         crate::library_lifecycle::LibraryWorkKind::AutomaticDetection,
     ) {
         Ok(lease) => lease,
+        Err(crate::library_lifecycle::BoundedLeaseError::Reconfiguring) => {
+            return AutoFingerprintPass::Reconfiguring;
+        }
         Err(error) => {
             tracing::debug!(%library_id, ?error, "媒体库当前不接受自动片头片尾补入队，跳过");
-            return;
+            return AutoFingerprintPass::Finished;
         }
     };
     let mut cursor = None;
@@ -194,6 +233,7 @@ fn enqueue_library_auto_fingerprints_blocking(state: &ApiState, library_id: doma
     if queued > 0 {
         tracing::info!(%library_id, queued, "媒体库已开启片头片尾探测，已将未检测剧集加入独立片头片尾队列");
     }
+    AutoFingerprintPass::Finished
 }
 
 fn patch_error(state: &ApiState, id: &str, error: StoreError) -> StorageOperationError {

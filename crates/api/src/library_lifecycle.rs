@@ -375,13 +375,17 @@ impl LibraryWorkRegistry {
             .try_lock_for(crate::http::store_wait::STORE_WRITE_WAIT)
             .ok_or(BoundedLeaseError::RegistryBusy)?;
         let entry = entries.entry(library_id.to_string()).or_default();
+        // Removal wins even if a finishing reconfiguration still owns its
+        // registry block. A cancelled background waiter must not retry it.
+        if entry.cancelled {
+            return Err(BoundedLeaseError::Unavailable);
+        }
         if entry.blocked_by.is_some() {
             return Err(BoundedLeaseError::Reconfiguring);
         }
-        if entry.cancelled
-            || !store
-                .library_accepts_work(library_id)
-                .map_err(|e| BoundedLeaseError::Store(e.to_string()))?
+        if !store
+            .library_accepts_work(library_id)
+            .map_err(|e| BoundedLeaseError::Store(e.to_string()))?
         {
             return Err(BoundedLeaseError::Unavailable);
         }
@@ -468,6 +472,7 @@ impl LibraryWorkRegistry {
         // and a publication may acquire or drop a lease (registry) inside it.
         // No new lease can be added any more because `cancelled` is already set.
         let (operation, controls) = controls;
+        self.changed.notify_waiters();
         for control in controls {
             control.cancel();
         }
@@ -545,6 +550,8 @@ impl LibraryWorkRegistry {
             && entry.blocked_by.as_deref() == Some(operation_id)
         {
             entry.blocked_by = None;
+            drop(entries);
+            self.changed.notify_waiters();
         }
     }
 
@@ -582,24 +589,36 @@ impl LibraryWorkRegistry {
         };
         // Same order as `freeze`/`block`: a control may wait on its publication gate,
         // and that publication may take the registry to acquire/drop another lease.
+        self.changed.notify_waiters();
         for control in controls {
             control.cancel();
         }
     }
 
     pub async fn wait_idle(&self, library_id: &str) {
+        self.wait_for_entry(library_id, |entry| entry.controls.is_empty())
+            .await;
+    }
+
+    pub(crate) async fn wait_reconfiguration(&self, library_id: &str) {
+        self.wait_for_entry(library_id, |entry| {
+            entry.cancelled || entry.blocked_by.is_none()
+        })
+        .await;
+    }
+
+    async fn wait_for_entry(&self, library_id: &str, ready: impl Fn(&Entry) -> bool) {
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             // A Registry writer may be waiting for Store in Registry -> Store
             // order. Do not queue an executor thread behind that writer.
-            let idle = self.entries.try_lock().map(|entries| {
-                entries
-                    .get(library_id)
-                    .is_none_or(|entry| entry.controls.is_empty())
-            });
-            match idle {
+            let complete = self
+                .entries
+                .try_lock()
+                .map(|entries| entries.get(library_id).is_none_or(&ready));
+            match complete {
                 Some(true) => return,
                 Some(false) => notified.await,
                 None => tokio::time::sleep(std::time::Duration::from_millis(10)).await,

@@ -223,6 +223,119 @@ fn enabling_library_intro_and_fingerprint_auto_enqueues_existing_episodes() {
     );
 }
 
+async fn wait_for_auto_fingerprint(fixture: &Fixture, file: &LibraryFile) {
+    let ledger = file.file_id.to_string();
+    let store = fixture.state.store();
+    let (unit, job) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(unit) = store.active_probe_unit_for_ledger(&ledger).unwrap() {
+                let job = store.get_probe_job(&unit.job_id).unwrap().unwrap();
+                break (unit, job);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the committed switch must queue existing episodes once contention clears");
+    assert_eq!(unit.ledger_id, ledger);
+    assert_eq!(job.kind, "fingerprint_probe");
+    assert_eq!(job.status, "queued");
+}
+
+#[test]
+fn enabling_auto_fingerprint_retries_after_all_fs_slots_are_busy() {
+    let fixture = Fixture::new();
+    let existing = fixture.file(1);
+    fixture.cache(&existing, Some(2_400_000));
+    let held: Vec<_> = std::iter::from_fn(|| fixture.state.fs_work.try_reserve().ok()).collect();
+    assert!(!held.is_empty());
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let response = router(fixture.state.clone())
+                .oneshot(request(
+                    "PATCH",
+                    &format!("/api/v1/libraries/{}", fixture.library),
+                    Some("management-secret"),
+                    json!({ "detect_intros": true, "enable_fingerprint": true }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json_body(response).await["data"]["enable_fingerprint"],
+                true
+            );
+
+            // Let the ready background task turn while capacity is still
+            // held, then make a worker available without a second PATCH.
+            tokio::task::yield_now().await;
+            assert_eq!(fixture.state.fs_work.available_permits(), 0);
+            assert_eq!(
+                fixture
+                    .state
+                    .store()
+                    .fingerprint_queue_counts()
+                    .unwrap()
+                    .total_pending,
+                0
+            );
+            drop(held);
+            wait_for_auto_fingerprint(&fixture, &existing).await;
+        });
+}
+
+#[test]
+fn enabling_auto_fingerprint_waits_for_reconfiguration_in_the_same_patch() {
+    let fixture = Fixture::new();
+    let existing = fixture.file(1);
+    fixture.cache(&existing, Some(2_400_000));
+    let work = fixture
+        .state
+        .acquire_library_work(&fixture.library)
+        .unwrap();
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let response = router(fixture.state.clone())
+                .oneshot(request(
+                    "PATCH",
+                    &format!("/api/v1/libraries/{}", fixture.library),
+                    Some("management-secret"),
+                    json!({
+                        "display_locale": "en-US",
+                        "detect_intros": true,
+                        "enable_fingerprint": true,
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert!(json_body(response).await["data"]["operation_id"].is_string());
+
+            // The accepted reindex is waiting for the old Library lease to
+            // drain. Its combined enable request must not disappear.
+            tokio::task::yield_now().await;
+            assert_eq!(
+                fixture
+                    .state
+                    .store()
+                    .fingerprint_queue_counts()
+                    .unwrap()
+                    .total_pending,
+                0
+            );
+            drop(work);
+            wait_for_auto_fingerprint(&fixture, &existing).await;
+        });
+}
+
 #[test]
 fn jellyfin_playback_info_enqueues_metadata_probe_even_when_paused() {
     let fixture = Fixture::new();
