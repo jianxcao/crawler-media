@@ -390,6 +390,57 @@ fn jellyfin_playback_info_enqueues_metadata_probe_even_when_paused() {
 }
 
 #[test]
+fn jellyfin_get_playback_info_enqueues_metadata_probe_even_when_paused() {
+    let fixture = Fixture::new();
+    let ep1 = fixture.file(1);
+    let store = fixture.state.store();
+    store
+        .set_library_intro_settings(&fixture.library, true, true)
+        .unwrap();
+    fixture.state.probe.pause_background();
+
+    let admin_id = store.admin_user_id().unwrap();
+    let token = "jellyfin-get-playback-probe-token";
+    store.set_user_token(admin_id, token).unwrap();
+
+    let item_id = domain::TypedItemId::Unit {
+        media: fixture.media,
+        key: domain::UnitKey::new(1, 1),
+    }
+    .to_wire_string();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let app = router(fixture.state.clone());
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/Items/{item_id}/PlaybackInfo"))
+        .header("X-Emby-Token", token)
+        .header(
+            "X-Emby-Authorization",
+            r#"MediaBrowser Client="VidHub", Device="iPad", DeviceId="dev-get-1", Version="3.0""#,
+        )
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = runtime.block_on(app.oneshot(req)).unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let job = store
+        .active_probe_job_for_scope(&format!("ledger:{}", ep1.file_id))
+        .unwrap()
+        .expect("GET Jellyfin PlaybackInfo must enqueue a metadata probe job");
+    assert_eq!(job.kind, "media_probe");
+    assert_eq!(
+        store.fingerprint_queue_counts().unwrap().total_pending,
+        0,
+        "GET Jellyfin playback must never enqueue fingerprint work"
+    );
+    assert!(
+        fixture.state.probe.has_paused_exempt_work(),
+        "GET Jellyfin playback metadata probe must be exempt from background metadata pause"
+    );
+}
+
+#[test]
 fn auto_fingerprint_resumes_after_separate_locale_patch() {
     assert_locale_interruption_outcome(false);
 }

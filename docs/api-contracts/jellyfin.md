@@ -48,7 +48,7 @@
 
 ## 客户端初始化与身份
 
-- 可播放 Movie / Episode 的单项详情必须包含 `MediaSources`，与 PlaybackInfo 共用来源构造；Series 和普通列表不为此增加来源字段。VidHub 依赖详情先初始化来源，只在 PlaybackInfo 返回来源不足以保证它发送 Sessions 报告。
+- 可播放 Movie / Episode 的单项详情、`Shows/{id}/Episodes`、`Shows/NextUp` 与 `Users/{userId}/Items/Resume` 包含 `MediaSources`，与 PlaybackInfo 共用来源构造；`Items` 与 `Items/Latest` 在查询参数 `Fields` 包含 `MediaSources` 时为可播放条目附带 `MediaSources`，`Series` 永不附带来源字段。`Items/{id}/PlaybackInfo` 同时支持 `GET` 与 `POST` 并与取流一样触发高优先级媒体信息探测。VidHub/SenPlayer 依赖详情与选集列表中的 `MediaSources` 及视频元信息（`Width`/`Height`/`Container`/`VideoRange`/`VideoRangeType`/`Size`/`Bitrate`）渲染媒体信息并初始化来源。
 - Movie、Series、Episode 和 Season 的 UserData 都应有稳定 Key，以及与返回条目身份一致的 ItemId。不能只覆盖通用 DTO 而遗漏独立构造的季列表。
 - 条目使用 typed ItemId，来源使用含文件 revision 的 PhysicalSourceId。不要从与官方服务的字面格式差异推断客户端故障，更不能为实验修改生产身份格式。
 - Season 聚合请求解析到具体 Episode 后，字幕等派生 URL 必须绑定实际返回单元，不能沿用请求 SeasonId。

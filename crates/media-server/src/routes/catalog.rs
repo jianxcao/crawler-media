@@ -98,7 +98,11 @@ pub(super) async fn items(
             error.status_code()
         })?;
     let dto_started = std::time::Instant::now();
-    let listed: Vec<Value> = page.items.into_iter().map(item_dto_json).collect();
+    let listed: Vec<Value> = if query.wants_media_sources() {
+        super::media::items_with_media_sources(page.items).await?
+    } else {
+        page.items.into_iter().map(item_dto_json).collect()
+    };
     let payload = json!({ "Items": listed, "TotalRecordCount": page.total });
     state
         .provider
@@ -141,7 +145,7 @@ pub(super) async fn resume_items(
             tracing::error!(%error, user_id = %user.id, "Jellyfin 续播选页失败");
             error.status_code()
         })?;
-    let listed: Vec<Value> = page.items.into_iter().map(item_dto_json).collect();
+    let listed: Vec<Value> = super::media::items_with_media_sources(page.items).await?;
     Ok(Json(
         json!({ "Items": listed, "TotalRecordCount": page.total }),
     ))
@@ -187,7 +191,11 @@ pub(super) async fn latest_items(
             tracing::error!(%error, user_id = %user.id, "Jellyfin Latest selection failed");
             error.status_code()
         })?;
-    let listed: Vec<Value> = page_items.into_iter().map(item_dto_json).collect();
+    let listed: Vec<Value> = if query.wants_media_sources() {
+        super::media::items_with_media_sources(page_items).await?
+    } else {
+        page_items.into_iter().map(item_dto_json).collect()
+    };
     Ok(Json(json!(listed)))
 }
 pub(super) async fn genres(
@@ -368,6 +376,9 @@ pub(super) async fn item_by_id(
     };
     let mut item = item_dto_json(snapshot);
     if let Some(source) = source {
+        if let Some(container) = source.get("Container").and_then(Value::as_str) {
+            item["Container"] = json!(container);
+        }
         item["MediaSources"] = json!([source]);
     }
     Ok(Json(item))

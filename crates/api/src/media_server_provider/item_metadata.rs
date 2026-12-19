@@ -154,7 +154,7 @@ pub(super) fn item_metadata(
         ),
     }
 
-    let runtime_ticks = runtime_ticks(fields, &tracks, is_series);
+    let runtime_ticks = runtime_ticks(file.duration_ms, fields, &tracks, is_series);
     let mut item = metadata_from_fields(fields, media, is_series);
     item.runtime_ticks = runtime_ticks;
     item.is_favorite = is_favorite;
@@ -327,6 +327,7 @@ fn provider_ids(media: &Media) -> BTreeMap<String, String> {
 }
 
 fn runtime_ticks(
+    probed_duration_ms: Option<i64>,
     fields: &domain::MetadataFields,
     tracks: &library::Tracks,
     is_series: bool,
@@ -334,16 +335,22 @@ fn runtime_ticks(
     if is_series {
         return None;
     }
-    fields
-        .runtime_minutes
-        .value()
-        .and_then(|minutes| minutes_to_ticks(*minutes))
+    probed_duration_ms
+        .filter(|&ms| ms > 0)
+        .and_then(|ms| ms.checked_mul(10_000))
         .or_else(|| {
             tracks
                 .video
                 .as_ref()
                 .and_then(|video| video.duration_secs)
+                .filter(|&seconds| seconds > 0.0)
                 .map(|seconds| (seconds * 10_000_000.0).round() as i64)
+        })
+        .or_else(|| {
+            fields
+                .runtime_minutes
+                .value()
+                .and_then(|minutes| minutes_to_ticks(*minutes))
         })
 }
 

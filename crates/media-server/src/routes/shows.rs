@@ -6,7 +6,6 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::auth::AuthUser;
-use crate::dto::item_dto_json;
 
 use super::{AppState, ItemsQuery};
 
@@ -27,7 +26,7 @@ pub(super) async fn shows_next_up(
             tracing::error!(%error, user_id = %user.id, "Jellyfin NextUp 聚合失败");
             error.status_code()
         })?;
-    let listed: Vec<Value> = page.items.into_iter().map(item_dto_json).collect();
+    let listed: Vec<Value> = super::media::items_with_media_sources(page.items).await?;
     Ok(Json(
         json!({ "Items": listed, "TotalRecordCount": page.total }),
     ))
@@ -128,7 +127,7 @@ pub(super) async fn show_episodes(
             tracing::error!(%error, user_id = %user.id, series_id = %id, "Jellyfin 分集选页失败");
             error.status_code()
         })?;
-    let listed: Vec<Value> = page.items.into_iter().map(item_dto_json).collect();
+    let listed: Vec<Value> = super::media::items_with_media_sources(page.items).await?;
     Ok(Json(
         json!({ "Items": listed, "TotalRecordCount": page.total }),
     ))

@@ -11,6 +11,14 @@ pub fn media_streams_with_item(
 ) -> Vec<Value> {
     let mut streams = Vec::new();
     if let Some(video) = &tracks.video {
+        let hdr = video.hdr();
+        let video_range = if hdr.is_some() { "HDR" } else { "SDR" };
+        let video_range_type = hdr.as_deref().unwrap_or("SDR");
+        let is_interlaced = video.field_order.as_deref().is_some_and(|order| {
+            !order.is_empty()
+                && !order.eq_ignore_ascii_case("progressive")
+                && !order.eq_ignore_ascii_case("unknown")
+        });
         streams.push(json!({
             "Index": video.stream_index.unwrap_or_default(),
             "Type": "Video",
@@ -29,6 +37,10 @@ pub fn media_streams_with_item(
             "ColorTransfer": video.color_transfer,
             "ColorPrimaries": video.color_primaries,
             "FieldOrder": video.field_order,
+            "VideoRange": video_range,
+            "VideoRangeType": video_range_type,
+            "IsInterlaced": is_interlaced,
+            "IsExternal": false,
             "DisplayTitle": display_title(None, None, video.profile.as_deref(), video.codec.as_deref()),
             "IsDefault": video.is_default,
         }));

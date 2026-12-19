@@ -118,6 +118,8 @@ pub struct ItemsQuery {
         alias = "studios"
     )]
     pub studio_ids: Option<String>,
+    #[serde(default, rename = "Fields", alias = "fields")]
+    pub fields: Option<String>,
 }
 #[derive(Deserialize)]
 pub(super) struct UserPath {
@@ -189,7 +191,10 @@ pub fn routes(provider: Arc<dyn MediaServerProvider>) -> Router {
             "/UserPlayedItems/{id}",
             post(mark_played).delete(unmark_played),
         )
-        .route("/Items/{id}/PlaybackInfo", post(playback_info))
+        .route(
+            "/Items/{id}/PlaybackInfo",
+            get(playback_info).post(playback_info),
+        )
         .route("/System/Info", get(system_info))
         .route("/System/Endpoint", get(system_endpoint))
         .route("/QuickConnect/Enabled", get(quickconnect_enabled))
@@ -253,6 +258,14 @@ pub fn media_routes(provider: Arc<dyn MediaServerProvider>) -> Router {
 // Handlers
 
 impl ItemsQuery {
+    /// Returns true when the Jellyfin `Fields` query parameter asks for `MediaSources`.
+    pub(super) fn wants_media_sources(&self) -> bool {
+        self.fields.as_deref().is_some_and(|raw| {
+            raw.split(',')
+                .any(|field| field.trim().eq_ignore_ascii_case("MediaSources"))
+        })
+    }
+
     /// 协议字段 → provider 的 typed 查询。默认值与 clamp 留在路由这一层：
     /// `Recursive` 缺省 true，`Limit` 缺省 100 并 clamp 到 1..=200。
     pub(crate) fn to_server_query(&self) -> crate::provider::ServerItemQuery {

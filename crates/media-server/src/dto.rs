@@ -224,6 +224,17 @@ fn add_artwork_and_streams(value: &mut Value, snapshot: &MediaItemSnapshot, item
         });
     }
     if !snapshot.is_series {
+        if let Some(video) = snapshot.metadata.tracks.video.as_ref() {
+            if let Some(width) = video.width {
+                value["Width"] = json!(width);
+            }
+            if let Some(height) = video.height {
+                value["Height"] = json!(height);
+            }
+        }
+        if let Some(container) = local_container(&snapshot.file.path) {
+            value["Container"] = json!(container);
+        }
         let source_id = domain::PhysicalSourceId {
             file_id: snapshot.file.file_id,
             revision: snapshot.file.version.revision,
@@ -238,4 +249,12 @@ fn add_artwork_and_streams(value: &mut Value, snapshot: &MediaItemSnapshot, item
     if snapshot.metadata.has_backdrop_image {
         value["BackdropImageTags"] = json!(["fanart"]);
     }
+}
+
+fn local_container(path: &std::path::Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("strm") {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
 }
