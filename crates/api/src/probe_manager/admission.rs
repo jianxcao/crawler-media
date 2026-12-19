@@ -3,10 +3,14 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+#[path = "admission_auto.rs"]
+mod admission_auto;
 #[path = "admission_store.rs"]
 mod store_admission;
 #[path = "admission_supersede.rs"]
 mod supersede;
+
+pub use admission_auto::AutoFingerprintAdmission;
 
 use super::{PauseQueueKind, ProbeManager, ProbeUnit, policy, probe};
 
@@ -252,95 +256,30 @@ impl ProbeManager {
         }
     }
 
-    /// Independently enqueue a single-unit TV file into the fingerprint queue when
-    /// its library has automatic intro/outro fingerprinting enabled and fingerprints
-    /// are still missing.
-    pub fn enqueue_auto_fingerprint_for_file(&self, row: &domain::FileCoverage) -> bool {
-        let now_ms = self.clock.lock().now_ms();
-        let source_version = crate::fingerprint_job::current_source_version(&row.file.path);
-        let need = {
-            let store = self.store.as_ref();
-            policy::assess_probe_need(
-                &store,
-                row,
-                policy::ProbeRequestOrigin::Detail,
-                now_ms,
-                source_version,
-            )
-        };
-        if !need.fingerprint_enabled || (!need.intro_missing && !need.outro_missing) {
-            return false;
-        }
-        if !matches!(need.retry, policy::ProbeRequestResult::Complete) {
-            return false;
-        }
-        let unit = ProbeUnit {
-            row: row.clone(),
-            kind: need.kind,
-            force_fingerprint: true,
-            reuse_fingerprint_cache: true,
-            overwrite_markers: false,
-            reuse_media_info_cache: true,
-            marker_refresh_id: None,
-            job_id: None,
-        };
-        if need.metadata_valid {
-            return matches!(
-                self.try_enqueue_direct_fingerprint_inner(
-                    unit,
-                    need.media_duration_ms,
-                    need.source_version,
-                    need.sample_duration_secs,
-                    false,
-                    false,
-                ),
-                Ok(Some(_))
-            );
-        }
-        // Duration not yet cached: create a `fingerprint_probe` job at `stage = 'metadata'`
-        // with `overwrite_markers = false` so it enforces automatic optional-work admission,
-        // belongs to the independent fingerprint queue, and obtains duration first.
-        self.enqueue_fingerprint_probe_with_metadata(unit, &need.source_version)
-    }
-
-    fn enqueue_fingerprint_probe_with_metadata(
-        &self,
-        mut unit: ProbeUnit,
-        source_version: &str,
-    ) -> bool {
-        let ledger_id = unit.row.file.file_id.to_string();
-        let job_id = uuid::Uuid::new_v4().to_string();
-        if !self.try_insert_seen(ledger_id.clone(), job_id.clone()) {
-            return false;
-        }
-        match self.persist_single_unit_with_id_at_stage(
-            &unit,
-            &job_id,
-            "fingerprint_probe",
-            store::ProbeDispatchStage::Metadata,
-            false,
-            false,
-            (Some(source_version), false),
-        ) {
-            Ok(true) => {}
-            Ok(false) | Err(_) => {
-                self.remove_seen_if_job(&ledger_id, &job_id);
-                return false;
-            }
-        }
-        unit.job_id = Some(job_id.clone());
-        if self.fingerprint_dispatch_paused()
-            || self.should_defer_remote_dispatch(&unit.row.file.path)
-        {
-            self.remove_seen_if_job(&ledger_id, &job_id);
-        } else if self.queue_metadata(unit).is_err() {
-            self.remove_seen_if_job(&ledger_id, &job_id);
-            self.wake.notify_waiters();
-        }
-        true
-    }
-
     fn try_enqueue_direct_fingerprint_inner(
+        &self,
+        unit: ProbeUnit,
+        media_duration_ms: Option<i64>,
+        source_version: String,
+        duration_secs: u32,
+        allow_when_paused: bool,
+        due_retry: bool,
+    ) -> Result<Option<String>, store::StoreError> {
+        Ok(self
+            .try_enqueue_direct_fingerprint_outcome(
+                unit,
+                media_duration_ms,
+                source_version,
+                duration_secs,
+                allow_when_paused,
+                due_retry,
+                None,
+            )?
+            .0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_enqueue_direct_fingerprint_outcome(
         &self,
         mut unit: ProbeUnit,
         media_duration_ms: Option<i64>,
@@ -348,27 +287,30 @@ impl ProbeManager {
         duration_secs: u32,
         allow_when_paused: bool,
         due_retry: bool,
-    ) -> Result<Option<String>, store::StoreError> {
+        auto_guard: Option<&domain::FileCoverage>,
+    ) -> Result<(Option<String>, store_admission::PersistOutcome), store::StoreError> {
         let ledger_id = unit.row.file.file_id.to_string();
         let job_id = uuid::Uuid::new_v4().to_string();
         // Register the in-memory deduplication id, then release `seen` before the Store lock:
         // admission is the hot path, and a held `seen` block would serialize every worker
         // that finishes a unit behind this one Store write.
         if !self.try_insert_seen(ledger_id.clone(), job_id.clone()) {
-            return Ok(None);
+            return Ok((None, store_admission::PersistOutcome::Rejected));
         }
-        match self.persist_single_unit_with_id(
+        match self.persist_single_unit_outcome_at_stage(
             &unit,
             &job_id,
             "fingerprint_probe",
+            store::ProbeDispatchStage::for_job_kind("fingerprint_probe"),
             false,
             allow_when_paused,
             (None, due_retry),
+            auto_guard,
         ) {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(store_admission::PersistOutcome::Created) => {}
+            Ok(outcome) => {
                 self.remove_seen_if_job(&ledger_id, &job_id);
-                return Ok(None);
+                return Ok((None, outcome));
             }
             Err(error) => {
                 self.remove_seen_if_job(&ledger_id, &job_id);
@@ -407,7 +349,7 @@ impl ProbeManager {
                 self.wake.notify_waiters();
             }
         }
-        Ok(Some(job_id))
+        Ok((Some(job_id), store_admission::PersistOutcome::Created))
     }
 
     /// 入队探测（幂等：已在队列/执行中的跳过）。

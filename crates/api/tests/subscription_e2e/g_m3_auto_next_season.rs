@@ -6,7 +6,14 @@ use serde_json::json;
 use super::fake_catalog::{FakeCatalog, date_in, tv_subscribe};
 use super::harness::*;
 
-const E01: &str = "The.Long.Watch.S01E01.1080p.WEB-DL.x264-GRP";
+pub(super) const E01: &str = "The.Long.Watch.S01E01.1080p.WEB-DL.x264-GRP";
+
+#[path = "g_m3_auto_next_season/next_season_tests.rs"]
+mod next_season_tests;
+#[path = "g_m3_auto_next_season/recovery_tests.rs"]
+mod recovery_tests;
+#[path = "g_m3_auto_next_season/successor_tests.rs"]
+mod successor_tests;
 
 async fn run(auto: bool) -> Vec<domain::Subscribe> {
     let rows = vec![(1, 1, Some(date_in(-30))), (2, 1, Some(date_in(-1)))];
@@ -141,7 +148,7 @@ async fn retarget_after_completion_cancels_old_side_effects() {
     assert_eq!(h.library_files().len(), 1);
 }
 
-async fn after_app_failure_fixture(h: &Harness, open: bool) -> domain::SubscribeId {
+pub(super) async fn after_app_failure_fixture(h: &Harness, open: bool) -> domain::SubscribeId {
     h.create_site().await;
     let end = if open {
         serde_json::Value::Null
@@ -161,7 +168,7 @@ async fn after_app_failure_fixture(h: &Harness, open: bool) -> domain::Subscribe
     id
 }
 
-fn block_notice(h: &Harness, id: domain::SubscribeId) -> rusqlite::Connection {
+pub(super) fn block_notice(h: &Harness, id: domain::SubscribeId) -> rusqlite::Connection {
     let conn = rusqlite::Connection::open(h.tmp.path().join("data/app.db")).unwrap();
     conn.execute_batch(&format!(
         "CREATE TRIGGER fail_notice BEFORE INSERT ON settings WHEN NEW.key='subscribe.completed:{id}'
@@ -170,11 +177,11 @@ fn block_notice(h: &Harness, id: domain::SubscribeId) -> rusqlite::Connection {
     conn
 }
 
-async fn tick_followups(h: &Harness) {
+pub(super) async fn tick_followups(h: &Harness) {
     tick_followups_at(h, api::job_loop::unix_now() + 31).await;
 }
 
-async fn tick_followups_at(h: &Harness, now: i64) {
+pub(super) async fn tick_followups_at(h: &Harness, now: i64) {
     use tower::ServiceExt;
     let response = h
         .app
@@ -240,8 +247,30 @@ async fn completed_recovers_after_restart_before_automatic_cleanup() {
             .event_id,
         pending.event_id,
     );
-    tick_followups(&h).await;
-    tick_followups(&h).await;
+    let t = api::job_loop::unix_now() + 31;
+    tick_followups_at(&h, t).await;
+    if let Some(after_first) = h.state.store().pending_subscribe_completion(id).unwrap() {
+        assert_eq!(after_first.event_id, pending.event_id);
+        assert!(
+            h.state
+                .store()
+                .due_subscribe_completions((t + 29) * 1000, 32)
+                .unwrap()
+                .iter()
+                .all(|ev| ev.event_id != pending.event_id),
+            "backed-off completion must not be due at t + 29"
+        );
+        assert!(
+            h.state
+                .store()
+                .due_subscribe_completions((t + 30) * 1000, 32)
+                .unwrap()
+                .iter()
+                .any(|ev| ev.event_id == pending.event_id),
+            "backed-off completion must be due at t + 30"
+        );
+    }
+    tick_followups_at(&h, t + 30).await;
     let store = h.state.store();
     assert!(
         store.get_subscribe(id).unwrap().is_none(),

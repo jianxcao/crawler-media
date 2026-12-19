@@ -7,8 +7,8 @@ import React from "react";
 import { MemoryRouter } from "react-router-dom";
 
 import { FeedbackProvider } from "../components/feedback";
+import { renderConfig, submitConfig } from "./plugin-ui-config-harness";
 import { jsonResp, liveServer, task } from "./plugin-ui-live-server";
-import { PluginConfigHost } from "../components/plugins/PluginConfigHost";
 import { PluginDetailView } from "../components/plugins/PluginDetailView";
 import { Sidebar } from "../components/sidebar";
 import type { SessionView } from "../lib/api/auth";
@@ -327,43 +327,6 @@ test("savePluginConfigLive recovers when post-disable getPluginDetail fails and 
   });
   assert.equal(server.enableRevision, '"16"');
 });
-
-function renderConfig(t: TestContext, setup?: (server: ReturnType<typeof liveServer>) => void) {
-  const server = liveServer(t);
-  setup?.(server);
-  const onSaved = t.mock.fn();
-  function HostHarness() {
-    const [reloadKey, setReloadKey] = React.useState(0);
-    return (
-      <MemoryRouter initialEntries={["/plugin-apps/cm.checkin"]}>
-        <FeedbackProvider>
-          <SessionProvider value={{ session: ADMIN_SESSION, setSession: () => {}, loginEpoch: "cfg-1" }}>
-            <UiPrefsProvider>
-              <PluginConfigHost
-                pluginId="cm.checkin"
-                reloadKey={reloadKey}
-                pluginEditable={true}
-                pluginRunning={true}
-                credentialBound={false}
-                onSaved={() => {
-                  onSaved();
-                  setReloadKey((k) => k + 1);
-                }}
-              />
-            </UiPrefsProvider>
-          </SessionProvider>
-        </FeedbackProvider>
-      </MemoryRouter>
-    );
-  }
-  render(<HostHarness />);
-  t.after(cleanup);
-  return { server, onSaved };
-}
-
-function submitConfig() {
-  fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
-}
 
 test("PluginConfigHost preserves unsaved edits on 400 validation error and reports PluginConfigRestartError without double-toasting", async (t) => {
   const { server, onSaved } = renderConfig(t);

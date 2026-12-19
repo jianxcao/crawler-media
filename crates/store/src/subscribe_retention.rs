@@ -84,6 +84,86 @@ impl Store {
             tx.commit()?;Ok(())
         })
     }
+    pub fn commit_followup_creation(
+        &self,
+        op: &SubscribeCreation,
+        child: &Subscribe,
+        event: &crate::SubscribeCompletionEvent,
+    ) -> Result<(), StoreError> {
+        if op.id != child.id
+            || op.id != event.event_id
+            || op.media_id != child.media_id
+            || op.media_id != event.media_id
+        {
+            return Err(StoreError::Invalid(
+                "follow-up Subscribe creation identity mismatch".into(),
+            ));
+        }
+        self.with_writer(Db::Subscribe, |conn| {
+            let tx = crate::write_tx(conn)?;
+            if !crate::subscribe_completion::completion_is_current(&tx, event)? {
+                return Err(StoreError::Conflict(
+                    "Subscribe completion event is no longer current".into(),
+                ));
+            }
+            let open_successor: Option<bool> = tx
+                .query_row(
+                    "SELECT successor_id IS NULL FROM subscribe_completion_pending
+                      WHERE subscribe_id=?1 AND event_id=?2 AND policy_revision=?3",
+                    params![
+                        event.subscribe_id.to_string(),
+                        event.event_id.to_string(),
+                        event.policy_revision
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if open_successor != Some(true) {
+                return Err(StoreError::Conflict(
+                    "Subscribe completion successor already recorded".into(),
+                ));
+            }
+            crate::subscribe_completion::ensure_not_merging(&tx, op.media_id)?;
+            let retained: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM subscribe_reference_ops
+                  WHERE epoch=?1 AND subscribe_id=?2 AND generation=?3 AND state='retained')",
+                params![op.epoch, op.id.to_string(), op.generation],
+                |row| row.get(0),
+            )?;
+            if !retained {
+                return Err(StoreError::Protected(
+                    "Subscribe creation no longer creating".into(),
+                ));
+            }
+            match crate::subscribes::admission::ensure_nonoverlapping(&tx, child) {
+                Ok(()) => {}
+                Err(StoreError::SubscribeOverlap { subscribe_id }) => {
+                    record_followup_successor(&tx, event, subscribe_id, false)?;
+                    tx.commit()?;
+                    return Err(StoreError::SubscribeOverlap { subscribe_id });
+                }
+                Err(error) => return Err(error),
+            }
+            let n = tx.execute(
+                "UPDATE subscribe_reference_ops SET state='committed'
+                  WHERE epoch=?1 AND subscribe_id=?2 AND generation=?3 AND state='retained'",
+                params![op.epoch, op.id.to_string(), op.generation],
+            )?;
+            if n != 1 {
+                return Err(StoreError::Protected(
+                    "Subscribe creation no longer creating".into(),
+                ));
+            }
+            crate::subscribes::admission::insert_row(&tx, child, &op.generation, op.epoch)?;
+            tx.execute(
+                "UPDATE subscribes SET jobs_sync_pending=1 WHERE id=?1",
+                [op.id.to_string()],
+            )?;
+            record_followup_successor(&tx, event, child.id, true)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
     pub fn abort_subscribe_creation(&self, op: &SubscribeCreation) -> Result<(), StoreError> {
         let abort=self.with_writer(Db::Subscribe,|conn| {
             conn.execute("UPDATE subscribe_reference_ops SET state='aborting' WHERE epoch=?1 AND generation=?2 AND state IN ('creating','retained')",params![op.epoch,op.generation])?;
@@ -186,4 +266,31 @@ impl Store {
         }
         Ok(pending.len())
     }
+}
+
+fn record_followup_successor(
+    tx: &rusqlite::Connection,
+    event: &crate::SubscribeCompletionEvent,
+    successor_id: SubscribeId,
+    created: bool,
+) -> Result<(), StoreError> {
+    let n = tx.execute(
+        "UPDATE subscribe_completion_pending
+            SET successor_id=?4, successor_created=?5
+          WHERE subscribe_id=?1 AND event_id=?2 AND policy_revision=?3
+            AND successor_id IS NULL",
+        params![
+            event.subscribe_id.to_string(),
+            event.event_id.to_string(),
+            event.policy_revision,
+            successor_id.to_string(),
+            i64::from(created),
+        ],
+    )?;
+    if n != 1 {
+        return Err(StoreError::Conflict(
+            "Subscribe completion successor already recorded".into(),
+        ));
+    }
+    Ok(())
 }

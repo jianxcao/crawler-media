@@ -44,6 +44,7 @@ impl ProbeManager {
             overwrite_markers: false,
             reuse_media_info_cache: true,
         };
+        let now_ms = self.clock.lock().now_ms();
         let (created, cancelled) = self.store.library_write(|store| {
             if !self.can_replace_with_metadata(
                 store,
@@ -96,6 +97,9 @@ impl ProbeManager {
                         .transfer_scan_metadata_ack(old, &job_id, ledger)
                         .map_err(SupersedeErr::Store)?;
                 }
+                store
+                    .defer_auto_fingerprint(row, now_ms)
+                    .map_err(SupersedeErr::Store)?;
                 Ok(cancelled)
             }) {
                 Ok(cancelled) => Ok((true, cancelled)),

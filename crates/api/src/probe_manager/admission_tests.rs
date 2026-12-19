@@ -144,8 +144,9 @@ fn playback_supersedes_paused_auto_fingerprint_at_metadata_stage() {
         paused: true,
     });
 
-    assert!(
-        manager.enqueue_auto_fingerprint_for_file(&row),
+    assert_eq!(
+        manager.enqueue_auto_fingerprint_for_file(&row).unwrap(),
+        AutoFingerprintAdmission::Queued,
         "auto fingerprint without cached metadata should enqueue a paused fingerprint_probe at metadata stage"
     );
     let fp_unit = store
@@ -283,7 +284,10 @@ fn unpaused_detail_request_supersedes_paused_auto_fingerprint_at_metadata_stage(
         workers: 1,
         paused: true,
     });
-    assert!(manager.enqueue_auto_fingerprint_for_file(&row));
+    assert_eq!(
+        manager.enqueue_auto_fingerprint_for_file(&row).unwrap(),
+        AutoFingerprintAdmission::Queued
+    );
     let fp_unit = store
         .active_probe_unit_for_ledger(&row.file.file_id.to_string())
         .unwrap()

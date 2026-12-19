@@ -40,8 +40,8 @@ mod commands;
 pub use command_authority::{PluginCommandAuthority, PluginCommandTarget};
 mod operation_payloads;
 pub use operation_payloads::{
-    PluginIndexerSearchCache, PluginIndexerSearchSiteBinding, encode_plugin_indexer_search_payload,
-    plugin_indexer_search_payload_json,
+    PluginIndexerSearchCache, PluginIndexerSearchSiteBinding, ScheduleBindingSnapshot,
+    encode_plugin_indexer_search_payload, plugin_indexer_search_payload_json,
 };
 mod operation_rows;
 mod operation_types;

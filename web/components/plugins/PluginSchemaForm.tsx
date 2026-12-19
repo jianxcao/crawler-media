@@ -24,6 +24,7 @@ export interface PluginSchemaFormProps {
   sites: SchemaOptionItem[];
   downloaders: SchemaOptionItem[];
   onSave: (values: Record<string, unknown>) => Promise<void>;
+  onDirtyChange?: (dirty: boolean) => void;
   externalError?: string | null;
 }
 
@@ -34,6 +35,7 @@ export function PluginSchemaForm({
   sites,
   downloaders,
   onSave,
+  onDirtyChange,
   externalError,
 }: PluginSchemaFormProps) {
   const defs = useMemo(() => extractSchemaDefs(schema), [schema]);
@@ -46,12 +48,19 @@ export function PluginSchemaForm({
   const [localError, setLocalError] = useState<string | null>(null);
   const schemaSig = useMemo(() => JSON.stringify({ mergedRoot, defs }), [mergedRoot, defs]);
   const prevInputsRef = useRef({ schemaSig, values });
+  const dirtyRef = useRef(false);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
 
   useEffect(() => {
     const prev = prevInputsRef.current;
     if (prev.schemaSig === schemaSig && prev.values === values) return;
     prevInputsRef.current = { schemaSig, values };
     setDraft(buildInitialValues(mergedRoot, defs, values));
+    if (dirtyRef.current) {
+      dirtyRef.current = false;
+      onDirtyChangeRef.current?.(false);
+    }
   }, [schemaSig, mergedRoot, defs, values]);
 
   async function handleSubmit(e: React.FormEvent) {
@@ -83,9 +92,13 @@ export function PluginSchemaForm({
         saving={saving}
         sites={sites}
         downloaders={downloaders}
-        onSetPath={(segs, val) =>
-          setDraft((prev) => setSchemaValueAtPath(prev, mergedRoot, defs, segs, val))
-        }
+        onSetPath={(segs, val) => {
+          setDraft((prev) => setSchemaValueAtPath(prev, mergedRoot, defs, segs, val));
+          if (!dirtyRef.current) {
+            dirtyRef.current = true;
+            onDirtyChangeRef.current?.(true);
+          }
+        }}
       />
 
       {(localError || externalError) && (

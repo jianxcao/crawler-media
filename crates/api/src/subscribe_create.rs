@@ -101,17 +101,31 @@ pub(crate) fn create(
 pub(crate) fn create_followup_with_pending_jobs(
     store: &crate::Store,
     subscribe: &Subscribe,
+    event: &store::SubscribeCompletionEvent,
 ) -> Result<(), StoreError> {
     // Follow the existing Media ID without rewriting its catalog identity from
-    // an old Media object. The Store handles references and overlap atomically
-    // at the boundaries of each database.
+    // an old Media object. The Store handles references, overlap, and successor
+    // recording atomically at the boundaries of each database.
     let previous = crate::up_next_dismissed::clear_dismissed_media(
         store,
         subscribe.user_id,
         subscribe.media_id,
     )?;
-    if let Err(error) = store.insert_nonoverlapping_subscribe(subscribe) {
+    let creation = match store.begin_subscribe_creation(subscribe) {
+        Ok(creation) => creation,
+        Err(error) => {
+            restore_if_dismissed(store, subscribe.user_id, subscribe.media_id, previous);
+            return Err(error);
+        }
+    };
+    let result = store
+        .retain_subscribe_creation(&creation)
+        .and_then(|()| store.commit_followup_creation(&creation, subscribe, event));
+    if let Err(error) = result {
         restore_if_dismissed(store, subscribe.user_id, subscribe.media_id, previous);
+        if let Err(cleanup) = store.abort_subscribe_creation(&creation) {
+            tracing::error!(subscribe_id=%subscribe.id, %cleanup, "follow-up Subscribe creation abort remains pending");
+        }
         return Err(error);
     }
     Ok(())

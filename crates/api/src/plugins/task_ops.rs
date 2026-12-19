@@ -29,6 +29,14 @@ use crate::management::ApiState;
 pub(super) const PLUGIN_TASK_MIN_INTERVAL_SECS: i64 = 60;
 pub(super) const PLUGIN_TASK_MAX_INTERVAL_SECS: i64 = 86_400;
 
+fn is_pure_disable(current: &store::plugins::PluginTaskBinding, input: &UpdateTaskInput) -> bool {
+    current.definition.enabled
+        && !input.enabled
+        && current.definition.interval_secs == input.interval_secs
+        && current.definition.public_config == input.config
+        && current.definition_revision == input.expected_revision
+}
+
 fn require_restore_precondition(
     app: &store::App<'_>,
     plugin: &PluginRecord,
@@ -151,45 +159,50 @@ impl PluginService {
         }
 
         let pid_read = plugin_id.to_string();
-        let ver = run_app_read(state, move |store| {
+        let tid_read = task_id.to_string();
+        let (ver, initial_binding) = run_app_read(state, move |store| {
             let p = store.get_plugin(&pid_read)?.ok_or_else(|| {
                 PluginServiceError::not_found("plugin.missing", "plugin not found")
             })?;
-            store
+            let ver = store
                 .get_plugin_version(&pid_read, &p.package_hash)?
                 .ok_or_else(|| {
                     PluginServiceError::not_found("plugin.missing", "plugin version missing")
-                })
+                })?;
+            let binding = store.get_plugin_task_binding(&pid_read, &tid_read)?;
+            Ok((ver, binding))
         })
         .await?;
 
-        let data_dir = state.store.data_dir().to_path_buf();
-        let ver_val = ver.clone();
-        let tid_val = task_id.to_string();
-        let cfg_val = input.config.clone();
-        run_blocking(move || {
-            validate_task_declared_and_input_sync(&data_dir, &ver_val, &tid_val, &cfg_val, false)
-        })
-        .await?;
+        let pure_disable = initial_binding
+            .as_ref()
+            .filter(|b| is_pure_disable(b, &input))
+            .map(|b| b.binding_id);
+        if pure_disable.is_none() {
+            let data_dir = state.store.data_dir().to_path_buf();
+            let ver_val = ver.clone();
+            let tid_val = task_id.to_string();
+            let cfg_val = input.config.clone();
+            run_blocking(move || {
+                validate_task_declared_and_input_sync(
+                    &data_dir, &ver_val, &tid_val, &cfg_val, false,
+                )
+            })
+            .await?;
+        }
 
         let pid = plugin_id.to_string();
         let tid = task_id.to_string();
-        let cfg = input.config;
-        let expected_rev = input.expected_revision;
-        let actor = input.actor_user_id;
-        let idem = input.idempotency_key;
-        let req = input.request;
         let expected_hash = ver.package_hash;
-
         let (binding, op_id) = match run_app_write_tx(state, move |app| {
             let p = app.get_plugin(&pid)?.ok_or_else(|| {
                 PluginServiceError::not_found("plugin.missing", "plugin not found")
             })?;
             let accepted = app.accept_plugin_operation(&AcceptPluginOperation {
                 plugin_id: Some(pid.clone()),
-                subject: PluginSubject::User(actor),
-                idempotency_key: idem,
-                request: req,
+                subject: PluginSubject::User(input.actor_user_id),
+                idempotency_key: input.idempotency_key.clone(),
+                request: input.request.clone(),
                 kind: "task-update".into(),
                 expected_revision: Some(p.revision),
                 expected_generation: None,
@@ -208,18 +221,29 @@ impl PluginService {
                 ));
             }
             require_restore_precondition(app, &p, &tid, restore_precondition)?;
-            let claim =
-                app.claim_plugin_command(op_id, accepted.operation.revision, None, 0, now_unix())?;
-            let binding = app.save_plugin_task_binding(
-                &p,
-                &tid,
-                expected_rev,
-                &PluginTaskDefinition {
+            let def = if let Some(binding_id) = pure_disable {
+                let current = app.get_plugin_task_binding(&pid, &tid)?;
+                let Some(current) =
+                    current.filter(|b| b.binding_id == binding_id && is_pure_disable(b, &input))
+                else {
+                    return Err(PluginServiceError::conflict(
+                        "plugin.revision_conflict",
+                        "task changed before disable",
+                    ));
+                };
+                let mut next = current.definition;
+                next.enabled = false;
+                next
+            } else {
+                PluginTaskDefinition {
                     enabled: input.enabled,
                     interval_secs: input.interval_secs,
-                    public_config: cfg,
-                },
-            )?;
+                    public_config: input.config,
+                }
+            };
+            let claim =
+                app.claim_plugin_command(op_id, accepted.operation.revision, None, 0, now_unix())?;
+            let binding = app.save_plugin_task_binding(&p, &tid, input.expected_revision, &def)?;
             complete_non_staged_app_op(app, &claim, true, "task-updated")?;
             Ok(OpBegin::Proceed((binding, op_id)))
         })

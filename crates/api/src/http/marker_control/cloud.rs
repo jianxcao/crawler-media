@@ -302,9 +302,9 @@ fn map_cloud_lookup_error(error: crate::theintrodb_lookup::ExplicitCloudLookupEr
 fn map_bounded_lease_error(error: crate::library_lifecycle::BoundedLeaseError) -> Response {
     use crate::library_lifecycle::BoundedLeaseError;
     match error {
-        BoundedLeaseError::RegistryBusy | BoundedLeaseError::StoreBusy => {
-            crate::http::store_wait::busy_response()
-        }
+        BoundedLeaseError::RegistryBusy
+        | BoundedLeaseError::StoreBusy
+        | BoundedLeaseError::StoreClosed => crate::http::store_wait::busy_response(),
         BoundedLeaseError::Reconfiguring
         | BoundedLeaseError::Unavailable
         | BoundedLeaseError::OptionalDisabled => err(

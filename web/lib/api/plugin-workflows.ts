@@ -256,7 +256,7 @@ async function restoreLiveTasks(
   enabled: PluginTaskView[],
   current: Map<string, PluginTaskView>,
   change: PluginConfigView["task_revision_change"],
-): Promise<{ pending: string[]; restored: Map<string, PluginTaskRevision> }> {
+): Promise<{ pending: string[]; restored: Map<string, PluginTaskRevision>; current: Map<string, PluginTaskView> }> {
   const pending: string[] = [];
   const updated: PluginTaskView[] = [];
   for (const previous of enabled) {
@@ -292,8 +292,33 @@ async function restoreLiveTasks(
   const restored = new Map(updated.filter(({ id }) => !unconfirmed.has(id)).map((task) => [
     task.id, { ...taskRevision(task), definition_revision: task.definition_revision + 1 },
   ]));
-  return { pending: [...pending, ...unconfirmed], restored };
+  return { pending: [...pending, ...unconfirmed], restored, current };
 
+}
+
+function verifiedRollbackTasks(
+  expectedTasks: PluginTaskRevision[],
+  enabledIds: Set<string>,
+  current: Map<string, PluginTaskView>,
+  restored: Map<string, PluginTaskRevision>,
+): PluginTaskRevision[] | null {
+  if (current.size !== expectedTasks.length) return null;
+  const tasks: PluginTaskRevision[] = [];
+  for (const row of expectedTasks) {
+    if (enabledIds.has(row.task_id)) {
+      const next = restored.get(row.task_id);
+      if (!next) return null;
+      tasks.push(next);
+      continue;
+    }
+    const observed = current.get(row.task_id);
+    if (!observed || observed.binding_id !== row.binding_id ||
+        observed.definition_revision !== row.definition_revision + 1) {
+      return null;
+    }
+    tasks.push({ ...row, definition_revision: row.definition_revision + 1 });
+  }
+  return tasks;
 }
 
 export async function savePluginConfigLive(
@@ -307,6 +332,7 @@ export async function savePluginConfigLive(
     isRunning: boolean;
     expectedTasks?: PluginTaskRevision[];
     attribution?: { packageHash: string; generation: number };
+    onRolledBack?: (baseline: { revision: number; config_revision: number; tasks: PluginTaskRevision[] }) => void;
   },
 ): Promise<PluginConfigView> {
   if (!opts.isRunning) {
@@ -399,8 +425,8 @@ export async function savePluginConfigLive(
       throw configConflict(`${prefix}插件或配置已变更，请刷新确认${warning}`);
     }
     if (updated) updated = { ...updated, revision: restarted.revision };
+    let recovery: Awaited<ReturnType<typeof restoreLiveTasks>> | null = null;
     if (enabled.length > 0) {
-      let recovery: Awaited<ReturnType<typeof restoreLiveTasks>>;
       try {
         recovery = await restoreLiveTasks(
           restarted, enabled, await readLiveTasks(pluginId), updated?.task_revision_change,
@@ -412,14 +438,31 @@ export async function savePluginConfigLive(
         // Advance only task versions confirmed to come from our own restore,
         // not an arbitrary later observation that may contain another edit.
         updated = { ...updated, tasks: updated.tasks.map((task) =>
-          recovery.restored.get(task.task_id) ?? task,
+          recovery?.restored.get(task.task_id) ?? task,
         ) };
       }
       if (recovery.pending.length > 0) {
         throw new PluginConfigRestartError(null, updated, "restore-tasks", recovery.pending, saveError);
       }
     }
-    if (!updated) throw saveError;
+    if (!updated) {
+      if (opts.onRolledBack) {
+        const current = recovery?.current ?? (expectedTasks.length > 0
+          ? await readLiveTasks(pluginId).catch(() => null)
+          : new Map<string, PluginTaskView>());
+        const proven = current
+          ? verifiedRollbackTasks(expectedTasks, new Set(taskIds), current, recovery?.restored ?? new Map())
+          : null;
+        if (proven) {
+          opts.onRolledBack({
+            revision: restarted.revision,
+            config_revision: restarted.config_revision,
+            tasks: proven,
+          });
+        }
+      }
+      throw saveError;
+    }
     return updated;
   } finally {
     notifyPluginsChanged();

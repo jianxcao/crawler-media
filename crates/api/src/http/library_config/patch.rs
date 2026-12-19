@@ -82,6 +82,18 @@ impl Drop for AutoFingerprintEnqueueGuard {
     }
 }
 
+const RETRY_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+const RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+
+enum LoopExit {
+    Done,
+    WaitReconfiguration(AutoFingerprintEnqueueGuard),
+    Retry {
+        guard: AutoFingerprintEnqueueGuard,
+        after: Option<domain::LedgerId>,
+    },
+}
+
 fn spawn_library_auto_fingerprint_enqueue(state: ApiState, library_id: domain::LibraryId) {
     {
         let mut active = AUTO_FINGERPRINT_ENQUEUE_ACTIVE.lock();
@@ -93,14 +105,44 @@ fn spawn_library_auto_fingerprint_enqueue(state: ApiState, library_id: domain::L
     }
     let guard = AutoFingerprintEnqueueGuard(library_id);
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        let _ = run_auto_fingerprint_enqueue_loop(&state, library_id, guard);
-        return;
+        let lib_str = library_id.to_string();
+        let mut cursor = None;
+        let mut backoff = RETRY_INITIAL_BACKOFF;
+        let mut guard = guard;
+        loop {
+            match run_auto_fingerprint_enqueue_loop(&state, library_id, cursor, guard) {
+                LoopExit::Done | LoopExit::WaitReconfiguration(_) => return,
+                LoopExit::Retry {
+                    guard: pending,
+                    after,
+                } => {
+                    guard = pending;
+                    if !state.instance_writable()
+                        || state.job_loop_control().is_stopping()
+                        || state.library_work.is_permanently_cancelled(&lib_str)
+                    {
+                        return;
+                    }
+                    if after != cursor {
+                        backoff = RETRY_INITIAL_BACKOFF;
+                    }
+                    cursor = after;
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(RETRY_MAX_BACKOFF);
+                }
+            }
+        }
     };
     handle.spawn(async move {
         let lib_str = library_id.to_string();
         let mut guard = guard;
+        let mut cursor: Option<domain::LedgerId> = None;
+        let mut backoff = RETRY_INITIAL_BACKOFF;
         loop {
-            if !state.instance_writable() || state.job_loop_control().is_stopping() {
+            if !state.instance_writable()
+                || state.job_loop_control().is_stopping()
+                || state.library_work.is_permanently_cancelled(&lib_str)
+            {
                 return;
             }
             // This is accepted background work, not a new foreground request.
@@ -113,22 +155,48 @@ fn spawn_library_auto_fingerprint_enqueue(state: ApiState, library_id: domain::L
                 }
             };
             let worker = state.clone();
-            match reservation
+            let outcome = match reservation
                 .run_to_completion(move || {
-                    run_auto_fingerprint_enqueue_loop(&worker, library_id, guard)
+                    run_auto_fingerprint_enqueue_loop(&worker, library_id, cursor, guard)
                 })
                 .await
             {
-                Ok(None) => return,
-                Ok(Some(pending)) => guard = pending,
+                Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(%library_id, %error, "开启片头片尾后后台补入队任务调度失败");
                     return;
                 }
+            };
+            match outcome {
+                LoopExit::Done => return,
+                LoopExit::WaitReconfiguration(pending) => {
+                    guard = pending;
+                    cursor = None;
+                    backoff = RETRY_INITIAL_BACKOFF;
+                    // The same PATCH can also own a root or locale reconfiguration.
+                    // Wait without holding a Library lease, reader, or fs_work slot.
+                    state.library_work.wait_reconfiguration(&lib_str).await;
+                }
+                LoopExit::Retry {
+                    guard: pending,
+                    after,
+                } => {
+                    guard = pending;
+                    if after != cursor {
+                        backoff = RETRY_INITIAL_BACKOFF;
+                    }
+                    cursor = after;
+                    let delay = backoff;
+                    backoff = (backoff * 2).min(RETRY_MAX_BACKOFF);
+                    tracing::warn!(
+                        %library_id,
+                        cursor = ?cursor,
+                        ?delay,
+                        "开启片头片尾补入队遇暂时性繁忙，释放工作槽后退避重试"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
             }
-            // The same PATCH can also own a root or locale reconfiguration.
-            // Wait without holding a filesystem slot the driver needs.
-            state.library_work.wait_reconfiguration(&lib_str).await;
         }
     });
 }
@@ -136,53 +204,89 @@ fn spawn_library_auto_fingerprint_enqueue(state: ApiState, library_id: domain::L
 fn run_auto_fingerprint_enqueue_loop(
     state: &ApiState,
     library_id: domain::LibraryId,
+    mut cursor: Option<domain::LedgerId>,
     guard: AutoFingerprintEnqueueGuard,
-) -> Option<AutoFingerprintEnqueueGuard> {
+) -> LoopExit {
     loop {
-        if matches!(
-            enqueue_library_auto_fingerprints_blocking(state, library_id),
-            AutoFingerprintPass::Reconfiguring
-        ) {
-            return Some(guard);
-        }
-        let mut active = AUTO_FINGERPRINT_ENQUEUE_ACTIVE.lock();
-        if let Some(rerun_pending) = active.get_mut(&library_id)
-            && *rerun_pending
         {
-            *rerun_pending = false;
-            continue;
+            let mut active = AUTO_FINGERPRINT_ENQUEUE_ACTIVE.lock();
+            if let Some(rerun_pending) = active.get_mut(&library_id)
+                && *rerun_pending
+            {
+                *rerun_pending = false;
+                cursor = None;
+            }
         }
-        active.remove(&library_id);
-        std::mem::forget(guard);
-        return None;
+        match enqueue_library_auto_fingerprints_blocking(state, library_id, cursor) {
+            AutoFingerprintPass::Reconfiguring => {
+                return LoopExit::WaitReconfiguration(guard);
+            }
+            AutoFingerprintPass::Retry { after } => {
+                // Keep `rerun_pending` untouched across transient retry sleeps so a
+                // concurrent PATCH restarts from the beginning on the next attempt.
+                return LoopExit::Retry { guard, after };
+            }
+            AutoFingerprintPass::Finished => {
+                let mut active = AUTO_FINGERPRINT_ENQUEUE_ACTIVE.lock();
+                if let Some(rerun_pending) = active.get_mut(&library_id)
+                    && *rerun_pending
+                {
+                    *rerun_pending = false;
+                    cursor = None;
+                    continue;
+                }
+                active.remove(&library_id);
+                std::mem::forget(guard);
+                return LoopExit::Done;
+            }
+        }
     }
 }
 
 enum AutoFingerprintPass {
     Finished,
     Reconfiguring,
+    Retry { after: Option<domain::LedgerId> },
 }
 
 fn enqueue_library_auto_fingerprints_blocking(
     state: &ApiState,
     library_id: domain::LibraryId,
+    mut cursor: Option<domain::LedgerId>,
 ) -> AutoFingerprintPass {
+    use crate::library_lifecycle::{BoundedLeaseError, LibraryWorkKind, is_transient_store_error};
+    use crate::probe_manager::AutoFingerprintAdmission;
+
+    if !state.instance_writable() || state.job_loop_control().is_stopping() {
+        return AutoFingerprintPass::Finished;
+    }
     let lib_str = library_id.to_string();
     let lease = match state.library_work.acquire_optional(
         &state.store,
         &lib_str,
-        crate::library_lifecycle::LibraryWorkKind::AutomaticDetection,
+        LibraryWorkKind::AutomaticDetection,
     ) {
         Ok(lease) => lease,
-        Err(crate::library_lifecycle::BoundedLeaseError::Reconfiguring) => {
+        Err(BoundedLeaseError::Reconfiguring) => {
             return AutoFingerprintPass::Reconfiguring;
         }
-        Err(error) => {
-            tracing::debug!(%library_id, ?error, "媒体库当前不接受自动片头片尾补入队，跳过");
+        Err(error @ (BoundedLeaseError::RegistryBusy | BoundedLeaseError::StoreBusy)) => {
+            tracing::warn!(%library_id, ?cursor, reason = %error, "自动片头片尾补入队获取工作资格繁忙，保留游标重试");
+            return AutoFingerprintPass::Retry { after: cursor };
+        }
+        Err(
+            BoundedLeaseError::Unavailable
+            | BoundedLeaseError::OptionalDisabled
+            | BoundedLeaseError::StoreClosed,
+        ) => {
+            tracing::debug!(%library_id, "媒体库当前不接受自动片头片尾补入队，结束");
+            return AutoFingerprintPass::Finished;
+        }
+        Err(BoundedLeaseError::Store(error)) => {
+            tracing::warn!(%library_id, ?cursor, %error, "自动片头片尾补入队获取工作资格失败，结束");
             return AutoFingerprintPass::Finished;
         }
     };
-    let mut cursor = None;
     let mut queued = 0usize;
     let interrupted = || {
         lease.control().is_cancelled()
@@ -190,30 +294,48 @@ fn enqueue_library_auto_fingerprints_blocking(
             || !state.instance_writable()
             || state.job_loop_control().is_stopping()
     };
+    let mut retry_after: Option<Option<domain::LedgerId>> = None;
     'pages: loop {
         if interrupted() {
             break;
         }
-        let still_enabled = state
-            .store
-            .get_library(&lib_str)
-            .ok()
-            .flatten()
-            .is_some_and(|lib| lib.detect_intros && lib.enable_fingerprint);
-        if !still_enabled {
-            break;
+        let still_enabled = state.store.library_read_snapshot(|store| {
+            Ok::<_, StoreError>(
+                store.library_accepts_work(&lib_str)?
+                    && store
+                        .get_library(&lib_str)?
+                        .is_some_and(|lib| lib.detect_intros && lib.enable_fingerprint),
+            )
+        });
+        match still_enabled {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => break,
+            Ok(Err(error)) | Err(error) => {
+                if is_transient_store_error(&error) {
+                    tracing::warn!(%library_id, ?cursor, reason = %error, "读取自动片头片尾开关繁忙，保留游标重试");
+                    retry_after = Some(cursor);
+                    break;
+                }
+                tracing::warn!(%library_id, ?cursor, %error, "读取自动片头片尾开关失败，停止补入队");
+                break;
+            }
         }
         let page = match state.store.list_file_coverage_page(library_id, cursor, 100) {
             Ok(page) => page,
             Err(error) => {
-                tracing::warn!(%library_id, %error, "开启片头片尾后分页读取媒体库文件失败");
+                if is_transient_store_error(&error) {
+                    tracing::warn!(%library_id, ?cursor, reason = %error, "开启片头片尾后分页读取媒体库文件繁忙，保留游标重试");
+                    retry_after = Some(cursor);
+                    break;
+                }
+                tracing::warn!(%library_id, ?cursor, %error, "开启片头片尾后分页读取媒体库文件失败，停止补入队");
                 break;
             }
         };
         if page.is_empty() {
             break;
         }
-        cursor = page.last().map(|row| row.file.file_id);
+        let page_last = page.last().map(|row| row.file.file_id);
         let has_more = page.len() == 100;
         for row in page {
             if interrupted() {
@@ -225,16 +347,44 @@ fn enqueue_library_auto_fingerprints_blocking(
             {
                 continue;
             }
-            if state.probe.enqueue_auto_fingerprint_for_file(&row) {
-                queued += 1;
+            match state.probe.enqueue_auto_fingerprint_for_file(&row) {
+                Ok(AutoFingerprintAdmission::Queued) => queued += 1,
+                Ok(AutoFingerprintAdmission::Covered | AutoFingerprintAdmission::Ineligible) => {}
+                Ok(AutoFingerprintAdmission::Deferred) => {
+                    if let Err(error) = state
+                        .store
+                        .defer_auto_fingerprint(&row, state.playback_clock.now_ms())
+                    {
+                        if is_transient_store_error(&error) {
+                            tracing::warn!(%library_id, ?cursor, file_id = %row.file.file_id, reason = %error, "登记自动片头片尾待办繁忙，保留页游标重试");
+                            retry_after = Some(cursor);
+                            break 'pages;
+                        }
+                        tracing::warn!(%library_id, ?cursor, file_id = %row.file.file_id, %error, "登记自动片头片尾待办失败，停止补入队");
+                        break 'pages;
+                    }
+                }
+                Err(error) => {
+                    if is_transient_store_error(&error) {
+                        tracing::warn!(%library_id, ?cursor, file_id = %row.file.file_id, reason = %error, "评估自动片头片尾入队繁忙，保留页游标重试");
+                        retry_after = Some(cursor);
+                        break 'pages;
+                    }
+                    tracing::warn!(%library_id, ?cursor, file_id = %row.file.file_id, %error, "评估自动片头片尾入队失败，停止补入队");
+                    break 'pages;
+                }
             }
         }
+        cursor = page_last;
         if !has_more {
             break;
         }
     }
     if queued > 0 {
         tracing::info!(%library_id, queued, "媒体库已开启片头片尾探测，已将未检测剧集加入独立片头片尾队列");
+    }
+    if let Some(after) = retry_after {
+        return AutoFingerprintPass::Retry { after };
     }
     if interrupted() {
         return interrupted_pass(state, &lib_str);
@@ -243,7 +393,10 @@ fn enqueue_library_auto_fingerprints_blocking(
 }
 
 fn interrupted_pass(state: &ApiState, library_id: &str) -> AutoFingerprintPass {
-    if !state.instance_writable() || state.job_loop_control().is_stopping() {
+    if !state.instance_writable()
+        || state.job_loop_control().is_stopping()
+        || state.library_work.is_permanently_cancelled(library_id)
+    {
         return AutoFingerprintPass::Finished;
     }
     // A cancelled lease may outlive the operation that interrupted it. Retry
@@ -261,9 +414,13 @@ fn interrupted_pass(state: &ApiState, library_id: &str) -> AutoFingerprintPass {
         Ok(Ok(true)) => AutoFingerprintPass::Reconfiguring,
         Ok(Ok(false)) => AutoFingerprintPass::Finished,
         Ok(Err(error)) | Err(error) => {
-            tracing::warn!(%library_id, %error, "重配置后无法确认自动片头片尾开关");
-            // Reacquisition will recheck both lifecycle and switch state.
-            AutoFingerprintPass::Reconfiguring
+            if crate::library_lifecycle::is_transient_store_error(&error) {
+                tracing::warn!(%library_id, reason = %error, "中断后确认自动片头片尾开关繁忙，退避重试");
+                AutoFingerprintPass::Retry { after: None }
+            } else {
+                tracing::warn!(%library_id, %error, "中断后无法确认自动片头片尾开关，停止补入队");
+                AutoFingerprintPass::Finished
+            }
         }
     }
 }

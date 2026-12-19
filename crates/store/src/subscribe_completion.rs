@@ -20,6 +20,8 @@ pub struct SubscribeCompletionEvent {
     pub event_id: SubscribeId,
     pub policy_revision: i64,
     pub catalog: Option<SubscribeCompletionCatalog>,
+    pub successor_id: Option<SubscribeId>,
+    pub successor_created: Option<bool>,
 }
 
 impl Store {
@@ -91,6 +93,8 @@ impl Store {
                 event_id,
                 policy_revision,
                 catalog: catalog.cloned(),
+                successor_id: None,
+                successor_created: None,
             }))
         })
     }
@@ -101,7 +105,8 @@ impl Store {
     ) -> Result<Option<SubscribeCompletionEvent>, StoreError> {
         self.with_read(Db::Subscribe, |db| {
             db.query_row(
-                "SELECT subscribe_id,event_id,media_id,policy_revision,catalog_revision,catalog_tmdb_id
+                "SELECT subscribe_id,event_id,media_id,policy_revision,catalog_revision,catalog_tmdb_id,
+                        successor_id,successor_created
                    FROM subscribe_completion_pending WHERE subscribe_id=?1",
                 [id.to_string()],
                 read_event,
@@ -119,7 +124,8 @@ impl Store {
     ) -> Result<Vec<SubscribeCompletionEvent>, StoreError> {
         self.with_read(Db::Subscribe, |db| {
             let mut query = db.prepare_cached(
-                "SELECT subscribe_id,event_id,media_id,policy_revision,catalog_revision,catalog_tmdb_id
+                "SELECT subscribe_id,event_id,media_id,policy_revision,catalog_revision,catalog_tmdb_id,
+                        successor_id,successor_created
                    FROM subscribe_completion_pending WHERE ready_at_ms<=?1
                    ORDER BY ready_at_ms,subscribe_id LIMIT ?2",
             )?;
@@ -159,8 +165,12 @@ impl Store {
         &self,
         event: &SubscribeCompletionEvent,
         ready_at_ms: i64,
-    ) -> Result<(), StoreError> {
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool, StoreError> {
         self.with_writer(Db::Subscribe, |db| {
+            if !admit() {
+                return Ok(false);
+            }
             db.execute(
                 "UPDATE subscribe_completion_pending SET ready_at_ms=MAX(ready_at_ms,?4)
                  WHERE subscribe_id=?1 AND event_id=?2 AND policy_revision=?3",
@@ -171,6 +181,73 @@ impl Store {
                     ready_at_ms
                 ],
             )?;
+            Ok(true)
+        })
+    }
+
+    /// Atomically initialize a newly created successor's `auto_next_season`
+    /// default (unless already initialized or explicitly set by the user) and
+    /// record the parent's `next_season_created` link. Returns `true` only when
+    /// this call applied the initial default.
+    pub fn init_followup_auto_next_season(
+        &self,
+        parent_id: SubscribeId,
+        child_id: SubscribeId,
+    ) -> Result<bool, StoreError> {
+        self.with_app(|app| {
+            let tx = crate::write_tx(app.app)?;
+            let auto_key = format!("subscribe.auto_next_season:{child_id}");
+            let receipt_key = format!("subscribe.auto_next_season_init:{child_id}");
+            let parent_key = format!("subscribe.next_season_created:{parent_id}");
+            let initialized: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1)",
+                [&receipt_key],
+                |row| row.get(0),
+            )?;
+            if !initialized {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+                    [&auto_key],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+                    [&receipt_key],
+                )?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![parent_key, child_id.to_string()],
+            )?;
+            tx.commit()?;
+            Ok(!initialized)
+        })
+    }
+
+    /// Atomically apply an explicit user `auto_next_season` choice and mark
+    /// the subscription as initialized so delayed follow-up recovery cannot
+    /// overwrite it.
+    pub fn set_subscribe_auto_next_season(
+        &self,
+        id: SubscribeId,
+        on: bool,
+    ) -> Result<(), StoreError> {
+        self.with_app(|app| {
+            let tx = crate::write_tx(app.app)?;
+            let auto_key = format!("subscribe.auto_next_season:{id}");
+            let receipt_key = format!("subscribe.auto_next_season_init:{id}");
+            if on {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+                    [&auto_key],
+                )?;
+            } else {
+                tx.execute("DELETE FROM settings WHERE key = ?1", [&auto_key])?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+                [&receipt_key],
+            )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -205,7 +282,16 @@ pub(crate) fn ensure_not_merging(db: &Connection, media_id: MediaId) -> Result<(
     Ok(())
 }
 
-type EventRow = (String, String, String, i64, Option<i64>, Option<String>);
+type EventRow = (
+    String,
+    String,
+    String,
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
 
 fn read_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
     Ok((
@@ -215,11 +301,13 @@ fn read_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
         r.get(3)?,
         r.get(4)?,
         r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
     ))
 }
 
 fn parse_event(
-    (id, event, media, policy_revision, revision, tmdb_id): EventRow,
+    (id, event, media, policy_revision, revision, tmdb_id, successor_id, successor_created): EventRow,
 ) -> Result<SubscribeCompletionEvent, StoreError> {
     let media_id = media.parse()?;
     let catalog = match (revision, tmdb_id) {
@@ -235,12 +323,23 @@ fn parse_event(
             ));
         }
     };
+    let (successor_id, successor_created) = match (successor_id, successor_created) {
+        (Some(raw_id), Some(flag @ (0 | 1))) => (Some(raw_id.parse()?), Some(flag == 1)),
+        (None, None) => (None, None),
+        _ => {
+            return Err(StoreError::Invalid(
+                "invalid Subscribe completion successor record".into(),
+            ));
+        }
+    };
     Ok(SubscribeCompletionEvent {
         subscribe_id: id.parse()?,
         media_id,
         event_id: event.parse()?,
         policy_revision,
         catalog,
+        successor_id,
+        successor_created,
     })
 }
 

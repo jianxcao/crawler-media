@@ -108,6 +108,7 @@ impl ManualSearchPrecheck {
 
 struct CompletionEvidence {
     check: CompletionCheck,
+    units: Vec<store::SubscribeUnit>,
     snapshot: Option<store::SubscribeLibrarySnapshot>,
     catalog: Option<SubscribeCompletionCatalog>,
 }
@@ -119,6 +120,7 @@ impl CompletionEvidence {
     ) -> Self {
         Self {
             check,
+            units: Vec::new(),
             snapshot: None,
             catalog,
         }
@@ -159,6 +161,18 @@ fn observe_completion(
             return CompletionEvidence::without_snapshot(CompletionCheck::Indeterminate, catalog);
         }
     };
+    observe_resolved_units(state, subscribe, &units, catalog)
+}
+
+fn observe_resolved_units(
+    state: &ApiState,
+    subscribe: &Subscribe,
+    units: &[store::SubscribeUnit],
+    catalog: Option<SubscribeCompletionCatalog>,
+) -> CompletionEvidence {
+    if units.is_empty() {
+        return CompletionEvidence::without_snapshot(CompletionCheck::Indeterminate, catalog);
+    }
     let kind = match subscribe.coverage {
         Coverage::Movie => MediaKind::Movie,
         Coverage::Tv { .. } => MediaKind::Tv,
@@ -173,7 +187,8 @@ fn observe_completion(
         }
     };
     CompletionEvidence {
-        check: check_observed_units(&units, &observation),
+        check: check_observed_units(units, &observation),
+        units: units.to_vec(),
         snapshot: Some(observation.snapshot),
         catalog,
     }

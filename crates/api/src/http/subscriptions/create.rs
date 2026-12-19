@@ -260,8 +260,11 @@ fn persist_subscription(state: ApiState, prepared: PreparedSubscription) -> Resp
     if let Some(days) = pack_fallback_after_days {
         crate::pack_fallback::set_after_days(&state, subscribe.id, Some(days));
     }
-    if auto_next_season {
-        crate::completion::set_auto_next_season(&state, subscribe.id, true);
+    if auto_next_season
+        && let Err(error) = crate::completion::set_auto_next_season(&state, subscribe.id, true)
+    {
+        tracing::warn!(subscribe_id = %subscribe.id, %error, "保存 auto_next_season 失败");
+        return store_err_response(error);
     }
     let snapshot = {
         let store = state.store.as_ref();
@@ -689,7 +692,7 @@ fn optional_downloader_id(
     }
 }
 
-fn store_err_response(error: store::StoreError) -> Response {
+pub(super) fn store_err_response(error: store::StoreError) -> Response {
     match error {
         store::StoreError::ReadBusy
         | store::StoreError::ReadClosed

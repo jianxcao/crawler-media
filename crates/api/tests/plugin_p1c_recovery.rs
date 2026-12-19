@@ -558,7 +558,7 @@ fn plant_running_schedule_cmd(
                 expected_generation: Some(p_en.generation),
                 cause: PluginCommandCause::root("drrec-cmd"),
             },
-            b"{}",
+            br#"{"task_id":"sync"}"#,
         )
         .unwrap();
     state

@@ -21,7 +21,10 @@ CREATE TABLE subscribe_completion_pending(
   catalog_revision INTEGER,
   catalog_tmdb_id TEXT,
   ready_at_ms INTEGER NOT NULL,
-  CHECK((catalog_revision IS NULL)=(catalog_tmdb_id IS NULL))
+  successor_id TEXT,
+  successor_created INTEGER CHECK(successor_created IS NULL OR successor_created IN (0,1)),
+  CHECK((catalog_revision IS NULL)=(catalog_tmdb_id IS NULL)),
+  CHECK((successor_id IS NULL)=(successor_created IS NULL))
 );
 CREATE INDEX subscribe_completion_due ON subscribe_completion_pending(ready_at_ms,subscribe_id);
 

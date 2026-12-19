@@ -25,6 +25,7 @@ pub(crate) use projection::{
 pub(crate) use projection::{single_episode_opt, synthetic_coverage};
 
 mod admission;
+pub use admission::AutoFingerprintAdmission;
 mod analysis;
 pub mod clock;
 mod dispatch;

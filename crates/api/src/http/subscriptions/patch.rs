@@ -64,8 +64,11 @@ fn patch_blocking(
     if let Some(days) = pack_fallback_after_days {
         crate::pack_fallback::set_after_days(&state, subscribe.id, (days > 0).then_some(days));
     }
-    if let Some(auto) = auto_next_season {
-        crate::completion::set_auto_next_season(&state, subscribe.id, auto);
+    if let Some(auto) = auto_next_season
+        && let Err(error) = crate::completion::set_auto_next_season(&state, subscribe.id, auto)
+    {
+        tracing::warn!(subscribe_id = %subscribe.id, %error, "保存 auto_next_season 失败");
+        return super::create::store_err_response(error);
     }
     drop(_guard);
     let snapshot = {

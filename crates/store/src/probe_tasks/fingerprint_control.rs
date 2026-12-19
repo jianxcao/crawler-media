@@ -107,6 +107,16 @@ impl Store {
     ) -> Result<Option<ProbeJobUnit>, StoreError> {
         self.with_library_read(|db| db.latest_probe_unit_for_ledger_version(ledger_id, version))
     }
+
+    pub fn has_active_fingerprint_unit_for_ledger_version(
+        &self,
+        ledger_id: &str,
+        version: &domain::FileVersion,
+    ) -> Result<bool, StoreError> {
+        self.with_library_read(|db| {
+            db.has_active_fingerprint_unit_for_ledger_version(ledger_id, version)
+        })
+    }
 }
 
 pub(super) fn map_probe_unit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProbeJobUnit> {
@@ -291,6 +301,40 @@ impl crate::LibraryConnection<'_> {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    pub fn has_active_fingerprint_unit_for_ledger_version(
+        &self,
+        ledger_id: &str,
+        version: &domain::FileVersion,
+    ) -> Result<bool, StoreError> {
+        let unit = self
+            .library
+            .query_row(
+                "SELECT u.job_id, u.file_id, u.kind, u.force_fingerprint,
+                        u.reuse_fingerprint_cache, u.overwrite_markers, u.status, u.error,
+                        u.sampling_plan_json, u.detection_outcome_json, u.reuse_media_info_cache, u.stage
+                 FROM probe_job_units u
+                 JOIN probe_jobs j ON j.id = u.job_id
+                 JOIN library_files f ON f.file_id = u.file_id
+                 WHERE u.file_id = ?1
+                   AND u.file_revision = ?2
+                   AND u.source_version = ?3
+                   AND j.media_id = f.media_id
+                   AND u.status IN ('queued', 'running')
+                   AND j.status IN ('queued', 'running')
+                   AND json_extract(u.analysis_context_json, '$.marker_target_retired') IS NULL
+                   AND (
+                       j.kind IN ('marker_refresh', 'fingerprint_probe')
+                       OR u.stage IN ('fingerprint', 'analysis')
+                       OR u.force_fingerprint != 0
+                   )
+                 LIMIT 1",
+                params![ledger_id, version.revision, version.source_version],
+                map_probe_unit_row,
+            )
+            .optional()?;
+        Ok(unit.is_some_and(|u| !u.has_cancelled_fingerprint_handoff()))
     }
 
     pub fn cancel_fingerprint_probe_work(

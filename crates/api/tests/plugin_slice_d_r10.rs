@@ -85,7 +85,7 @@ fn plant_running_cmd(env: &HttpEnv, pid: &str) -> Uuid {
                 expected_generation: Some(rec.generation),
                 cause: PluginCommandCause::root("r10-cmd"),
             },
-            b"{}",
+            br#"{"task_id":"sync"}"#,
         )
         .unwrap();
     env.state

@@ -315,3 +315,118 @@ fn management_generation_none_is_a_distinct_path_and_discovery_is_bounded() {
         6
     );
 }
+
+#[test]
+fn schedule_set_captures_host_snapshot_and_uninstall_cleans_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let installed = install(&store, "org.example.sched-snap", &[]);
+    let installed = store
+        .replace_plugin_grants(
+            &installed.plugin_id,
+            &installed.package_hash,
+            installed.revision,
+            &[PluginGrant {
+                capability: "command:schedule.set".into(),
+                scope: PluginGrantScope::Global,
+                sensitive: false,
+            }],
+        )
+        .unwrap();
+    let p = enable(&store, &installed);
+    let authority = store.issue_plugin_state_authority(&p, None).unwrap();
+    let authority = store
+        .authorize_plugin_command(&authority, "schedule.set", &[PluginCommandTarget::Global])
+        .unwrap();
+    let subject = PluginSubject::User(domain::UserId::new());
+    let mut input = request(&p, subject, "sched-absent");
+    input.kind = "schedule.set".into();
+
+    let forged = serde_json::json!({
+        "task_id": "sync",
+        "binding_id": uuid::Uuid::new_v4(),
+        "definition_revision": 99
+    });
+    let first = store
+        .accept_plugin_command(&authority, &input, forged.to_string().as_bytes())
+        .unwrap();
+    assert_eq!(
+        store
+            .get_plugin_schedule_binding_snapshot(first.operation.operation_id)
+            .unwrap(),
+        Some(ScheduleBindingSnapshot {
+            binding_id: None,
+            definition_revision: 0,
+        })
+    );
+
+    let binding = store
+        .save_plugin_task_binding(
+            &p,
+            "sync",
+            0,
+            &PluginTaskDefinition {
+                enabled: true,
+                interval_secs: Some(600),
+                public_config: serde_json::json!({}),
+            },
+        )
+        .unwrap();
+
+    // Replay returns the original operation even though the task now exists.
+    let replayed = store
+        .accept_plugin_command(&authority, &input, forged.to_string().as_bytes())
+        .unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(
+        replayed.operation.operation_id,
+        first.operation.operation_id
+    );
+
+    // Explicit wrong expected_revision is rejected with Conflict.
+    let mut bad_input = input.clone();
+    bad_input.idempotency_key = "sched-bad-rev".into();
+    let err = store
+        .accept_plugin_command(
+            &authority,
+            &bad_input,
+            br#"{"task_id":"sync","expected_revision":0}"#,
+        )
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Plugin(PluginError::Conflict)));
+
+    // Drain, finalize disable, and uninstall with remove_private_data = true.
+    let mut dis_input = request(&p, PluginSubject::User(domain::UserId::new()), "dis");
+    dis_input.kind = "disable".into();
+    let dis_op = store.accept_plugin_operation(&dis_input).unwrap().operation;
+    let draining = store
+        .begin_plugin_lifecycle(&p.plugin_id, p.revision, dis_op.operation_id, false)
+        .unwrap();
+    let disabled = store
+        .finalize_plugin_lifecycle(&PluginLifecycleObservation {
+            plugin_id: p.plugin_id.clone(),
+            revision: draining.revision,
+            generation: draining.generation,
+            operation_id: dis_op.operation_id,
+            workers_exited: true,
+            unknown_effects_reconciled: true,
+            validation_succeeded: true,
+        })
+        .unwrap();
+    let _ = binding;
+    let dis_claim = store
+        .claim_plugin_command(dis_op.operation_id, dis_op.revision, None, 0, 10)
+        .unwrap();
+    store
+        .record_plugin_command_outcome(&dis_claim, &outcome(PluginOperationState::Succeeded))
+        .unwrap();
+    store
+        .uninstall_plugin(&p.plugin_id, disabled.revision, None, true)
+        .unwrap();
+    assert_eq!(
+        store
+            .get_plugin_schedule_binding_snapshot(first.operation.operation_id)
+            .unwrap(),
+        None
+    );
+}

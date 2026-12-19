@@ -300,6 +300,7 @@ async fn finish_metadata_outcome(
                 move |manager| manager.finish(&unit, true)
             })
             .await;
+            manager.obligation_wake.notify_waiters();
             (false, true)
         }
         probe::MetadataOutcome::Failed => {

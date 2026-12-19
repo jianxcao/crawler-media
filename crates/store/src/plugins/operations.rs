@@ -212,6 +212,7 @@ fn insert_operation_rows(
     runtime: bool,
     targets: &[PluginGrantScope],
     payload: &[u8],
+    schedule_snapshot: Option<ScheduleBindingSnapshot>,
     subject: &str,
     plugin_scope: &str,
 ) -> Result<PluginOperation, StoreError> {
@@ -248,6 +249,16 @@ fn insert_operation_rows(
         tx.execute(
             "INSERT INTO plugin_command_payloads VALUES (?1,?2,?3)",
             params![id.to_string(), scope, payload],
+        )?;
+    }
+    if let Some(snapshot) = schedule_snapshot {
+        tx.execute(
+            "INSERT INTO plugin_schedule_bindings(operation_id,binding_id,definition_revision) VALUES (?1,?2,?3)",
+            params![
+                id.to_string(),
+                snapshot.binding_id.map(|u| u.to_string()),
+                snapshot.definition_revision,
+            ],
         )?;
     }
     super::operation_rows::get(app, id)?.ok_or_else(|| PluginError::NotFound.into())
@@ -301,6 +312,14 @@ fn accept(
         None
     };
     let payload = site_payload.as_deref().unwrap_or(payload);
+    let schedule_snapshot = if runtime && input.kind == "schedule.set" {
+        let plugin_id = input.plugin_id.as_deref().ok_or(PluginError::Denied)?;
+        Some(super::operation_payloads::bind_schedule_snapshot(
+            app, plugin_id, payload,
+        )?)
+    } else {
+        None
+    };
     let operation = insert_operation_rows(
         app,
         &tx,
@@ -309,6 +328,7 @@ fn accept(
         runtime,
         targets,
         payload,
+        schedule_snapshot,
         &subject,
         &plugin_scope,
     )?;

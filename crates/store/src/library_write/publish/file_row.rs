@@ -378,8 +378,90 @@ pub(crate) fn enqueue_probe(
     tx.execute(
         "INSERT INTO file_probe_obligations (file_id, created_at_ms, reason)
          VALUES (?1, ?2, 'publish')
-         ON CONFLICT(file_id) DO NOTHING",
-        params![file_id.to_string(), now_ms],
+         ON CONFLICT(file_id) DO UPDATE SET
+             created_at_ms = excluded.created_at_ms,
+             reason = excluded.reason
+         WHERE file_probe_obligations.reason = ?3",
+        params![
+            file_id.to_string(),
+            now_ms,
+            crate::ScanProbeObligation::AUTO_FINGERPRINT_REASON,
+        ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod probe_obligation_tests {
+    use super::enqueue_probe;
+    use crate::{ScanProbeObligation, Store};
+    use domain::{Media, MediaId, MediaKind};
+
+    #[test]
+    fn enqueue_probe_upgrades_auto_fingerprint_without_overwriting_scan_reasons() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tv");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let lib = store
+            .create_library(
+                MediaKind::Tv,
+                "TV",
+                &[root.to_str().unwrap()],
+                "everyone",
+                true,
+                &[],
+            )
+            .unwrap();
+        store
+            .set_library_intro_settings(&lib.id, true, true)
+            .unwrap();
+        let media = Media {
+            id: MediaId::new(),
+            kind: MediaKind::Tv,
+            title: "Show".into(),
+            year: None,
+            original_title: None,
+            aliases: vec![],
+            tmdb_id: None,
+            douban_id: None,
+            tvdb_id: None,
+            bangumi_id: None,
+            anilist_id: None,
+        };
+        store.insert_media(&media).unwrap();
+        let path = root.join("S01E01.mkv");
+        std::fs::write(&path, b"ep").unwrap();
+        let file = crate::test_support::publish_fixture_file(
+            &store,
+            &crate::test_support::FixtureFile {
+                media_id: media.id,
+                path: path.display().to_string(),
+                season: Some(1),
+                episode: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let row = store.file_coverage_by_id(file.file_id).unwrap().unwrap();
+        store.defer_auto_fingerprint(&row, 100).unwrap();
+        assert_eq!(
+            store.scan_probe_obligations(10).unwrap()[0].reason,
+            ScanProbeObligation::AUTO_FINGERPRINT_REASON
+        );
+        store
+            .with_library_write(|db| enqueue_probe(db.library, file.file_id, 200))
+            .unwrap();
+        let upgraded = store.scan_probe_obligations(10).unwrap();
+        assert_eq!(upgraded[0].reason, "publish");
+        assert_eq!(upgraded[0].created_at_ms, 200);
+        // Existing non-auto obligation must be preserved.
+        store
+            .with_library_write(|db| enqueue_probe(db.library, file.file_id, 300))
+            .unwrap();
+        assert_eq!(
+            store.scan_probe_obligations(10).unwrap()[0].created_at_ms,
+            200
+        );
+    }
 }

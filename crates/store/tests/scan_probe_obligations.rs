@@ -130,3 +130,206 @@ fn ack_removes_obligation() {
     );
     assert_eq!(store.scan_probe_obligations(10).unwrap().len(), 0);
 }
+
+fn setup_tv(data_dir: &std::path::Path) -> (Store, store::Library, MediaId, String) {
+    let root = data_dir.parent().unwrap().join("tv");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::open(data_dir).unwrap();
+    let lib = store
+        .create_library(
+            domain::MediaKind::Tv,
+            "TV",
+            &[root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap();
+    store
+        .set_library_intro_settings(&lib.id, true, true)
+        .unwrap();
+    let media = domain::Media {
+        id: MediaId::new(),
+        kind: domain::MediaKind::Tv,
+        title: "Test Show".to_string(),
+        year: Some(2024),
+        original_title: None,
+        tmdb_id: None,
+        douban_id: None,
+        tvdb_id: None,
+        bangumi_id: None,
+        anilist_id: None,
+        aliases: vec![],
+    };
+    store.insert_media(&media).unwrap();
+    (store, lib, media.id, root.to_str().unwrap().to_string())
+}
+
+#[test]
+fn defer_auto_fingerprint_guards_eligibility_preserves_scan_and_isolates_metadata_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (store, lib, media_id, root) = setup_tv(&data_dir);
+    let p1 = format!("{root}/S01E01.mkv");
+    std::fs::write(&p1, b"ep1").unwrap();
+    let f1 = store::test_support::publish_fixture_file(
+        &store,
+        &store::test_support::FixtureFile {
+            media_id,
+            path: p1.clone(),
+            season: Some(1),
+            episode: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let row1 = store.file_coverage_by_id(f1.file_id).unwrap().unwrap();
+    store
+        .arm_scan_probe_obligation(&f1.file_id.to_string(), 4000, "publish")
+        .unwrap();
+    let scan_ob = store.scan_probe_obligations(10).unwrap().remove(0);
+    assert_eq!(scan_ob.reason, "publish");
+
+    // Existing scan obligation must never be overwritten by defer_auto_fingerprint.
+    store.defer_auto_fingerprint(&row1, 5000).unwrap();
+    let kept = store.scan_probe_obligations(10).unwrap();
+    assert_eq!(kept, std::slice::from_ref(&scan_ob));
+
+    // After scan obligation is acked, defer_auto_fingerprint records AUTO_FINGERPRINT_REASON.
+    assert!(
+        store
+            .ack_scan_probe_obligation_if_current(&scan_ob)
+            .unwrap()
+    );
+    store.defer_auto_fingerprint(&row1, 5001).unwrap();
+    let obs = store.scan_probe_obligations(10).unwrap();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(
+        obs[0].reason,
+        store::ScanProbeObligation::AUTO_FINGERPRINT_REASON
+    );
+
+    // Metadata queue summary excludes AUTO_FINGERPRINT_REASON; cancel_queued_probe_work preserves it.
+    assert_eq!(store.probe_queue_summary().unwrap().pending_obligations, 0);
+    assert_eq!(store.probe_queue_summary().unwrap().total_pending, 0);
+    let cancel = store
+        .cancel_queued_probe_work(Some(&lib.id), "clear")
+        .unwrap();
+    assert_eq!(cancel.cleared_obligations, 0);
+    assert_eq!(store.scan_probe_obligations(10).unwrap(), obs);
+
+    // Disabled switches or stale revision must NOT insert an auto_fingerprint obligation.
+    let mut stale = row1.clone();
+    stale.file.version.revision += 1;
+    assert!(store.ack_scan_probe_obligation_if_current(&obs[0]).unwrap());
+    store.defer_auto_fingerprint(&stale, 7000).unwrap();
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+    store
+        .set_library_intro_settings(&lib.id, true, false)
+        .unwrap();
+    store.defer_auto_fingerprint(&row1, 7001).unwrap();
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+}
+
+#[test]
+fn active_fingerprint_unit_check_excludes_retired_handoff_cancelled_and_metadata_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (store, _lib, media_id, root) = setup_tv(&data_dir);
+    let p1 = format!("{root}/S01E01.mkv");
+    std::fs::write(&p1, b"ep1").unwrap();
+    let f1 = store::test_support::publish_fixture_file(
+        &store,
+        &store::test_support::FixtureFile {
+            media_id,
+            path: p1,
+            season: Some(1),
+            episode: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lid = f1.file_id.to_string();
+    let spec = |force: bool| store::ProbeJobUnitSpec {
+        ledger_id: &lid,
+        kind: "tv",
+        force_fingerprint: force,
+        reuse_fingerprint_cache: true,
+        overwrite_markers: false,
+        reuse_media_info_cache: true,
+    };
+
+    // Metadata-only media_probe does not count.
+    assert!(
+        store
+            .create_probe_job(
+                "meta-only",
+                "media_probe",
+                &media_id.to_string(),
+                Some(1),
+                &format!("ledger:{lid}"),
+                &[spec(false)],
+            )
+            .unwrap()
+    );
+    assert!(
+        !store
+            .has_active_fingerprint_unit_for_ledger_version(&lid, &f1.version)
+            .unwrap()
+    );
+    store.cancel_probe_job("meta-only", "done").unwrap();
+
+    // Active same-source fingerprint_probe counts.
+    assert!(
+        store
+            .library_write(|db| {
+                db.create_probe_job_at_stage(
+                    "fp-active",
+                    "fingerprint_probe",
+                    &media_id.to_string(),
+                    Some(1),
+                    &format!("ledger:{lid}"),
+                    &[spec(true)],
+                    store::ProbeDispatchStage::Metadata,
+                )
+            })
+            .unwrap()
+    );
+    assert!(
+        store
+            .has_active_fingerprint_unit_for_ledger_version(&lid, &f1.version)
+            .unwrap()
+    );
+    let mut wrong_ver = f1.version.clone();
+    wrong_ver.revision += 1;
+    assert!(
+        !store
+            .has_active_fingerprint_unit_for_ledger_version(&lid, &wrong_ver)
+            .unwrap()
+    );
+
+    // Retired marker target does not count.
+    let conn = rusqlite::Connection::open(data_dir.join("library.db")).unwrap();
+    conn.execute(
+        "UPDATE probe_job_units SET analysis_context_json = '{\"marker_target_retired\":1}' WHERE job_id = 'fp-active'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        !store
+            .has_active_fingerprint_unit_for_ledger_version(&lid, &f1.version)
+            .unwrap()
+    );
+
+    // Cancelled fingerprint handoff does not count.
+    conn.execute(
+        "UPDATE probe_job_units SET analysis_context_json = NULL, error = 'fingerprint_handoff_cancelled:user' WHERE job_id = 'fp-active'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        !store
+            .has_active_fingerprint_unit_for_ledger_version(&lid, &f1.version)
+            .unwrap()
+    );
+}

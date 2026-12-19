@@ -58,6 +58,44 @@ function shouldEvictFederationCache(uiDesc: UiDescriptorView | null): boolean {
   );
 }
 
+function sameTaskSnapshots(
+  a: PluginConfigView["tasks"] | undefined,
+  b: PluginConfigView["tasks"] | undefined,
+): boolean {
+  const listA = Array.isArray(a) ? a : [];
+  const listB = Array.isArray(b) ? b : [];
+  if (listA.length !== listB.length) return false;
+  const mapA = new Map(listA.map((t) => [t.task_id, t]));
+  if (mapA.size !== listA.length) return false;
+  return listB.every((t) => {
+    const prev = mapA.get(t.task_id);
+    return (
+      prev?.binding_id === t.binding_id &&
+      prev?.definition_revision === t.definition_revision
+    );
+  });
+}
+
+function hasBaselineChanged(
+  base: PluginConfigView,
+  latest: PluginConfigView,
+  baseSchema: PluginConfigSchemaView | null,
+  latestSchema: PluginConfigSchemaView | null,
+  basePackageHash: string | null,
+  latestPackageHash: string | null,
+): boolean {
+  return (
+    base.revision !== latest.revision ||
+    base.config_revision !== latest.config_revision ||
+    base.schema_revision !== latest.schema_revision ||
+    (baseSchema?.schema_revision ?? null) !== (latestSchema?.schema_revision ?? null) ||
+    (basePackageHash !== null &&
+      latestPackageHash !== null &&
+      basePackageHash !== latestPackageHash) ||
+    !sameTaskSnapshots(base.tasks, latest.tasks)
+  );
+}
+
 function usePluginConfigData(
   pluginId: string,
   reloadKey: string | number | undefined,
@@ -68,11 +106,14 @@ function usePluginConfigData(
   const sessionUserId = sessionCtx?.session.id ?? null;
   const [schemaView, setSchemaView] = useState<PluginConfigSchemaView | null>(null);
   const [configView, setConfigView] = useState<PluginConfigView | null>(null);
+  const [draftBase, setDraftBase] = useState<PluginConfigView | null>(null);
+  const [draftSchema, setDraftSchema] = useState<PluginConfigSchemaView | null>(null);
   const [detailView, setDetailView] = useState<PluginDetailView | null>(null);
   const [uiDesc, setUiDesc] = useState<UiDescriptorView | null>(null);
   const [sites, setSites] = useState<SchemaOptionItem[]>([]);
   const [downloaders, setDownloaders] = useState<SchemaOptionItem[]>([]);
   const [draftValues, setDraftValues] = useState<Record<string, unknown>>({});
+  const [conflictNotice, setConflictNotice] = useState<string | null>(null);
   const [useSchemaFallback, setUseSchemaFallback] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -80,114 +121,182 @@ function usePluginConfigData(
   const fetchDescRef = useRef(fetchDesc);
   fetchDescRef.current = fetchDesc;
   const loadedPluginRef = useRef<string | null>(null);
-  const lastAppliedDraftRef = useRef<{ pluginId: string; configRevision: number | null } | null>(
-    null,
-  );
+  const draftBaseRef = useRef<PluginConfigView | null>(null);
+  const draftSchemaRef = useRef<PluginConfigSchemaView | null>(null);
+  const draftPackageRef = useRef<string | null>(null);
+  const draftGenerationRef = useRef<number | null>(null);
+  const dirtyRef = useRef(false);
   const reqSeqRef = useRef(0);
 
-  const applyConfigSnapshot = useCallback(
-    (nextConfig: PluginConfigView) => {
-      setConfigView(nextConfig);
-      setDraftValues(nextConfig.values ?? {});
-      lastAppliedDraftRef.current = {
-        pluginId,
-        configRevision:
-          typeof nextConfig.config_revision === "number" ? nextConfig.config_revision : null,
+  const handleDirtyChange = useCallback((nextDirty: boolean) => {
+    dirtyRef.current = nextDirty;
+  }, []);
+
+  const markDirty = useCallback(() => {
+    dirtyRef.current = true;
+  }, []);
+
+  const applyConfigSnapshot = useCallback((nextConfig: PluginConfigView) => {
+    draftBaseRef.current = nextConfig;
+    setDraftBase(nextConfig);
+    setConfigView(nextConfig);
+    setDraftValues(nextConfig.values ?? {});
+    dirtyRef.current = false;
+    setConflictNotice(null);
+  }, []);
+
+  const advanceRolledBackBaseline = useCallback(
+    (next: { revision: number; config_revision: number; tasks: PluginConfigView["tasks"] }) => {
+      const base = draftBaseRef.current;
+      if (!base) return;
+      const updated: PluginConfigView = {
+        ...base,
+        revision: next.revision,
+        config_revision: next.config_revision,
+        tasks: next.tasks,
       };
+      draftBaseRef.current = updated;
+      setDraftBase(updated);
     },
-    [pluginId],
+    [],
   );
 
-  const load = useCallback(async () => {
-    const seq = ++reqSeqRef.current;
-    if (loadedPluginRef.current !== pluginId) {
-      setLoading(true);
-    }
-    setError(null);
-    setUseSchemaFallback(false);
-    try {
-      const [schemaRes, configRes, detailRes, uiRes, siteRes, dlRes] = await Promise.all([
-        getPluginConfigSchema(pluginId),
-        getPluginConfig(pluginId),
-        skipDetailFetch ? Promise.resolve(null) : getPluginDetail(pluginId).catch(() => null),
-        (fetchDescRef.current ?? fetchPluginUiDescriptor)(pluginId).catch(() => null),
-        listConfiguredSites().catch(() => []),
-        listDownloaders().catch(() => []),
-      ]);
-      if (seq !== reqSeqRef.current) return;
-      const validSchema =
-        schemaRes &&
-        typeof schemaRes === "object" &&
-        !Array.isArray(schemaRes) &&
-        schemaRes.schema &&
-        typeof schemaRes.schema === "object"
-          ? schemaRes
-          : null;
-      const validConfig =
-        configRes &&
-        typeof configRes === "object" &&
-        !Array.isArray(configRes) &&
-        typeof configRes.revision === "number"
-          ? configRes
-          : null;
-      const nextValues =
-        validConfig?.values &&
-        typeof validConfig.values === "object" &&
-        !Array.isArray(validConfig.values)
-          ? validConfig.values
-          : {};
-      setSchemaView(validSchema);
-      setConfigView(validConfig);
-      const nextConfigRev =
-        validConfig && typeof validConfig.config_revision === "number"
-          ? validConfig.config_revision
-          : null;
-      const shouldApplyDraft =
-        lastAppliedDraftRef.current === null ||
-        lastAppliedDraftRef.current.pluginId !== pluginId ||
-        lastAppliedDraftRef.current.configRevision !== nextConfigRev ||
-        nextConfigRev === null;
-      if (shouldApplyDraft) {
-        setDraftValues(nextValues);
-        lastAppliedDraftRef.current = { pluginId, configRevision: nextConfigRev };
+  const load = useCallback(
+    async (discardDraft = false) => {
+      const seq = ++reqSeqRef.current;
+      const isPluginSwitch = loadedPluginRef.current !== pluginId;
+      if (isPluginSwitch) {
+        setLoading(true);
+        setUseSchemaFallback(false);
+        dirtyRef.current = false;
+        draftBaseRef.current = null;
+        draftSchemaRef.current = null;
+        draftPackageRef.current = null;
+        draftGenerationRef.current = null;
+        setDraftBase(null);
+        setDraftSchema(null);
+        setConflictNotice(null);
+      } else if (discardDraft) {
+        setUseSchemaFallback(false);
       }
-      setDetailView(
-        detailRes &&
+      setError(null);
+      try {
+        const [schemaRes, configRes, detailRes, uiRes, siteRes, dlRes] = await Promise.all([
+          getPluginConfigSchema(pluginId),
+          getPluginConfig(pluginId),
+          skipDetailFetch ? Promise.resolve(null) : getPluginDetail(pluginId).catch(() => null),
+          (fetchDescRef.current ?? fetchPluginUiDescriptor)(pluginId).catch(() => null),
+          listConfiguredSites().catch(() => []),
+          listDownloaders().catch(() => []),
+        ]);
+        if (seq !== reqSeqRef.current) return;
+        const validSchema =
+          schemaRes &&
+          typeof schemaRes === "object" &&
+          !Array.isArray(schemaRes) &&
+          schemaRes.schema &&
+          typeof schemaRes.schema === "object"
+            ? schemaRes
+            : null;
+        const validConfig =
+          configRes &&
+          typeof configRes === "object" &&
+          !Array.isArray(configRes) &&
+          typeof configRes.revision === "number"
+            ? configRes
+            : null;
+        const validDetail =
+          detailRes &&
           typeof detailRes === "object" &&
           !Array.isArray(detailRes) &&
           typeof detailRes.lifecycle === "string"
-          ? detailRes
-          : null,
-      );
-      const subjectMismatch = Boolean(
-        uiRes && sessionUserId !== null && uiRes.subject_user_id !== sessionUserId,
-      );
-      const effectiveUi = subjectMismatch ? null : uiRes;
-      if (shouldEvictFederationCache(effectiveUi)) {
-        evictPluginFederationCache(pluginId);
+            ? detailRes
+            : null;
+        const subjectMismatch = Boolean(
+          uiRes && sessionUserId !== null && uiRes.subject_user_id !== sessionUserId,
+        );
+        const effectiveUi = subjectMismatch ? null : uiRes;
+        const latestPackageHash = validDetail?.package_hash ?? effectiveUi?.package_hash ?? null;
+        const latestGeneration = validDetail?.generation ?? effectiveUi?.generation ?? null;
+        const nextValues =
+          validConfig?.values &&
+          typeof validConfig.values === "object" &&
+          !Array.isArray(validConfig.values)
+            ? validConfig.values
+            : {};
+        setSchemaView(validSchema);
+        setConfigView(validConfig);
+        const acceptBaseline =
+          isPluginSwitch || discardDraft || !dirtyRef.current || draftBaseRef.current === null;
+        if (acceptBaseline) {
+          draftBaseRef.current = validConfig;
+          draftSchemaRef.current = validSchema;
+          draftPackageRef.current = latestPackageHash;
+          draftGenerationRef.current = latestGeneration;
+          setDraftBase(validConfig);
+          setDraftSchema(validSchema);
+          setDraftValues(nextValues);
+          dirtyRef.current = false;
+          setConflictNotice(null);
+        } else if (
+          validConfig &&
+          draftBaseRef.current &&
+          hasBaselineChanged(
+            draftBaseRef.current,
+            validConfig,
+            draftSchemaRef.current,
+            validSchema,
+            draftPackageRef.current,
+            latestPackageHash,
+          )
+        ) {
+          setConflictNotice(
+            "检测到配置、插件包或任务已变更，当前草稿已保留，请先重新加载并核对后再保存",
+          );
+        }
+        setDetailView(validDetail);
+        if (shouldEvictFederationCache(effectiveUi)) {
+          evictPluginFederationCache(pluginId);
+        }
+        setUiDesc(effectiveUi);
+        setSites(siteRes.map((s) => ({ id: s.id, name: s.name })));
+        setDownloaders(dlRes.map((d) => ({ id: d.id, name: d.name })));
+        loadedPluginRef.current = pluginId;
+      } catch (err) {
+        if (seq !== reqSeqRef.current) return;
+        setError((err as Error).message || "读取插件配置失败");
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
-      setUiDesc(effectiveUi);
-      setSites(siteRes.map((s) => ({ id: s.id, name: s.name })));
-      setDownloaders(dlRes.map((d) => ({ id: d.id, name: d.name })));
-      loadedPluginRef.current = pluginId;
-    } catch (err) {
-      if (seq !== reqSeqRef.current) return;
-      setError((err as Error).message || "读取插件配置失败");
-    } finally {
-      if (seq === reqSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [pluginId, skipDetailFetch, sessionUserId]);
+    },
+    [pluginId, skipDetailFetch, sessionUserId],
+  );
+
+  const discardAndReload = useCallback(() => {
+    void load(true);
+  }, [load]);
 
   useEffect(() => {
-    void load();
+    void load(false);
   }, [load, reloadKey]);
 
   return {
     schemaView,
     configView,
+    draftBase,
+    draftSchema,
+    draftBaseRef,
+    draftSchemaRef,
+    draftPackageRef,
+    draftGenerationRef,
     applyConfigSnapshot,
+    advanceRolledBackBaseline,
+    handleDirtyChange,
+    markDirty,
+    conflictNotice,
+    discardAndReload,
     detailView,
     uiDesc,
     sites,
@@ -255,7 +364,14 @@ export function PluginConfigHost({
   const {
     schemaView,
     configView,
+    draftBase,
+    draftSchema,
+    draftBaseRef,
+    draftSchemaRef,
+    draftPackageRef,
+    draftGenerationRef,
     applyConfigSnapshot,
+    advanceRolledBackBaseline,
     detailView,
     uiDesc,
     draftValues,
@@ -294,25 +410,32 @@ export function PluginConfigHost({
       values: Record<string, unknown>,
       opts?: { attachAttribution?: boolean; toastOnRestartError?: boolean },
     ) => {
-      if (!configView || !schemaView || savingRef.current) return;
+      const base = draftBaseRef.current;
+      const baseSchema = draftSchemaRef.current;
+      if (!base || !baseSchema || savingRef.current) return;
       savingRef.current = true;
       setSaving(true);
       let refresh = isRunning;
       try {
+        const attribution =
+          opts?.attachAttribution && usingFederatedConfig && uiDesc
+            ? {
+                packageHash: draftPackageRef.current ?? uiDesc.package_hash,
+                generation: draftGenerationRef.current ?? uiDesc.generation,
+              }
+            : undefined;
         const updated = await savePluginConfigLive(
           pluginId,
           {
-            schema_revision: configView.schema_revision || schemaView.schema_revision,
+            schema_revision: base.schema_revision || baseSchema.schema_revision,
             values,
           },
           {
-            expectedRevision: configView.revision,
+            expectedRevision: base.revision,
             isRunning,
-            expectedTasks: configView.tasks,
-            attribution:
-              opts?.attachAttribution && usingFederatedConfig && uiDesc
-                ? { packageHash: uiDesc.package_hash, generation: uiDesc.generation }
-                : undefined,
+            expectedTasks: base.tasks,
+            attribution,
+            onRolledBack: advanceRolledBackBaseline,
           },
         );
         applyConfigSnapshot(updated);
@@ -338,33 +461,49 @@ export function PluginConfigHost({
       }
     },
     [
-      configView,
-      schemaView,
+      draftBaseRef,
+      draftSchemaRef,
+      draftPackageRef,
+      draftGenerationRef,
       isRunning,
       pluginId,
       usingFederatedConfig,
       uiDesc,
       applyConfigSnapshot,
+      advanceRolledBackBaseline,
       toast,
       onSaved,
     ],
   );
 
+  const { markDirty } = data;
   const configController = useMemo<PluginConfigController | undefined>(() => {
-    if (!configView || !schemaView) return undefined;
+    if (!draftBase || !draftSchema) return undefined;
     return {
       values: draftValues,
-      schemaRevision: configView.schema_revision || schemaView.schema_revision,
-      revision: String(configView.revision),
+      schemaRevision: draftBase.schema_revision || draftSchema.schema_revision,
+      revision: String(draftBase.revision),
       editable: editable && !saving,
-      onDraftChange: (next) => setDraftValues(next),
+      onDraftChange: (next) => {
+        markDirty();
+        setDraftValues(next);
+      },
       save: async (next) => {
         await saveFullConfig(next, { attachAttribution: true, toastOnRestartError: true });
       },
     };
-  }, [configView, schemaView, draftValues, editable, saving, setDraftValues, saveFullConfig]);
+  }, [
+    draftBase,
+    draftSchema,
+    draftValues,
+    editable,
+    saving,
+    markDirty,
+    setDraftValues,
+    saveFullConfig,
+  ]);
 
-  if (data.loading) {
+  if (data.loading || (!data.error && draftBase && draftBase.plugin_id !== pluginId)) {
     return (
       <div className="rounded-xl border border-white/10 bg-white/[0.03] p-5 text-sub text-[var(--text-muted)]">
         正在加载配置表单…
@@ -375,8 +514,10 @@ export function PluginConfigHost({
     data.error ||
     !schemaView ||
     !configView ||
-    !schemaView.schema ||
-    typeof schemaView.schema !== "object"
+    !draftBase ||
+    !draftSchema ||
+    !draftSchema.schema ||
+    typeof draftSchema.schema !== "object"
   ) {
     return (
       <div className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 p-4 text-sub text-[var(--danger)]">
@@ -394,6 +535,22 @@ export function PluginConfigHost({
           ) : (
             <span>插件运行中，保存配置后会自动重载生效</span>
           )}
+        </div>
+      )}
+
+      {data.conflictNotice && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-caption text-amber-200"
+        >
+          <span>{data.conflictNotice}</span>
+          <button
+            type="button"
+            onClick={data.discardAndReload}
+            className="rounded-full border border-amber-300/40 px-3 py-1 font-medium text-amber-100 hover:bg-amber-300/10"
+          >
+            放弃草稿并重新加载
+          </button>
         </div>
       )}
 
@@ -419,12 +576,13 @@ export function PluginConfigHost({
         </>
       ) : (
         <PluginSchemaForm
-          schema={schemaView.schema}
+          schema={draftSchema.schema}
           values={draftValues}
           editable={editable && !saving}
           sites={data.sites}
           downloaders={data.downloaders}
           onSave={saveFullConfig}
+          onDirtyChange={data.handleDirtyChange}
         />
       )}
     </div>

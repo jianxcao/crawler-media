@@ -276,6 +276,8 @@ pub(crate) enum BoundedLeaseError {
     RegistryBusy,
     #[error("Library Store busy")]
     StoreBusy,
+    #[error("Library Store reader pool closed")]
+    StoreClosed,
     #[error("Library 正在重建索引，暂时拒绝新的工作")]
     Reconfiguring,
     #[error("Library 正在删除或已不存在")]
@@ -284,6 +286,34 @@ pub(crate) enum BoundedLeaseError {
     OptionalDisabled,
     #[error("{0}")]
     Store(String),
+}
+
+pub(crate) fn is_transient_store_error(error: &store::StoreError) -> bool {
+    matches!(
+        error,
+        store::StoreError::ReadBusy
+            | store::StoreError::ReadDeadline
+            | store::StoreError::ReadCancelled
+            | store::StoreError::WriteBusy
+    ) || matches!(error, store::StoreError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+        || matches!(
+            error,
+            store::StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+}
+
+fn map_store_lease_error(error: store::StoreError) -> BoundedLeaseError {
+    if matches!(error, store::StoreError::ReadClosed) {
+        BoundedLeaseError::StoreClosed
+    } else if is_transient_store_error(&error) {
+        BoundedLeaseError::StoreBusy
+    } else {
+        BoundedLeaseError::Store(error.to_string())
+    }
 }
 
 impl LibraryWorkRegistry {
@@ -296,6 +326,13 @@ impl LibraryWorkRegistry {
             .lock()
             .get(library_id)
             .is_some_and(|e| e.cancelled || e.blocked_by.is_some())
+    }
+
+    pub(crate) fn is_permanently_cancelled(&self, library_id: &str) -> bool {
+        self.entries
+            .lock()
+            .get(library_id)
+            .is_some_and(|e| e.cancelled)
     }
 
     pub fn acquire(
@@ -351,17 +388,27 @@ impl LibraryWorkRegistry {
         library_id: &str,
         kind: LibraryWorkKind,
     ) -> Result<LibraryWorkLease, BoundedLeaseError> {
+        let store_wait = if kind == LibraryWorkKind::AutomaticDetection {
+            // Preflight outside the Registry mutex so reader exhaustion does not
+            // stall foreground PATCH/scan/delete callers behind optional work.
+            let accepts = store
+                .with_read_scope(crate::http::store_wait::STORE_READ_WAIT, || {
+                    store.library_accepts_work(library_id)
+                })
+                .map_err(map_store_lease_error)?
+                .map_err(map_store_lease_error)?;
+            if !accepts {
+                return Err(BoundedLeaseError::Unavailable);
+            }
+            std::time::Duration::from_millis(100)
+        } else {
+            crate::http::store_wait::STORE_READ_WAIT
+        };
         store
-            .with_read_scope(crate::http::store_wait::STORE_READ_WAIT, || {
+            .with_read_scope(store_wait, || {
                 self.acquire_bounded_with(store, library_id, kind)
             })
-            .map_err(|error| match error {
-                store::StoreError::ReadBusy
-                | store::StoreError::ReadClosed
-                | store::StoreError::ReadDeadline
-                | store::StoreError::ReadCancelled => BoundedLeaseError::StoreBusy,
-                error => BoundedLeaseError::Store(error.to_string()),
-            })?
+            .map_err(map_store_lease_error)?
     }
 
     fn acquire_bounded_with(
@@ -385,14 +432,14 @@ impl LibraryWorkRegistry {
         }
         if !store
             .library_accepts_work(library_id)
-            .map_err(|e| BoundedLeaseError::Store(e.to_string()))?
+            .map_err(map_store_lease_error)?
         {
             return Err(BoundedLeaseError::Unavailable);
         }
         if kind == LibraryWorkKind::AutomaticDetection {
             let enabled = store
                 .get_library(library_id)
-                .map_err(|e| BoundedLeaseError::Store(e.to_string()))?
+                .map_err(map_store_lease_error)?
                 .is_some_and(|library| library.detect_intros && library.enable_fingerprint);
             if !enabled {
                 return Err(BoundedLeaseError::OptionalDisabled);

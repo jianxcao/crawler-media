@@ -287,6 +287,51 @@ impl crate::LibraryConnection<'_> {
         Ok(changed > 0)
     }
 
+    pub fn defer_auto_fingerprint(
+        &self,
+        row: &domain::FileCoverage,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.library.execute(
+            "INSERT INTO file_probe_obligations (file_id, created_at_ms, reason)
+             SELECT f.file_id, ?7, ?8
+             FROM library_files f
+             JOIN media m ON m.media_id = f.media_id
+             JOIN libraries l ON l.library_id = f.library_id
+             JOIN library_roots r ON r.root_id = f.root_id AND r.enabled = 1
+             WHERE f.file_id = ?1
+               AND f.library_id = ?2
+               AND f.root_id = ?3
+               AND f.media_id = ?4
+               AND f.kind = 'tv'
+               AND m.kind = 'tv'
+               AND f.file_revision = ?5
+               AND f.source_version = ?6
+               AND f.missing_at IS NULL
+               AND f.presence_state = 'present'
+               AND f.publication_state = 'published'
+               AND (SELECT COUNT(*) FROM library_file_units lu WHERE lu.file_id = f.file_id) = 1
+               AND l.lifecycle_state = 'ready'
+               AND l.detect_intros <> 0
+               AND l.enable_fingerprint <> 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM library_removals rm WHERE rm.library_id = f.library_id
+               )
+             ON CONFLICT(file_id) DO NOTHING",
+            params![
+                row.file.file_id.to_string(),
+                row.file.library_id.to_string(),
+                row.file.root_id,
+                row.file.media_id.to_string(),
+                row.file.version.revision,
+                row.file.version.source_version,
+                now_ms,
+                ScanProbeObligation::AUTO_FINGERPRINT_REASON,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn missing_source_probe_unit_refs(
         &self,
         limit: usize,

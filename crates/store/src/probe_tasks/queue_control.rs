@@ -146,16 +146,21 @@ impl crate::LibraryConnection<'_> {
         for job_id in affected_jobs {
             reconcile_cancelled_job(&tx, &job_id, reason, now)?;
         }
+        let auto_reason = crate::ScanProbeObligation::AUTO_FINGERPRINT_REASON;
         let cleared_obligations = match library_id {
             Some(lib_id) => tx.execute(
                 "DELETE FROM file_probe_obligations
-                 WHERE EXISTS (
-                     SELECT 1 FROM library_files f
-                     WHERE f.file_id = file_probe_obligations.file_id AND f.library_id = ?1
-                 )",
-                [lib_id],
+                 WHERE reason <> ?2
+                   AND EXISTS (
+                       SELECT 1 FROM library_files f
+                       WHERE f.file_id = file_probe_obligations.file_id AND f.library_id = ?1
+                   )",
+                params![lib_id, auto_reason],
             )?,
-            None => tx.execute("DELETE FROM file_probe_obligations", [])?,
+            None => tx.execute(
+                "DELETE FROM file_probe_obligations WHERE reason <> ?1",
+                [auto_reason],
+            )?,
         };
         tx.commit()?;
         Ok(ProbeCancelSummary {
@@ -371,6 +376,7 @@ fn accumulate_pending_obligations(
          JOIN library_files f ON f.file_id = o.file_id
          JOIN libraries l ON l.library_id = f.library_id
          WHERE f.missing_at IS NULL
+           AND o.reason <> ?1
            AND l.lifecycle_state = 'ready'
            AND NOT EXISTS (SELECT 1 FROM library_removals r WHERE r.library_id = l.library_id)
            AND NOT EXISTS (
@@ -385,14 +391,17 @@ fn accumulate_pending_obligations(
            )
          GROUP BY l.library_id, l.name, l.sort_order",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?.max(0) as usize,
-        ))
-    })?;
+    let rows = stmt.query_map(
+        [crate::ScanProbeObligation::AUTO_FINGERPRINT_REASON],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?.max(0) as usize,
+            ))
+        },
+    )?;
     for row in rows {
         let (lib_id, lib_name, sort_order, count) = row?;
         if count == 0 {

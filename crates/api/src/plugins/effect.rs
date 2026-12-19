@@ -8,7 +8,7 @@ use store::Store;
 use store::plugins::{
     PluginCommandCause, PluginError, PluginGrantScope, PluginLifecycle,
     PluginReconciliationOutcome, PluginRecord, PluginStateAuthority, PluginSubject,
-    PluginTaskBinding, PluginTaskDefinition,
+    PluginTaskBinding, PluginTaskDefinition, ScheduleBindingSnapshot,
 };
 
 use super::task_ops::validate_task_declared_and_input_sync;
@@ -167,6 +167,14 @@ fn manifest_declares_task(manifest_json: &str, task_id: &str) -> bool {
         .any(|c| c.tasks.iter().any(|t| t.id == task_id))
 }
 
+fn matches_schedule_snapshot(
+    existing: Option<&PluginTaskBinding>,
+    snapshot: ScheduleBindingSnapshot,
+) -> bool {
+    existing.map(|b| b.binding_id) == snapshot.binding_id
+        && existing.map_or(0, |b| b.definition_revision) == snapshot.definition_revision
+}
+
 fn execute_schedule_set(
     store: &Store,
     jobs: &JobsWriter,
@@ -215,6 +223,19 @@ fn execute_schedule_set(
             phase: "unknown-task".into(),
         };
     }
+    let snapshot = match store.get_plugin_schedule_binding_snapshot(ctx.operation_id.as_uuid()) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            return ExternalEffectStep::Rejected {
+                phase: "binding-conflict".into(),
+            };
+        }
+        Err(_) => {
+            return ExternalEffectStep::Failed {
+                phase: "read-binding-failed".into(),
+            };
+        }
+    };
     let existing = match store.get_plugin_task_binding(plugin_id, &req.task_id) {
         Ok(b) => b,
         Err(_) => {
@@ -223,10 +244,10 @@ fn execute_schedule_set(
             };
         }
     };
-    let expected_rev = existing.as_ref().map_or(0, |b| b.definition_revision);
-    if req
-        .expected_revision
-        .is_some_and(|revision| revision != expected_rev)
+    if !matches_schedule_snapshot(existing.as_ref(), snapshot)
+        || req
+            .expected_revision
+            .is_some_and(|revision| revision != snapshot.definition_revision)
     {
         return ExternalEffectStep::Rejected {
             phase: "binding-conflict".into(),
@@ -256,13 +277,12 @@ fn execute_schedule_set(
         interval_secs: Some(req.interval_secs),
         public_config,
     };
-    let expected_binding = existing.as_ref().map(|binding| binding.binding_id);
     let saved = match store.app_write(|app| {
         let binding = app.get_plugin_task_binding(plugin_id, &req.task_id)?;
-        if binding.as_ref().map(|row| row.binding_id) != expected_binding {
+        if !matches_schedule_snapshot(binding.as_ref(), snapshot) {
             return Err(PluginError::Conflict.into());
         }
-        app.save_plugin_task_binding(&plugin, &req.task_id, expected_rev, &def)
+        app.save_plugin_task_binding(&plugin, &req.task_id, snapshot.definition_revision, &def)
     }) {
         Ok(b) => b,
         Err(_) => {

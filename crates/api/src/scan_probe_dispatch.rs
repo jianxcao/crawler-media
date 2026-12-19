@@ -31,7 +31,7 @@ fn dispatch_obligations(
     shared: &store::Store,
     probe: &crate::probe_manager::ProbeManager,
 ) -> Result<usize, String> {
-    if probe.background_is_paused() {
+    if probe.background_is_paused() && probe.fingerprint_dispatch_paused() {
         return Ok(0);
     }
     let mut acked = 0usize;
@@ -65,6 +65,12 @@ fn dispatch_one_obligation(
     probe: &crate::probe_manager::ProbeManager,
     ob: &store::ScanProbeObligation,
 ) -> Result<bool, String> {
+    if ob.reason == store::ScanProbeObligation::AUTO_FINGERPRINT_REASON {
+        return dispatch_auto_fingerprint_obligation(shared, probe, ob);
+    }
+    if probe.background_is_paused() {
+        return Ok(false);
+    }
     // An obligation means "this file still needs a probe". Once presence has recorded the
     // source missing the work cannot succeed, and keeping the row would fill the head of
     // the 100-row dispatch window with files that will never run. Preserve an obligation
@@ -92,6 +98,59 @@ fn dispatch_one_obligation(
     };
     let (result, fingerprint) = probe.request_scan_probe(&row);
     acknowledge_probe_request_result(shared, ob, &row, fingerprint, result)
+}
+
+fn dispatch_auto_fingerprint_obligation(
+    shared: &store::Store,
+    probe: &crate::probe_manager::ProbeManager,
+    ob: &store::ScanProbeObligation,
+) -> Result<bool, String> {
+    if probe.fingerprint_dispatch_paused() {
+        return Ok(false);
+    }
+    let row = match shared
+        .file_coverage_by_id(ob.ledger_id)
+        .map_err(|error| error.to_string())?
+    {
+        Some(row)
+            if !shared
+                .ledger_is_missing(&ob.ledger_id.to_string())
+                .map_err(|error| error.to_string())? =>
+        {
+            row
+        }
+        _ => {
+            return match shared.discard_scan_probe_obligation_if_source_unavailable(ob) {
+                Ok(discarded) => Ok(discarded),
+                Err(error) => {
+                    tracing::warn!(%error, ledger_id = %ob.ledger_id, "清理不可用源文件的自动声纹待办失败");
+                    Ok(false)
+                }
+            };
+        }
+    };
+    use crate::probe_manager::AutoFingerprintAdmission;
+    match probe.enqueue_auto_fingerprint_for_file(&row) {
+        Ok(AutoFingerprintAdmission::Queued | AutoFingerprintAdmission::Covered) => shared
+            .ack_scan_probe_obligation_if_current(ob)
+            .map_err(|error| error.to_string()),
+        Ok(AutoFingerprintAdmission::Ineligible) => {
+            if shared
+                .ack_scan_probe_obligation_if_current(ob)
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(true);
+            }
+            shared
+                .discard_scan_probe_obligation_if_source_unavailable(ob)
+                .map_err(|error| error.to_string())
+        }
+        Ok(AutoFingerprintAdmission::Deferred) => Ok(false),
+        Err(error) => {
+            tracing::warn!(%error, ledger_id = %ob.ledger_id, "重试自动声纹待办失败，保留待办等待下轮");
+            Ok(false)
+        }
+    }
 }
 
 fn acknowledge_probe_request_result(
@@ -209,7 +268,9 @@ pub fn start_dispatcher(state: ApiState) {
             let (Some(shared), Some(probe)) = (shared.upgrade(), probe.upgrade()) else {
                 break;
             };
-            if writable.load(std::sync::atomic::Ordering::SeqCst) && !probe.background_is_paused() {
+            if writable.load(std::sync::atomic::Ordering::SeqCst)
+                && (!probe.background_is_paused() || !probe.fingerprint_dispatch_paused())
+            {
                 let result =
                     tokio::task::spawn_blocking(move || dispatch_obligations(&shared, &probe))
                         .await;

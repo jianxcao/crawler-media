@@ -55,6 +55,10 @@ pub struct ScanProbeObligation {
     pub reason: String,
 }
 
+impl ScanProbeObligation {
+    pub const AUTO_FINGERPRINT_REASON: &str = "auto_fingerprint";
+}
+
 /// The fingerprint coverage assessed alongside scan probe admission.
 /// The acknowledgement checks that the switch state still matches this assessment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +176,17 @@ impl Store {
         self.with_library_write(|db| {
             db.ack_scan_probe_obligation_for_work(obligation, job_id, fingerprint)
         })
+    }
+
+    /// Record a deferred automatic intro/outro fingerprint obligation when the
+    /// file is currently eligible but blocked by another task. Never overwrites
+    /// an existing scan obligation.
+    pub fn defer_auto_fingerprint(
+        &self,
+        row: &domain::FileCoverage,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.with_library_write(|db| db.defer_auto_fingerprint(row, now_ms))
     }
 
     /// Queued/running probe units whose source presence is already recorded missing.

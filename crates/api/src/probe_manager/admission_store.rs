@@ -1,7 +1,15 @@
 //! Recheck policy at the durable Library-writer admission boundary.
 
+use super::admission_auto::same_auto_source;
 use super::{ProbeManager, ProbeUnit};
 use crate::probe_manager::single_season_opt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PersistOutcome {
+    Created,
+    Missing,
+    Rejected,
+}
 
 impl ProbeManager {
     pub(super) fn persist_single_unit_with_id(
@@ -13,19 +21,23 @@ impl ProbeManager {
         explicit_metadata_retry: bool,
         retry_admission: (Option<&str>, bool),
     ) -> Result<bool, store::StoreError> {
-        self.persist_single_unit_with_id_at_stage(
-            unit,
-            job_id,
-            kind,
-            store::ProbeDispatchStage::for_job_kind(kind),
-            supersede_when_paused,
-            explicit_metadata_retry,
-            retry_admission,
-        )
+        Ok(matches!(
+            self.persist_single_unit_outcome_at_stage(
+                unit,
+                job_id,
+                kind,
+                store::ProbeDispatchStage::for_job_kind(kind),
+                supersede_when_paused,
+                explicit_metadata_retry,
+                retry_admission,
+                None,
+            )?,
+            PersistOutcome::Created
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn persist_single_unit_with_id_at_stage(
+    pub(super) fn persist_single_unit_outcome_at_stage(
         &self,
         unit: &ProbeUnit,
         job_id: &str,
@@ -34,7 +46,8 @@ impl ProbeManager {
         supersede_when_paused: bool,
         explicit_metadata_retry: bool,
         retry_admission: (Option<&str>, bool),
-    ) -> Result<bool, store::StoreError> {
+        auto_guard: Option<&domain::FileCoverage>,
+    ) -> Result<PersistOutcome, store::StoreError> {
         let ledger_id = unit.row.file.file_id.to_string();
         let scope = format!("ledger:{ledger_id}");
         let spec = crate::store::ProbeJobUnitSpec {
@@ -45,13 +58,20 @@ impl ProbeManager {
             overwrite_markers: unit.overwrite_markers,
             reuse_media_info_cache: unit.reuse_media_info_cache,
         };
+        let now_ms = self.clock.lock().now_ms();
         // Presence may have changed after policy assessment. Keep this final check and
         // persistence under the same Store lock that presence writes take: a source
         // recorded missing must never gain probe work, whichever admission path asked.
-        let (created, cancelled) = self.store.library_write(|store| {
+        let (outcome, cancelled) = self.store.library_write(|store| {
             if store.ledger_is_missing(&ledger_id)? {
                 tracing::info!(ledger_id, "源文件已标记缺失，拒绝创建探测任务");
-                return Ok((false, Vec::new()));
+                return Ok((PersistOutcome::Missing, Vec::new()));
+            }
+            if let Some(expected) = auto_guard {
+                match check_auto_fingerprint_writer_guard(store, expected)? {
+                    PersistOutcome::Created => {}
+                    other => return Ok((other, Vec::new())),
+                }
             }
             if !self.metadata_retry_allowed(
                 store,
@@ -60,7 +80,7 @@ impl ProbeManager {
                 explicit_metadata_retry,
                 retry_admission,
             )? {
-                return Ok((false, Vec::new()));
+                return Ok((PersistOutcome::Rejected, Vec::new()));
             }
             let include_metadata = self.background_is_paused();
             let include_fingerprint = self.fingerprint_dispatch_paused();
@@ -78,7 +98,14 @@ impl ProbeManager {
                 if created && explicit_metadata_retry {
                     store.mark_explicit_metadata_retry(job_id)?;
                 }
-                return Ok((created, Vec::new()));
+                return Ok((
+                    if created {
+                        PersistOutcome::Created
+                    } else {
+                        PersistOutcome::Rejected
+                    },
+                    Vec::new(),
+                ));
             }
             let exempt_jobs = self.paused_exempt_jobs_for_ledgers(std::slice::from_ref(&ledger_id));
             enum SingleTxErr {
@@ -86,6 +113,12 @@ impl ProbeManager {
                 Store(store::StoreError),
             }
             match store.with_write_tx(SingleTxErr::Store, |store| {
+                let dormant_auto_job = if !unit.force_fingerprint {
+                    find_dormant_auto_fingerprint_job(store, &ledger_id, &exempt_jobs)
+                        .map_err(SingleTxErr::Store)?
+                } else {
+                    None
+                };
                 let cancelled = store
                     .cancel_dormant_queued_units_for_ledgers_by_pause(
                         std::slice::from_ref(&ledger_id),
@@ -119,18 +152,25 @@ impl ProbeManager {
                         .transfer_scan_metadata_ack(old, job_id, ledger)
                         .map_err(SingleTxErr::Store)?;
                 }
+                if let Some(auto_job) = dormant_auto_job
+                    && cancelled.iter().any(|(old, _)| old == &auto_job)
+                {
+                    store
+                        .defer_auto_fingerprint(&unit.row, now_ms)
+                        .map_err(SingleTxErr::Store)?;
+                }
                 Ok(cancelled)
             }) {
-                Ok(cancelled) => Ok((true, cancelled)),
-                Err(SingleTxErr::Conflict) => Ok((false, Vec::new())),
+                Ok(cancelled) => Ok((PersistOutcome::Created, cancelled)),
+                Err(SingleTxErr::Conflict) => Ok((PersistOutcome::Rejected, Vec::new())),
                 Err(SingleTxErr::Store(err)) => Err(err),
             }
         })?;
-        if !created {
-            return Ok(false);
+        if outcome != PersistOutcome::Created {
+            return Ok(outcome);
         }
         self.finish_superseding_cancelled_units(&cancelled);
-        Ok(true)
+        Ok(PersistOutcome::Created)
     }
 
     pub(super) fn metadata_retry_allowed(
@@ -164,4 +204,54 @@ impl ProbeManager {
                     || stage.next_retry_at_ms.is_some_and(|due| due > now_ms))
         }))
     }
+}
+
+fn check_auto_fingerprint_writer_guard(
+    store: &store::LibraryConnection<'_>,
+    expected: &domain::FileCoverage,
+) -> Result<PersistOutcome, store::StoreError> {
+    let library_id = expected.file.library_id.to_string();
+    if !store.library_accepts_work(&library_id)? {
+        return Ok(PersistOutcome::Missing);
+    }
+    let Some(lib) = store.get_library(&library_id)? else {
+        return Ok(PersistOutcome::Missing);
+    };
+    if lib.kind != domain::MediaKind::Tv || !lib.detect_intros || !lib.enable_fingerprint {
+        return Ok(PersistOutcome::Missing);
+    }
+    let Some(live) = store.file_coverage_by_id(expected.file.file_id)? else {
+        return Ok(PersistOutcome::Missing);
+    };
+    if !same_auto_source(&expected.file, &live) {
+        return Ok(PersistOutcome::Missing);
+    }
+    if !store
+        .get_media(expected.file.media_id)?
+        .is_some_and(|media| media.kind == domain::MediaKind::Tv)
+    {
+        return Ok(PersistOutcome::Missing);
+    }
+    if store.library_lifecycle_state(&library_id)? != "ready" {
+        return Ok(PersistOutcome::Rejected);
+    }
+    Ok(PersistOutcome::Created)
+}
+
+fn find_dormant_auto_fingerprint_job(
+    store: &store::LibraryConnection<'_>,
+    ledger_id: &str,
+    exempt_jobs: &std::collections::HashSet<String>,
+) -> Result<Option<String>, store::StoreError> {
+    let Some(active) = store.active_probe_unit_for_ledger(ledger_id)? else {
+        return Ok(None);
+    };
+    if active.status != "queued" || active.overwrite_markers || exempt_jobs.contains(&active.job_id)
+    {
+        return Ok(None);
+    }
+    let is_auto = store
+        .get_probe_job(&active.job_id)?
+        .is_some_and(|job| job.kind == "fingerprint_probe");
+    Ok(is_auto.then_some(active.job_id))
 }

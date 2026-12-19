@@ -301,7 +301,7 @@ pub fn plant_unknown_schedule_cmd(
                 expected_generation: Some(p_en.generation),
                 cause: store::plugins::PluginCommandCause::root(idem_key),
             },
-            b"{}",
+            br#"{"task_id":"sync"}"#,
         )
         .unwrap();
     let claim = state

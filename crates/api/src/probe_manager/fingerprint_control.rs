@@ -111,6 +111,9 @@ impl ProbeManager {
             let _guard = self.pause_state_lock.lock();
             self.clear_queue_exemptions(super::pause_exemptions::PauseQueueKind::Fingerprint);
         }
+        if !settings.paused && was_paused {
+            self.obligation_wake.notify_waiters();
+        }
         self.wake.notify_waiters();
     }
 

@@ -57,6 +57,50 @@ pub enum PluginIndexerSearchCache {
     Ready(serde_json::Value),
 }
 
+/// Host-captured identity and revision of a plugin task binding at schedule.set admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduleBindingSnapshot {
+    pub binding_id: Option<Uuid>,
+    pub definition_revision: i64,
+}
+
+#[derive(Deserialize)]
+struct ScheduleSetAdmissionPayload {
+    task_id: String,
+    expected_revision: Option<i64>,
+}
+
+/// Called inside the command admission transaction after idempotency replay.
+/// Ignores any caller-supplied binding_id or host snapshot fields.
+pub(super) fn bind_schedule_snapshot(
+    app: &App<'_>,
+    plugin_id: &str,
+    payload: &[u8],
+) -> Result<ScheduleBindingSnapshot, StoreError> {
+    let req: ScheduleSetAdmissionPayload = serde_json::from_slice(payload)
+        .map_err(|_| PluginError::Invalid("invalid schedule.set payload"))?;
+    if req.task_id.trim().is_empty() || req.task_id.len() > 256 {
+        return Err(PluginError::Invalid("invalid schedule.set payload").into());
+    }
+    let snapshot = match app.get_plugin_task_binding(plugin_id, &req.task_id)? {
+        Some(binding) => ScheduleBindingSnapshot {
+            binding_id: Some(binding.binding_id),
+            definition_revision: binding.definition_revision,
+        },
+        None => ScheduleBindingSnapshot {
+            binding_id: None,
+            definition_revision: 0,
+        },
+    };
+    if req
+        .expected_revision
+        .is_some_and(|rev| rev != snapshot.definition_revision)
+    {
+        return Err(PluginError::Conflict.into());
+    }
+    Ok(snapshot)
+}
+
 #[derive(Deserialize)]
 struct SearchBindings {
     site_bindings: Vec<PluginIndexerSearchSiteBinding>,
@@ -135,6 +179,27 @@ impl App<'_> {
             }
         }
         Ok(!bindings.is_empty())
+    }
+
+    pub fn get_plugin_schedule_binding_snapshot(
+        &self,
+        operation_id: Uuid,
+    ) -> Result<Option<ScheduleBindingSnapshot>, StoreError> {
+        let row: Option<(Option<String>, i64)> = self
+            .app
+            .query_row(
+                "SELECT binding_id, definition_revision FROM plugin_schedule_bindings WHERE operation_id=?1",
+                [operation_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(binding_id, definition_revision)| {
+            Ok(ScheduleBindingSnapshot {
+                binding_id: binding_id.as_deref().map(Uuid::parse_str).transpose()?,
+                definition_revision,
+            })
+        })
+        .transpose()
     }
 
     /// Read the result only for the current owner, generation, command grants,
@@ -263,6 +328,13 @@ impl App<'_> {
     }
 }
 impl Store {
+    pub fn get_plugin_schedule_binding_snapshot(
+        &self,
+        operation_id: Uuid,
+    ) -> Result<Option<ScheduleBindingSnapshot>, StoreError> {
+        self.with_app_read(|app| app.get_plugin_schedule_binding_snapshot(operation_id))
+    }
+
     pub fn get_plugin_indexer_search_cache(
         &self,
         subject: &PluginSubject,

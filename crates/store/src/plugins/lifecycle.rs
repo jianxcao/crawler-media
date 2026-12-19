@@ -410,7 +410,11 @@ impl App<'_> {
                 tx.execute(&format!("DELETE FROM {table} WHERE plugin_id=?1"), [id])?;
             }
             let plugin_scope = serde_json::to_string(&Some(id))?;
-            for table in ["plugin_command_payloads", "plugin_operation_results"] {
+            for table in [
+                "plugin_command_payloads",
+                "plugin_operation_results",
+                "plugin_schedule_bindings",
+            ] {
                 tx.execute(
                     &format!(
                         "DELETE FROM {table} WHERE operation_id IN \

@@ -521,7 +521,14 @@ fn round35_playback_does_not_supersede_a_paused_fingerprint_while_metadata_waits
     fixture.state.probe.set_clock(clock.clone());
     fixture.state.probe.pause_fingerprint();
     let row = store.file_coverage_by_id(file.file_id).unwrap().unwrap();
-    assert!(fixture.state.probe.enqueue_auto_fingerprint_for_file(&row));
+    assert_eq!(
+        fixture
+            .state
+            .probe
+            .enqueue_auto_fingerprint_for_file(&row)
+            .unwrap(),
+        api::probe_manager::AutoFingerprintAdmission::Queued
+    );
     let queued = store
         .latest_probe_job_for_ledger(&ledger_id)
         .unwrap()

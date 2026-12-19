@@ -10,7 +10,8 @@ use store::{StoreError, SubscribeCompletionCatalog, SubscribeCompletionEvent};
 
 use super::{
     CompletionCheck, CompletionEvidence, catalog_is_current, completion_notice_key,
-    current_is_unchanged, delete_completed, observe_completion, reactivate_completed_subscribe,
+    current_is_unchanged, delete_completed, observe_completion, observe_resolved_units,
+    reactivate_completed_subscribe,
 };
 use crate::{ApiState, Store};
 
@@ -60,28 +61,32 @@ fn recover_reserved(
     now_ms: i64,
     _permit: CompletionSweep,
 ) -> Result<usize, StoreError> {
-    if state.job_loop_control().is_stopping() {
-        return Ok(0);
-    }
-    if state
-        .require_writable()
-        .and_then(|_| state.require_write_admitted())
-        .is_err()
-    {
+    if ensure_writes(state).is_err() {
         return Ok(0);
     }
     let work = state.store.due_subscribe_completions(now_ms, BATCH)?;
     for event in &work {
-        if state.job_loop_control().is_stopping() {
+        if ensure_writes(state).is_err() {
             break;
         }
         if let Err(error) = resume_completion(state, event, None, false) {
+            if ensure_writes(state).is_err() {
+                break;
+            }
             tracing::warn!(subscribe_id=%event.subscribe_id, %error, "完成的订阅后续操作延后");
-            if let Err(error) = state
-                .store
-                .defer_subscribe_completion(event, now_ms.saturating_add(RETRY_MS))
-            {
-                tracing::warn!(subscribe_id=%event.subscribe_id, %error, "订阅完成任务退避未写入，持久任务仍保留");
+            match state.store.defer_subscribe_completion(
+                event,
+                now_ms.saturating_add(RETRY_MS),
+                || ensure_writes(state).is_ok(),
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!(subscribe_id=%event.subscribe_id, "失去写入准入，跳过退避更新并停止本批恢复");
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(subscribe_id=%event.subscribe_id, %error, "订阅完成任务退避未写入，持久任务仍保留");
+                }
             }
         }
     }
@@ -122,44 +127,91 @@ pub(super) fn resume_completion(
         return reactivate_changed_catalog(state, event, &subscribe);
     }
     let evidence = immediate.unwrap_or_else(|| observe_completion(state, &subscribe, false));
-    ensure_writes(state)?;
-    match evidence.check {
-        CompletionCheck::Indeterminate => return Err(retry("completion evidence unavailable")),
-        CompletionCheck::Incomplete => {
-            if reactivate_completed_subscribe(state, &subscribe, Some(&evidence), Some(event))
-                .is_none()
-            {
-                return Err(retry(
-                    "Subscribe changed while rechecking incomplete coverage",
-                ));
-            }
-            return Ok(());
-        }
-        CompletionCheck::Complete => {}
+    if !ensure_complete_evidence(
+        state,
+        event,
+        &subscribe,
+        &evidence,
+        "Subscribe changed while rechecking incomplete coverage",
+    )? {
+        return Ok(());
     }
     // Catalog / filesystem observation happens before the decision guard.
-    let next = prepare_next_season(state, event, &subscribe)?;
+    let next = if event.successor_id.is_some() {
+        NextSeason::Recorded
+    } else {
+        prepare_next_season(state, event, &subscribe)?
+    };
     ensure_writes(state)?;
     if catalog_changed(state, event)? {
         return reactivate_changed_catalog(state, event, &subscribe);
     }
+    let evidence = observe_resolved_units(state, &subscribe, &evidence.units, evidence.catalog);
+    if !ensure_complete_evidence(
+        state,
+        event,
+        &subscribe,
+        &evidence,
+        "Subscribe changed while rechecking incomplete coverage",
+    )? {
+        return Ok(());
+    }
     let Some(effect) = apply_effects(state, event, &subscribe, &evidence, next)? else {
         return Ok(());
     };
-    send_effect_notices(state, &subscribe, effect);
-    if auto_delete_requested(&state.store)?
-        && !delete_completed(
+    send_completion_notice(state, effect.completion, &effect.title);
+    if let Some((child_id, created)) = effect.successor {
+        let initialized = finalize_successor(state, event, child_id, created)?;
+        if initialized {
+            send_next_season_notice(state, &subscribe, child_id, &effect.title);
+        }
+    }
+    if auto_delete_requested(&state.store)? {
+        let delete_evidence =
+            observe_resolved_units(state, &subscribe, &evidence.units, evidence.catalog.clone());
+        if !ensure_complete_evidence(
+            state,
+            event,
+            &subscribe,
+            &delete_evidence,
+            "Subscribe changed while rechecking coverage before cleanup",
+        )? {
+            return Ok(());
+        }
+        if !delete_completed(
             state,
             id,
             Some(&subscribe),
             caller_holds_active_transfer,
-            Some((event, &evidence)),
-        )?
-        && state.store.subscribe_completion_is_current(event)?
-    {
-        return Err(retry("automatic Subscribe cleanup is temporarily blocked"));
+            Some((event, &delete_evidence)),
+        )? && state.store.subscribe_completion_is_current(event)?
+        {
+            return Err(retry("automatic Subscribe cleanup is temporarily blocked"));
+        }
     }
     state.store.acknowledge_subscribe_completion(event)
+}
+
+fn ensure_complete_evidence(
+    state: &ApiState,
+    event: &SubscribeCompletionEvent,
+    subscribe: &Subscribe,
+    evidence: &CompletionEvidence,
+    conflict_msg: &str,
+) -> Result<bool, StoreError> {
+    ensure_writes(state)?;
+    match evidence.check {
+        CompletionCheck::Indeterminate => Err(retry("completion evidence unavailable")),
+        CompletionCheck::Incomplete => {
+            if reactivate_completed_subscribe(state, subscribe, Some(evidence), Some(event))
+                .is_none()
+            {
+                return Err(retry(conflict_msg));
+            }
+            Ok(false)
+        }
+        CompletionCheck::Complete => Ok(true),
+    }
 }
 
 fn catalog_changed(state: &ApiState, event: &SubscribeCompletionEvent) -> Result<bool, StoreError> {
@@ -218,16 +270,12 @@ fn next_created_key(id: SubscribeId) -> String {
     format!("subscribe.next_season_created:{id}")
 }
 
-pub(crate) fn set_auto_next_season(state: &ApiState, id: SubscribeId, on: bool) {
-    let store = state.store.as_ref();
-    let result = if on {
-        store.put_setting(&auto_next_key(id), "1")
-    } else {
-        store.delete_setting(&auto_next_key(id)).map(|_| ())
-    };
-    if let Err(error) = result {
-        tracing::warn!(subscribe_id = %id, %error, "保存 auto_next_season 失败");
-    }
+pub(crate) fn set_auto_next_season(
+    state: &ApiState,
+    id: SubscribeId,
+    on: bool,
+) -> Result<(), StoreError> {
+    state.store.set_subscribe_auto_next_season(id, on)
 }
 
 fn next_season_enabled(store: &Store, id: SubscribeId) -> Result<bool, StoreError> {
@@ -236,6 +284,8 @@ fn next_season_enabled(store: &Store, id: SubscribeId) -> Result<bool, StoreErro
 }
 
 enum NextSeason {
+    /// Successor creation or reuse was already durably recorded on the event.
+    Recorded,
     /// Setting was disabled, so we did not issue a catalog request.
     NotRequested,
     /// No corresponding season was reported, or this scope cannot follow seasons.
@@ -271,13 +321,13 @@ fn prepare_next_season(
         .completion_season_episodes(&key.tmdb_id, next, false)
     {
         Ok(Some(episodes)) if !episodes.is_empty() => Ok(NextSeason::Ready(next, key)),
-        Ok(_) => Ok(NextSeason::Unavailable(Some(key))),
-        Err(_) => Err(retry("读取下一季目录失败，可重试")),
+        Ok(Some(_)) => Ok(NextSeason::Unavailable(Some(key))),
+        Ok(None) | Err(_) => Err(retry("读取下一季目录失败，可重试")),
     }
 }
 
 struct EffectNotices {
-    new_next: Option<(SubscribeId, u32)>,
+    successor: Option<(SubscribeId, bool)>,
     completion: bool,
     title: String,
 }
@@ -311,37 +361,39 @@ fn apply_effects(
     let Some(media) = state.store.get_media(subscribe.media_id)? else {
         return Err(retry("Subscribe Media missing before follow-up"));
     };
-    let next_requested = next_season_enabled(&state.store, subscribe.id)?;
-    if next_requested && matches!(next, NextSeason::NotRequested) {
-        return Err(retry("automatic next season setting changed"));
-    }
+    let next_requested = if event.successor_id.is_none() {
+        let enabled = next_season_enabled(&state.store, subscribe.id)?;
+        if enabled && matches!(next, NextSeason::NotRequested) {
+            return Err(retry("automatic next season setting changed"));
+        }
+        enabled
+    } else {
+        false
+    };
     // The App marker remains the at-most-once notification receipt.
     let completion = claim_notice(&state.store, subscribe.id)?;
-    let new_next = if let NextSeason::Ready(next, _) = next
-        && next_requested
-    {
-        // Notify after releasing the decision guard even if completing the
-        // successor fails. The durable event is kept to retry that step.
-        publish_next_season(state, event, subscribe, next).map(|id| id.map(|id| (id, next)))
-    } else {
-        Ok(None)
-    };
-    let notices = EffectNotices {
-        new_next: None,
-        completion,
-        title: media.title,
-    };
+    let successor =
+        if let (Some(child_id), Some(created)) = (event.successor_id, event.successor_created) {
+            Ok(Some((child_id, created)))
+        } else if let NextSeason::Ready(next, _) = next
+            && next_requested
+        {
+            publish_next_season(state, event, subscribe, next)
+        } else {
+            Ok(None)
+        };
     drop(_guard);
-    let new_next = match new_next {
-        Ok(next) => next,
+    let successor = match successor {
+        Ok(successor) => successor,
         Err(error) => {
-            send_effect_notices(state, subscribe, notices);
+            send_completion_notice(state, completion, &media.title);
             return Err(error);
         }
     };
     Ok(Some(EffectNotices {
-        new_next,
-        ..notices
+        successor,
+        completion,
+        title: media.title,
     }))
 }
 
@@ -350,8 +402,7 @@ fn publish_next_season(
     event: &SubscribeCompletionEvent,
     subscribe: &Subscribe,
     next: u32,
-) -> Result<Option<SubscribeId>, StoreError> {
-    let store = &state.store;
+) -> Result<Option<(SubscribeId, bool)>, StoreError> {
     let mut follow = subscribe.clone();
     follow.id = event.event_id;
     follow.coverage = Coverage::Tv {
@@ -360,30 +411,49 @@ fn publish_next_season(
         episode_to: None,
     };
     follow.tracking_state = "active".into();
-    let created = if let Some(existing) = store.get_subscribe(follow.id)? {
-        if existing.media_id != follow.media_id || existing.coverage != follow.coverage {
-            return Err(retry(
-                "reserved successor moved before completion was acknowledged",
-            ));
-        }
-        // Previous attempt inserted it but could not finish its App settings.
-        Some(false)
-    } else {
-        match crate::subscribe_create::create_followup_with_pending_jobs(store, &follow) {
-            Ok(()) => Some(true),
-            Err(StoreError::SubscribeOverlap { subscribe_id }) => {
-                store.put_setting(&next_created_key(subscribe.id), &subscribe_id.to_string())?;
-                None
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    if let Some(new) = created {
-        store.put_setting(&auto_next_key(follow.id), "1")?;
-        store.put_setting(&next_created_key(subscribe.id), &follow.id.to_string())?;
-        return Ok(new.then_some(follow.id));
+    match crate::subscribe_create::create_followup_with_pending_jobs(&state.store, &follow, event) {
+        Ok(()) => Ok(Some((follow.id, true))),
+        Err(StoreError::SubscribeOverlap { subscribe_id }) => Ok(Some((subscribe_id, false))),
+        Err(error) => Err(error),
     }
-    Ok(None)
+}
+
+/// Runs only after the parent decision guard has been released so parent and
+/// child guards never nest. Reads Subscribe state before opening App writer.
+fn finalize_successor(
+    state: &ApiState,
+    event: &SubscribeCompletionEvent,
+    child_id: SubscribeId,
+    created: bool,
+) -> Result<bool, StoreError> {
+    let guard = state.subscribe_guard(child_id);
+    let _guard = guard.lock();
+    ensure_writes(state)?;
+    if state.subscribe_is_deleting(child_id) {
+        return Err(retry("successor subscription is deleting"));
+    }
+    let current = state.store.subscribe_completion_is_current(event)?;
+    let exists = state.store.get_subscribe(child_id)?.is_some();
+    if !exists {
+        if current {
+            state
+                .store
+                .put_setting(&next_created_key(event.subscribe_id), &child_id.to_string())?;
+        }
+        return Ok(false);
+    }
+    if !current {
+        return Ok(false);
+    }
+    if !created {
+        state
+            .store
+            .put_setting(&next_created_key(event.subscribe_id), &child_id.to_string())?;
+        return Ok(false);
+    }
+    state
+        .store
+        .init_followup_auto_next_season(event.subscribe_id, child_id)
 }
 
 fn claim_notice(store: &Store, id: SubscribeId) -> Result<bool, StoreError> {
@@ -395,23 +465,35 @@ fn claim_notice(store: &Store, id: SubscribeId) -> Result<bool, StoreError> {
     Ok(true)
 }
 
-fn send_effect_notices(state: &ApiState, subscribe: &Subscribe, notices: EffectNotices) {
-    if notices.completion {
+fn send_completion_notice(state: &ApiState, send: bool, title: &str) {
+    if send {
         crate::worker::notify(
             state,
             "订阅已完成",
-            &format!("「{}」已全部入库，订阅目标达成", notices.title),
+            &format!("「{title}」已全部入库，订阅目标达成"),
         );
     }
-    if let Some((created, season)) = notices.new_next {
-        crate::subscribe_job_sync::sync_now_best_effort(state, created);
-        tracing::info!(subscribe_id=%subscribe.id, next_subscribe=%created, season, "已自动创建下一季订阅");
-        crate::worker::notify(
-            state,
-            "已自动订阅下一季",
-            &format!("「{}」第 {season} 季已创建订阅", notices.title),
-        );
-    }
+}
+
+fn send_next_season_notice(
+    state: &ApiState,
+    subscribe: &Subscribe,
+    created: SubscribeId,
+    title: &str,
+) {
+    crate::subscribe_job_sync::sync_now_best_effort(state, created);
+    let Coverage::Tv { season, .. } = subscribe.coverage else {
+        return;
+    };
+    let Some(next) = season.checked_add(1) else {
+        return;
+    };
+    tracing::info!(subscribe_id=%subscribe.id, next_subscribe=%created, season=next, "已自动创建下一季订阅");
+    crate::worker::notify(
+        state,
+        "已自动订阅下一季",
+        &format!("「{title}」第 {next} 季已创建订阅"),
+    );
 }
 
 /// Wash still reports current observed coverage without switching tracking or creating a successor.

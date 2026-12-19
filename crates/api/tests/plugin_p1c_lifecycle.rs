@@ -175,7 +175,7 @@ async fn cascade_drain_continues_across_plugins_when_one_fails_to_drain() {
                 expected_generation: Some(pa_en.generation),
                 cause: PluginCommandCause::root("unk-ca"),
             },
-            b"{}",
+            br#"{"task_id":"sync"}"#,
         )
         .unwrap();
     let claim = state
@@ -285,7 +285,7 @@ async fn failed_uninstall_settles_failed_and_clears_active_op() {
                 expected_generation: Some(p_en.generation),
                 cause: PluginCommandCause::root("unk-un"),
             },
-            b"{}",
+            br#"{"task_id":"sync"}"#,
         )
         .unwrap();
     let claim = state
