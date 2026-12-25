@@ -5,19 +5,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 domain.workspace = true
 scraper = "0.24"
 serde = { workspace = true }
 serde_json.workspace = true
-serde_yaml = "0.9"
+serde_yaml.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
-roxmltree = "0.21"
+roxmltree.workspace = true
+time = { workspace = true, features = ["parsing"] }
 tracing.workspace = true
 tungstenite.workspace = true
 ureq.workspace = true
 psl = "2"
-idna = "1"
+idna.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

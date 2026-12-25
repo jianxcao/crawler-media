@@ -1,11 +1,17 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use domain::Torrent;
 use serde::Deserialize;
 
-use crate::{Downloader, DownloaderError, PathMap, agent_for_url, apply_maps};
+use crate::{Downloader, DownloaderError, PathMap, agent_for_url};
 
+mod auth;
+mod boost_ops;
+mod collection;
 mod downloader;
+mod selection;
+mod storage;
+mod submission_disk;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct QbitConfig {
@@ -70,16 +76,10 @@ pub struct QbitDownloader {
     config: QbitConfig,
     /// Session cookie; refreshed by [`Self::relogin`] when the SID expires (D-H1).
     cookie: parking_lot::Mutex<String>,
-    /// Serialises re-logins so concurrent 403s trigger a single login.
-    login_lock: parking_lot::Mutex<()>,
+    /// Coordinates concurrent re-logins without holding a lock across HTTP I/O.
+    login_gate: auth::LoginGate,
 }
 
-fn http_agent() -> ureq::Agent {
-    let config = ureq::config::Config::builder()
-        .timeout_global(Some(std::time::Duration::from_secs(20)))
-        .build();
-    ureq::Agent::new_with_config(config)
-}
 fn read_body(response: ureq::http::Response<ureq::Body>) -> Result<String, DownloaderError> {
     response
         .into_body()
@@ -115,7 +115,13 @@ struct TorrentInfo {
     progress: f64,
     save_path: String,
     #[serde(default)]
+    download_path: String,
+    #[serde(default)]
+    content_path: String,
+    #[serde(default)]
     tags: String,
+    #[serde(default)]
+    category: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -131,6 +137,16 @@ struct TorrentInfo {
     dlspeed: u64,
     #[serde(default)]
     upspeed: u64,
+    #[serde(default)]
+    ratio: f64,
+    #[serde(default)]
+    seeding_time: u64,
+    #[serde(default)]
+    added_on: i64,
+    #[serde(default)]
+    completion_on: i64,
+    #[serde(default)]
+    last_activity: i64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,9 +201,13 @@ struct TorrentFile {
     index: Option<usize>,
     name: String,
     progress: f64,
+    #[serde(default)]
+    size: u64,
     /// 0 = do not download (F-1 selective files).
     #[serde(default = "default_priority")]
     priority: i64,
+    #[serde(default)]
+    piece_range: Option<[i64; 2]>,
 }
 
 fn default_priority() -> i64 {

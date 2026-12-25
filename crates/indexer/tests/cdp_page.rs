@@ -121,16 +121,75 @@ fn serve(
     .unwrap();
 }
 
+fn doc_response_event(req_id: &str, loader_id: &str, url: &str) -> Value {
+    json!({"method":"Network.responseReceived","params":{"requestId":req_id,"type":"Document","frameId":"frame","loaderId":loader_id,"response":{"url":url,"status":200,"headers":{"content-type":"text/html"}}}})
+}
+
+fn lifecycle_event(name: &str, loader_id: &str) -> Value {
+    json!({"method":"Page.lifecycleEvent","params":{"name":name,"frameId":"frame","loaderId":loader_id}})
+}
+
+fn eval_str_result(id: &Value, value: &str) -> Value {
+    json!({"id": id, "result": {"result": {"type": "string", "value": value}}})
+}
+
+fn ws_events(mode: &str, elapsed_ms: u128, polls: usize, result: Value) -> Vec<Value> {
+    match mode {
+        "never_load" => vec![json!({"id": 99999, "result": {}}), result],
+        "dom_ready_loader_switch" if elapsed_ms < 2500 => vec![
+            doc_response_event("r1", "loader-1", "https://site.invalid/1"),
+            lifecycle_event("DOMContentLoaded", "loader-1"),
+            result,
+        ],
+        "dom_ready_loader_switch" if elapsed_ms < 4800 => vec![
+            doc_response_event("r2", "loader-2", "https://site.invalid/2"),
+            lifecycle_event("DOMContentLoaded", "loader-2"),
+            result,
+        ],
+        "dom_ready_loader_switch" => vec![lifecycle_event("load", "loader-2"), result],
+        "dom_ready_stalled_subresource" => vec![
+            doc_response_event(
+                "req-dom-ready-1",
+                "loader",
+                "https://site.invalid/index.php",
+            ),
+            lifecycle_event("DOMContentLoaded", "loader"),
+            result,
+        ],
+        "redirect_loader" => vec![
+            doc_response_event(
+                "req-redirect-1",
+                "redirected-loader",
+                "https://site.invalid/login",
+            ),
+            lifecycle_event("load", "redirected-loader"),
+            result,
+        ],
+        _ => vec![
+            json!({"method":"Page.lifecycleEvent","params":{"name":"load","frameId":"iframe","loaderId":"iframe-loader"}}),
+            lifecycle_event("load", if polls >= 3 { "loader" } else { "stale-loader" }),
+            json!({"id": 99999, "result": {}}),
+            result,
+        ],
+    }
+}
+
 fn serve_ws(
     stream: TcpStream,
     mode: &str,
     log: Arc<Mutex<Vec<String>>>,
     cmd_log: Arc<Mutex<Vec<Value>>>,
 ) {
+    if mode == "redirect_loader" {
+        // The redirect fixture models immediate CDP events, not TCP delayed
+        // ACKs for multiple tiny WebSocket frames. Keep the same 250ms deadline.
+        stream.set_nodelay(true).unwrap();
+    }
     let mut socket = tungstenite::accept(stream).unwrap();
     let mut cookie = false;
     let mut network = false;
     let mut navigated = false;
+    let mut nav_started: Option<Instant> = None;
     let mut polls = 0;
     while let Ok(message) = socket.read() {
         let Message::Text(text) = message else {
@@ -161,18 +220,29 @@ fn serve_ws(
         }
         if method == "Page.navigate" {
             navigated = cookie && network;
+            nav_started = Some(Instant::now());
         }
+        let elapsed_ms = nav_started.map_or(0, |s| s.elapsed().as_millis());
         let result = if method == "Runtime.evaluate" && mode == "success" && !navigated {
-            json!({"id":command["id"], "result":{"result":{"type":"string","value":"<html>unauthenticated</html>"}}})
+            eval_str_result(&command["id"], "<html>unauthenticated</html>")
+        } else if mode == "dom_ready_loader_switch" && method == "Runtime.evaluate" {
+            let val = if command["params"]["expression"] == "document.readyState" {
+                if elapsed_ms >= 4800 {
+                    "complete"
+                } else {
+                    "interactive"
+                }
+            } else if elapsed_ms >= 4800 {
+                "<html>loader-2-complete</html>"
+            } else {
+                "<html>loader-1-early</html>"
+            };
+            eval_str_result(&command["id"], val)
         } else {
             response(&command, mode, cookie && network, &mut polls)
         };
-        for event in [
-            json!({"method":"Page.lifecycleEvent","params":{"name":"load","frameId":"iframe","loaderId":"iframe-loader"}}),
-            json!({"method":"Page.lifecycleEvent","params":{"name":"load","frameId":"frame","loaderId":if polls >= 3 {"loader"} else {"stale-loader"}}}),
-            json!({"id":99999,"result":{}}),
-            result,
-        ] {
+        let events = ws_events(mode, elapsed_ms, polls, result);
+        for event in events {
             if let Err(error) = socket.send(Message::Text(event.to_string().into())) {
                 eprintln!("fixture send: {error}");
                 return;
@@ -207,13 +277,24 @@ fn response(command: &Value, mode: &str, authenticated: bool, polls: &mut usize)
         "Page.navigate" if !authenticated || mode == "navigation" => {
             json!({"errorText":"navigation rejected"})
         }
+        "Page.navigate" if mode == "slow_navigate" => {
+            std::thread::sleep(Duration::from_millis(5200));
+            json!({"frameId":"frame", "loaderId":"loader"})
+        }
         "Page.navigate" => json!({"frameId":"frame", "loaderId":"loader"}),
         "Runtime.evaluate" if mode == "evaluation" => {
             json!({"exceptionDetails":{"text":"script failed"}})
         }
         "Runtime.evaluate" if command["params"]["expression"] == "document.readyState" => {
             *polls += 1;
-            let state = if mode == "loading" || (mode != "success" && *polls < 3) {
+            let state = if mode == "redirect_loader" {
+                // This fixture already emitted the redirected loader's load
+                // event. Don't inject the generic delayed-readiness polls;
+                // goto must still match that event to the active loader.
+                "complete"
+            } else if mode == "dom_ready_stalled_subresource" {
+                "interactive"
+            } else if mode == "loading" || (mode != "success" && *polls < 3) {
                 "loading"
             } else {
                 "complete"
@@ -249,37 +330,29 @@ fn response(command: &Value, mode: &str, authenticated: bool, polls: &mut usize)
     }
 }
 
+fn open_authed_page(fixture: &Fixture, site_url: &str) -> indexer::cdp_page::CdpPageSession {
+    let page = open_cdp_session(&fixture.url).unwrap();
+    page.set_site_cookies(site_url, "session=secret").unwrap();
+    page
+}
+
 #[test]
 fn cookie_navigation_and_content_share_authenticated_connection() {
     let fixture = Fixture::start("success");
-    let page = open_cdp_session(&fixture.url).unwrap();
-    page.set_site_cookies("https://site.invalid/search", "session=secret")
-        .unwrap();
+    let page = open_authed_page(&fixture, "https://site.invalid/search");
     page.goto("https://site.invalid/search").unwrap();
     assert_eq!(page.content().unwrap(), "<html>authenticated</html>");
     drop(page);
     let requests = fixture.requests.lock().unwrap();
-    assert!(
-        requests
-            .iter()
-            .any(|request| request == "Target.closeTarget")
-    );
-    assert!(
-        requests
-            .iter()
-            .filter(|request| *request == "Runtime.evaluate")
-            .count()
-            >= 4
-    );
+    assert!(requests.iter().any(|r| r == "Target.closeTarget"));
+    assert!(requests.iter().filter(|r| *r == "Runtime.evaluate").count() >= 4);
 }
 
 #[test]
 fn navigation_and_evaluation_failures_are_not_success() {
     for mode in ["navigation", "evaluation", "missing_html"] {
         let fixture = Fixture::start(mode);
-        let page = open_cdp_session(&fixture.url).unwrap();
-        page.set_site_cookies("https://site.invalid/search", "session=secret")
-            .unwrap();
+        let page = open_authed_page(&fixture, "https://site.invalid/search");
         let result = if mode == "missing_html" {
             page.content().map(|_| ())
         } else {
@@ -299,16 +372,14 @@ fn initialization_failure_cleans_up_created_target() {
             .lock()
             .unwrap()
             .iter()
-            .any(|request| request == "Target.closeTarget")
+            .any(|r| r == "Target.closeTarget")
     );
 }
 
 #[test]
 fn document_readiness_has_a_finite_deadline() {
     let fixture = Fixture::start("loading");
-    let page = open_cdp_session(&fixture.url).unwrap();
-    page.set_site_cookies("https://site.invalid/search", "session=secret")
-        .unwrap();
+    let page = open_authed_page(&fixture, "https://site.invalid/search");
     let start = Instant::now();
     assert!(page.goto("https://site.invalid/search").is_err());
     assert!(start.elapsed() >= Duration::from_secs(4));
@@ -510,9 +581,7 @@ fn default_page_session_cookie_header_is_an_error_not_a_fake_session() {
 #[test]
 fn browser_session_never_deletes_or_clears_cookies() {
     let fixture = Fixture::start("success");
-    let page = open_cdp_session(&fixture.url).unwrap();
-    page.set_site_cookies("https://site.invalid/search", "session=secret")
-        .unwrap();
+    let page = open_authed_page(&fixture, "https://site.invalid/search");
     page.goto("https://site.invalid/search").unwrap();
     let _ = page.content().unwrap();
     let _ = page.cookie_header("https://site.invalid/search").unwrap();
@@ -527,22 +596,14 @@ fn browser_session_never_deletes_or_clears_cookies() {
 #[test]
 fn each_session_runs_in_its_own_browser_context_and_disposes_it() {
     let fixture = Fixture::start("success");
-    {
-        let page = open_cdp_session(&fixture.url).unwrap();
-        page.set_site_cookies("https://site.invalid/", "session=secret")
-            .unwrap();
-    }
+    drop(open_authed_page(&fixture, "https://site.invalid/"));
     let cmds = fixture.commands.lock().unwrap().clone();
     let create = cmds
         .iter()
         .find(|c| c["method"] == "Target.createTarget")
         .expect("createTarget");
     assert_eq!(create["params"]["browserContextId"], "ctx");
-    assert!(
-        cmds.iter()
-            .any(|c| c["method"] == "Target.disposeBrowserContext"
-                && c["params"]["browserContextId"] == "ctx")
-    );
+    assert_target_and_context_closed(&cmds, "drop must dispose browser context");
 }
 
 #[test]
@@ -559,3 +620,116 @@ fn endpoint_without_browser_contexts_is_incompatible_setup_error() {
         other => panic!("expected BrowserSetup, got {other:?}"),
     }
 }
+
+fn assert_target_and_context_closed(cmds: &[Value], msg: &str) {
+    assert!(
+        cmds.iter().any(|c| c["method"] == "Target.closeTarget"),
+        "{msg} (closeTarget): {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c["method"] == "Target.disposeBrowserContext"
+                && c["params"]["browserContextId"] == "ctx"),
+        "{msg} (disposeBrowserContext): {cmds:?}"
+    );
+}
+
+#[test]
+fn post_nav_deadline_timeout_still_closes_target_and_disposes_context() {
+    let fixture = Fixture::start("never_load");
+    let page = open_authed_page(&fixture, "https://site.invalid/attendance.php");
+    page.set_deadline(Instant::now() + Duration::from_millis(120));
+    let err = page
+        .goto("https://site.invalid/attendance.php")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("operation deadline exceeded"),
+        "expected deadline timeout error, got {err:?}"
+    );
+    drop(page);
+
+    let cmds = fixture.commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| c["method"] == "Page.navigate"));
+    assert_target_and_context_closed(&cmds, "timeout after Page.navigate must clean up");
+}
+
+#[test]
+fn exchange_deadline_timeout_on_hanging_evaluate_still_closes_target_and_disposes_context() {
+    use indexer::{CdpPluginPage, PluginBrowserErrorKind, PluginBrowserPage};
+
+    let fixture = Fixture::start("silent");
+    let page = open_authed_page(&fixture, "https://site.invalid/search");
+    page.set_deadline(Instant::now() + Duration::from_millis(120));
+    let err = page.goto("https://site.invalid/search").unwrap_err();
+    assert!(
+        err.to_string().contains("operation deadline exceeded"),
+        "{err:?}"
+    );
+    drop(page);
+
+    let cmds = fixture.commands.lock().unwrap().clone();
+    assert!(cmds.iter().any(|c| c["method"] == "Runtime.evaluate"));
+    assert_target_and_context_closed(&cmds, "hanging Runtime.evaluate timeout must clean up");
+
+    let fixture2 = Fixture::start("silent");
+    let mut plugin_page = CdpPluginPage::open(
+        &fixture2.url,
+        Instant::now() + Duration::from_millis(400),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    plugin_page.mark_post_nav_sent();
+    assert_eq!(
+        plugin_page.eval_json("document.title").unwrap_err().kind,
+        PluginBrowserErrorKind::PostNavUnknown
+    );
+    plugin_page
+        .close_verified()
+        .expect("close_verified must clean up after exchange timeout");
+    assert_target_and_context_closed(
+        &fixture2.commands.lock().unwrap(),
+        "close_verified must clean up",
+    );
+}
+
+#[test]
+fn plugin_page_pre_send_deadline_timeout_keeps_pre_nav_transport_kind_and_cleans_up() {
+    use indexer::{CdpPluginPage, PluginBrowserErrorKind, PluginBrowserPage};
+
+    let fixture = Fixture::start("success");
+    let mut plugin_page = CdpPluginPage::open(
+        &fixture.url,
+        Instant::now() + Duration::from_millis(450),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+
+    let nav_err = plugin_page
+        .navigate("https://site.invalid/search", "load")
+        .unwrap_err();
+    assert_eq!(
+        nav_err.kind,
+        PluginBrowserErrorKind::Transport,
+        "{nav_err:?}"
+    );
+    assert!(
+        !fixture
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["method"] == "Page.navigate")
+    );
+
+    plugin_page
+        .close_verified()
+        .expect("close_verified must clean up after pre-send timeout");
+    assert_target_and_context_closed(
+        &fixture.commands.lock().unwrap(),
+        "pre-send timeout must clean up",
+    );
+}
+
+#[path = "cdp_page/navigation.rs"]
+mod navigation;

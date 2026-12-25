@@ -32,6 +32,33 @@ impl PathMap {
     }
 }
 
+/// A concrete host mount for a daemon's absolute path. Do not guess a map
+/// from its destination or treat an unmapped remote spelling as a local path.
+fn matched_absolute_disk_path<'a>(path: &Path, maps: &'a [PathMap]) -> Option<(&'a Path, PathBuf)> {
+    use std::path::Component::ParentDir;
+
+    let clean_absolute =
+        |p: &Path| p.is_absolute() && !p.components().any(|part| part == ParentDir);
+    if !clean_absolute(path) {
+        return None;
+    }
+    let (mount, target) = maps
+        .iter()
+        .find_map(|map| map.remap(path).map(|target| (map.to.as_path(), target)))?;
+    (clean_absolute(mount) && clean_absolute(&target)).then_some((mount, target))
+}
+
+pub(crate) fn mapped_disk_path(path: &Path, maps: &[PathMap]) -> Option<PathBuf> {
+    matched_absolute_disk_path(path, maps).map(|(_, target)| target)
+}
+
+pub(crate) fn verified_mapped_disk_path(path: &Path, maps: &[PathMap]) -> Option<PathBuf> {
+    let (mount, target) = matched_absolute_disk_path(path, maps)?;
+    let mount = mount.canonicalize().ok()?;
+    let target = target.canonicalize().ok()?;
+    (mount.parent().is_some() && target.is_dir() && target.starts_with(mount)).then_some(target)
+}
+
 /// Apply the first matching mapping; return the path unchanged when none match.
 pub fn apply_maps(path: &Path, maps: &[PathMap]) -> PathBuf {
     maps.iter()

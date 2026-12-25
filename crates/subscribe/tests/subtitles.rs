@@ -1,3 +1,6 @@
+#[path = "test_submitter/mod.rs"]
+mod test_submitter;
+
 use std::fs;
 
 use domain::SubscribeFacts;
@@ -75,6 +78,8 @@ fn torrent() -> Torrent {
         detail_url: None,
         category: None,
         poster_url: None,
+        free_2x: false,
+        free_until: None,
     }
 }
 
@@ -113,10 +118,13 @@ fn collect_transfers_subtitle_sidecar_beside_video() {
         transfer_mode: Some(TransferMode::Copy),
         scrape: false,
         hooks: None,
+        policy_hooks: None,
+        submitter: Some(&test_submitter::DirectTestSubmitter(&dl)),
         naming: None,
         preserve_removed: false,
         overlap: Default::default(),
         absolute: None,
+        renamed_destinations: Default::default(),
     })
     .unwrap();
 
@@ -158,10 +166,13 @@ fn subtitle_only_torrent_does_not_enter_library() {
         transfer_mode: Some(TransferMode::Copy),
         scrape: false,
         hooks: None,
+        policy_hooks: None,
+        submitter: Some(&test_submitter::DirectTestSubmitter(&dl)),
         naming: None,
         preserve_removed: false,
         overlap: Default::default(),
         absolute: None,
+        renamed_destinations: Default::default(),
     })
     .unwrap();
 
@@ -214,6 +225,8 @@ fn create_test_pack_torrent() -> Torrent {
         detail_url: None,
         category: None,
         poster_url: None,
+        free_2x: false,
+        free_until: None,
     }
 }
 
@@ -285,10 +298,13 @@ fn multi_episode_subtitles_match_respective_episodes_without_overwriting() {
         transfer_mode: Some(TransferMode::Copy),
         scrape: false,
         hooks: None,
+        policy_hooks: None,
+        submitter: Some(&test_submitter::DirectTestSubmitter(&dl)),
         naming: None,
         preserve_removed: false,
         overlap: Default::default(),
         absolute: None,
+        renamed_destinations: Default::default(),
     })
     .unwrap();
 
