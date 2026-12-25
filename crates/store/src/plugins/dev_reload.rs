@@ -33,6 +33,7 @@ fn purge_prior_dev_versions(
     for old_hash in dev_hashes {
         for (table, col) in [
             ("plugin_ui_trust", "package_sha256"),
+            ("plugin_process_trust", "package_sha256"),
             ("plugin_grants", "package_hash"),
             ("plugin_versions", "package_hash"),
         ] {

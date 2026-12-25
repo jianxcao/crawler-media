@@ -390,55 +390,15 @@ impl PluginService {
             .validation_host()
             .map_err(|e| PluginServiceError::invalid("plugin.invalid_component", e.to_string()))?
             .clone();
-        let op_id = claim.operation_id();
-        let (view, activated) = run_blocking(move || {
-            let _guard = _op_guard;
-            let (snapshot, res) = validate_enabling_snapshot_sync(
-                &service_state,
-                &validation_host,
-                &pid,
-                actor,
-                snapshot,
-            );
-            let (succeeded, phase, fail_reason) = match &res {
-                Ok(()) => (true, "enabled", None),
-                Err((reason, _)) => (false, *reason, Some(*reason)),
-            };
-            let enabling_gen = snapshot.plugin.generation;
-            let activated = run_foreground_app_tx(&service_state, true, |app| {
-                finalize_enable_in_store(
-                    app,
-                    &pid,
-                    &snapshot,
-                    &claim,
-                    succeeded,
-                    phase,
-                    fail_reason,
-                )
-            })?;
-            if activated {
-                // Enabled is already durable, so this generation may have
-                // admitted work before the foreground request resumes here.
-                service_state
-                    .plugins
-                    .in_flight()
-                    .seed_generation_floor(&pid, enabling_gen);
-                let _ = sync_all_plugin_tasks(&service_state, &pid);
-                if let Err(err) = super::registry_sync::sync_registry_snapshot(&service_state, true)
-                {
-                    tracing::error!(plugin_id = %pid, error = %err, "Failed to publish RegistrySnapshot after plugin enable");
-                }
-            } else {
-                service_state
-                    .plugins
-                    .in_flight()
-                    .close_dispatch(&pid, enabling_gen.saturating_add(1));
-            }
-            Ok::<_, PluginServiceError>((
-                load_operation_admin_view(&service_state.store, op_id)?,
-                activated,
-            ))
-        })
+        let (view, activated) = finalize_plugin_enable_blocking(
+            service_state,
+            validation_host,
+            pid,
+            actor,
+            snapshot,
+            claim,
+            _op_guard,
+        )
         .await?;
         if activated
             && state.instance_writable()
@@ -508,22 +468,6 @@ impl PluginService {
                 PluginServiceError::conflict("plugin.conflict", "plugin is not enabled")
             });
         }
-
-        let pid_check = plugin_id.to_string();
-        run_app_read(state, move |store| {
-            if let Some(plugin) = store.get_plugin(&pid_check)?
-                && let Some(version) =
-                    store.get_plugin_version(&plugin.plugin_id, &plugin.package_hash)?
-            {
-                super::process::lifecycle::check_process_trust_for_enable(
-                    store,
-                    &plugin.plugin_id,
-                    &version,
-                )?;
-            }
-            Ok(())
-        })
-        .await?;
 
         let pid = plugin_id.to_string();
         let expected_rev = input.expected_revision;
@@ -670,6 +614,51 @@ impl PluginService {
         }
         res
     }
+}
+
+async fn finalize_plugin_enable_blocking(
+    service_state: ApiState,
+    validation_host: plugin_host::PluginHost,
+    pid: String,
+    actor: UserId,
+    snapshot: store::plugins::PluginActivationSnapshot,
+    claim: PluginCommandClaim,
+    _op_guard: Option<super::service::ActiveStagedOpGuard>,
+) -> Result<(OperationAdminView, bool), PluginServiceError> {
+    let op_id = claim.operation_id();
+    run_blocking(move || {
+        let _guard = _op_guard;
+        let (snapshot, res) =
+            validate_enabling_snapshot_sync(&service_state, &validation_host, &pid, actor, snapshot);
+        let (succeeded, phase, fail_reason) = match &res {
+            Ok(()) => (true, "enabled", None),
+            Err((reason, _)) => (false, *reason, Some(*reason)),
+        };
+        let enabling_gen = snapshot.plugin.generation;
+        let activated = run_foreground_app_tx(&service_state, true, |app| {
+            finalize_enable_in_store(app, &pid, &snapshot, &claim, succeeded, phase, fail_reason)
+        })?;
+        if activated {
+            service_state
+                .plugins
+                .in_flight()
+                .seed_generation_floor(&pid, enabling_gen);
+            let _ = sync_all_plugin_tasks(&service_state, &pid);
+            if let Err(err) = super::registry_sync::sync_registry_snapshot(&service_state, true) {
+                tracing::error!(plugin_id = %pid, error = %err, "Failed to publish RegistrySnapshot after plugin enable");
+            }
+        } else {
+            service_state
+                .plugins
+                .in_flight()
+                .close_dispatch(&pid, enabling_gen.saturating_add(1));
+        }
+        Ok((
+            load_operation_admin_view(&service_state.store, op_id)?,
+            activated,
+        ))
+    })
+    .await
 }
 
 async fn ensure_drained_for_uninstall(

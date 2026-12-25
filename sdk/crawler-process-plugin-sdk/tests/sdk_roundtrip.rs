@@ -21,7 +21,8 @@ fn env_parses_unix_and_standalone_tcp_modes() {
     vars.insert("CM_PLUGIN_SOCK".into(), "/tmp/cm-psock/abc.sock".into());
     vars.insert(
         "CM_LIBRARY_ROOTS_JSON".into(),
-        r#"[{"library_id":"l1","name":"Movies","roots":[{"root_id":"r1","path":"/media"}]}]"#.into(),
+        r#"[{"library_id":"l1","name":"Movies","roots":[{"root_id":"r1","path":"/media"}]}]"#
+            .into(),
     );
     let env = PluginRuntimeEnv::parse(&vars, &[]).unwrap();
     assert_eq!(
@@ -99,7 +100,10 @@ async fn unix_socket_server_sets_0600_and_serves_health_events_and_actions() {
 
     let _ = tx.send(());
     server.await.unwrap();
-    assert!(!sock_path.exists(), "socket must be removed on clean shutdown");
+    assert!(
+        !sock_path.exists(),
+        "socket must be removed on clean shutdown"
+    );
 }
 
 async fn uds_request(

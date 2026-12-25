@@ -226,6 +226,7 @@ impl PluginService {
         if let Some((claim, _op_guard)) = drain {
             self.in_flight()
                 .close_dispatch(plugin_id, updated.generation);
+            let _ = self.process_supervisor().stop_plugin(plugin_id).await;
             let s = state.clone();
             let reason = input.reason;
             return run_blocking(move || {
@@ -318,6 +319,7 @@ async fn cascade_drain_plugins(
         service
             .in_flight()
             .close_dispatch(&p.plugin_id, p.generation + 1);
+        let _ = service.process_supervisor().stop_plugin(&p.plugin_id).await;
     }
     let s = state.clone();
     let op_id = claim.operation_id();

@@ -125,7 +125,6 @@ struct TestEnv {
     _dir: tempfile::TempDir,
     state: ApiState,
     app: axum::Router,
-    admin_user_id: domain::UserId,
 }
 
 impl TestEnv {
@@ -135,7 +134,7 @@ impl TestEnv {
         let dl = Arc::new(MemoryDownloader::new(dir.path().join("dl")));
         let snap = RegistrySnapshot::builtin().expect("snap");
         let state = ApiState::new_arc_with_admin_password(
-            store.clone(),
+            store,
             ADMIN_TOKEN.into(),
             Some(ADMIN_PASS.into()),
             snap,
@@ -143,19 +142,11 @@ impl TestEnv {
             dl,
         )
         .expect("state");
-        let admin_user_id = store
-            .list_users()
-            .expect("users")
-            .into_iter()
-            .find(|u| u.role == domain::UserRole::Admin)
-            .expect("admin user")
-            .id;
         let app = router(state.clone());
         Self {
             _dir: dir,
             state,
             app,
-            admin_user_id,
         }
     }
 
@@ -295,15 +286,90 @@ async fn process_plugin_trust_gate_spawn_socket_disable_and_uninstall() {
         "plugin.process_trust_required"
     );
 
-    // Grant process execution trust, then enable.
-    api::plugins::process::lifecycle::grant_process_trust(
-        &env.state,
-        env.admin_user_id,
-        PLUGIN_ID,
-        0,
-    )
-    .await
-    .expect("grant process trust");
+    // Grant process execution trust via HTTP with reauth + hashes, then enable.
+    let pkg_hash = installed["package_hash"]
+        .as_str()
+        .expect("pkg hash")
+        .to_string();
+    let no_reauth_resp = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", "\"0\"")
+                .header(
+                    "idempotency-key",
+                    format!("pt-no-reauth-{}", Uuid::new_v4()),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "expected_revision": 0 }).to_string()))
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    let st_no_reauth = no_reauth_resp.status();
+    assert!(
+        matches!(
+            st_no_reauth,
+            StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY | StatusCode::BAD_REQUEST
+        ),
+        "process-trust/grant without reauth_token must be rejected, got {st_no_reauth}"
+    );
+    let wrong_tok = env.reauth("plugin:upload").await;
+    let (st_wrong, _) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"),
+            "\"0\"",
+            "pt-wrong-reauth",
+            json!({
+                "expected_revision": 0,
+                "reauth_token": wrong_tok,
+                "package_sha256": pkg_hash,
+                "binary_sha256": _bin_sha,
+            }),
+        )
+        .await;
+    assert_eq!(
+        st_wrong,
+        StatusCode::FORBIDDEN,
+        "wrong purpose reauth must fail"
+    );
+
+    let mismatch_tok = env.reauth("plugin-process-trust").await;
+    let (st_mismatch, body_mismatch) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"),
+            "\"0\"",
+            "pt-bad-sha",
+            json!({
+                "expected_revision": 0,
+                "reauth_token": mismatch_tok,
+                "package_sha256": pkg_hash,
+                "binary_sha256": "f".repeat(64),
+            }),
+        )
+        .await;
+    assert_eq!(st_mismatch, StatusCode::CONFLICT, "{body_mismatch:?}");
+    assert_eq!(body_mismatch["error"]["code"], "plugin.package_conflict");
+
+    let trust_tok = env.reauth("plugin-process-trust").await;
+    let (st_grant, body_grant) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"),
+            "\"0\"",
+            "pt-grant",
+            json!({
+                "expected_revision": 0,
+                "reauth_token": trust_tok,
+                "package_sha256": pkg_hash,
+                "binary_sha256": _bin_sha,
+            }),
+        )
+        .await;
+    assert_eq!(st_grant, StatusCode::OK, "{body_grant:?}");
 
     let (st_en, body_en) = env
         .post_json(
@@ -422,4 +488,139 @@ async fn process_plugin_refuses_spawn_on_readonly_instance() {
         .await
         .expect_err("read-only instance must refuse spawn");
     assert!(matches!(err, ProcessError::ReadOnlyInstance), "got {err:?}");
+}
+
+#[tokio::test]
+async fn revoke_process_trust_disables_and_blocks_restart_and_untrusted_disable_succeeds() {
+    let (pkg, bin_sha, _platform) = build_process_fixture_package();
+    let env = TestEnv::new().await;
+    let installed = env.install_fixture(&pkg).await;
+    let pkg_hash = installed["package_hash"]
+        .as_str()
+        .expect("pkg hash")
+        .to_string();
+    let rev = installed["revision"].as_i64().expect("rev");
+
+    let tok = env.reauth("plugin-process-trust").await;
+    let (sg, bg) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"),
+            "\"0\"",
+            "grant",
+            json!({
+                "expected_revision": 0,
+                "reauth_token": tok,
+                "package_sha256": pkg_hash,
+                "binary_sha256": bin_sha,
+            }),
+        )
+        .await;
+    assert_eq!(sg, StatusCode::OK, "{bg:?}");
+    let trust_rev = bg["data"]["revision"].as_i64().expect("trust rev");
+
+    let (se, be) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/enable"),
+            &format!("\"{rev}\""),
+            "enable",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        (se, &be["data"]["state"]),
+        (StatusCode::ACCEPTED, &json!("succeeded")),
+        "{be:?}"
+    );
+    let sup = env.state.plugins().process_supervisor();
+    sup.wait_ready(PLUGIN_ID, Duration::from_secs(10))
+        .await
+        .expect("ready");
+
+    // 1. Revoking trust directly in store must NOT block disable_plugin (copy-paste bug regression).
+    env.state
+        .store()
+        .revoke_process_trust(PLUGIN_ID, &pkg_hash, trust_rev, "2026-12-25T01:00:00Z")
+        .expect("store revoke");
+    let (_, det_a) = env.get_json(&format!("/api/v1/plugins/{PLUGIN_ID}")).await;
+    let rev_a = det_a["data"]["revision"].as_i64().expect("rev_a");
+    let (sd, bd) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/disable"),
+            &format!("\"{rev_a}\""),
+            "dis-untrusted",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        (sd, &bd["data"]["state"]),
+        (StatusCode::ACCEPTED, &json!("succeeded")),
+        "disabling plugin after trust revocation must succeed: {bd:?}"
+    );
+
+    // 2. Re-grant, re-enable, then revoke via HTTP: must stop process, persist disabled, block restart.
+    let tok2 = env.reauth("plugin-process-trust").await;
+    let (sg2, bg2) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"),
+            "\"0\"",
+            "grant2",
+            json!({
+                "expected_revision": trust_rev + 1,
+                "reauth_token": tok2,
+                "package_sha256": pkg_hash,
+                "binary_sha256": bin_sha,
+            }),
+        )
+        .await;
+    assert_eq!(sg2, StatusCode::OK, "{bg2:?}");
+    let trust_rev2 = bg2["data"]["revision"].as_i64().expect("trust rev2");
+
+    let (_, det_b) = env.get_json(&format!("/api/v1/plugins/{PLUGIN_ID}")).await;
+    let rev_b = det_b["data"]["revision"].as_i64().expect("rev_b");
+    let (se2, be2) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/enable"),
+            &format!("\"{rev_b}\""),
+            "enable2",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        (se2, &be2["data"]["state"]),
+        (StatusCode::ACCEPTED, &json!("succeeded")),
+        "{be2:?}"
+    );
+    sup.wait_ready(PLUGIN_ID, Duration::from_secs(10))
+        .await
+        .expect("ready2");
+
+    let (sr, br) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/revoke"),
+            "\"0\"",
+            "revoke-http",
+            json!({ "expected_revision": trust_rev2 }),
+        )
+        .await;
+    assert_eq!(sr, StatusCode::OK, "{br:?}");
+    assert_eq!(sup.status(PLUGIN_ID).state, ProcessPluginState::Stopped);
+
+    let (_, det_c) = env.get_json(&format!("/api/v1/plugins/{PLUGIN_ID}")).await;
+    assert_eq!(
+        det_c["data"]["enabled"], false,
+        "revoking process trust must durably disable plugin: {det_c:?}"
+    );
+
+    let (srs, brs) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process/restart"),
+            "\"0\"",
+            "restart-revoked",
+            json!({}),
+        )
+        .await;
+    assert!(
+        matches!(srs, StatusCode::CONFLICT | StatusCode::FORBIDDEN),
+        "restart after trust revocation must be blocked: {srs} {brs:?}"
+    );
 }

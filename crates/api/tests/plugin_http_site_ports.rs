@@ -492,11 +492,15 @@ fn site_port_strips_prefix_enforces_scope_redacts_secrets_and_rejects_proxy() {
     assert!(!serialized.contains("alpha.example"));
     assert!(!serialized.contains("9222"));
 
-    // Stats port works for bound site
-    let stats = ports
+    // Stats port strips "site:" prefix and passes scope check (reaches upstream offline fixture)
+    let stats_err = ports
         .site_stats(&inv, &format!("site:{site_a_id}"))
-        .unwrap();
-    assert!(stats.uploaded.is_none());
+        .unwrap_err();
+    assert_eq!(stats_err.code, ErrorCode::Upstream);
+    assert!(
+        stats_err.message.contains("offline fixture"),
+        "unexpected stats_err: {stats_err:?}"
+    );
 
     // Cross-site access rejected
     let cross = ports.site_get(&inv, &site_b_id.to_string()).unwrap_err();

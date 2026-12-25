@@ -96,6 +96,11 @@ pub(super) async fn drain(state: &ApiState, id: &str) -> Result<(), String> {
             &library,
             &library_name,
         ));
+    let st_notify = state.clone();
+    tokio::spawn(async move {
+        crate::plugins::process::lifecycle::notify_process_plugins_libraries_updated(&st_notify)
+            .await;
+    });
     run_detached_reviews(state).await;
     Ok(())
 }

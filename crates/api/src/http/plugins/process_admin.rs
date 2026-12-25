@@ -10,13 +10,25 @@ use serde::{Deserialize, Serialize};
 use super::{ok_json, service_error_response};
 use crate::management::ApiState;
 use crate::plugins::process::lifecycle::{
-    grant_process_trust as do_grant_trust, host_binary_info, parse_manifest,
-    revoke_process_trust as do_revoke_trust,
+    ensure_process_plugin_started, grant_process_trust as do_grant_trust, host_binary_info,
+    parse_manifest, revoke_process_trust as do_revoke_trust, verify_active_process_trust,
 };
 use crate::plugins::process::{plugin_log_dir, read_recent_logs};
 
 #[derive(Deserialize)]
-pub(super) struct ProcessTrustRequest {
+#[serde(deny_unknown_fields)]
+pub(super) struct GrantProcessTrustRequest {
+    pub expected_revision: i64,
+    pub reauth_token: String,
+    #[serde(default)]
+    pub package_sha256: Option<String>,
+    #[serde(default)]
+    pub binary_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RevokeProcessTrustRequest {
     #[serde(default)]
     pub expected_revision: i64,
 }
@@ -47,9 +59,19 @@ pub(super) async fn grant_process_trust(
     State(state): State<ApiState>,
     Extension(actor): Extension<UserId>,
     Path(id): Path<String>,
-    axum::Json(body): axum::Json<ProcessTrustRequest>,
+    axum::Json(body): axum::Json<GrantProcessTrustRequest>,
 ) -> Response {
-    match do_grant_trust(&state, actor, &id, body.expected_revision).await {
+    match do_grant_trust(
+        &state,
+        actor,
+        &id,
+        body.expected_revision,
+        &body.reauth_token,
+        body.package_sha256.as_deref(),
+        body.binary_sha256.as_deref(),
+    )
+    .await
+    {
         Ok(rec) => ok_json(
             StatusCode::OK,
             &ProcessTrustView {
@@ -69,10 +91,11 @@ pub(super) async fn grant_process_trust(
 
 pub(super) async fn revoke_process_trust(
     State(state): State<ApiState>,
+    Extension(actor): Extension<UserId>,
     Path(id): Path<String>,
-    axum::Json(body): axum::Json<ProcessTrustRequest>,
+    axum::Json(body): axum::Json<RevokeProcessTrustRequest>,
 ) -> Response {
-    match do_revoke_trust(&state, &id, body.expected_revision).await {
+    match do_revoke_trust(&state, actor, &id, body.expected_revision).await {
         Ok(rec) => ok_json(
             StatusCode::OK,
             &ProcessTrustView {
@@ -95,33 +118,34 @@ pub(super) async fn get_process_status(
     Path(id): Path<String>,
 ) -> Response {
     let status = state.plugins().process_supervisor().status(&id);
-    let trust = state
-        .store
-        .get_plugin(&id)
-        .ok()
-        .flatten()
-        .and_then(|p| {
-            let ver = state
-                .store
-                .get_plugin_version(&id, &p.package_hash)
-                .ok()
-                .flatten()?;
-            let manifest = parse_manifest(&ver).ok()?;
-            let (plat, bin_path, bin_sha) = host_binary_info(&manifest).ok()?;
-            let active = state
-                .store
-                .get_process_trust(&id, &p.package_hash)
-                .ok()
-                .flatten();
-            Some(serde_json::json!({
-                "platform": plat,
-                "binary_path": bin_path,
-                "binary_sha256": bin_sha,
-                "package_sha256": p.package_hash,
-                "trusted": active.as_ref().is_some_and(|t| t.revoked_at.is_none() && t.binary_sha256 == bin_sha && t.platform == plat),
-                "trust_revision": active.as_ref().map_or(0, |t| t.revision),
-            }))
-        });
+    let pid = id.clone();
+    let trust = crate::http::store_wait::store_read(&state, &[store::Db::App], move |store| {
+        let Some(p) = store.get_plugin(&pid)? else {
+            return Ok(None);
+        };
+        let Some(ver) = store.get_plugin_version(&pid, &p.package_hash)? else {
+            return Ok(None);
+        };
+        let Ok(manifest) = parse_manifest(&ver) else {
+            return Ok(None);
+        };
+        let Ok((plat, bin_path, bin_sha)) = host_binary_info(&manifest) else {
+            return Ok(None);
+        };
+        let active = store.get_process_trust(&pid, &p.package_hash)?;
+        Ok::<_, store::StoreError>(Some(serde_json::json!({
+            "platform": plat,
+            "binary_path": bin_path,
+            "binary_sha256": bin_sha,
+            "package_sha256": p.package_hash,
+            "trusted": active.as_ref().is_some_and(|t| t.revoked_at.is_none() && t.binary_sha256 == bin_sha && t.platform == plat),
+            "trust_revision": active.as_ref().map_or(0, |t| t.revision),
+        })))
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .flatten();
     ok_json(
         StatusCode::OK,
         &serde_json::json!({
@@ -135,12 +159,79 @@ pub(super) async fn restart_process(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Response {
-    match state
-        .plugins()
-        .process_supervisor()
-        .restart_plugin(&id)
-        .await
-    {
+    if let Err(err) = crate::plugins::require_foreground_write_admitted(&state) {
+        return service_error_response(err);
+    }
+    let pid = id.clone();
+    let check = crate::http::store_wait::store_read(&state, &[store::Db::App], move |store| {
+        let Some(plugin) = store.get_plugin(&pid)? else {
+            return Ok::<_, store::StoreError>(Err((
+                StatusCode::NOT_FOUND,
+                "plugin.missing",
+                "plugin not found",
+            )));
+        };
+        let Some(version) = store.get_plugin_version(&pid, &plugin.package_hash)? else {
+            return Ok(Err((
+                StatusCode::NOT_FOUND,
+                "plugin.missing",
+                "plugin version missing",
+            )));
+        };
+        let Ok(manifest) = parse_manifest(&version) else {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "plugin.invalid_package",
+                "invalid manifest",
+            )));
+        };
+        if manifest.runtime != plugin_package::PluginRuntime::Process {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "plugin.invalid_input",
+                "not a process plugin",
+            )));
+        }
+        if plugin.lifecycle != store::plugins::PluginLifecycle::Enabled || !plugin.desired_enabled {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "plugin.not_enabled",
+                "plugin is not enabled",
+            )));
+        }
+        let Ok((plat, _, bin_sha)) = host_binary_info(&manifest) else {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "plugin.platform_unsupported",
+                "platform unsupported",
+            )));
+        };
+        let trusted = verify_active_process_trust(store, &pid, &plugin.package_hash, bin_sha, plat)
+            .unwrap_or(false);
+        if !trusted {
+            return Ok(Err((
+                StatusCode::FORBIDDEN,
+                "plugin.process_trust_required",
+                "process execution trust is required",
+            )));
+        }
+        Ok(Ok(()))
+    })
+    .await;
+    match check {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err((st, code, msg)))) => return crate::http::err(st, code, msg),
+        Ok(Err(err)) => {
+            return crate::http::err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store.error",
+                &err.to_string(),
+            );
+        }
+        Err(_) => return crate::http::store_wait::busy_response(),
+    }
+    let _ = state.plugins().process_supervisor().stop_plugin(&id).await;
+    match ensure_process_plugin_started(&state, &id).await {
         Ok(()) => ok_json(
             StatusCode::OK,
             &serde_json::json!({ "restarted": true, "plugin_id": id }),

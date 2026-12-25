@@ -119,3 +119,65 @@ fn plugin_action_receipts_are_idempotent_on_replay() {
     assert_eq!(replay.created_at, 1000);
     assert!(replay.detail.is_none());
 }
+
+#[test]
+fn uninstalling_plugin_purges_process_trust_and_action_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let hash = "a".repeat(64);
+    let ver = store::plugins::PluginVersionMetadata {
+        plugin_id: "cm.pan115".into(),
+        package_hash: hash.clone(),
+        version: "0.1.0".into(),
+        manifest_json: "{}".into(),
+        config_schema_json: "{}".into(),
+        state_schema: "1".into(),
+        artifact_path: String::new(),
+        package_source: "local".into(),
+        ui_metadata_ref: None,
+        credential_bound: false,
+    };
+    let installed = store.register_plugin_version(&ver, 0).unwrap();
+    store
+        .grant_process_trust(&GrantPluginProcessTrust {
+            plugin_id: "cm.pan115".into(),
+            package_sha256: hash.clone(),
+            binary_sha256: "b".repeat(64),
+            platform: "darwin-arm64".into(),
+            granted_by_user_id: "u1".into(),
+            granted_at: "2026-12-25T00:00:00Z".into(),
+            expected_revision: 0,
+        })
+        .unwrap();
+    store
+        .record_action_receipt(&RecordPluginActionReceipt {
+            plugin_id: "cm.pan115".into(),
+            action_id: "act-purge".into(),
+            action_kind: "replace_with_strm".into(),
+            library_id: Some("lib-1".into()),
+            root_id: None,
+            relative_path: Some("Movie.mkv".into()),
+            outcome: PluginActionOutcome::Applied,
+            detail: None,
+            created_at: 1000,
+        })
+        .unwrap();
+
+    store
+        .uninstall_plugin("cm.pan115", installed.revision, None, true)
+        .unwrap();
+    assert!(
+        store
+            .get_process_trust("cm.pan115", &hash)
+            .unwrap()
+            .is_none(),
+        "uninstall must purge plugin_process_trust"
+    );
+    assert!(
+        store
+            .get_action_receipt("cm.pan115", "act-purge")
+            .unwrap()
+            .is_none(),
+        "uninstall must purge plugin_action_receipts"
+    );
+}

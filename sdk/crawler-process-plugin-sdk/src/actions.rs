@@ -135,5 +135,9 @@ async fn stream_actions(
         let data = serde_json::to_string(&action).ok()?;
         Some(Ok(Event::default().id(id).event("action").data(data)))
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("keepalive"))
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(20))
+            .text("keepalive"),
+    )
 }

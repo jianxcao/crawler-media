@@ -38,7 +38,7 @@ pub(super) async fn invoke_plugin_endpoint(
         }
     };
 
-    if super::process_proxy::is_process_plugin(&state, &id) {
+    if super::process_proxy::is_process_plugin(&state, &id).await {
         return super::process_proxy::try_proxy_authenticated_process_endpoint(
             &state,
             &id,

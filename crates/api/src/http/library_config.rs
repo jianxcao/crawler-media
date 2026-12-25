@@ -110,6 +110,11 @@ pub(crate) async fn create_library(
     };
     crate::root_reassign_work::notify(&state);
     state.scan_coordinator.trigger_next(&state);
+    let st_notify = state.clone();
+    tokio::spawn(async move {
+        crate::plugins::process::lifecycle::notify_process_plugins_libraries_updated(&st_notify)
+            .await;
+    });
     render_library(&state, &library).await
 }
 
@@ -270,7 +275,16 @@ pub(crate) async fn patch_library(
         Ok(patch::Applied {
             library,
             operation: None,
-        }) => render_library(&state, &library).await,
+        }) => {
+            let st_notify = state.clone();
+            tokio::spawn(async move {
+                crate::plugins::process::lifecycle::notify_process_plugins_libraries_updated(
+                    &st_notify,
+                )
+                .await;
+            });
+            render_library(&state, &library).await
+        }
         Err(StorageOperationError::Busy) => super::store_wait::busy_response(),
         Err(StorageOperationError::Admission(response)) => response,
         Err(StorageOperationError::MissingLibrary) => missing_library(),

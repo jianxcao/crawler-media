@@ -401,6 +401,8 @@ impl App<'_> {
             "plugin_task_bindings",
             "plugin_configs",
             "plugin_ui_trust",
+            "plugin_process_trust",
+            "plugin_action_receipts",
             "plugin_versions",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE plugin_id=?1"), [id])?;

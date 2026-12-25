@@ -98,6 +98,22 @@ input_schema = "{{}}"
 capabilities = []
 
 [[components.endpoints]]
+id = "admin-only"
+method = "GET"
+path = "/only-admin"
+auth = "admin"
+input_schema = "{{}}"
+capabilities = []
+
+[[components.endpoints]]
+id = "debug"
+method = "ANY"
+path = "/debug/*"
+auth = "admin"
+input_schema = "{{}}"
+capabilities = []
+
+[[components.endpoints]]
 id = "play"
 method = "GET"
 path = "/play/*"
@@ -303,11 +319,21 @@ impl ProxyEnv {
             "{bi:?}"
         );
 
+        let (sr_pt, br_pt) = self
+            .post_json(
+                "/api/v1/plugin-reauth",
+                "\"0\"",
+                json!({ "password": ADMIN_PASS, "purpose": "plugin-process-trust" }),
+            )
+            .await;
+        assert_eq!(sr_pt, StatusCode::OK, "{br_pt:?}");
+        let pt_tok = br_pt["data"]["reauth_token"].as_str().expect("pt reauth");
+
         let (st, bt) = self
             .post_json(
                 &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"),
                 "\"0\"",
-                json!({ "expected_revision": 0 }),
+                json!({ "expected_revision": 0, "reauth_token": pt_tok }),
             )
             .await;
         assert_eq!(st, StatusCode::OK, "{bt:?}");
@@ -556,16 +582,17 @@ async fn process_plugin_proxy_security_public_redirect_range_and_action_strm() {
     };
     let store_bg = env.state.store();
     let plugins_bg = env.state.plugins().clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        api::plugins::process::event_delivery::try_deliver_to_process_plugin(
-            &store_bg,
-            &plugins_bg,
-            PLUGIN_ID,
-            &outbox_item,
-        )
-    })
-    .await
-    .expect("spawn_blocking event delivery");
+    let delivery_out = api::plugins::process::event_delivery::deliver_to_process_plugin_for_test(
+        store_bg,
+        &plugins_bg,
+        PLUGIN_ID,
+        &outbox_item,
+    )
+    .await;
+    assert!(matches!(
+        delivery_out,
+        Some(api::plugins::process::event_delivery::ProcessEventOutcome::Delivered)
+    ));
     let processed =
         api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
             .await
@@ -587,6 +614,401 @@ async fn process_plugin_proxy_security_public_redirect_range_and_action_strm() {
     );
 
     // Clean stop so fixture doesn't linger.
+    let _ = env
+        .state
+        .plugins()
+        .process_supervisor()
+        .stop_plugin(PLUGIN_ID)
+        .await;
+}
+
+#[tokio::test]
+async fn slice3_and_4_scoped_roots_events_actions_and_proxy_hardening() {
+    let env = ProxyEnv::new().await;
+    let lib_a_root = env.dir.path().join("lib-a");
+    let lib_b_root = env.dir.path().join("lib-b");
+    std::fs::create_dir_all(&lib_a_root).expect("mkdir a");
+    std::fs::create_dir_all(&lib_b_root).expect("mkdir b");
+    let lib_a_id = env
+        .state
+        .store()
+        .create_library(
+            MediaKind::Movie,
+            "LibA",
+            &[lib_a_root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .expect("lib a")
+        .id;
+    let lib_b_id = env
+        .state
+        .store()
+        .create_library(
+            MediaKind::Movie,
+            "LibB",
+            &[lib_b_root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .expect("lib b")
+        .id;
+
+    // Install WITHOUT WASM `endpoints` grant and with library-scoped grants for LibA ONLY.
+    let pkg = build_fixture_pkg();
+    let (_, br) = env
+        .post_json(
+            "/api/v1/plugin-reauth",
+            "\"0\"",
+            json!({ "password": ADMIN_PASS, "purpose": "plugin:upload" }),
+        )
+        .await;
+    let tok = br["data"]["reauth_token"].as_str().expect("reauth");
+    let uid = Uuid::new_v4().to_string();
+    let bd = "----ProxyHardeningBoundary";
+    let mut raw = Vec::new();
+    for (name, fname, data) in [
+        ("upload_id", None, uid.as_bytes()),
+        ("file", Some("fixture.cmplugin"), pkg.as_slice()),
+        ("reauth_token", None, tok.as_bytes()),
+    ] {
+        raw.extend_from_slice(format!("--{bd}\r\n").as_bytes());
+        let hdr = match fname {
+            Some(f) => format!(
+                "Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            ),
+            None => format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n"),
+        };
+        raw.extend_from_slice(hdr.as_bytes());
+        raw.extend_from_slice(data);
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(format!("--{bd}--\r\n").as_bytes());
+    let (su, _, bu) = env
+        .send_raw(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/plugin-uploads")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", "\"0\"")
+                .header("idempotency-key", format!("up-{uid}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={bd}"),
+                )
+                .body(Body::from(raw))
+                .expect("upload"),
+        )
+        .await;
+    assert_eq!(su, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bu));
+
+    let (_, bp) = env
+        .post_json(
+            "/api/v1/plugin-installations/prepare",
+            "\"0\"",
+            json!({ "upload_id": uid }),
+        )
+        .await;
+    let p = &bp["data"]["result"];
+    let grants = json!([
+        { "capability": "endpoints:public", "scope": "Global", "sensitive": true },
+        { "capability": "endpoints:external-redirect", "scope": "Global", "sensitive": true },
+        { "capability": "events:transfer.completed", "scope": "Global", "sensitive": false },
+        { "capability": "command:library.replace-with-strm", "scope": { "Object": { "kind": "library", "id": lib_a_id } }, "sensitive": true },
+        { "capability": "library:read", "scope": { "Object": { "kind": "library", "id": lib_a_id } }, "sensitive": false },
+    ]);
+    let (si, bi) = env
+        .post_json(
+            "/api/v1/plugin-installations",
+            "\"0\"",
+            json!({
+                "preparation_id": p["preparation_id"],
+                "consent_token": p["consent_token"],
+                "grants": grants,
+            }),
+        )
+        .await;
+    assert_eq!(
+        (si, &bi["data"]["state"]),
+        (StatusCode::ACCEPTED, &json!("succeeded")),
+        "{bi:?}"
+    );
+
+    let (_, br_pt) = env
+        .post_json(
+            "/api/v1/plugin-reauth",
+            "\"0\"",
+            json!({ "password": ADMIN_PASS, "purpose": "plugin-process-trust" }),
+        )
+        .await;
+    let pt_tok = br_pt["data"]["reauth_token"].as_str().expect("pt");
+    let (sg, bg) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"),
+            "\"0\"",
+            json!({ "expected_revision": 0, "reauth_token": pt_tok }),
+        )
+        .await;
+    assert_eq!(sg, StatusCode::OK, "{bg:?}");
+    let trust_rev = bg["data"]["revision"].as_i64().expect("trust rev");
+
+    let (_, _, det_bytes) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .expect("det"),
+        )
+        .await;
+    let rev = serde_json::from_slice::<Value>(&det_bytes).expect("json")["data"]["revision"]
+        .as_i64()
+        .expect("rev");
+    let (se, be) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/enable"),
+            &format!("\"{rev}\""),
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        (se, &be["data"]["state"]),
+        (StatusCode::ACCEPTED, &json!("succeeded")),
+        "{be:?}"
+    );
+    env.state
+        .plugins()
+        .process_supervisor()
+        .wait_ready(PLUGIN_ID, Duration::from_secs(10))
+        .await
+        .expect("ready");
+
+    // 1. Authenticated process endpoint works WITHOUT WASM `endpoints` grant + adds nosniff.
+    let (st_echo, hdrs_echo, becho) = env
+        .send_raw(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}/endpoints/admin/echo"))
+                .header("authorization", format!("Bearer {}", env.member_token))
+                .body(Body::from("hi"))
+                .expect("echo"),
+        )
+        .await;
+    assert_eq!(
+        st_echo,
+        StatusCode::OK,
+        "process endpoint must not require WASM endpoints grant: {}",
+        String::from_utf8_lossy(&becho)
+    );
+    assert_eq!(
+        hdrs_echo
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    // 2. Public endpoint must NOT be reachable via /endpoints/*.
+    let (st_pub_auth, _, _) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v1/plugins/{PLUGIN_ID}/endpoints/play/redirect"
+                ))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .expect("pub via auth"),
+        )
+        .await;
+    assert_eq!(st_pub_auth, StatusCode::NOT_FOUND);
+
+    // 3. Dangerous Location redirects (javascript:, data:, /\) must be rejected with 502.
+    for bad in ["javascript:alert(1)", "data:text/html,evil", "/\\evil.com"] {
+        let encoded = url::form_urlencoded::byte_serialize(bad.as_bytes()).collect::<String>();
+        let (st_bad, _, _) = env
+            .send_raw(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/v1/plugins/{PLUGIN_ID}/endpoints/admin/bad-redirect?to={encoded}"
+                    ))
+                    .header("authorization", format!("Bearer {}", env.member_token))
+                    .body(Body::empty())
+                    .expect("bad redirect"),
+            )
+            .await;
+        assert_eq!(
+            st_bad,
+            StatusCode::BAD_GATEWAY,
+            "redirect {bad} must return 502"
+        );
+    }
+
+    // 4. CM_LIBRARY_ROOTS_JSON must ONLY expose granted LibA, NOT LibB.
+    let (st_roots, _, broots) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/roots"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .expect("roots"),
+        )
+        .await;
+    assert_eq!(st_roots, StatusCode::OK);
+    let roots_val: Value = serde_json::from_slice(&broots).expect("roots json");
+    let root_ids: Vec<&str> = roots_val
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|v| v["library_id"].as_str())
+        .collect();
+    assert_eq!(root_ids, vec![lib_a_id.as_str()]);
+
+    // 5. Action consumer must REJECT replace_with_strm targeting ungranted LibB.
+    let (_, _, _) = env
+        .send_raw(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+                ))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "kind": "replace_with_strm",
+                        "action_id": "act-cross-lib",
+                        "library_id": lib_b_id,
+                        "relative_path": "Other.mkv",
+                        "strm_url": "https://example.invalid/video",
+                        "delete_local": true
+                    })
+                    .to_string(),
+                ))
+                .expect("enqueue"),
+        )
+        .await;
+    let processed =
+        api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+            .await
+            .expect("drain");
+    assert_eq!(processed, 1);
+    let receipt = env
+        .state
+        .store()
+        .get_action_receipt(PLUGIN_ID, "act-cross-lib")
+        .expect("receipt q")
+        .expect("receipt");
+    assert_eq!(
+        receipt.outcome,
+        store::plugins::PluginActionOutcome::Rejected,
+        "cross-library action outside grant scope must be rejected"
+    );
+
+    // 6. drain_once delivers transfer.completed on current_thread runtime with scoped local_path.
+    let media_id = domain::MediaId::new();
+    let make_transfer_ev =
+        |id: &str, lib: &str, rel: &str, ts: i64| store::plugin_events::EmitOutboxEventInput {
+            event_id: id.into(),
+            schema_version: 1,
+            event_domain: "transfer".into(),
+            event_kind: "transfer.completed".into(),
+            entity_type: "media".into(),
+            entity_id: media_id.to_string(),
+            entity_sequence: None,
+            entity_revision: 1,
+            cause_id: format!("transfer:{id}"),
+            subject: "system".into(),
+            site_id: None,
+            subscribe_id: None,
+            library_id: Some(lib.into()),
+            handles_json: serde_json::to_string(&[media_id.to_string()]).unwrap(),
+            payload_json: json!({
+                "media_id": media_id.to_string(),
+                "library_id": lib,
+                "relative_path": rel,
+                "file_count": 1,
+                "total_bytes": 100,
+                "is_strm": false,
+            })
+            .to_string(),
+            occurred_at: ts,
+            created_at: ts,
+        };
+    let ev_a = make_transfer_ev("evt-scope-a", &lib_a_id, "A.mkv", 1_700_000_000_000);
+    let ev_b = make_transfer_ev("evt-scope-b", &lib_b_id, "B.mkv", 1_700_000_000_001);
+    env.state
+        .store()
+        .emit_outbox_event(store::plugin_events::OutboxDb::Library, &ev_a)
+        .expect("emit a");
+    env.state
+        .store()
+        .emit_outbox_event(store::plugin_events::OutboxDb::Library, &ev_b)
+        .expect("emit b");
+    let _ = api::drain_plugin_events_for_test(&env.state, 1_700_000_000_100).await;
+    let _ = api::drain_plugin_events_for_test(&env.state, 1_700_000_000_200).await;
+
+    let (_, _, bevents) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/events"
+                ))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .expect("events"),
+        )
+        .await;
+    let events_val: Value = serde_json::from_slice(&bevents).expect("events json");
+    let events_arr = events_val.as_array().expect("events array");
+    let delivered_a = events_arr
+        .iter()
+        .find(|v| v["library_id"] == lib_a_id)
+        .expect("event for LibA delivered");
+    assert!(
+        delivered_a["local_path"].is_string(),
+        "LibA event must include local_path: {delivered_a}"
+    );
+    let delivered_b = events_arr
+        .iter()
+        .find(|v| v["library_id"] == lib_b_id)
+        .expect("event for LibB delivered");
+    assert!(
+        delivered_b.get("local_path").is_none() || delivered_b["local_path"].is_null(),
+        "LibB event must NOT leak local_path: {delivered_b}"
+    );
+
+    // 7. Revoking trust directly in store blocks proxy access immediately.
+    env.state
+        .store()
+        .revoke_process_trust(
+            PLUGIN_ID,
+            &env.state
+                .store()
+                .get_plugin(PLUGIN_ID)
+                .unwrap()
+                .unwrap()
+                .package_hash,
+            trust_rev,
+            "2026-12-25T02:00:00Z",
+        )
+        .expect("revoke");
+    let (st_revoked_pub, _, _) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}/public/play/stream"))
+                .body(Body::empty())
+                .expect("revoked pub"),
+        )
+        .await;
+    assert_eq!(st_revoked_pub, StatusCode::FORBIDDEN);
+
     let _ = env
         .state
         .plugins()

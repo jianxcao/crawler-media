@@ -381,12 +381,6 @@ pub(super) fn deliver_claimed_item(
     let pre_now =
         clamped_now.saturating_add(i64::try_from(batch_started.elapsed().as_millis()).unwrap_or(0));
 
-    if let Some(retry) =
-        try_deliver_process_event(ctx, db, &item, &plugin_id, &claim_nonce, pre_now)
-    {
-        return retry;
-    }
-
     let (plugin, targets) = match resolve_delivery_targets(ctx, &plugin_id, &item.event) {
         Ok(found) => found,
         Err(error) => {
@@ -670,17 +664,16 @@ fn schedule_delivery_retry(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_deliver_process_event(
+pub(super) fn settle_process_event(
     ctx: &EventDispatchContext,
     db: OutboxDb,
     item: &ClaimedOutboxDelivery,
-    plugin_id: &str,
-    claim_nonce: &str,
+    outcome: super::process::event_delivery::ProcessEventOutcome,
     now_ms: i64,
-) -> Option<bool> {
-    use super::process::event_delivery::{ProcessEventOutcome, try_deliver_to_process_plugin};
-    let outcome = try_deliver_to_process_plugin(&ctx.store, &ctx.plugins, plugin_id, item)?;
+) -> bool {
+    use super::process::event_delivery::ProcessEventOutcome;
+    let plugin_id = item.delivery.plugin_id.as_str();
+    let claim_nonce = item.claim_nonce.as_str();
     match outcome {
         ProcessEventOutcome::Delivered => {
             let _ = ctx.store.mark_delivered(
@@ -692,10 +685,10 @@ fn try_deliver_process_event(
                     now_ms,
                 },
             );
-            Some(false)
+            false
         }
         ProcessEventOutcome::Retry(reason) if item.delivery.attempt_count < MAX_EVENT_ATTEMPTS => {
-            Some(schedule_delivery_retry(
+            schedule_delivery_retry(
                 &ctx.store,
                 db,
                 item,
@@ -703,11 +696,25 @@ fn try_deliver_process_event(
                 reason,
                 None,
                 now_ms,
-            ))
+            )
         }
-        ProcessEventOutcome::Retry(reason) | ProcessEventOutcome::Rejected(reason) => {
+        ProcessEventOutcome::Retry(reason) => {
+            let phase = format!("failed: {reason}");
+            dead_letter_pre_delivery_error(
+                ctx,
+                db,
+                item,
+                None,
+                claim_nonce.to_string(),
+                PluginOperationState::Failed,
+                phase,
+                reason,
+                now_ms,
+            )
+        }
+        ProcessEventOutcome::Rejected(reason) => {
             let phase = format!("rejected: {reason}");
-            Some(dead_letter_pre_delivery_error(
+            dead_letter_pre_delivery_error(
                 ctx,
                 db,
                 item,
@@ -717,7 +724,7 @@ fn try_deliver_process_event(
                 phase,
                 reason,
                 now_ms,
-            ))
+            )
         }
     }
 }

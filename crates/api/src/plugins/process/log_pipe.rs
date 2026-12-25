@@ -3,48 +3,115 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::Mutex;
 
-const MAX_LINE_BYTES: usize = 8 * 1024;
-const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 16 * 1024;
+const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ROTATED_FILES: usize = 3;
+const READ_CHUNK_BYTES: usize = 4096;
+const TRUNCATION_SUFFIX: &str = "...[truncated]";
 
 pub(crate) fn plugin_log_file(log_dir: &Path, plugin_id: &str) -> PathBuf {
     log_dir.join("plugins").join(format!("{plugin_id}.log"))
 }
 
 pub(crate) fn spawn_log_pipe<R>(
-    reader: R,
+    mut reader: R,
     log_dir: PathBuf,
     plugin_id: String,
     stream_name: &'static str,
+    write_lock: Arc<Mutex<()>>,
 ) -> tokio::task::JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let truncated = truncate_line(&line, MAX_LINE_BYTES);
-            let ts = store::unix_now_ms().unwrap_or(0);
-            let entry = format!("{ts} [{stream_name}] {truncated}\n");
-            let dir = log_dir.clone();
-            let pid = plugin_id.clone();
-            let _ = tokio::task::spawn_blocking(move || append_rotated(&dir, &pid, &entry)).await;
+        let mut chunk = [0u8; READ_CHUNK_BYTES];
+        let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut overflow = false;
+
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) => {
+                    if !line_buf.is_empty() || overflow {
+                        flush_line(
+                            &log_dir,
+                            &plugin_id,
+                            stream_name,
+                            &mut line_buf,
+                            overflow,
+                            &write_lock,
+                        )
+                        .await;
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    for &byte in &chunk[..n] {
+                        if byte == b'\n' {
+                            flush_line(
+                                &log_dir,
+                                &plugin_id,
+                                stream_name,
+                                &mut line_buf,
+                                overflow,
+                                &write_lock,
+                            )
+                            .await;
+                            overflow = false;
+                        } else if !overflow {
+                            if line_buf.len() < MAX_LINE_BYTES {
+                                line_buf.push(byte);
+                            } else {
+                                overflow = true;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(plugin_id = %plugin_id, stream = stream_name, error = %err, "log pipe closed");
+                    if !line_buf.is_empty() || overflow {
+                        flush_line(
+                            &log_dir,
+                            &plugin_id,
+                            stream_name,
+                            &mut line_buf,
+                            overflow,
+                            &write_lock,
+                        )
+                        .await;
+                    }
+                    break;
+                }
+            }
         }
     })
 }
 
-fn truncate_line(line: &str, max_bytes: usize) -> &str {
-    if line.len() <= max_bytes {
-        return line;
+async fn flush_line(
+    log_dir: &Path,
+    plugin_id: &str,
+    stream_name: &'static str,
+    line_buf: &mut Vec<u8>,
+    overflow: bool,
+    write_lock: &Arc<Mutex<()>>,
+) {
+    if line_buf.last() == Some(&b'\r') {
+        line_buf.pop();
     }
-    let mut end = max_bytes;
-    while !line.is_char_boundary(end) && end > 0 {
-        end -= 1;
-    }
-    &line[..end]
+    let body = String::from_utf8_lossy(line_buf);
+    let ts = store::unix_now_ms().unwrap_or(0);
+    let suffix = if overflow { TRUNCATION_SUFFIX } else { "" };
+    let entry = format!("{ts} [{stream_name}] {body}{suffix}\n");
+    line_buf.clear();
+
+    let dir = log_dir.to_path_buf();
+    let pid = plugin_id.to_string();
+    let _guard = write_lock.lock().await;
+    let _ = tokio::task::spawn_blocking(move || append_rotated(&dir, &pid, &entry)).await;
 }
 
 fn append_rotated(log_dir: &Path, plugin_id: &str, entry: &str) -> std::io::Result<()> {
@@ -102,4 +169,54 @@ pub(crate) fn read_recent_logs(
     let lines: Vec<String> = raw.lines().map(str::to_string).collect();
     let start = lines.len().saturating_sub(limit);
     Ok(lines[start..].to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_line_without_newline_truncates_and_concurrent_streams_rotate_safely() {
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let log_dir = dir.path().to_path_buf();
+        let pid = "cm.logtest".to_string();
+        let lock = Arc::new(Mutex::new(()));
+
+        let (mut tx_out, rx_out) = tokio::io::duplex(128 * 1024);
+        let (mut tx_err, rx_err) = tokio::io::duplex(128 * 1024);
+        let t1 = spawn_log_pipe(rx_out, log_dir.clone(), pid.clone(), "stdout", lock.clone());
+        let t2 = spawn_log_pipe(rx_err, log_dir.clone(), pid.clone(), "stderr", lock);
+
+        let huge = vec![b'A'; 64 * 1024];
+        tokio::io::AsyncWriteExt::write_all(&mut tx_out, &huge)
+            .await
+            .expect("write huge");
+        tokio::io::AsyncWriteExt::write_all(&mut tx_out, b"\nafter\n")
+            .await
+            .expect("write tail");
+        tokio::io::AsyncWriteExt::write_all(&mut tx_err, b"errline\n")
+            .await
+            .expect("write err");
+        drop(tx_out);
+        drop(tx_err);
+        t1.await.expect("t1");
+        t2.await.expect("t2");
+
+        let lines = read_recent_logs(&log_dir, &pid, 20).expect("read logs");
+        assert!(lines.len() >= 3, "expected 3 lines, got {lines:?}");
+        let big_line = lines
+            .iter()
+            .find(|l| l.contains("AAAA"))
+            .expect("truncated huge line");
+        assert!(
+            big_line.contains("[truncated]"),
+            "oversized line must be marked [truncated], len={}",
+            big_line.len()
+        );
+        assert!(
+            big_line.len() <= MAX_LINE_BYTES + 128,
+            "oversized line exceeded bound: {}",
+            big_line.len()
+        );
+    }
 }

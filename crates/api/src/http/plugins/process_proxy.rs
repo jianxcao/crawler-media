@@ -11,16 +11,20 @@ use axum::http::{
 use axum::response::IntoResponse;
 use domain::UserId;
 use plugin_package::{EndpointManifest, PluginManifest, PluginRuntime};
-use store::plugins::{PluginLifecycle, PluginRecord};
+use store::plugins::{PluginGrant, PluginLifecycle, PluginRecord};
 use uuid::Uuid;
 
 use super::service_error_response;
+use crate::http::store_wait::store_read;
 use crate::management::ApiState;
 use crate::plugins::PluginServiceError;
-use crate::plugins::process::lifecycle::parse_manifest;
+use crate::plugins::process::lifecycle::{
+    host_binary_info, parse_manifest, verify_active_process_trust,
+};
 use crate::plugins::process::uds_client::forward_streaming;
 
-const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const PROXY_ADMIN_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const PROXY_PUBLIC_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 
 const STRIPPED_REQ_HEADERS: &[&str] = &[
     "cookie",
@@ -35,6 +39,21 @@ const STRIPPED_REQ_HEADERS: &[&str] = &[
     "upgrade",
     "host",
 ];
+
+const STRIPPED_RESP_HEADERS: &[HeaderName] = &[
+    header::CONNECTION,
+    header::TRANSFER_ENCODING,
+    header::PROXY_AUTHENTICATE,
+    header::TRAILER,
+    header::UPGRADE,
+];
+
+struct ProcessProxySnapshot {
+    plugin: PluginRecord,
+    manifest: PluginManifest,
+    grants: Vec<PluginGrant>,
+    caller_enabled: bool,
+}
 
 fn normalize_path(raw: &str) -> Result<String, PluginServiceError> {
     let trimmed = raw.trim_start_matches('/');
@@ -67,55 +86,82 @@ fn endpoint_matches(ep: &EndpointManifest, method: &Method, path: &str) -> bool 
     }
 }
 
-pub(super) fn is_process_plugin(state: &ApiState, plugin_id: &str) -> bool {
-    let Ok(Some(plugin)) = state.store.get_plugin(plugin_id) else {
-        return false;
-    };
-    let Ok(Some(version)) = state
-        .store
-        .get_plugin_version(plugin_id, &plugin.package_hash)
-    else {
-        return false;
-    };
-    parse_manifest(&version).is_ok_and(|m| m.runtime == PluginRuntime::Process)
+pub(super) async fn is_process_plugin(state: &ApiState, plugin_id: &str) -> bool {
+    let pid = plugin_id.to_string();
+    store_read(state, &[store::Db::App], move |store| {
+        let Some(plugin) = store.get_plugin(&pid)? else {
+            return Ok::<_, store::StoreError>(false);
+        };
+        let Some(version) = store.get_plugin_version(&pid, &plugin.package_hash)? else {
+            return Ok(false);
+        };
+        Ok(parse_manifest(&version).is_ok_and(|m| m.runtime == PluginRuntime::Process))
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false)
 }
 
-fn load_enabled_process_manifest(
+async fn load_process_proxy_snapshot(
     state: &ApiState,
     plugin_id: &str,
-) -> Result<Option<(PluginRecord, PluginManifest)>, PluginServiceError> {
-    let plugin = state
-        .store
-        .get_plugin(plugin_id)?
-        .ok_or_else(|| PluginServiceError::not_found("plugin.missing", "plugin not found"))?;
-    let Some(version) = state
-        .store
-        .get_plugin_version(plugin_id, &plugin.package_hash)?
-    else {
+    caller: Option<UserId>,
+) -> Result<Option<ProcessProxySnapshot>, PluginServiceError> {
+    let pid = plugin_id.to_string();
+    let raw = store_read(state, &[store::Db::App], move |store| {
+        let Some(plugin) = store.get_plugin(&pid)? else {
+            return Ok::<_, store::StoreError>(None);
+        };
+        let Some(version) = store.get_plugin_version(&pid, &plugin.package_hash)? else {
+            return Ok(None);
+        };
+        let Ok(manifest) = parse_manifest(&version) else {
+            return Ok(None);
+        };
+        if manifest.runtime != PluginRuntime::Process {
+            return Ok(None);
+        }
+        let grants = store.get_plugin_grants(&pid)?;
+        let trusted = match host_binary_info(&manifest) {
+            Ok((platform, _, bin_sha)) => {
+                verify_active_process_trust(store, &pid, &plugin.package_hash, bin_sha, platform)
+                    .unwrap_or(false)
+            }
+            Err(_) => false,
+        };
+        let caller_enabled = match caller {
+            Some(uid) => store.get_user(uid)?.is_some_and(|u| u.enabled),
+            None => true,
+        };
+        Ok(Some((plugin, manifest, grants, trusted, caller_enabled)))
+    })
+    .await
+    .map_err(|e| PluginServiceError::Busy {
+        code: "runtime.busy",
+        message: e.to_string(),
+    })??;
+    let Some((plugin, manifest, grants, trusted, caller_enabled)) = raw else {
         return Ok(None);
     };
-    let Ok(manifest) = parse_manifest(&version) else {
-        return Ok(None);
-    };
-    if manifest.runtime != PluginRuntime::Process {
-        return Ok(None);
-    }
     if plugin.lifecycle != PluginLifecycle::Enabled || !plugin.desired_enabled {
         return Err(PluginServiceError::forbidden(
             "plugin.not_enabled",
             "plugin is not enabled",
         ));
     }
-    Ok(Some((plugin, manifest)))
-}
-
-fn has_active_grant(
-    state: &ApiState,
-    plugin_id: &str,
-    capability: &str,
-) -> Result<bool, PluginServiceError> {
-    let grants = state.store.get_plugin_grants(plugin_id)?;
-    Ok(grants.iter().any(|g| g.capability == capability))
+    if !trusted {
+        return Err(PluginServiceError::forbidden(
+            "plugin.process_trust_required",
+            "process execution trust is required",
+        ));
+    }
+    Ok(Some(ProcessProxySnapshot {
+        plugin,
+        manifest,
+        grants,
+        caller_enabled,
+    }))
 }
 
 fn find_matching_endpoint<'a>(
@@ -168,12 +214,17 @@ fn sanitize_forward_headers(
     out
 }
 
+fn is_safe_relative_location(loc: &str) -> bool {
+    loc.starts_with('/') && !loc.starts_with("//") && !loc.contains('\\')
+}
+
 fn guard_upstream_response(
     mut resp: Response<Body>,
     allow_external_redirect: bool,
     has_external_redirect_grant: bool,
 ) -> Response<Body> {
-    if resp.headers().contains_key(header::SET_COOKIE) {
+    if resp.headers().contains_key(header::SET_COOKIE) || resp.headers().contains_key("set-cookie2")
+    {
         return crate::http::err(
             StatusCode::BAD_GATEWAY,
             "plugin.invalid_upstream_response",
@@ -181,14 +232,8 @@ fn guard_upstream_response(
         );
     }
     let status = resp.status();
-    if matches!(
-        status,
-        StatusCode::MOVED_PERMANENTLY
-            | StatusCode::FOUND
-            | StatusCode::SEE_OTHER
-            | StatusCode::TEMPORARY_REDIRECT
-            | StatusCode::PERMANENT_REDIRECT
-    ) && let Some(loc) = resp.headers().get(header::LOCATION)
+    if status.is_redirection()
+        && let Some(loc) = resp.headers().get(header::LOCATION)
     {
         let Ok(loc_str) = loc.to_str() else {
             return crate::http::err(
@@ -197,8 +242,14 @@ fn guard_upstream_response(
                 "invalid Location header from plugin",
             );
         };
-        let is_external = loc_str.contains("://") || loc_str.starts_with("//");
-        if is_external {
+        if loc_str.chars().any(char::is_control) {
+            return crate::http::err(
+                StatusCode::BAD_GATEWAY,
+                "plugin.invalid_redirect",
+                "invalid Location header from plugin",
+            );
+        }
+        if !is_safe_relative_location(loc_str) {
             let scheme_ok = url::Url::parse(loc_str)
                 .ok()
                 .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
@@ -211,9 +262,41 @@ fn guard_upstream_response(
             }
         }
     }
-    resp.headers_mut().remove(header::CONNECTION);
-    resp.headers_mut().remove(header::TRANSFER_ENCODING);
+    for name in STRIPPED_RESP_HEADERS {
+        resp.headers_mut().remove(name);
+    }
+    resp.headers_mut().remove("keep-alive");
+    if !status.is_redirection() && !resp.headers().contains_key(header::X_CONTENT_TYPE_OPTIONS) {
+        resp.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+    }
     resp
+}
+
+fn build_upstream_request(
+    method: Method,
+    target_uri: String,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Request<Body>, Response<Body>> {
+    let mut builder = Request::builder().method(method).uri(target_uri);
+    let Some(req_headers) = builder.headers_mut() else {
+        return Err(crate::http::err(
+            StatusCode::BAD_REQUEST,
+            "plugin.invalid_input",
+            "invalid upstream URI",
+        ));
+    };
+    *req_headers = headers;
+    builder.body(body).map_err(|_| {
+        crate::http::err(
+            StatusCode::BAD_REQUEST,
+            "plugin.invalid_input",
+            "failed to construct upstream request",
+        )
+    })
 }
 
 pub(super) async fn try_proxy_authenticated_process_endpoint(
@@ -227,16 +310,25 @@ pub(super) async fn try_proxy_authenticated_process_endpoint(
     incoming_headers: HeaderMap,
     body: Body,
 ) -> Option<Response<Body>> {
-    let (plugin, manifest) = match load_enabled_process_manifest(state, plugin_id) {
-        Ok(Some(pair)) => pair,
+    let snap = match load_process_proxy_snapshot(state, plugin_id, Some(user_id)).await {
+        Ok(Some(s)) => s,
         Ok(None) => return None,
         Err(err) => return Some(service_error_response(err)),
     };
+    if !snap.caller_enabled {
+        return Some(crate::http::err(
+            StatusCode::UNAUTHORIZED,
+            "auth.invalid",
+            "user account is disabled",
+        ));
+    }
     let path = match normalize_path(raw_path) {
         Ok(p) => p,
         Err(err) => return Some(service_error_response(err)),
     };
-    let Some(ep) = find_matching_endpoint(&manifest, &method, &path) else {
+    let Some(ep) =
+        find_matching_endpoint(&snap.manifest, &method, &path).filter(|e| e.auth != "public")
+    else {
         return Some(crate::http::err(
             StatusCode::NOT_FOUND,
             "plugin.endpoint_not_found",
@@ -250,16 +342,18 @@ pub(super) async fn try_proxy_authenticated_process_endpoint(
             "只有管理员可以访问该插件端点",
         ));
     }
-    let has_ep_grant = has_active_grant(state, plugin_id, "endpoints").unwrap_or(false);
-    if !has_ep_grant {
-        return Some(crate::http::err(
-            StatusCode::FORBIDDEN,
-            "plugin.permission_denied",
-            "missing `endpoints` grant",
-        ));
+    if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) && !state.instance_writable()
+    {
+        return Some(service_error_response(PluginServiceError::conflict(
+            "instance.read_only",
+            "read-only instance refuses mutating plugin requests",
+        )));
     }
     let has_redirect_grant = ep.allow_external_redirect
-        && has_active_grant(state, plugin_id, "endpoints:external-redirect").unwrap_or(false);
+        && snap
+            .grants
+            .iter()
+            .any(|g| g.capability == "endpoints:external-redirect");
     let Some(sock) = state
         .plugins
         .process_supervisor()
@@ -275,21 +369,17 @@ pub(super) async fn try_proxy_authenticated_process_endpoint(
         Some(q) => format!("{path}?{q}"),
         None => path,
     };
-    let mut builder = Request::builder().method(method).uri(target_uri);
-    *builder.headers_mut().expect("headers") = sanitize_forward_headers(
+    let fwd_headers = sanitize_forward_headers(
         &incoming_headers,
         plugin_id,
-        plugin.generation,
+        snap.plugin.generation,
         Some((user_id, user_role)),
     );
-    let Ok(req) = builder.body(body) else {
-        return Some(crate::http::err(
-            StatusCode::BAD_REQUEST,
-            "plugin.invalid_input",
-            "failed to construct upstream request",
-        ));
+    let req = match build_upstream_request(method, target_uri, fwd_headers, body) {
+        Ok(r) => r,
+        Err(resp) => return Some(resp),
     };
-    match forward_streaming(&sock, req, PROXY_HEADER_TIMEOUT).await {
+    match forward_streaming(&sock, req, PROXY_ADMIN_HEADER_TIMEOUT).await {
         Ok(resp) => Some(guard_upstream_response(
             resp,
             ep.allow_external_redirect,
@@ -320,8 +410,8 @@ pub(super) async fn proxy_public_endpoint(
             "public plugin endpoints only support GET and HEAD",
         );
     }
-    let (plugin, manifest) = match load_enabled_process_manifest(&state, &plugin_id) {
-        Ok(Some(pair)) => pair,
+    let snap = match load_process_proxy_snapshot(&state, &plugin_id, None).await {
+        Ok(Some(s)) => s,
         Ok(None) => {
             return crate::http::err(
                 StatusCode::NOT_FOUND,
@@ -335,7 +425,8 @@ pub(super) async fn proxy_public_endpoint(
         Ok(p) => p,
         Err(err) => return service_error_response(err),
     };
-    let Some(ep) = find_matching_endpoint(&manifest, &method, &path).filter(|e| e.auth == "public")
+    let Some(ep) =
+        find_matching_endpoint(&snap.manifest, &method, &path).filter(|e| e.auth == "public")
     else {
         return crate::http::err(
             StatusCode::NOT_FOUND,
@@ -343,7 +434,11 @@ pub(super) async fn proxy_public_endpoint(
             "no matching public plugin endpoint",
         );
     };
-    if !has_active_grant(&state, &plugin_id, "endpoints:public").unwrap_or(false) {
+    if !snap
+        .grants
+        .iter()
+        .any(|g| g.capability == "endpoints:public")
+    {
         return crate::http::err(
             StatusCode::FORBIDDEN,
             "plugin.permission_denied",
@@ -351,7 +446,10 @@ pub(super) async fn proxy_public_endpoint(
         );
     }
     let has_redirect_grant = ep.allow_external_redirect
-        && has_active_grant(&state, &plugin_id, "endpoints:external-redirect").unwrap_or(false);
+        && snap
+            .grants
+            .iter()
+            .any(|g| g.capability == "endpoints:external-redirect");
     let Some(sock) = state
         .plugins
         .process_supervisor()
@@ -367,17 +465,12 @@ pub(super) async fn proxy_public_endpoint(
         Some(q) => format!("{path}?{q}"),
         None => path,
     };
-    let mut builder = Request::builder().method(method).uri(target_uri);
-    *builder.headers_mut().expect("headers") =
-        sanitize_forward_headers(&headers, &plugin_id, plugin.generation, None);
-    let Ok(req) = builder.body(Body::empty()) else {
-        return crate::http::err(
-            StatusCode::BAD_REQUEST,
-            "plugin.invalid_input",
-            "failed to construct upstream request",
-        );
+    let fwd_headers = sanitize_forward_headers(&headers, &plugin_id, snap.plugin.generation, None);
+    let req = match build_upstream_request(method, target_uri, fwd_headers, Body::empty()) {
+        Ok(r) => r,
+        Err(resp) => return resp,
     };
-    match forward_streaming(&sock, req, PROXY_HEADER_TIMEOUT).await {
+    match forward_streaming(&sock, req, PROXY_PUBLIC_HEADER_TIMEOUT).await {
         Ok(resp) => guard_upstream_response(resp, ep.allow_external_redirect, has_redirect_grant),
         Err(err) => {
             tracing::warn!(%plugin_id, error = %err, "public process plugin proxy failed");

@@ -282,11 +282,13 @@ async fn drain_ctx(ctx: &EventDispatchContext, now_ms: i64) -> bool {
     let mut set = tokio::task::JoinSet::new();
     for (_plugin_id, items) in grouped {
         let worker_ctx = ctx.clone();
-        set.spawn_blocking(move || {
+        set.spawn(async move {
             let batch_started = std::time::Instant::now();
             let mut retry_scheduled = false;
             for (idx, (db, item)) in items.into_iter().enumerate() {
-                if deliver_claimed_item(&worker_ctx, db, item, now_ms, batch_started, idx > 0) {
+                if deliver_one_item_async(&worker_ctx, db, item, now_ms, batch_started, idx > 0)
+                    .await
+                {
                     retry_scheduled = true;
                 }
             }
@@ -302,6 +304,66 @@ async fn drain_ctx(ctx: &EventDispatchContext, now_ms: i64) -> bool {
     }
     maybe_prune_delivered_outbox(ctx, now_ms).await;
     any_retry
+}
+
+async fn deliver_one_item_async(
+    ctx: &EventDispatchContext,
+    db: OutboxDb,
+    item: ClaimedOutboxDelivery,
+    now_ms: i64,
+    batch_started: std::time::Instant,
+    renew_before_first: bool,
+) -> bool {
+    let pre_now = now_ms
+        .max(0)
+        .saturating_add(i64::try_from(batch_started.elapsed().as_millis()).unwrap_or(0));
+    let prep_store = ctx.store.clone();
+    let prep_pid = item.delivery.plugin_id.clone();
+    let prep_item = item.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        super::process::event_delivery::prepare_process_plugin_event(
+            &prep_store,
+            &prep_pid,
+            &prep_item,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(prep) = prepared {
+        let outcome = match prep {
+            super::process::event_delivery::PreparedProcessEvent::Send(body) => {
+                super::process::event_delivery::send_prepared_process_event(
+                    &ctx.plugins,
+                    &item.delivery.plugin_id,
+                    &body,
+                )
+                .await
+            }
+            super::process::event_delivery::PreparedProcessEvent::Immediate(o) => o,
+        };
+        let settle_ctx = ctx.clone();
+        return tokio::task::spawn_blocking(move || {
+            super::events_delivery::settle_process_event(&settle_ctx, db, &item, outcome, pre_now)
+        })
+        .await
+        .unwrap_or(true);
+    }
+
+    let wasm_ctx = ctx.clone();
+    tokio::task::spawn_blocking(move || {
+        deliver_claimed_item(
+            &wasm_ctx,
+            db,
+            item,
+            now_ms,
+            batch_started,
+            renew_before_first,
+        )
+    })
+    .await
+    .unwrap_or(true)
 }
 
 async fn maybe_prune_delivered_outbox(ctx: &EventDispatchContext, now_ms: i64) {

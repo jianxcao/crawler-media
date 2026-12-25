@@ -4,7 +4,7 @@ use super::types::PluginServiceError;
 use crate::http::store_wait::{StoreCallError, store_read, with_foreground_store};
 use crate::management::ApiState;
 
-pub(super) fn require_foreground_write_admitted(
+pub(crate) fn require_foreground_write_admitted(
     state: &ApiState,
 ) -> Result<(), PluginServiceError> {
     state.require_writable().map_err(map_admission_response)?;

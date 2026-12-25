@@ -35,6 +35,8 @@ pub enum ReauthPurpose {
     PluginUpload,
     #[serde(rename = "plugin-ui-trust")]
     PluginUiTrust,
+    #[serde(rename = "plugin-process-trust")]
+    PluginProcessTrust,
 }
 
 impl ReauthPurpose {
@@ -46,6 +48,7 @@ impl ReauthPurpose {
             Self::PluginStateReset => "plugin:state-reset",
             Self::PluginUpload => "plugin:upload",
             Self::PluginUiTrust => "plugin-ui-trust",
+            Self::PluginProcessTrust => "plugin-process-trust",
         }
     }
 
@@ -57,6 +60,7 @@ impl ReauthPurpose {
             "plugin:state-reset" => Some(Self::PluginStateReset),
             "plugin:upload" => Some(Self::PluginUpload),
             "plugin-ui-trust" => Some(Self::PluginUiTrust),
+            "plugin-process-trust" => Some(Self::PluginProcessTrust),
             _ => None,
         }
     }

@@ -120,13 +120,14 @@ impl PluginService {
             PluginStatePolicy::Preserve
         };
         let op_id = claim.operation_id();
+        let reset_data = req_in.state_policy == "reset";
         let fail_phase = if req_in.op_kind == StagedPluginOpKind::Rollback {
             "rollback-failed"
         } else {
             "upgrade-failed"
         };
 
-        run_blocking(move || {
+        let res = run_blocking(move || {
             let _guard = _active_op_guard;
             let res = execute_package_switch_sync(
                 &s,
@@ -154,7 +155,15 @@ impl PluginService {
             }
             res
         })
-        .await
+        .await;
+        if res.is_ok()
+            && reset_data
+            && let Err(err) =
+                super::process::lifecycle::purge_process_plugin_data_dir(state, plugin_id).await
+        {
+            tracing::warn!(plugin_id, error = %err, "failed to purge process plugin data dir after reset upgrade");
+        }
+        res
     }
 
     async fn peek_switch_tokens<'a>(
@@ -493,6 +502,7 @@ async fn ensure_drained_for_switch(
                 .in_flight()
                 .close_dispatch(plugin_id, draining.generation);
         }
+        let _ = service.process_supervisor().stop_plugin(plugin_id).await;
         service.consent().mark_upgrade_pre_drained(
             req_in.actor_user_id,
             req_in.preparation_id,

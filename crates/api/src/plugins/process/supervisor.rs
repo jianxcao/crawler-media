@@ -347,12 +347,14 @@ async fn supervise_loop(managed: Arc<ManagedProcess>) {
             }
         };
 
+        let log_lock = Arc::new(tokio::sync::Mutex::new(()));
         let stdout_task = child.stdout.take().map(|out| {
             spawn_log_pipe(
                 out,
                 managed.spec.log_dir.clone(),
                 managed.spec.plugin_id.clone(),
                 "stdout",
+                log_lock.clone(),
             )
         });
         let stderr_task = child.stderr.take().map(|err| {
@@ -361,6 +363,7 @@ async fn supervise_loop(managed: Arc<ManagedProcess>) {
                 managed.spec.log_dir.clone(),
                 managed.spec.plugin_id.clone(),
                 "stderr",
+                log_lock,
             )
         });
 

@@ -130,10 +130,12 @@ fn parse_listen_target(
             "CM_PLUGIN_SOCK (or --listen <addr> for standalone mode)".into(),
         ));
     };
-    let addr = raw.parse::<SocketAddr>().map_err(|e| SdkEnvError::Invalid {
-        name: "listen",
-        reason: e.to_string(),
-    })?;
+    let addr = raw
+        .parse::<SocketAddr>()
+        .map_err(|e| SdkEnvError::Invalid {
+            name: "listen",
+            reason: e.to_string(),
+        })?;
     Ok(ListenTarget::Tcp(addr))
 }
 

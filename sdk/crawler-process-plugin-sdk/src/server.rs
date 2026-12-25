@@ -34,7 +34,8 @@ where
     match target {
         ListenTarget::Unix(sock_path) => {
             prepare_unix_socket(sock_path)?;
-            let listener = tokio::net::UnixListener::bind(sock_path).map_err(SdkServerError::Bind)?;
+            let listener =
+                tokio::net::UnixListener::bind(sock_path).map_err(SdkServerError::Bind)?;
             set_socket_mode_0600(sock_path)?;
             let res = axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown)

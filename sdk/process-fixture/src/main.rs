@@ -19,28 +19,74 @@ struct FixtureState {
     version: String,
     active_jobs: Arc<AtomicU64>,
     hub: ActionHub,
+    library_roots_json: String,
+    events: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
 }
 
 #[tokio::main]
 async fn main() {
     let env = PluginRuntimeEnv::from_env_and_args().expect("valid plugin env");
+    let library_roots_json =
+        serde_json::to_string(&env.library_roots).unwrap_or_else(|_| "[]".into());
     let state = FixtureState {
         version: env.version.clone(),
         active_jobs: Arc::new(AtomicU64::new(0)),
         hub: ActionHub::default(),
+        library_roots_json,
+        events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
     };
     let hub_router = state.hub.router();
     let router = Router::new()
         .route("/healthz", get(health))
         .route("/health", get(health))
         .route("/events", post(receive_event))
+        .route("/debug/roots", get(debug_roots))
+        .route("/debug/events", get(debug_events))
+        .route("/debug/enqueue-action", post(debug_enqueue_action))
         .route("/admin/echo", any(admin_echo))
+        .route("/admin/only", get(admin_only))
         .route("/admin/set-cookie", get(bad_set_cookie))
+        .route("/admin/bad-redirect", get(bad_redirect))
         .route("/play/redirect", get(play_redirect))
         .route("/play/stream", get(play_stream))
         .with_state(state)
         .merge(hub_router);
     serve(&env.listen, router).await.expect("serve fixture");
+}
+
+async fn debug_roots(State(state): State<FixtureState>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        state.library_roots_json,
+    )
+        .into_response()
+}
+
+async fn debug_events(State(state): State<FixtureState>) -> Json<Vec<serde_json::Value>> {
+    Json(state.events.lock().await.clone())
+}
+
+async fn debug_enqueue_action(
+    State(state): State<FixtureState>,
+    Json(action): Json<PluginAction>,
+) -> StatusCode {
+    state.hub.enqueue(action);
+    StatusCode::ACCEPTED
+}
+
+async fn admin_only(identity: HostIdentity) -> Response {
+    Json(serde_json::json!({ "user_id": identity.user_id, "role": identity.role })).into_response()
+}
+
+async fn bad_redirect(
+    axum::extract::Query(q): axum::extract::Query<std::collections::BTreeMap<String, String>>,
+) -> Response {
+    let target = q
+        .get("to")
+        .cloned()
+        .unwrap_or_else(|| "javascript:alert(1)".into());
+    (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
 }
 
 async fn health(State(state): State<FixtureState>) -> Json<HealthResponse> {
@@ -52,9 +98,10 @@ async fn health(State(state): State<FixtureState>) -> Json<HealthResponse> {
 
 async fn receive_event(
     State(state): State<FixtureState>,
-    Json(event): Json<HostEvent>,
+    Json(raw): Json<serde_json::Value>,
 ) -> StatusCode {
-    if let HostEvent::TransferCompleted(ev) = event
+    state.events.lock().await.push(raw.clone());
+    if let Ok(HostEvent::TransferCompleted(ev)) = serde_json::from_value::<HostEvent>(raw)
         && !ev.is_strm
     {
         state
@@ -73,7 +120,11 @@ async fn receive_event(
     StatusCode::ACCEPTED
 }
 
-async fn admin_echo(identity: HostIdentity, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn admin_echo(
+    identity: HostIdentity,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     let cookie_leaked = headers.contains_key(header::COOKIE);
     let auth_leaked = headers.contains_key(header::AUTHORIZATION);
     let json = serde_json::json!({

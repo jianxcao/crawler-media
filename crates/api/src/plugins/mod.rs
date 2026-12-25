@@ -79,6 +79,7 @@ pub use repositories::{
     PluginRepositoryListView, PluginRepositoryView, SavePluginRepositoriesInput,
 };
 pub use service::{PluginService, SubmitPluginCommand};
+pub(crate) use service_exec::require_foreground_write_admitted;
 pub use tasks::run_task_job;
 pub use types::*;
 pub use ui_ops::*;
