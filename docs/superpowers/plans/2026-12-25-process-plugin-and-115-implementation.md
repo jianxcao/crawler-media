@@ -345,7 +345,7 @@ cm-pan115/
    cargo build --release --target aarch64-unknown-linux-musl
    cargo build --release --target aarch64-apple-darwin
 
-   # 分别拷贝到 dist-<platform>/bin/ 并写入 SHA-256 到各目录 manifest.toml
+   # 分别拷贝到 dist-<platform>/bin/ 并写入 SHA-256 到各目录 plugin.toml
    crawler-media plugin validate ./dist-linux-amd64  && crawler-media plugin pack ./dist-linux-amd64  --output cm.pan115-1.0.0-linux-amd64.cmplugin
    crawler-media plugin validate ./dist-linux-arm64  && crawler-media plugin pack ./dist-linux-arm64  --output cm.pan115-1.0.0-linux-arm64.cmplugin
    crawler-media plugin validate ./dist-darwin-arm64 && crawler-media plugin pack ./dist-darwin-arm64 --output cm.pan115-1.0.0-darwin-arm64.cmplugin

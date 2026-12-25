@@ -93,7 +93,7 @@ sequenceDiagram
 
 ---
 
-## 2. `.cmplugin` 包格式与 `manifest.toml` 扩展
+## 2. `.cmplugin` 包格式与 `plugin.toml` 扩展
 
 在现有 `crates/plugin-package/src/manifest.rs` 的 `PluginManifest` 上增量扩展，保持 `runtime = "wasm"` 为默认值，既有 WASM 插件包无需任何改动。
 
@@ -117,7 +117,7 @@ sequenceDiagram
 - 本地上传限制（`crates/api/src/http/plugins/multipart.rs` 中的 `MAX_UPLOAD_BODY_BYTES`）：维持 `66 MiB`；
 - 归档校验与解包（`crates/plugin-package/src/archive.rs`）：对 `process` 大包改为**流式落盘到临时文件并边写边算 SHA-256**，避免整包读入 `Vec<u8>` 造成内存峰值。
 
-### 2.2 `manifest.toml` 完整示例
+### 2.2 `plugin.toml` 完整示例
 
 ```toml
 manifest_version = 1
@@ -426,8 +426,8 @@ title = "115 网盘"
 
 ### 5.4 管理接口与公开接口路由约定
 
-- 鉴权管理接口：去除 `/api/v1/plugins/{id}/endpoints` 前缀后原样转发至 UDS（如 `/api/v1/plugins/cm.pan115/endpoints/admin/files` → UDS `GET /admin/files`，与 `manifest.toml` 中 `path = "/admin/*"` 一一对应）。
-- 公开播放接口：去除 `/api/v1/plugins/{id}/public` 前缀后原样转发至 UDS（如 `/api/v1/plugins/cm.pan115/public/play/a8f92k?sig=xxx` → UDS `GET /play/a8f92k?sig=xxx`，与 `manifest.toml` 中 `path = "/play/*"` 一一对应）。
+- 鉴权管理接口：去除 `/api/v1/plugins/{id}/endpoints` 前缀后原样转发至 UDS（如 `/api/v1/plugins/cm.pan115/endpoints/admin/files` → UDS `GET /admin/files`，与 `plugin.toml` 中 `path = "/admin/*"` 一一对应）。
+- 公开播放接口：去除 `/api/v1/plugins/{id}/public` 前缀后原样转发至 UDS（如 `/api/v1/plugins/cm.pan115/public/play/a8f92k?sig=xxx` → UDS `GET /play/a8f92k?sig=xxx`，与 `plugin.toml` 中 `path = "/play/*"` 一一对应）。
 
 ---
 
