@@ -256,7 +256,17 @@ impl Store {
         let file_id = request.file_id.to_string();
         let from_str = request.from_path.to_string_lossy();
         let to_str = request.to_path.to_string_lossy();
-        if let Err(error) = self.rewrite_fact_paths(request.media_id, &from_str, &to_str) {
+        let rewrite = if request.from_library_id == request.to_library_id {
+            self.rewrite_fact_paths(request.media_id, &from_str, &to_str)
+        } else {
+            self.rewrite_fact_paths_for_library(
+                request.media_id,
+                request.to_library_id,
+                &from_str,
+                &to_str,
+            )
+        };
+        if let Err(error) = rewrite {
             tracing::error!(
                 rename_id,
                 file_id = %request.file_id,

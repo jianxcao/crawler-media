@@ -208,14 +208,51 @@ impl Store {
         from: &str,
         to: &str,
     ) -> Result<(), StoreError> {
+        let from_key = self.recorded_path_key(from);
+        let to_key = self.recorded_path_key(to);
         self.with_writer(crate::Db::Subscribe, |subscribe| {
             let tx = crate::write_tx(subscribe)?;
             tx.execute(
                 "UPDATE subscribe_facts
-                 SET path = ?3
-                 WHERE path = ?2
+                 SET path = ?3, path_key = ?4
+                 WHERE path_key = ?2
                    AND subscribe_id IN (SELECT id FROM subscribes WHERE media_id = ?1)",
-                params![media_id.to_string(), from, to],
+                params![media_id.to_string(), from_key, to, to_key],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Rewrite fact paths only for subscriptions explicitly bound to `library_id`
+    /// during a cross-library move so source/implicit subscriptions keep their
+    /// original paths until the durable coverage review invalidates them.
+    pub fn rewrite_fact_paths_for_library(
+        &self,
+        media_id: domain::MediaId,
+        library_id: domain::LibraryId,
+        from: &str,
+        to: &str,
+    ) -> Result<(), StoreError> {
+        let from_key = self.recorded_path_key(from);
+        let to_key = self.recorded_path_key(to);
+        self.with_writer(crate::Db::Subscribe, |subscribe| {
+            let tx = crate::write_tx(subscribe)?;
+            tx.execute(
+                "UPDATE subscribe_facts
+                 SET path = ?4, path_key = ?5
+                 WHERE path_key = ?3
+                   AND subscribe_id IN (
+                       SELECT id FROM subscribes
+                        WHERE media_id = ?1 AND library_id = ?2
+                   )",
+                params![
+                    media_id.to_string(),
+                    library_id.to_string(),
+                    from_key,
+                    to,
+                    to_key
+                ],
             )?;
             tx.commit()?;
             Ok(())

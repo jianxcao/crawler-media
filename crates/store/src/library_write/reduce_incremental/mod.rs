@@ -439,24 +439,24 @@ fn apply_added(
     let after_added = after.and_then(|file| file.added_ns);
     if let Some(old) = before_added
         && item.counts.added_ns == Some(old)
-        && after_added.is_none_or(|new| new > old)
+        && after_added.is_none_or(|new| new < old)
     {
-        item.counts.added_ns = min_added_ns(tx, lib, media, file_id)?;
+        item.counts.added_ns = max_added_ns(tx, lib, media, file_id)?;
     }
     if let Some(new) = after_added {
-        item.counts.added_ns = Some(item.counts.added_ns.map_or(new, |current| current.min(new)));
+        item.counts.added_ns = Some(item.counts.added_ns.map_or(new, |current| current.max(new)));
     }
     Ok(())
 }
 
-fn min_added_ns(
+fn max_added_ns(
     tx: &Connection,
     lib: &str,
     media: &str,
     file_id: &str,
 ) -> Result<Option<i64>, StoreError> {
     let value = tx.query_row(
-        "SELECT MIN(COALESCE(created_ns, mtime_ns)) FROM library_files
+        "SELECT MAX(COALESCE(created_ns, mtime_ns)) FROM library_files
          WHERE library_id = ?1 AND media_id = ?2 AND publication_state = 'published'
            AND file_id <> ?3",
         params![lib, media, file_id],

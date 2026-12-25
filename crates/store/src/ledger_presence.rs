@@ -92,8 +92,8 @@ impl crate::Store {
     /// In Purge mode: Missing removes the row whether or not it was marked
     /// missing; Present clears `missing_at`.
     ///
-    /// A `pending` file observed as present is the crash-recovery case: its bytes
-    /// completed Transfer, so it becomes published content.
+    /// A pending Transfer observed as present can be recovered here. A Watch
+    /// reservation requires its own stronger placement proof before publication.
     pub fn apply_ledger_presence(
         &self,
         observations: &[LedgerPresenceObservation],
@@ -106,18 +106,13 @@ impl crate::Store {
     }
 }
 
-/// Validate the complete observed identity before changing facts or probe lifecycle.
-fn apply_observation(
+fn fetch_matching_publication(
     tx: &Connection,
     obs: &LedgerPresenceObservation,
-    mode: LedgerPresenceMode,
-    now: i64,
-    result: &mut LedgerPresenceResult,
-    batch: &mut crate::library_write::presence::PresenceBatch,
-) -> Result<Option<LedgerPresenceOutcome>, StoreError> {
+    file_id: &str,
+) -> Result<Option<String>, StoreError> {
     let file = &obs.file.file;
-    let file_id = file.file_id.to_string();
-    let publication: Option<String> = tx
+    Ok(tx
         .query_row(
             "SELECT publication_state FROM library_files
          WHERE file_id=?1 AND library_id=?2 AND media_id=?3 AND path_key=?4
@@ -136,20 +131,15 @@ fn apply_observation(
             ],
             |r| r.get(0),
         )
-        .optional()?;
-    let Some(publication) = publication else {
-        result.skipped += 1;
-        return Ok(None);
-    };
-    if crate::library_write::rename_guard::has_active_file_rename(tx, &file_id)? {
-        tracing::debug!(file_id, "跳过活动整理中的文件存在性变更");
-        result.skipped += 1;
-        return Ok(None);
-    }
-    crate::library_write::ensure_library_writable(tx, &file.library_id.to_string())?;
-    crate::library_operations::integrity_guard::ensure_integrity_writable(tx, &[file.library_id])?;
-    crate::library_write::ensure_media_writable(tx, file.media_id)?;
-    let outcome = if publication == "pending" {
+        .optional()?)
+}
+
+fn resolve_presence_outcome(
+    publication: &str,
+    mode: LedgerPresenceMode,
+    obs: &LedgerPresenceObservation,
+) -> Option<LedgerPresenceOutcome> {
+    if publication == "pending" {
         (obs.presence == FilePresence::Present).then_some(LedgerPresenceOutcome::Published)
     } else {
         match (mode, obs.presence, obs.missing_at) {
@@ -163,8 +153,74 @@ fn apply_observation(
             (_, FilePresence::Present, Some(_)) => Some(LedgerPresenceOutcome::Restored),
             _ => None,
         }
+    }
+}
+
+fn apply_presence_outcome(
+    tx: &Connection,
+    file_id: &str,
+    outcome: LedgerPresenceOutcome,
+    now: i64,
+    now_ms: i64,
+    result: &mut LedgerPresenceResult,
+) -> Result<(), StoreError> {
+    match outcome {
+        LedgerPresenceOutcome::Missing => {
+            tx.execute(
+                "UPDATE library_files SET missing_at=?1, presence_state='missing' WHERE file_id=?2",
+                rusqlite::params![now, file_id],
+            )?;
+            lifecycle::source_missing(tx, file_id, now_ms)?;
+            result.missing += 1;
+        }
+        LedgerPresenceOutcome::Deleted => {
+            crate::ledger_cleanup::delete_file_in_tx(tx, file_id)?;
+            result.deleted += 1;
+        }
+        LedgerPresenceOutcome::Restored => {
+            tx.execute("UPDATE library_files SET missing_at=NULL, presence_state='present' WHERE file_id=?1", [file_id])?;
+            lifecycle::source_restored(tx, file_id, now_ms)?;
+            result.restored += 1;
+        }
+        LedgerPresenceOutcome::Published => {}
+    }
+    Ok(())
+}
+
+/// Validate the complete observed identity before changing facts or probe lifecycle.
+fn apply_observation(
+    tx: &Connection,
+    obs: &LedgerPresenceObservation,
+    mode: LedgerPresenceMode,
+    now: i64,
+    result: &mut LedgerPresenceResult,
+    batch: &mut crate::library_write::presence::PresenceBatch,
+) -> Result<Option<LedgerPresenceOutcome>, StoreError> {
+    let file = &obs.file.file;
+    let file_id = file.file_id.to_string();
+    let Some(publication) = fetch_matching_publication(tx, obs, &file_id)? else {
+        result.skipped += 1;
+        return Ok(None);
     };
-    let Some(outcome) = outcome else {
+    // Ordinary Transfer recovery only observes the destination. Watch must
+    // consume its own proof and publish the original receipt and outbox together.
+    if publication == "pending"
+        && crate::scan_probe_obligations::is_watch_intake_pending_version(
+            &file.version.source_version,
+        )
+    {
+        result.skipped += 1;
+        return Ok(None);
+    }
+    if crate::library_write::rename_guard::has_active_file_rename(tx, &file_id)? {
+        tracing::debug!(file_id, "跳过活动整理中的文件存在性变更");
+        result.skipped += 1;
+        return Ok(None);
+    }
+    crate::library_write::ensure_library_writable(tx, &file.library_id.to_string())?;
+    crate::library_operations::integrity_guard::ensure_integrity_writable(tx, &[file.library_id])?;
+    crate::library_write::ensure_media_writable(tx, file.media_id)?;
+    let Some(outcome) = resolve_presence_outcome(&publication, mode, obs) else {
         result.skipped += 1;
         return Ok(None);
     };
@@ -186,26 +242,14 @@ fn apply_observation(
         file.version.clone()
     };
 
-    match outcome {
-        LedgerPresenceOutcome::Missing => {
-            tx.execute(
-                "UPDATE library_files SET missing_at=?1, presence_state='missing' WHERE file_id=?2",
-                rusqlite::params![now, file_id],
-            )?;
-            lifecycle::source_missing(tx, &file_id, now_ms)?;
-            result.missing += 1;
-        }
-        LedgerPresenceOutcome::Deleted => {
-            crate::ledger_cleanup::delete_file_in_tx(tx, &file_id)?;
-            result.deleted += 1;
-        }
-        LedgerPresenceOutcome::Restored => {
-            tx.execute("UPDATE library_files SET missing_at=NULL, presence_state='present' WHERE file_id=?1", [&file_id])?;
-            lifecycle::source_restored(tx, &file_id, now_ms)?;
-            result.restored += 1;
-        }
-        LedgerPresenceOutcome::Published => {}
+    if matches!(
+        outcome,
+        LedgerPresenceOutcome::Missing | LedgerPresenceOutcome::Deleted
+    ) {
+        crate::subscribe_coverage_reviews::record_in_tx(tx, file.file_id, true)?;
     }
+
+    apply_presence_outcome(tx, &file_id, outcome, now, now_ms, result)?;
     result.applied.push(AppliedLedgerPresence {
         file_id: obs.file.file.file_id,
         version,

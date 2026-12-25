@@ -78,7 +78,7 @@ fn creation_cannot_commit_before_retention_and_recovery_closes_delayed_creator()
     let creation = store.begin_subscribe_creation(&subscribe).unwrap();
     assert!(
         store
-            .commit_subscribe_creation(&creation, &subscribe, false)
+            .commit_subscribe_creation(&creation, &subscribe, false, false)
             .is_err(),
         "unretained creating intent cannot business commit"
     );
@@ -87,7 +87,7 @@ fn creation_cannot_commit_before_retention_and_recovery_closes_delayed_creator()
     assert!(store.retain_subscribe_creation(&creation).is_err());
     assert!(
         store
-            .commit_subscribe_creation(&creation, &subscribe, false)
+            .commit_subscribe_creation(&creation, &subscribe, false, false)
             .is_err()
     );
     assert!(store.get_subscribe(subscribe.id).unwrap().is_none());
@@ -98,7 +98,7 @@ fn retained_creator_wins_commit_or_abort_cas_and_old_release_preserves_recreatio
     let creation = store.begin_subscribe_creation(&subscribe).unwrap();
     store.retain_subscribe_creation(&creation).unwrap();
     store
-        .commit_subscribe_creation(&creation, &subscribe, false)
+        .commit_subscribe_creation(&creation, &subscribe, false, false)
         .unwrap();
     Store::open(temp.path())
         .unwrap()
@@ -122,12 +122,20 @@ fn protected_creation_cannot_be_committed_for_a_different_media_or_id() {
     store.retain_subscribe_creation(&op).unwrap();
     let mut wrong = subscribe.clone();
     wrong.media_id = MediaId::new();
-    assert!(store.commit_subscribe_creation(&op, &wrong, false).is_err());
+    assert!(
+        store
+            .commit_subscribe_creation(&op, &wrong, false, false)
+            .is_err()
+    );
     wrong = subscribe.clone();
     wrong.id = SubscribeId::new();
-    assert!(store.commit_subscribe_creation(&op, &wrong, false).is_err());
+    assert!(
+        store
+            .commit_subscribe_creation(&op, &wrong, false, false)
+            .is_err()
+    );
     store
-        .commit_subscribe_creation(&op, &subscribe, false)
+        .commit_subscribe_creation(&op, &subscribe, false, false)
         .unwrap();
     store.abort_subscribe_creation(&op).unwrap();
     assert!(store.get_subscribe(subscribe.id).unwrap().is_some());
@@ -198,7 +206,7 @@ fn prefrozen_retained_creator_cannot_commit_after_merge_repoint_and_restart() {
     store.advance_media_merge(&op, 2).unwrap();
     assert!(
         store
-            .commit_subscribe_creation(&creating, &subscribe, false)
+            .commit_subscribe_creation(&creating, &subscribe, false, false)
             .is_err(),
         "late creator cannot commit to retired loser"
     );
@@ -217,7 +225,7 @@ fn independent_handle_second_begin_is_rejected_and_first_generation_stays_valid(
     store.retain_subscribe_creation(&op).unwrap();
     assert!(peer.begin_subscribe_creation(&subscribe).is_err());
     store
-        .commit_subscribe_creation(&op, &subscribe, false)
+        .commit_subscribe_creation(&op, &subscribe, false, false)
         .unwrap();
     assert!(peer.begin_subscribe_creation(&subscribe).is_err());
     assert!(store.subscribe_job_sync(subscribe.id).unwrap().is_some());
@@ -377,7 +385,7 @@ fn ensure_rollback_and_last_file_cleanup_respect_retention_at_each_create_bounda
         }
         if boundary > 1 {
             store
-                .commit_subscribe_creation(&op, &subscribe, false)
+                .commit_subscribe_creation(&op, &subscribe, false, false)
                 .unwrap();
         }
         let peer = Store::open(temp.path()).unwrap();
@@ -390,7 +398,7 @@ fn ensure_rollback_and_last_file_cleanup_respect_retention_at_each_create_bounda
         }
         if boundary == 1 {
             store
-                .commit_subscribe_creation(&op, &subscribe, false)
+                .commit_subscribe_creation(&op, &subscribe, false, false)
                 .unwrap();
         }
         if boundary > 0 {
@@ -450,7 +458,7 @@ fn deleting_another_subscribe_does_not_abort_an_active_creator() {
         .delete_subscribe(other.id)
         .unwrap();
     store
-        .commit_subscribe_creation(&creator, &subscribe, false)
+        .commit_subscribe_creation(&creator, &subscribe, false, false)
         .unwrap();
     assert!(store.get_subscribe(subscribe.id).unwrap().is_some());
 }

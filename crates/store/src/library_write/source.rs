@@ -10,6 +10,7 @@ use rusqlite::{OptionalExtension, params};
 use super::WriteScope;
 use super::publish::{ensure_config_revision, ensure_library_writable, ensure_media_writable};
 use super::reduce::reduce_library_media;
+use crate::probe_tasks::{ProbeFileChange, retire_stale_probe_units};
 use crate::{Store, StoreError};
 
 impl Store {
@@ -92,15 +93,21 @@ pub(crate) fn advance_to_new_content(
         ],
     )?;
     crate::library::delete_file_meta_for_ledger(tx, &file_id_str)?;
-    cancel_previous_source_work(tx, &file_id_str)?;
+    cancel_stale_probe_work(tx, &file_id_str, ProbeFileChange::SourceReplaced)?;
+    tx.execute(
+        "DELETE FROM auto_fingerprint_obligations WHERE file_id=?1",
+        [&file_id_str],
+    )?;
     // A dispatcher may still hold the obligation it assessed for the previous
     // source. Give this generation a distinct receipt even when the clock did
     // not advance, so that dispatcher's late ACK cannot consume the new work.
     tx.execute(
-        "INSERT INTO file_probe_obligations (file_id, created_at_ms, reason)
-         VALUES (?1, ?2, ?3)
+        "INSERT INTO file_probe_obligations (file_id, created_at_ms, reason, fingerprint_cancelled)
+         VALUES (?1, ?2, ?3, 0)
          ON CONFLICT(file_id) DO UPDATE SET
-             created_at_ms = excluded.created_at_ms, reason = excluded.reason",
+             created_at_ms = excluded.created_at_ms,
+             reason = excluded.reason,
+             fingerprint_cancelled = 0",
         params![
             file_id_str,
             now_ms,
@@ -110,27 +117,31 @@ pub(crate) fn advance_to_new_content(
     Ok(())
 }
 
-/// Active work captured before the source CAS cannot cover the new content.
+/// An active unit cannot follow a file across a source or assignment change.
 /// Retain its terminal history while releasing the per-file active reservation.
-fn cancel_previous_source_work(tx: &rusqlite::Connection, file_id: &str) -> Result<(), StoreError> {
-    let jobs = tx
-        .prepare(
-            "SELECT u.job_id FROM probe_job_units u JOIN probe_jobs j ON j.id=u.job_id
-             WHERE u.file_id=?1 AND u.status IN ('queued','running')
-               AND j.status IN ('queued','running')",
-        )?
-        .query_map([file_id], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for job in jobs {
-        tx.execute(
-            "UPDATE probe_job_units SET status='cancelled', error='source changed'
-             WHERE job_id=?1 AND file_id=?2 AND status IN ('queued','running')",
-            params![job, file_id],
-        )?;
-        crate::probe_analysis::transfer_reconciliation(tx, &job, file_id)?;
-        crate::ledger_cleanup::probe_unit_retirement::resync_probe_job(tx, &job)?;
+pub(crate) fn cancel_stale_probe_work(
+    tx: &rusqlite::Connection,
+    file_id: &str,
+    change: ProbeFileChange,
+) -> Result<(), StoreError> {
+    if change.changes_assignment() {
+        crate::probe_tasks::retire_marker_targets_for_file(tx, file_id)?;
+    } else if matches!(change, ProbeFileChange::SourceReplaced) {
+        crate::probe_analysis::deferred::forget(tx, file_id)?;
     }
-    Ok(())
+    // A raw disk observation may have already retired the unit. A later
+    // committed replacement still invalidates its active refresh's snapshot.
+    let units = tx
+        .prepare(
+            "SELECT u.job_id,u.file_id FROM probe_job_units u JOIN probe_jobs j ON j.id=u.job_id
+             WHERE u.file_id=?1 AND j.status IN ('queued','running')
+               AND (u.status IN ('queued','running') OR (?2 AND j.kind='marker_refresh'))",
+        )?
+        .query_map(params![file_id, change.invalidates_refresh()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    retire_stale_probe_units(tx, units, change)
 }
 
 /// First-bind evidence that the observed bytes are the ones placed: the row

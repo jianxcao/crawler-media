@@ -1,18 +1,545 @@
 use domain::{MediaId, MediaKind};
-#[path = "probe_analysis_dispatch/quantized.rs"]
-mod quantized;
+mod quantized {
+    use super::*;
+
+    #[test]
+    fn analysis_context_identity_changes_when_only_origin_precision_changes() {
+        let f = Fixture::new();
+        let request = f.captured(1);
+        let mut cache = f
+            .store
+            .get_fingerprint_cache(&request.dispatch.ledger_id)
+            .unwrap()
+            .unwrap();
+        cache.intro.metrics.quantized_mapping = Some(marker::QuantizedPcmMapping {
+            origin_min_us: -500,
+            origin_max_us: 500,
+            native_sample_rate: 44_100,
+            source_tick_us: 1000,
+            packet_count: 7800,
+            block_anchors: 975,
+            decoded_native_samples: 7_987_200,
+            codec_native_samples: 7_987_200,
+            encoded_payload_sha256: "a".repeat(64),
+            proof_version: 1,
+        });
+        cache.intro.metrics.sample_count = Some(2_880_000);
+        cache.intro.metrics.pcm_bytes = 5_760_000;
+        f.store
+            .put_fingerprint_cache(&request.dispatch.ledger_id, &cache)
+            .unwrap();
+        let old = f.store.prepare_probe_analysis(&request).unwrap();
+        cache
+            .intro
+            .metrics
+            .quantized_mapping
+            .as_mut()
+            .unwrap()
+            .origin_min_us = -600;
+        f.store
+            .put_fingerprint_cache(&request.dispatch.ledger_id, &cache)
+            .unwrap();
+        let current = f.store.prepare_probe_analysis(&request).unwrap();
+        assert_ne!(
+            old.context().context_key,
+            current.context().context_key,
+            "origin-range changes must dirty derived Analysis despite identical words and capture window"
+        );
+    }
+
+    #[test]
+    fn analysis_does_not_treat_old_header_schema_as_current_source_facts() {
+        let f = Fixture::new();
+        let request = f.captured(1);
+        f.store
+            .put_file_meta_versioned(
+                &request.dispatch.ledger_id,
+                &library::Tracks {
+                    video: Some(Default::default()),
+                    audio: vec![library::AudioTrack {
+                        stream_index: Some(0),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Some(&request.target.file.version.source_version),
+                Some(1_800_000),
+            )
+            .unwrap();
+        f.store
+            .with_writer(store::Db::Library, |db| {
+                db.execute(
+                    "UPDATE file_details SET tracks_version=?2 WHERE file_id=?1",
+                    rusqlite::params![
+                        request.dispatch.ledger_id,
+                        store::library_write::probe::CURRENT_TRACKS_VERSION - 1
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            f.store
+                .get_media_info_cache_version(&request.dispatch.ledger_id)
+                .unwrap()
+                .is_none()
+        );
+        let input = f
+            .store
+            .read_probe_analysis(&request)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        assert!(
+            input.duration_ms.is_none(),
+            "Analysis must share current metadata version admission"
+        );
+        assert!(input.audio.is_empty());
+    }
+}
 use store::{
     ProbeAnalysisRequest, ProbeDispatchStage, ProbeJobUnitSpec, ProbeStage, ProbeStageCompletion,
     ProbeStageKey, Store,
 };
-#[path = "probe_analysis_dispatch/cancellation.rs"]
-mod cancellation;
-#[path = "probe_analysis_dispatch/model_followups.rs"]
-mod model_followups;
+mod cancellation {
+    use super::*;
+
+    #[test]
+    fn cancelled_reconciliation_trigger_transfers_durable_cursor_to_survivor() {
+        let f = Fixture::new();
+        let first = f.store.prepare_probe_analysis(&f.captured(1)).unwrap();
+        let second = f.store.prepare_probe_analysis(&f.captured(2)).unwrap();
+        for participant in [&first, &second] {
+            assert!(f.store.advance_probe_unit_to_analysis(participant).unwrap());
+        }
+        let cursor = serde_json::to_string(&store::ProbeAnalysisCursor(
+            16,
+            "library".into(),
+            "file".into(),
+        ))
+        .unwrap();
+        assert!(
+            f.store
+                .refresh_probe_analysis_targets(&store::ProbeAnalysisReconcile {
+                    trigger: first.clone(),
+                    expected_cursor: None,
+                    reference_key: "current".into(),
+                    candidates: vec![second.clone()],
+                    next_cursor: Some(cursor.clone()),
+                })
+                .unwrap()
+        );
+        f.store
+            .cancel_probe_unit(
+                &first.dispatch().job_id,
+                &first.dispatch().ledger_id,
+                "Library removed",
+            )
+            .unwrap();
+        let state = f
+            .store
+            .probe_analysis_refresh_state(second.dispatch())
+            .unwrap()
+            .unwrap();
+        assert!(
+            !state.reconcile_done,
+            "survivor must finish the unscanned reference suffix"
+        );
+        assert_eq!(state.reconcile_after, Some(cursor.clone()));
+        drop(f.store);
+        let store = Store::open(f.dir.path()).unwrap();
+        assert!(
+            store
+                .refresh_probe_analysis_targets(&store::ProbeAnalysisReconcile {
+                    trigger: second,
+                    expected_cursor: Some(cursor),
+                    reference_key: "current".into(),
+                    candidates: vec![],
+                    next_cursor: None,
+                })
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn cancelled_last_trigger_creates_successor_for_terminal_surviving_source() {
+        let f = Fixture::new();
+        let first = f.store.prepare_probe_analysis(&f.captured(1)).unwrap();
+        let second = f.store.prepare_probe_analysis(&f.captured(2)).unwrap();
+        for participant in [&first, &second] {
+            assert!(f.store.advance_probe_unit_to_analysis(participant).unwrap());
+        }
+        f.store
+            .finish_probe_unit(
+                &second.dispatch().job_id,
+                &second.dispatch().ledger_id,
+                true,
+                None,
+            )
+            .unwrap();
+        let cursor = serde_json::to_string(&store::ProbeAnalysisCursor(
+            1,
+            "library".into(),
+            "file".into(),
+        ))
+        .unwrap();
+        assert!(
+            f.store
+                .refresh_probe_analysis_targets(&store::ProbeAnalysisReconcile {
+                    trigger: first.clone(),
+                    expected_cursor: None,
+                    reference_key: "current".into(),
+                    candidates: vec![],
+                    next_cursor: Some(cursor.clone()),
+                })
+                .unwrap()
+        );
+        f.store
+            .cancel_probe_unit(
+                &first.dispatch().job_id,
+                &first.dispatch().ledger_id,
+                "Library removed",
+            )
+            .unwrap();
+        let successor = f
+            .store
+            .active_probe_unit_for_ledger(&second.dispatch().ledger_id)
+            .unwrap()
+            .expect("terminal survivor receives the unfinished obligation");
+        assert_ne!(successor.job_id, second.dispatch().job_id);
+        assert_eq!(successor.stage, ProbeDispatchStage::Analysis);
+        let id = store::ProbeDispatchId {
+            job_id: successor.job_id,
+            ledger_id: successor.ledger_id,
+            stage: ProbeDispatchStage::Analysis,
+        };
+        let state = f.store.probe_analysis_refresh_state(&id).unwrap().unwrap();
+        assert_eq!(state.reconcile_after, Some(cursor));
+        assert!(!state.reconcile_done);
+    }
+
+    #[test]
+    fn cancelling_another_library_reference_rejects_old_computation_but_keeps_target() {
+        let f = Fixture::new();
+        let path = f.dir.path().join("references");
+        let library = f
+            .store
+            .create_library(
+                MediaKind::Tv,
+                "references",
+                &[path.to_str().unwrap()],
+                "everyone",
+                true,
+                &[],
+            )
+            .unwrap();
+        let target = f.store.prepare_probe_analysis(&f.captured(1)).unwrap();
+        let reference = f
+            .store
+            .prepare_probe_analysis(&f.captured_in(2, &library))
+            .unwrap();
+        for participant in [&target, &reference] {
+            f.store.advance_probe_unit_to_analysis(participant).unwrap();
+        }
+        let claim = f
+            .store
+            .claim_probe_analysis("before-cancel", std::slice::from_ref(&target))
+            .unwrap()
+            .unwrap();
+        let mut commit = store::ProbeAnalysisCommit {
+            claim: claim.clone(),
+            outputs: vec![store::ProbeAnalysisOutput {
+                dispatch: target.dispatch().clone(),
+                detection_outcome_json: "{\"status\":\"verified\"}".into(),
+                replacement: None,
+            }],
+            references: vec![target.clone(), reference.clone()],
+            observations: [&target, &reference]
+                .into_iter()
+                .map(|p| store::SourceObservation {
+                    file_id: p.context().target.file.file_id,
+                    expected: p.context().target.file.version.clone(),
+                    presence: domain::FilePresence::Present,
+                })
+                .collect(),
+            models: vec![],
+            followups: vec![],
+            refresh_job_id: None,
+            refresh_error: None,
+        };
+        f.store
+            .set_library_intro_settings(&library.id, false, false)
+            .unwrap();
+        assert!(
+            f.store
+                .complete_probe_analysis_checked(&commit)
+                .unwrap()
+                .is_none(),
+            "consumed reference outside outputs was disabled"
+        );
+        assert!(
+            f.store
+                .get_probe_job(&target.dispatch().job_id)
+                .unwrap()
+                .unwrap()
+                .is_active()
+        );
+        f.store.requeue_probe_analysis(&claim).unwrap();
+        commit.claim = f
+            .store
+            .claim_probe_analysis("survivor", std::slice::from_ref(&target))
+            .unwrap()
+            .unwrap();
+        commit.references = vec![target.clone()];
+        commit.observations.truncate(1);
+        commit.outputs[0].detection_outcome_json = "{\"status\":\"uncertain\"}".into();
+        assert!(
+            f.store
+                .complete_probe_analysis_checked(&commit)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            f.store
+                .get_probe_job(&target.dispatch().job_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "succeeded"
+        );
+    }
+}
+mod model_followups {
+    use super::*;
+
+    fn observation(participant: &store::ProbeAnalysisParticipant) -> store::SourceObservation {
+        let file = &participant.context().target.file;
+        store::SourceObservation {
+            file_id: file.file_id,
+            expected: file.version.clone(),
+            presence: domain::FilePresence::Present,
+        }
+    }
+
+    fn assert_unobserved_followup_rejected(store: &Store, commit: &mut store::ProbeAnalysisCommit) {
+        let references = std::mem::take(&mut commit.references);
+        let previous_observation = commit.observations.remove(0);
+        assert!(
+            store
+                .complete_probe_analysis_checked(commit)
+                .unwrap()
+                .is_none(),
+            "a followup must retain its exact observed source guard"
+        );
+        commit.references = references;
+        commit.observations.insert(0, previous_observation);
+    }
+
+    #[test]
+    fn model_followup_and_trigger_terminal_roll_back_together_with_unchanged_references() {
+        let f = Fixture::new();
+        let previous = f.store.prepare_probe_analysis(&f.captured(1)).unwrap();
+        f.store.advance_probe_unit_to_analysis(&previous).unwrap();
+        f.store.put_probe_detection_outcome(&previous.dispatch().job_id, &previous.dispatch().ledger_id,
+            r#"{"status":"verified","available_reference_key":"same","model_reference_key":["old"]}"#).unwrap();
+        f.store
+            .finish_probe_unit(
+                &previous.dispatch().job_id,
+                &previous.dispatch().ledger_id,
+                true,
+                None,
+            )
+            .unwrap();
+        let trigger = f.store.prepare_probe_analysis(&f.captured(2)).unwrap();
+        f.store.advance_probe_unit_to_analysis(&trigger).unwrap();
+        let claim = f
+            .store
+            .claim_probe_analysis("model-change", std::slice::from_ref(&trigger))
+            .unwrap()
+            .unwrap();
+        let mut commit = store::ProbeAnalysisCommit {
+            claim,
+            outputs: vec![store::ProbeAnalysisOutput {
+                dispatch: trigger.dispatch().clone(),
+                detection_outcome_json:
+                    r#"{"status":"verified","available_reference_key":"same","model_reference_key":[]}"#
+                        .into(),
+                replacement: None,
+            }],
+            references: vec![previous.clone()],
+            observations: vec![observation(&previous), observation(&trigger)],
+            models: vec![
+                store::StoredFingerprintModelSet::new(f.media, 1, "policy".into(), vec![]).unwrap(),
+            ],
+            followups: vec![
+                store::ProbeAnalysisFollowups::new(
+                    trigger.clone(),
+                    vec![previous.clone()],
+                    "same".into(),
+                )
+                .unwrap(),
+            ],
+            refresh_job_id: None,
+            refresh_error: None,
+        };
+        assert_unobserved_followup_rejected(&f.store, &mut commit);
+        let db = rusqlite::Connection::open(f.dir.path().join("library.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_analysis_terminal BEFORE UPDATE OF status ON probe_job_units
+            WHEN NEW.status='succeeded' BEGIN SELECT RAISE(ABORT,'injected terminal failure'); END;",
+        )
+        .unwrap();
+        assert!(f.store.complete_probe_analysis_checked(&commit).is_err());
+        assert!(
+            f.store
+                .active_probe_unit_for_ledger(&previous.dispatch().ledger_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            f.store.probe_job_units(&trigger.dispatch().job_id).unwrap()[0].status,
+            "running"
+        );
+        db.execute_batch("DROP TRIGGER fail_analysis_terminal")
+            .unwrap();
+        assert!(
+            f.store
+                .complete_probe_analysis_checked(&commit)
+                .unwrap()
+                .is_some()
+        );
+        let successor = f
+            .store
+            .active_probe_unit_for_ledger(&previous.dispatch().ledger_id)
+            .unwrap()
+            .expect(
+                "model changes must revisit prior verified files even when reference IDs stay the same",
+            );
+        assert_ne!(successor.job_id, previous.dispatch().job_id);
+        assert_ne!(successor.job_id, trigger.dispatch().job_id);
+        assert_eq!(successor.stage, ProbeDispatchStage::Analysis);
+        assert_eq!(
+            f.store
+                .probe_job_units(&trigger.dispatch().job_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            f.store
+                .complete_probe_analysis_checked(&commit)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            f.store
+                .active_probe_unit_for_ledger(&previous.dispatch().ledger_id)
+                .unwrap()
+                .unwrap()
+                .job_id,
+            successor.job_id
+        );
+        assert_eq!(
+            f.store
+                .probe_job_units(&previous.dispatch().job_id)
+                .unwrap()[0]
+                .status,
+            "succeeded"
+        );
+    }
+}
 #[path = "probe_analysis_dispatch/reconciliation.rs"]
 mod reconciliation;
-#[path = "probe_analysis_dispatch/stage_ownership.rs"]
-mod stage_ownership;
+mod stage_ownership {
+    use super::*;
+
+    #[test]
+    fn a_stale_capture_start_cannot_claim_queued_analysis() {
+        let f = Fixture::new();
+        let request = f.captured(1);
+        let prepared = f.store.prepare_probe_analysis(&request).unwrap();
+        assert!(f.store.advance_probe_unit_to_analysis(&prepared).unwrap());
+
+        for stage in [
+            ProbeDispatchStage::Metadata,
+            ProbeDispatchStage::Fingerprint,
+            ProbeDispatchStage::Analysis,
+        ] {
+            assert!(
+                !f.store
+                    .start_probe_unit(&request.dispatch.job_id, &request.dispatch.ledger_id, stage)
+                    .unwrap(),
+                "ordinary {stage:?} admission must leave Analysis available to its own consumer"
+            );
+        }
+        let unit = f.store.probe_job_units(&request.dispatch.job_id).unwrap();
+        assert_eq!(unit[0].stage, ProbeDispatchStage::Analysis);
+        assert_eq!(unit[0].status, "queued");
+        let participants = f
+            .store
+            .probe_analysis_participants(f.media, 1, None, 16)
+            .unwrap();
+        assert_eq!(participants.len(), 1);
+        assert!(
+            f.store
+                .claim_probe_analysis("analysis-owner", &participants)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_stale_metadata_start_cannot_claim_queued_capture() {
+        let f = Fixture::new();
+        let request = f.captured(1);
+        f.store
+            .cancel_probe_job(&request.dispatch.job_id, "replace fixture job")
+            .unwrap();
+        let file = request.dispatch.ledger_id;
+        assert!(
+            f.store
+                .create_probe_job(
+                    "refresh",
+                    "marker_refresh",
+                    &f.media.to_string(),
+                    Some(1),
+                    "refresh",
+                    &[ProbeJobUnitSpec {
+                        ledger_id: &file,
+                        kind: "tv",
+                        force_fingerprint: true,
+                        reuse_fingerprint_cache: true,
+                        overwrite_markers: true,
+                        reuse_media_info_cache: true,
+                    }],
+                )
+                .unwrap()
+        );
+        assert!(
+            f.store
+                .start_probe_unit("refresh", &file, ProbeDispatchStage::Metadata)
+                .unwrap()
+        );
+        assert!(
+            f.store
+                .advance_probe_unit_to_fingerprint("refresh", &file)
+                .unwrap()
+        );
+        assert!(
+            !f.store
+                .start_probe_unit("refresh", &file, ProbeDispatchStage::Metadata)
+                .unwrap()
+        );
+        let units = f.store.probe_job_units("refresh").unwrap();
+        assert_eq!(units[0].stage, ProbeDispatchStage::Fingerprint);
+        assert_eq!(units[0].status, "queued");
+        assert!(
+            f.store
+                .start_probe_unit("refresh", &file, ProbeDispatchStage::Fingerprint)
+                .unwrap()
+        );
+    }
+}
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -49,6 +576,16 @@ impl Fixture {
     }
 
     fn captured_in(&self, episode: u32, library: &store::Library) -> ProbeAnalysisRequest {
+        self.captured_with_policy(episode, library, true, false)
+    }
+
+    fn captured_with_policy(
+        &self,
+        episode: u32,
+        library: &store::Library,
+        reuse_fingerprint_cache: bool,
+        overwrite_markers: bool,
+    ) -> ProbeAnalysisRequest {
         self.store
             .set_library_intro_settings(&library.id, true, true)
             .unwrap();
@@ -80,8 +617,8 @@ impl Fixture {
                         ledger_id: &ledger,
                         kind: "tv",
                         force_fingerprint: true,
-                        reuse_fingerprint_cache: true,
-                        overwrite_markers: false,
+                        reuse_fingerprint_cache,
+                        overwrite_markers,
                         reuse_media_info_cache: true,
                     }]
                 )
@@ -135,6 +672,7 @@ impl Fixture {
                 .unwrap(),
             capture_context_key: stage.context_key,
             required_kinds: vec!["intro".into()],
+            selected_audio_index: None,
         }
     }
 }

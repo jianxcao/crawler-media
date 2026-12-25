@@ -166,8 +166,9 @@ impl crate::LibraryConnection<'_> {
             ],
         )?;
         Store::replace_roots(&tx, &id, roots)?;
-        for (_, key) in &roots.entries {
+        for (display, key) in &roots.entries {
             Store::reassign_files_under_root(&tx, &id, kind, key)?;
+            crate::root_ownership_reviews::record_in_tx(&tx, kind, key, display)?;
         }
         tx.commit()?;
         crate::path_key::reload_root_aliases(self.library)?;
@@ -258,26 +259,49 @@ impl crate::LibraryConnection<'_> {
     }
 
     pub fn set_default_library(&self, id: &str) -> Result<Library, StoreError> {
+        let tx = crate::write_tx(self.library)?;
         self.ensure_library_mutable(id)?;
         let Some(library) = self.get_library(id)? else {
             return Err(StoreError::Missing(format!("library {id}")));
         };
+        let mut previous_default = None;
         for current in self.list_libraries()? {
             if current.kind == library.kind && current.is_default {
                 self.ensure_library_mutable(&current.id)?;
+                previous_default = Some(current.id);
             }
         }
-        self.library.execute(
-            "UPDATE libraries SET is_default = 0 WHERE kind = ?1 AND library_id NOT IN
-             (SELECT library_id FROM library_removals WHERE state != 'succeeded')",
-            params![library.kind.as_str()],
-        )?;
-        self.library.execute(
-            "UPDATE libraries SET is_default = 1 WHERE library_id = ?1",
-            params![id],
-        )?;
-        self.get_library(id)?
-            .ok_or_else(|| StoreError::Missing(format!("library {id}")))
+        if previous_default.as_deref() != Some(id) {
+            tx.execute(
+                "UPDATE libraries SET is_default = 0 WHERE kind = ?1 AND library_id NOT IN
+                 (SELECT library_id FROM library_removals WHERE state != 'succeeded')",
+                params![library.kind.as_str()],
+            )?;
+            tx.execute(
+                "UPDATE libraries SET is_default = 1 WHERE library_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "INSERT INTO pending_default_library_reviews
+                     (kind, generation, target_library_id, after_id, scan_finished)
+                 VALUES (?1, ?2, ?3, NULL, 0)
+                 ON CONFLICT(kind) DO UPDATE SET
+                     generation = excluded.generation,
+                     target_library_id = excluded.target_library_id,
+                     after_id = NULL,
+                     scan_finished = 0",
+                params![library.kind.as_str(), uuid::Uuid::new_v4().to_string(), id],
+            )?;
+            tx.execute(
+                "DELETE FROM default_library_review_retries WHERE kind = ?1",
+                params![library.kind.as_str()],
+            )?;
+        }
+        let updated = self
+            .get_library(id)?
+            .ok_or_else(|| StoreError::Missing(format!("library {id}")))?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn reorder_libraries(&self, ids: &[&str]) -> Result<(), StoreError> {
@@ -340,9 +364,33 @@ impl crate::LibraryConnection<'_> {
             )?;
         }
         if let Some(roots) = &prepared_roots {
+            let old_roots: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT path_key, display_path FROM library_roots WHERE library_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let new_keys: std::collections::HashSet<&str> =
+                roots.entries.iter().map(|(_, key)| key.as_str()).collect();
+            let old_keys: std::collections::HashSet<&str> =
+                old_roots.iter().map(|(key, _)| key.as_str()).collect();
             Store::replace_roots(&tx, id, roots)?;
-            for (_, key) in &roots.entries {
+            for (display, key) in &roots.entries {
                 Store::reassign_files_under_root(&tx, id, library.kind, key)?;
+                if !old_keys.contains(key.as_str()) {
+                    crate::root_ownership_reviews::record_in_tx(&tx, library.kind, key, display)?;
+                }
+            }
+            for (old_key, old_display) in &old_roots {
+                if !new_keys.contains(old_key.as_str()) {
+                    crate::root_ownership_reviews::record_in_tx(
+                        &tx,
+                        library.kind,
+                        old_key,
+                        old_display,
+                    )?;
+                }
             }
         }
         if let Some((access_mode, admin_visible, member_ids)) = access {

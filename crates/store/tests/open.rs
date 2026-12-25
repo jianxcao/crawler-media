@@ -14,8 +14,8 @@ fn open_creates_four_sqlite_files() {
     let versions = store.schema_versions();
     assert_eq!(
         versions.iter().find(|(n, _)| *n == "app").unwrap().1,
-        1,
-        "app schema version should be 1"
+        store::schema::layout::APP_USER_VERSION,
+        "app schema version should match the current layout"
     );
     assert_eq!(
         versions.iter().find(|(n, _)| *n == "cache").unwrap().1,

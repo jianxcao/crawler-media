@@ -221,7 +221,22 @@ impl Store {
             let rows=stmt.query_map([loser.to_string()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
             drop(stmt);
             for (id,generation) in rows {
-                tx.execute("UPDATE subscribes SET media_id=?1 WHERE id=?2 AND jobs_sync_generation=?3 AND media_id=?4",params![survivor.to_string(),id,generation,loser.to_string()])?;
+                let changed = tx.execute("UPDATE subscribes SET media_id=?1 WHERE id=?2 AND jobs_sync_generation=?3 AND media_id=?4",params![survivor.to_string(),id,generation,loser.to_string()])?;
+                if changed == 1 {
+                    let subscribe_id: domain::SubscribeId = id.parse()?;
+                    crate::subscribe_coverage_rechecks::remap_pending_recheck_in_tx(
+                        &tx,
+                        subscribe_id,
+                        loser,
+                        survivor,
+                    )?;
+                    crate::subscribe_completion::remap_pending_completion_in_tx(
+                        &tx,
+                        subscribe_id,
+                        loser,
+                        survivor,
+                    )?;
+                }
             }
             let remains=tx.query_row("SELECT EXISTS(SELECT 1 FROM subscribes WHERE media_id=?1)",[loser.to_string()],|r|r.get::<_,bool>(0))?;
             tx.commit()?;Ok(remains)
@@ -382,6 +397,17 @@ fn move_files(tx: &Connection, survivor: MediaId, loser: MediaId) -> Result<(), 
         crate::query_projection::remove(tx, key, before)?;
     }
     let (survivor, loser) = (survivor.to_string(), loser.to_string());
+    crate::probe_tasks::retire_marker_targets_for_media(tx, &loser)?;
+    let stale_units = tx
+        .prepare(
+            "SELECT u.job_id,u.file_id FROM library_files f
+             JOIN probe_job_units u ON u.file_id=f.file_id
+             JOIN probe_jobs j ON j.id=u.job_id
+             WHERE f.media_id=?1 AND j.status IN ('queued','running')
+               AND (u.status IN ('queued','running') OR j.kind='marker_refresh')",
+        )?
+        .query_map([&loser], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
     tx.execute(
         "DELETE FROM library_units WHERE media_id = ?1",
         params![loser],
@@ -398,7 +424,11 @@ fn move_files(tx: &Connection, survivor: MediaId, loser: MediaId) -> Result<(), 
         "UPDATE library_file_units SET media_id = ?1 WHERE media_id = ?2",
         params![survivor, loser],
     )?;
-    Ok(())
+    crate::probe_tasks::retire_stale_probe_units(
+        tx,
+        stale_units,
+        crate::probe_tasks::ProbeFileChange::MediaChanged,
+    )
 }
 
 /// Move the loser's aliases onto the survivor while keeping exactly one refresh

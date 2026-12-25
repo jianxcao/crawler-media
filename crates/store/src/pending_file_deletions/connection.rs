@@ -417,7 +417,7 @@ impl crate::LibraryConnection<'_> {
     pub fn complete_file_deletion_with_references(
         &self,
         entry: &QueuedFileDeletion,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<domain::LedgerId>, StoreError> {
         let tx = crate::write_tx(self.library)?;
         let queued_file_id: Option<Option<String>> = tx
             .query_row(
@@ -427,7 +427,7 @@ impl crate::LibraryConnection<'_> {
             )
             .optional()?;
         let Some(queued_file_id) = queued_file_id else {
-            return Ok(());
+            return Ok(None);
         };
         let current: Option<(String, String)> = tx
             .query_row(
@@ -436,21 +436,27 @@ impl crate::LibraryConnection<'_> {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        let mut deleted_file_id = None;
         if let Some((file_id, library_id)) = current
             && Some(file_id.as_str()) == queued_file_id.as_deref()
         {
-            let (_, affected) = crate::library_write::delete::delete_files_in_tx(
+            let parsed_file_id: domain::LedgerId = file_id.parse()?;
+            crate::subscribe_coverage_reviews::record_in_tx(&tx, parsed_file_id, true)?;
+            let (removed, affected) = crate::library_write::delete::delete_files_in_tx(
                 &tx,
                 library_id.parse()?,
-                &[file_id.parse()?],
+                &[parsed_file_id],
             )?;
             crate::library_write::orphan_media::purge_orphan_media_in_tx(&tx, &affected)?;
+            if removed > 0 {
+                deleted_file_id = Some(parsed_file_id);
+            }
         }
         tx.execute(
             "DELETE FROM pending_file_deletions WHERE path_key=?1 AND deletion_id=?2",
             params![entry.path_key, entry.deletion_id],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(deleted_file_id)
     }
 }

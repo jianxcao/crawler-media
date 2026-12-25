@@ -17,13 +17,15 @@ pub struct FingerprintCacheEntry {
 }
 
 /// Owned columns from one snapshot; decode only after the enclosing read stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FingerprintCacheRead {
-    cache_key: String,
-    algorithm_version: u32,
-    sample_duration_secs: u32,
-    media_duration_ms: Option<i64>,
-    intro_json: String,
-    outro_json: Option<String>,
+    pub(crate) cache_key: String,
+    pub(crate) algorithm_version: u32,
+    pub(crate) sample_duration_secs: u32,
+    pub(crate) media_duration_ms: Option<i64>,
+    pub(crate) intro_json: String,
+    pub(crate) outro_json: Option<String>,
+    pub(crate) captured_at_ms: i64,
 }
 
 /// Immutable JSON prepared before capture publication obtains its writer.
@@ -38,11 +40,31 @@ impl FingerprintCacheEntry {
             media_duration_ms: self.media_duration_ms,
             intro_json: serde_json::to_string(&self.intro)?,
             outro_json: self.outro.as_ref().map(serde_json::to_string).transpose()?,
+            captured_at_ms: 0,
         }))
     }
 }
 
 impl FingerprintCacheRead {
+    pub fn captured_at_ms(&self) -> i64 {
+        self.captured_at_ms
+    }
+
+    pub fn decode_ref(&self) -> Result<FingerprintCacheEntry, StoreError> {
+        Ok(FingerprintCacheEntry {
+            cache_key: self.cache_key.clone(),
+            algorithm_version: self.algorithm_version,
+            sample_duration_secs: self.sample_duration_secs,
+            media_duration_ms: self.media_duration_ms,
+            intro: serde_json::from_str(&self.intro_json)?,
+            outro: self
+                .outro_json
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+        })
+    }
+
     pub fn decode(self) -> Result<FingerprintCacheEntry, StoreError> {
         Ok(FingerprintCacheEntry {
             cache_key: self.cache_key,

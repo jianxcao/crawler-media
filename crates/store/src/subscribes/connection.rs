@@ -1,6 +1,17 @@
 //! SQL on one explicitly borrowed database connection.
 use super::*;
 
+pub(crate) fn mark_pending_orphaned_in_tx(
+    tx: &rusqlite::Connection,
+    downloader_id: DownloaderId,
+) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        "UPDATE pending_downloads SET state = 'orphan'
+         WHERE state = 'active' AND json_extract(torrent_json, '$.downloader_id') = ?1",
+        params![downloader_id.to_string()],
+    )?)
+}
+
 impl crate::SubscribeConnection<'_> {
     pub fn list_subscribes_for_user(&self, user_id: UserId) -> Result<Vec<Subscribe>, StoreError> {
         let mut stmt = self.subscribe.prepare(
@@ -13,6 +24,20 @@ impl crate::SubscribeConnection<'_> {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn list_subscribes_for_media(
+        &self,
+        media_id: MediaId,
+    ) -> Result<Vec<Subscribe>, StoreError> {
+        let mut stmt = self.subscribe.prepare(
+            "SELECT id, user_id, media_id, coverage_kind, season, episode_from, episode_to,
+                    fetch_mode, filter_id, wash_cut, wash_cut_filter_id, full_season_pack, downloader_id,
+                    tracking_state, follow_future, search_interval_secs, keep_old_versions, library_id
+             FROM subscribes WHERE media_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![media_id.to_string()], map_subscribe)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn list_all_subscribes(&self) -> Result<Vec<Subscribe>, StoreError> {
         let mut stmt = self.subscribe.prepare(
             "SELECT id, user_id, media_id, coverage_kind, season, episode_from, episode_to,
@@ -21,6 +46,28 @@ impl crate::SubscribeConnection<'_> {
              FROM subscribes",
         )?;
         let rows = stmt.query_map([], map_subscribe)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub(crate) fn list_completed_default_page(
+        &self,
+        after: Option<SubscribeId>,
+        limit: usize,
+    ) -> Result<Vec<Subscribe>, StoreError> {
+        let mut stmt = self.subscribe.prepare(
+            "SELECT id, user_id, media_id, coverage_kind, season, episode_from, episode_to,
+                    fetch_mode, filter_id, wash_cut, wash_cut_filter_id, full_season_pack, downloader_id,
+                    tracking_state, follow_future, search_interval_secs, keep_old_versions, library_id
+             FROM subscribes
+             WHERE tracking_state = 'completed' AND library_id IS NULL
+               AND (?1 IS NULL OR id > ?1)
+             ORDER BY id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![after.map(|id| id.to_string()), limit.min(64) as i64],
+            map_subscribe,
+        )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -42,7 +89,7 @@ impl crate::SubscribeConnection<'_> {
             "CASE WHEN pending_downloads.state IN ('rejected', 'stalled') THEN pending_downloads.state ELSE 'active' END"
         };
         let submitted = if refresh_submitted_at {
-            "submitted_at = excluded.submitted_at,"
+            "submitted_at = CASE WHEN excluded.submitted_at = 0 AND pending_downloads.state = 'active' AND pending_downloads.submitted_at > 0 THEN pending_downloads.submitted_at ELSE excluded.submitted_at END,"
         } else {
             ""
         };
@@ -114,11 +161,35 @@ impl crate::SubscribeConnection<'_> {
         Ok(())
     }
 
+    pub fn insert_unconfirmed_pending_if_absent(
+        &self,
+        subscribe_id: SubscribeId,
+        score: i32,
+        pending: &PendingDownload,
+    ) -> Result<(), StoreError> {
+        let value_str = pending_torrent_json(pending);
+        self.subscribe.execute(
+            "INSERT OR IGNORE INTO pending_downloads
+                (subscribe_id, enclosure, title, score, torrent_json, submitted_at, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 'active')",
+            params![
+                subscribe_id.to_string(),
+                pending.torrent.enclosure,
+                pending.torrent.title,
+                score,
+                value_str,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn confirm_pending_submission(
         &self,
         subscribe_id: SubscribeId,
         enclosure: &str,
         submitted_at: i64,
+        downloader_id: Option<DownloaderId>,
+        info_hash: Option<&str>,
     ) -> Result<(), StoreError> {
         if submitted_at <= 0 {
             return Err(StoreError::Invalid(
@@ -126,15 +197,156 @@ impl crate::SubscribeConnection<'_> {
             ));
         }
         let changed = self.subscribe.execute(
-            "UPDATE pending_downloads SET submitted_at=?3
-            WHERE subscribe_id=?1 AND enclosure=?2 AND state='active' AND submitted_at=0",
-            params![subscribe_id.to_string(), enclosure, submitted_at],
+            "UPDATE pending_downloads
+             SET submitted_at = ?3,
+                 torrent_json = CASE
+                     WHEN ?4 IS NOT NULL THEN json_set(torrent_json, '$.downloader_id', ?4)
+                     ELSE torrent_json
+                 END,
+                 info_hash = COALESCE(?5, info_hash)
+             WHERE subscribe_id = ?1 AND enclosure = ?2 AND state = 'active' AND submitted_at = 0",
+            params![
+                subscribe_id.to_string(),
+                enclosure,
+                submitted_at,
+                downloader_id.map(|id| id.to_string()),
+                info_hash.map(str::trim).filter(|s| !s.is_empty()),
+            ],
         )?;
         if changed != 1 {
             return Err(StoreError::Protected(
                 "pending submission intent changed".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub fn set_pending_downloader(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+        downloader_id: DownloaderId,
+    ) -> Result<(), StoreError> {
+        self.subscribe.execute(
+            "UPDATE pending_downloads
+             SET torrent_json = json_set(torrent_json, '$.downloader_id', ?3)
+             WHERE subscribe_id = ?1 AND enclosure = ?2 AND state = 'active'",
+            params![
+                subscribe_id.to_string(),
+                enclosure,
+                downloader_id.to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn bind_unconfirmed_pending_operation(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+        operation_id: &str,
+    ) -> Result<(), StoreError> {
+        self.subscribe.execute(
+            "UPDATE pending_downloads
+             SET operation_id = ?3
+             WHERE subscribe_id = ?1 AND enclosure = ?2
+               AND state = 'active' AND submitted_at = 0
+               AND (operation_id IS NULL OR operation_id = ?3)",
+            params![subscribe_id.to_string(), enclosure, operation_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn confirm_pending_submission_for_operation(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+        submitted_at: i64,
+        downloader_id: Option<DownloaderId>,
+        info_hash: Option<&str>,
+        operation_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if submitted_at <= 0 {
+            return Err(StoreError::Invalid(
+                "submission timestamp must be positive".into(),
+            ));
+        }
+        let changed = self.subscribe.execute(
+            "UPDATE pending_downloads
+             SET submitted_at = CASE WHEN submitted_at > 0 THEN submitted_at ELSE ?3 END,
+                 torrent_json = CASE
+                     WHEN ?4 IS NOT NULL THEN json_set(torrent_json, '$.downloader_id', ?4)
+                     ELSE torrent_json
+                 END,
+                 info_hash = COALESCE(?5, info_hash),
+                 operation_id = COALESCE(?6, operation_id)
+             WHERE subscribe_id = ?1 AND enclosure = ?2 AND state = 'active'
+               AND (submitted_at = 0 OR (?6 IS NOT NULL AND operation_id = ?6))",
+            params![
+                subscribe_id.to_string(),
+                enclosure,
+                submitted_at,
+                downloader_id.map(|id| id.to_string()),
+                info_hash.map(str::trim).filter(|s| !s.is_empty()),
+                operation_id,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Protected(
+                "pending submission intent changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn delete_pending_for_operation(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+        operation_id: &str,
+    ) -> Result<(), StoreError> {
+        self.wanted_write(|conn| {
+            let reverted = crate::download_operations::rollback_pending_for_operation_in_tx(
+                conn.subscribe,
+                subscribe_id,
+                enclosure,
+                operation_id,
+            )?;
+            if reverted {
+                crate::download_operations::undo_operation_wanted_grab_in_tx(
+                    conn.subscribe,
+                    subscribe_id,
+                    operation_id,
+                )?;
+            } else {
+                crate::download_operations::clear_operation_rollback_snapshots_in_tx(
+                    conn.subscribe,
+                    operation_id,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn clear_operation_rollback_snapshots(&self, operation_id: &str) -> Result<(), StoreError> {
+        self.wanted_write(|conn| {
+            crate::download_operations::clear_operation_rollback_snapshots_in_tx(
+                conn.subscribe,
+                operation_id,
+            )
+        })
+    }
+
+    pub fn delete_unconfirmed_pending(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+    ) -> Result<(), StoreError> {
+        self.subscribe.execute(
+            "DELETE FROM pending_downloads
+             WHERE subscribe_id = ?1 AND enclosure = ?2 AND state = 'active' AND submitted_at = 0",
+            params![subscribe_id.to_string(), enclosure],
+        )?;
         Ok(())
     }
 
@@ -171,11 +383,7 @@ impl crate::SubscribeConnection<'_> {
     }
 
     pub fn mark_pending_orphaned(&self, downloader_id: DownloaderId) -> Result<usize, StoreError> {
-        Ok(self.subscribe.execute(
-            "UPDATE pending_downloads SET state = 'orphan'
-             WHERE state = 'active' AND json_extract(torrent_json, '$.downloader_id') = ?1",
-            params![downloader_id.to_string()],
-        )?)
+        mark_pending_orphaned_in_tx(self.subscribe, downloader_id)
     }
 
     pub fn delete_pending(
@@ -308,6 +516,14 @@ impl crate::SubscribeConnection<'_> {
     }
 
     pub fn update_subscribe(&self, subscribe: &Subscribe) -> Result<(), StoreError> {
+        self.update_subscribe_with_auto_next(subscribe, None)
+    }
+
+    pub(crate) fn update_subscribe_with_auto_next(
+        &self,
+        subscribe: &Subscribe,
+        auto_next_season: Option<bool>,
+    ) -> Result<(), StoreError> {
         super::admission::ensure_library_open(self.subscribe, subscribe.library_id)?;
         let (coverage_kind, season, episode_from, episode_to) = match &subscribe.coverage {
             Coverage::Movie => ("movie", None, None, None),
@@ -322,6 +538,7 @@ impl crate::SubscribeConnection<'_> {
                 episode_to.map(|v| v as i64),
             ),
         };
+        let now_ms = crate::time::unix_now_ms()?;
         self.subscribe.execute(
             "UPDATE subscribes SET
                 fetch_mode = ?1, filter_id = ?2, wash_cut = ?3, wash_cut_filter_id = ?4,
@@ -329,8 +546,16 @@ impl crate::SubscribeConnection<'_> {
                 coverage_kind = ?7, season = ?8, episode_from = ?9, episode_to = ?10,
                 tracking_state = ?12, follow_future = ?13, search_interval_secs = ?14,
                 keep_old_versions = ?16, library_id = ?17, updated_at = ?15,
-                jobs_sync_revision = jobs_sync_revision + CASE WHEN (tracking_state='paused')<>(?12='paused') OR search_interval_secs<>?14 THEN 1 ELSE 0 END,
-                jobs_sync_pending = CASE WHEN (tracking_state='paused')<>(?12='paused') OR search_interval_secs<>?14 THEN 1 ELSE jobs_sync_pending END
+                auto_next_season = COALESCE(?18, auto_next_season),
+                policy_revision = policy_revision + 1,
+                completion_notice_cleanup_event_id = CASE
+                    WHEN tracking_state = 'completed' AND ?12 = 'active'
+                        THEN COALESCE(last_completion_event_id, '1')
+                    WHEN ?12 = 'completed' THEN NULL
+                    ELSE completion_notice_cleanup_event_id
+                END,
+                jobs_sync_revision = jobs_sync_revision + CASE WHEN (tracking_state='active')<>(?12='active') OR search_interval_secs<>?14 THEN 1 ELSE 0 END,
+                jobs_sync_pending = CASE WHEN (tracking_state='active')<>(?12='active') OR search_interval_secs<>?14 THEN 1 ELSE jobs_sync_pending END
              WHERE id = ?11",
             params![
                 subscribe.fetch_mode.as_str(),
@@ -347,10 +572,65 @@ impl crate::SubscribeConnection<'_> {
                 subscribe.tracking_state,
                 subscribe.follow_future as i64,
                 subscribe.search_interval_secs as i64,
-                crate::time::unix_now_ms()?,
+                now_ms,
                 subscribe.keep_old_versions as i64,
                 subscribe.library_id.map(|id| id.to_string()),
+                auto_next_season,
             ],
+        )?;
+        // Retain unfulfilled actions after a compatible completed edit, but
+        // invalidate in-flight snapshots by advancing the same policy revision.
+        // An edit that changes coverage, binding, wash mode, or tracking state
+        // cannot inherit the old event.
+        self.subscribe.execute(
+            "DELETE FROM subscribe_completion_pending AS p WHERE subscribe_id=?1
+              AND NOT EXISTS(
+                SELECT 1 FROM subscribes s WHERE s.id=p.subscribe_id AND s.tracking_state='completed'
+                  AND s.wash_cut=0 AND s.media_id=p.media_id AND s.library_id IS p.library_id
+                  AND s.season IS p.season AND s.episode_from IS p.episode_from
+                  AND s.episode_to IS p.episode_to
+              )",
+            [subscribe.id.to_string()],
+        )?;
+        self.subscribe.execute(
+            "UPDATE subscribe_completion_pending SET policy_revision=(SELECT policy_revision
+               FROM subscribes WHERE id=?1) WHERE subscribe_id=?1",
+            [subscribe.id.to_string()],
+        )?;
+        crate::subscribe_coverage_rechecks::refresh_pending_recheck_in_tx(
+            self.subscribe,
+            subscribe,
+            now_ms,
+        )?;
+        crate::subscribe_coverage_rechecks::refresh_coverage_due_in_tx(
+            self.subscribe,
+            subscribe.id,
+            now_ms,
+        )?;
+        self.sync_detached_review_revision(subscribe.id)?;
+        self.subscribe.execute(
+            "UPDATE subscribe_deferred_candidates
+             SET state = 'invalidated', revision = revision + 1, updated_at = ?2
+             WHERE subscribe_id = ?1 AND state = 'deferred'",
+            params![subscribe.id.to_string(), crate::time::unix_now()],
+        )?;
+        Ok(())
+    }
+
+    fn sync_detached_review_revision(&self, id: SubscribeId) -> Result<(), StoreError> {
+        self.subscribe.execute(
+            "DELETE FROM detached_subscribe_reviews AS r WHERE subscribe_id=?1
+              AND NOT EXISTS(
+                SELECT 1 FROM subscribes s WHERE s.id=r.subscribe_id
+                  AND s.tracking_state='completed' AND s.library_id IS NULL AND s.wash_cut=0
+              )",
+            [id.to_string()],
+        )?;
+        self.subscribe.execute(
+            "UPDATE detached_subscribe_reviews
+                SET policy_revision=(SELECT policy_revision FROM subscribes WHERE id=?1)
+              WHERE subscribe_id=?1",
+            [id.to_string()],
         )?;
         Ok(())
     }

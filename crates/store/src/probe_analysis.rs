@@ -1,6 +1,8 @@
 //! Durable capture-to-analysis ownership on existing probe units.
 mod connection;
+pub(crate) mod deferred;
 mod evidence;
+mod history;
 mod publication;
 mod read;
 mod reconcile;
@@ -25,6 +27,7 @@ pub struct ProbeAnalysisRequest {
     pub analysis_policy_json: String,
     pub capture_context_key: String,
     pub required_kinds: Vec<String>,
+    pub selected_audio_index: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +41,7 @@ pub struct ProbeAnalysisContext {
     pub analysis_policy_json: String,
     pub capture_context_key: String,
     pub required_kinds: Vec<String>,
+    pub selected_audio_index: Option<u32>,
     pub evidence: Vec<(String, String)>,
 }
 
@@ -106,6 +110,56 @@ impl ProbeAnalysisParticipant {
         self.encoded = serde_json::to_string(&self.context)?;
         Ok(self)
     }
+
+    /// Retain the exact capture guards (`sample:*` / `cache:*`) actually consumed,
+    /// plus source, metadata and Library guards. Unconsumed stale records are ignored.
+    pub fn select_evidence(mut self, guard_ids: &[String]) -> Result<Self, StoreError> {
+        if guard_ids.is_empty()
+            || guard_ids.iter().any(|id| {
+                (!id.starts_with("sample:") && !id.starts_with("cache:"))
+                    || !self.guards.iter().any(|guard| guard.id == *id)
+            })
+        {
+            return Err(StoreError::Invalid(
+                "selected analysis evidence missing".into(),
+            ));
+        }
+        let is_capture = |id: &str| id.starts_with("sample:") || id.starts_with("cache:");
+        self.guards
+            .retain(|guard| !is_capture(&guard.id) || guard_ids.iter().any(|id| id == &guard.id));
+        self.context.evidence = self
+            .guards
+            .iter()
+            .map(|guard| Ok((guard.id.clone(), guard.identity()?)))
+            .collect::<Result<_, StoreError>>()?;
+        self.context.context_key.clear();
+        self.context.context_key = digest(&self.context)?;
+        self.encoded = serde_json::to_string(&self.context)?;
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceAudioSelection {
+    pub refresh_job_id: String,
+    pub file_id: String,
+    pub file_version: domain::FileVersion,
+    pub media_id: domain::MediaId,
+    pub season: u32,
+    pub analysis_policy_key: String,
+    pub sampling_mode: String,
+    pub selected_audio_index: u32,
+    pub source_profile_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReusedStageEvidence {
+    pub kind: String,
+    pub evidence_id: String,
+    pub source_profile_key: String,
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+    pub expected_audio_stream_index: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +173,35 @@ fn digest(value: &impl Serialize) -> Result<String, StoreError> {
 }
 
 impl Store {
+    pub fn probe_reference_audio(
+        &self,
+        refresh_job_id: &str,
+        file_id: &str,
+    ) -> Result<Option<ReferenceAudioSelection>, StoreError> {
+        use rusqlite::OptionalExtension;
+        self.with_library_read(|db| {
+            let encoded: Option<String> = db
+                .library
+                .query_row(
+                    "SELECT reference_audio_json FROM probe_job_units
+                     WHERE job_id = ?1 AND file_id = ?2 AND reference_audio_json IS NOT NULL",
+                    rusqlite::params![refresh_job_id, file_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(raw) = encoded else {
+                return Ok(None);
+            };
+            let Ok(selection) = serde_json::from_str::<ReferenceAudioSelection>(&raw) else {
+                return Ok(None);
+            };
+            if selection.refresh_job_id != refresh_job_id || selection.file_id != file_id {
+                return Ok(None);
+            }
+            Ok(Some(selection))
+        })
+    }
+
     pub fn probe_analysis_context(
         &self,
         dispatch: &ProbeDispatchId,
@@ -303,36 +386,25 @@ impl Store {
         request: &ProbeAnalysisRequest,
     ) -> Result<ProbeAnalysisParticipant, StoreError> {
         let guards = self.with_library_read(|db| db.analysis_evidence(request))?;
-        let mut context = ProbeAnalysisContext {
-            context_key: String::new(),
-            media_id: request.target.file.media_id,
-            target: request.target.clone(),
-            season: request.season,
-            sampling_mode: request.sampling_mode.clone(),
-            analysis_policy_key: request.analysis_policy_key.clone(),
-            analysis_policy_json: request.analysis_policy_json.clone(),
-            capture_context_key: request.capture_context_key.clone(),
-            required_kinds: request.required_kinds.clone(),
-            evidence: guards
-                .iter()
-                .map(|guard| Ok((guard.id.clone(), guard.identity()?)))
-                .collect::<Result<_, StoreError>>()?,
-        };
-        context.context_key = digest(&context)?;
-        let encoded = serde_json::to_string(&context)?;
-        Ok(ProbeAnalysisParticipant {
-            dispatch: request.dispatch.clone(),
-            context,
-            encoded,
-            guards,
-        })
+        read::prepare_participant(request, guards)
     }
 
     pub fn advance_probe_unit_to_analysis(
         &self,
         participant: &ProbeAnalysisParticipant,
     ) -> Result<bool, StoreError> {
-        self.with_library_write(|db| db.advance_probe_unit_to_analysis(participant))
+        self.advance_probe_unit_to_analysis_with_handoff(participant, None, &[])
+    }
+
+    pub fn advance_probe_unit_to_analysis_with_handoff(
+        &self,
+        participant: &ProbeAnalysisParticipant,
+        reference_audio: Option<&ReferenceAudioSelection>,
+        reused_evidence: &[ReusedStageEvidence],
+    ) -> Result<bool, StoreError> {
+        self.with_library_write(|db| {
+            db.advance_probe_unit_to_analysis(participant, reference_audio, reused_evidence)
+        })
     }
 
     pub fn pending_probe_analysis_keys(
@@ -387,10 +459,14 @@ impl Store {
         let Some(participant) = claim.participants.iter().find(|p| p.dispatch == *id) else {
             return Ok(false);
         };
+        let preserved_context = participant
+            .context
+            .selected_audio_index
+            .map(|index| serde_json::json!({ "selected_audio_index": index }).to_string());
         self.with_library_write(|db| {
             let changed = db.library.execute(
                 "UPDATE probe_job_units SET stage='fingerprint',status='queued',
-                sampling_plan_json=?5,analysis_context_json=NULL,analysis_claim_token=NULL
+                sampling_plan_json=?5,analysis_context_json=?6,analysis_claim_token=NULL
                 WHERE job_id=?1 AND file_id=?2 AND stage='analysis' AND status='running'
                 AND analysis_context_json=?3 AND analysis_claim_token=?4",
                 rusqlite::params![
@@ -398,7 +474,8 @@ impl Store {
                     id.ledger_id,
                     participant.encoded,
                     claim.token,
-                    plan_json
+                    plan_json,
+                    preserved_context,
                 ],
             )?;
             Ok(changed == 1)

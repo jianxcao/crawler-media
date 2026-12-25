@@ -382,11 +382,13 @@ fn subscribe_fact_at(fx: &Fx, path: &std::path::Path) -> domain::SubscribeId {
             keep_old_versions: false,
         })
         .unwrap();
+    let path_str = path.display().to_string();
+    let path_key = fx.store.recorded_path_key(&path_str);
     subscribe_db(fx)
         .execute(
-            "INSERT INTO subscribe_facts (subscribe_id, season, episode, score, path)
-             VALUES (?1, -1, -1, 10, ?2)",
-            rusqlite::params![id.to_string(), path.display().to_string()],
+            "INSERT INTO subscribe_facts (subscribe_id, season, episode, score, path, path_key)
+             VALUES (?1, -1, -1, 10, ?2, ?3)",
+            rusqlite::params![id.to_string(), path_str, path_key],
         )
         .unwrap();
     id

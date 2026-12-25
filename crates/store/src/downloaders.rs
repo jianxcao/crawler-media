@@ -6,6 +6,17 @@ use rusqlite::{OptionalExtension, params};
 
 use super::StoreError;
 
+/// Outcome of initiating or resuming a downloader deletion in `app.db`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteDownloaderStatus {
+    /// Downloader row existed and was deleted along with its settings and a pending cleanup record.
+    Deleted,
+    /// Downloader row was already removed earlier, and cross-db cleanup is still pending.
+    CleanupPending,
+    /// Neither a downloader row nor a pending cleanup record exists for this ID.
+    Missing,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct DownloaderRow {
     pub id: DownloaderId,
@@ -225,6 +236,10 @@ impl crate::writers::App<'_> {
             ],
         )?;
         self.sync_api_key(row)?;
+        self.app.execute(
+            "DELETE FROM downloader_deletion_cleanup WHERE downloader_id = ?1",
+            params![row.id.to_string()],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -290,13 +305,65 @@ impl crate::writers::App<'_> {
         row.map(|r| self.hydrate_api_key(r)).transpose()
     }
 
-    pub fn delete_downloader(&self, id: DownloaderId) -> Result<bool, StoreError> {
+    pub fn delete_downloader(
+        &self,
+        id: DownloaderId,
+    ) -> Result<DeleteDownloaderStatus, StoreError> {
+        let tx = crate::write_tx(self.app)?;
+        let id_str = id.to_string();
+        let n = self
+            .app
+            .execute("DELETE FROM downloaders WHERE id = ?1", params![&id_str])?;
+        if n > 0 {
+            self.delete_setting(&api_key_setting(id))?;
+            self.delete_setting(&format!("downloader.{id}.verified"))?;
+            self.delete_setting(&format!("downloader.{id}.last_error"))?;
+            self.app.execute(
+                "INSERT OR IGNORE INTO downloader_deletion_cleanup (downloader_id, created_at)
+                 VALUES (?1, ?2)",
+                params![&id_str, crate::unix_now()],
+            )?;
+            tx.commit()?;
+            return Ok(DeleteDownloaderStatus::Deleted);
+        }
+        let pending: bool = self.app.query_row(
+            "SELECT EXISTS(SELECT 1 FROM downloader_deletion_cleanup WHERE downloader_id = ?1)",
+            params![&id_str],
+            |r| r.get(0),
+        )?;
+        if pending {
+            self.delete_setting(&api_key_setting(id))?;
+            self.delete_setting(&format!("downloader.{id}.verified"))?;
+            self.delete_setting(&format!("downloader.{id}.last_error"))?;
+            tx.commit()?;
+            return Ok(DeleteDownloaderStatus::CleanupPending);
+        }
+        tx.commit()?;
+        Ok(DeleteDownloaderStatus::Missing)
+    }
+
+    pub fn list_pending_downloader_cleanups(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<DownloaderId>, StoreError> {
+        let cap = i64::try_from(limit.max(1)).unwrap_or(64);
+        let mut stmt = self.app.prepare(
+            "SELECT downloader_id FROM downloader_deletion_cleanup
+             ORDER BY created_at ASC, downloader_id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], |row| {
+            super::maps::parse_id(row.get::<_, String>(0)?, 0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn complete_downloader_cleanup(&self, id: DownloaderId) -> Result<bool, StoreError> {
         let tx = crate::write_tx(self.app)?;
         let n = self.app.execute(
-            "DELETE FROM downloaders WHERE id = ?1",
+            "DELETE FROM downloader_deletion_cleanup WHERE downloader_id = ?1",
             params![id.to_string()],
         )?;
-        self.delete_setting(&api_key_setting(id))?;
         tx.commit()?;
         Ok(n > 0)
     }

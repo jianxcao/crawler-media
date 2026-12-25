@@ -161,6 +161,24 @@ impl crate::LibraryConnection<'_> {
         Ok(true)
     }
 
+    pub(super) fn fingerprint_attempt_windows_for_target(
+        &self,
+        job_id: &str,
+        file_id: &str,
+        kind: &str,
+    ) -> Result<Vec<(i64, i64)>, StoreError> {
+        let mut stmt = self.library.prepare(
+            "SELECT window_start_ms, window_end_ms FROM fingerprint_attempts
+             WHERE job_id = ?1 AND file_id = ?2 AND kind = ?3 ORDER BY started_at_ms ASC",
+        )?;
+        let windows = stmt
+            .query_map(params![job_id, file_id, kind], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(windows)
+    }
+
     pub fn list_fingerprint_attempts_for_job(
         &self,
         job_id: &str,
@@ -190,6 +208,91 @@ impl crate::LibraryConnection<'_> {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_recent_library_fingerprint_attempts(
+        &self,
+        library_id: domain::LibraryId,
+        limit: usize,
+    ) -> Result<Vec<StoredFingerprintAttempt>, StoreError> {
+        let mut stmt = self.library.prepare(
+            "SELECT a.attempt_id, a.job_id, a.file_id, a.kind, a.window_start_ms,
+                    a.window_end_ms, a.phase, a.started_at_ms, a.finished_at_ms,
+                    a.status, a.error_kind, a.metrics_json
+             FROM fingerprint_attempts a
+             JOIN library_files f ON f.file_id = a.file_id
+             WHERE f.library_id = ?1 AND a.status IN ('succeeded', 'failed')
+             ORDER BY a.started_at_ms DESC
+             LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(params![library_id.to_string(), limit as i64], |row| {
+                Ok(StoredFingerprintAttempt {
+                    attempt_id: row.get(0)?,
+                    job_id: row.get(1)?,
+                    ledger_id: row.get(2)?,
+                    kind: row.get(3)?,
+                    window_start_ms: row.get(4)?,
+                    window_end_ms: row.get(5)?,
+                    phase: row.get(6)?,
+                    started_at_ms: row.get(7)?,
+                    finished_at_ms: row.get(8)?,
+                    status: row.get(9)?,
+                    error_kind: row.get(10)?,
+                    metrics_json: row.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn list_season_fingerprint_attempts(
+        &self,
+        media_id: domain::MediaId,
+        season: u32,
+        limit: usize,
+    ) -> Result<Vec<StoredFingerprintAttempt>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.library.prepare(
+            "SELECT a.attempt_id, a.job_id, a.file_id, a.kind, a.window_start_ms,
+                    a.window_end_ms, a.phase, a.started_at_ms, a.finished_at_ms,
+                    a.status, a.error_kind, a.metrics_json
+             FROM fingerprint_attempts a
+             JOIN (
+                 SELECT DISTINCT file_id
+                 FROM library_file_units
+                 WHERE media_id = ?1 AND season = ?2
+             ) sf ON sf.file_id = a.file_id
+             WHERE a.status IN ('succeeded', 'failed')
+             ORDER BY a.started_at_ms DESC, a.attempt_id DESC
+             LIMIT ?3",
+        )?;
+        let mut rows = stmt
+            .query_map(
+                params![media_id.to_string(), i64::from(season), limit as i64],
+                |row| {
+                    Ok(StoredFingerprintAttempt {
+                        attempt_id: row.get(0)?,
+                        job_id: row.get(1)?,
+                        ledger_id: row.get(2)?,
+                        kind: row.get(3)?,
+                        window_start_ms: row.get(4)?,
+                        window_end_ms: row.get(5)?,
+                        phase: row.get(6)?,
+                        started_at_ms: row.get(7)?,
+                        finished_at_ms: row.get(8)?,
+                        status: row.get(9)?,
+                        error_kind: row.get(10)?,
+                        metrics_json: row.get(11)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.reverse();
         Ok(rows)
     }
 

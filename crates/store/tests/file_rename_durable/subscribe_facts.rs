@@ -278,3 +278,116 @@ fn transfer_diff_commit_after_rename_preserves_renamed_episode_path() {
     );
     let _ = fx.e02_old;
 }
+
+#[test]
+fn rewrite_fact_paths_matches_equivalent_path_keys_without_case_folding() {
+    let fx = seed_tv_subscribe();
+    let lib_a = fx.store.default_library(MediaKind::Tv).unwrap().unwrap();
+    let root_b = fx._tmp.path().join("tv-b");
+    std::fs::create_dir_all(&root_b).unwrap();
+    let lib_b = fx
+        .store
+        .create_library(
+            MediaKind::Tv,
+            "TV-B",
+            &[root_b.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap();
+    let lib_b_id: domain::LibraryId = lib_b.id.parse().unwrap();
+
+    // Seed NFC/NFD equivalent paths and a distinct case spelling under root A.
+    let nfc = fx.root.join("Caf\u{00e9}.S01E01.mkv");
+    let nfd = format!("{}/./Cafe\u{0301}.S01E01.mkv", fx.root.display());
+    let upper = fx.root.join("CAF\u{00c9}.S01E01.mkv");
+    let moved = root_b.join("Caf\u{00e9}.S01E01.moved.mkv");
+
+    let bound_b = SubscribeId::new();
+    let implicit = SubscribeId::new();
+    let other_case = SubscribeId::new();
+    let filter_id = fx
+        .store
+        .get_subscribe(fx.sub_id)
+        .unwrap()
+        .unwrap()
+        .filter_id;
+    for (id, library_id, fact_path) in [
+        (bound_b, Some(lib_b_id), nfd.clone()),
+        (implicit, None, nfd.clone()),
+        (
+            other_case,
+            Some(lib_b_id),
+            upper.to_string_lossy().into_owned(),
+        ),
+    ] {
+        fx.store
+            .insert_subscribe(&Subscribe {
+                id,
+                user_id: UserId::new(),
+                media_id: fx.media_id,
+                coverage: Coverage::Tv {
+                    season: 1,
+                    episode_from: 1,
+                    episode_to: Some(1),
+                },
+                fetch_mode: FetchMode::Search,
+                filter_id,
+                wash_cut: false,
+                wash_cut_filter_id: None,
+                full_season_pack: false,
+                downloader_id: None,
+                library_id,
+                tracking_state: "completed".into(),
+                follow_future: false,
+                search_interval_secs: 1800,
+                keep_old_versions: false,
+            })
+            .unwrap();
+        let mut facts = SubscribeFacts::default();
+        facts.upsert(
+            Some(1),
+            Some(1),
+            QualityFact {
+                score: 90,
+                path: Some(fact_path),
+            },
+        );
+        fx.store.save_subscribe_facts(id, &facts).unwrap();
+    }
+
+    let fact_path = |id| {
+        fx.store
+            .load_subscribe_facts(id)
+            .unwrap()
+            .get(Some(1), Some(1))
+            .unwrap()
+            .path
+            .clone()
+    };
+    let nfc_str = nfc.to_string_lossy();
+    let moved_str = moved.to_string_lossy();
+    let upper_str = upper.to_string_lossy();
+
+    // Cross-library rewrite updates only the subscription explicitly bound to library B,
+    // matching by NFC/lexical path key and never folding case.
+    fx.store
+        .rewrite_fact_paths_for_library(fx.media_id, lib_b_id, &nfc_str, &moved_str)
+        .unwrap();
+    assert_eq!(fact_path(bound_b).as_deref(), Some(moved_str.as_ref()));
+    assert_eq!(fact_path(implicit).as_deref(), Some(nfd.as_str()));
+    assert_eq!(fact_path(other_case).as_deref(), Some(upper_str.as_ref()));
+
+    // Same-library rewrite matches equivalent NFD + `/./` spelling and leaves case-different path untouched.
+    let renamed = fx.root.join("Caf\u{00e9}.S01E01.renamed.mkv");
+    let renamed_str = renamed.to_string_lossy();
+    fx.store
+        .rewrite_fact_paths(fx.media_id, &nfc_str, &renamed_str)
+        .unwrap();
+    assert_eq!(fact_path(implicit).as_deref(), Some(renamed_str.as_ref()));
+    assert_eq!(fact_path(other_case).as_deref(), Some(upper_str.as_ref()));
+    // Already moved to lib_b path: replay must not overwrite it.
+    assert_eq!(fact_path(bound_b).as_deref(), Some(moved_str.as_ref()));
+    let _ = lib_a;
+}

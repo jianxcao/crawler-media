@@ -53,6 +53,17 @@ pub struct ScanProbeObligation {
     pub ledger_id: LedgerId,
     pub created_at_ms: i64,
     pub reason: String,
+    pub fingerprint_cancelled: bool,
+}
+
+/// The fingerprint coverage assessed alongside scan probe admission.
+/// The acknowledgement checks that the switch state still matches this assessment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanProbeFingerprint {
+    NotRequired,
+    AlreadyCovered,
+    Required,
+    Cancelled,
 }
 
 /// How many files one batch published for a single media, keeping the file id and units
@@ -81,6 +92,18 @@ impl Store {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         self.with_library_write(|db| db.insert_scanned_files_in_contexts(rows, contexts, now_ms))
+    }
+
+    pub fn insert_scanned_files_in_contexts_with_outbox(
+        &self,
+        rows: &[ScannedLedger],
+        contexts: &[crate::ScanWriteContext],
+        now_ms: i64,
+        outbox: &[crate::plugin_events::EmitOutboxEventInput],
+    ) -> Result<(), StoreError> {
+        self.with_library_write(|db| {
+            db.insert_scanned_files_in_contexts_with_outbox(rows, contexts, now_ms, outbox)
+        })
     }
 }
 
@@ -146,8 +169,22 @@ impl Store {
         &self,
         obligation: &ScanProbeObligation,
         job_id: Option<&str>,
+        fingerprint: ScanProbeFingerprint,
     ) -> Result<bool, StoreError> {
-        self.with_library_write(|db| db.ack_scan_probe_obligation_for_work(obligation, job_id))
+        self.with_library_write(|db| {
+            db.ack_scan_probe_obligation_for_work(obligation, job_id, fingerprint)
+        })
+    }
+
+    /// Record a deferred automatic intro/outro fingerprint obligation when the
+    /// file is currently eligible but blocked by another task. Never overwrites
+    /// an existing scan obligation.
+    pub fn defer_auto_fingerprint(
+        &self,
+        row: &domain::FileCoverage,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.with_library_write(|db| db.defer_auto_fingerprint(row, now_ms))
     }
 
     /// Queued/running probe units whose source presence is already recorded missing.
@@ -216,3 +253,9 @@ fn scanned_file(scanned: &ScannedLedger, context: &crate::ScanWriteContext) -> d
 
 #[path = "scan_probe_obligations/connection.rs"]
 mod connection;
+#[path = "scan_probe_obligations/watch.rs"]
+mod watch;
+pub(crate) use watch::is_watch_intake_pending_version;
+pub use watch::{
+    WATCH_INTAKE_PUBLICATION_REVISION, WatchIntakeProof, WatchIntakeReservation, WatchIntakeSource,
+};

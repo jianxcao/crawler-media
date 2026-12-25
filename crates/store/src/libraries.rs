@@ -58,7 +58,7 @@ const LIBRARY_COLS: &str = "library_id, kind, name, is_default, sort_order, acce
         COALESCE(detect_intros, 0), COALESCE(enable_fingerprint, 0),
         cover_path, COALESCE(match_rules_json, '[]'), default_filter_id,
         COALESCE(realtime_watch, 1), COALESCE(generate_thumbnails, 1),
-        COALESCE(extract_chapter_images, 1), COALESCE(exclude_from_home, 0),
+        COALESCE(extract_chapter_images, 0), COALESCE(exclude_from_home, 0),
         COALESCE(auto_series_collections, 1),
         COALESCE(cover_revision, 0)";
 

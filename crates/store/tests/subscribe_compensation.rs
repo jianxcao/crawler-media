@@ -167,7 +167,7 @@ fn failed_creation_restores_preexisting_media_and_preserves_concurrent_identity(
         .unwrap();
     store.retain_subscribe_creation(&op).unwrap();
     store
-        .commit_subscribe_creation(&op, &subscribe, true)
+        .commit_subscribe_creation(&op, &subscribe, true, false)
         .unwrap();
     let mut concurrent = expected.clone();
     concurrent.title = "concurrent".into();
@@ -184,7 +184,7 @@ fn compensation_reopen_after_library_close_does_not_restore_twice() {
         .unwrap();
     store.retain_subscribe_creation(&op).unwrap();
     store
-        .commit_subscribe_creation(&op, &subscribe, true)
+        .commit_subscribe_creation(&op, &subscribe, true, false)
         .unwrap();
     let conn = rusqlite::Connection::open(tmp.path().join("subscribe.db")).unwrap();
     conn.execute_batch("CREATE TRIGGER fail_ack BEFORE UPDATE OF state ON subscribe_reference_ops WHEN NEW.state='done' BEGIN SELECT RAISE(FAIL,'ack blocked'); END;").unwrap();
@@ -220,7 +220,7 @@ fn recovery_compensates_retained_creation_but_user_delete_after_success_purges()
         .unwrap();
     store.retain_subscribe_creation(&newer).unwrap();
     store
-        .commit_subscribe_creation(&newer, &subscribe, true)
+        .commit_subscribe_creation(&newer, &subscribe, true, false)
         .unwrap();
     store.finalize_subscribe_creation(&newer).unwrap();
     store.rollback_subscribe_creation(&op).unwrap();
@@ -243,7 +243,7 @@ fn integrity_owner_defers_compensation_without_releasing_its_retention() {
         .unwrap();
     store.retain_subscribe_creation(&op).unwrap();
     store
-        .commit_subscribe_creation(&op, &subscribe, true)
+        .commit_subscribe_creation(&op, &subscribe, true, false)
         .unwrap();
     let peer = Store::open(tmp.path()).unwrap();
     peer.begin_library_integrity(library, true, "compensation-owner", 1)
@@ -287,7 +287,7 @@ fn later_release_chunk_preserves_identity_changed_after_first_close() {
             .unwrap();
         store.retain_subscribe_creation(&op).unwrap();
         store
-            .commit_subscribe_creation(&op, &subscribe, true)
+            .commit_subscribe_creation(&op, &subscribe, true, false)
             .unwrap();
         let generation = store
             .subscribe_job_sync(subscribe.id)
@@ -358,7 +358,7 @@ fn compensation_preserves_prior_and_concurrent_nonrefresh_aliases() {
             .unwrap();
         store.retain_subscribe_creation(&op).unwrap();
         store
-            .commit_subscribe_creation(&op, &subscribe, true)
+            .commit_subscribe_creation(&op, &subscribe, true, false)
             .unwrap();
         store
             .add_media_alias(
@@ -409,7 +409,7 @@ fn compensation_preserves_a_concurrent_primary_provider_change() {
         .unwrap();
     store.retain_subscribe_creation(&op).unwrap();
     store
-        .commit_subscribe_creation(&op, &subscribe, true)
+        .commit_subscribe_creation(&op, &subscribe, true, false)
         .unwrap();
     store
         .add_media_alias(
@@ -449,7 +449,7 @@ fn newly_created_media_with_concurrent_nonrefresh_alias_is_not_purged() {
         .unwrap();
     store.retain_subscribe_creation(&op).unwrap();
     store
-        .commit_subscribe_creation(&op, &subscribe, true)
+        .commit_subscribe_creation(&op, &subscribe, true, false)
         .unwrap();
     store
         .add_media_alias(
@@ -485,7 +485,7 @@ fn integrity_repair_of_orphan_projection_blocks_actual_identity_restore() {
         .unwrap();
     store.retain_subscribe_creation(&op).unwrap();
     store
-        .commit_subscribe_creation(&op, &subscribe, true)
+        .commit_subscribe_creation(&op, &subscribe, true, false)
         .unwrap();
     // Fault fixture: Integrity owns repair of a surviving derived item whose
     // raw file fact was lost. This is not a normal file-deletion flow.

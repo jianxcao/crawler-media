@@ -270,13 +270,13 @@ fn wrong_layout_is_rejected_without_mutation() {
 
     let err = Store::open(&data_dir).expect_err("Store::open must reject invalid layout");
     match err {
-        StoreError::Invalid(msg) => {
+        StoreError::LayoutMismatch(msg) => {
             assert!(
                 msg.contains("app database layout mismatch"),
                 "Expected layout mismatch message: {msg}"
             );
         }
-        other => panic!("Expected StoreError::Invalid, got {other:?}"),
+        other => panic!("Expected StoreError::LayoutMismatch, got {other:?}"),
     }
 
     // File must not have been modified by Store::open

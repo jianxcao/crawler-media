@@ -140,11 +140,13 @@ fn query_layout_fresh_open_and_reopen_preserve_rows() {
         versions.iter().find(|v| v.0 == "subscribe").unwrap().1,
         store::schema::layout::SUBSCRIBE_USER_VERSION
     );
-    assert!(
-        versions
-            .iter()
-            .filter(|v| v.0 != "library" && v.0 != "subscribe")
-            .all(|v| v.1 == 1)
+    assert_eq!(
+        versions.iter().find(|v| v.0 == "app").unwrap().1,
+        store::schema::layout::APP_USER_VERSION
+    );
+    assert_eq!(
+        versions.iter().find(|v| v.0 == "cache").unwrap().1,
+        store::schema::layout::CACHE_USER_VERSION_I64
     );
     drop(store);
     let db = Connection::open(dir.path().join("library.db")).unwrap();

@@ -9,7 +9,7 @@ impl crate::LibraryConnection<'_> {
         self.library
             .query_row(
                 "SELECT cache_key, algorithm_version, sample_duration_secs,
-                        media_duration_ms, intro_json, outro_json
+                        media_duration_ms, intro_json, outro_json, captured_at_ms
                  FROM fingerprint_cache WHERE file_id = ?1",
                 params![ledger_id],
                 |row| {
@@ -20,6 +20,7 @@ impl crate::LibraryConnection<'_> {
                         media_duration_ms: row.get(3)?,
                         intro_json: row.get(4)?,
                         outro_json: row.get(5)?,
+                        captured_at_ms: row.get(6)?,
                     })
                 },
             )

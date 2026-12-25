@@ -472,6 +472,114 @@ fn batch_replacement_stores_updated_at_in_unix_seconds() {
     );
 }
 
+#[test]
+fn put_cloud_marker_checked_preserves_local_sources_and_refreshes_unlocked_cloud() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let fixture = seed_fixture(&store, dir.path(), MediaKind::Movie);
+    let file_id = seed_file(
+        &store,
+        &fixture,
+        "movie.mkv",
+        UnitKey::WHOLE.season,
+        UnitKey::WHOLE.episode,
+    );
+    let row = store.file_coverage_by_id(file_id).unwrap().unwrap();
+    let obs = super::SourceObservation {
+        file_id,
+        expected: row.file.version.clone(),
+        presence: FilePresence::Present,
+    };
+    let make_marker = |source: &str, intro: (i64, i64), outro: Option<(i64, i64)>, locked: bool| {
+        StoredFileMarker {
+            file_id,
+            version: row.file.version.clone(),
+            unit: UnitKey::WHOLE,
+            intro_start_ms: Some(intro.0),
+            intro_end_ms: Some(intro.1),
+            outro_start_ms: outro.map(|v| v.0),
+            outro_end_ms: outro.map(|v| v.1),
+            source: source.into(),
+            locked,
+            updated_at: 1,
+        }
+    };
+    let cloud_v1 = make_marker("theintrodb", (5_000, 45_000), None, false);
+    let cloud_v2 = make_marker("theintrodb", (8_000, 55_000), None, false);
+    assert!(cloud_v1.allows_cloud_refresh());
+    assert!(!make_marker("theintrodb", (5_000, 45_000), None, true).allows_cloud_refresh());
+    assert!(!make_marker("fingerprint", (20_000, 50_000), None, false).allows_cloud_refresh());
+    assert!(!make_marker("chapter", (20_000, 50_000), None, false).allows_cloud_refresh());
+
+    // Empty -> initial cloud write succeeds.
+    let guard_empty = super::DirectCloudMarkerGuard {
+        expected_target: row.clone(),
+        expected_kind: MediaKind::Movie,
+        expected_tmdb_id: None,
+        expected_duration_ms: None,
+        expected_marker: None,
+    };
+    assert!(
+        store
+            .put_cloud_marker_checked(&cloud_v1, &guard_empty, &[obs.clone()])
+            .unwrap()
+    );
+    let stored_v1 = store
+        .get_file_marker(file_id, UnitKey::WHOLE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_v1.intro_start_ms, Some(5_000));
+
+    // Unlocked theintrodb -> refreshes to v2.
+    let guard_v1 = super::DirectCloudMarkerGuard {
+        expected_marker: Some(stored_v1),
+        ..guard_empty.clone()
+    };
+    assert!(
+        store
+            .put_cloud_marker_checked(&cloud_v2, &guard_v1, &[obs.clone()])
+            .unwrap()
+    );
+    let stored_v2 = store
+        .get_file_marker(file_id, UnitKey::WHOLE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_v2.intro_start_ms, Some(8_000));
+
+    // Preexisting unlocked fingerprint -> tx skips even when expected_marker matches snapshot.
+    let local_fp = make_marker(
+        "fingerprint",
+        (20_000, 50_000),
+        Some((7_050_000, 7_180_000)),
+        false,
+    );
+    assert!(
+        store
+            .put_file_marker_checked(&local_fp, &[obs.clone()])
+            .unwrap()
+    );
+    let stored_fp = store
+        .get_file_marker(file_id, UnitKey::WHOLE)
+        .unwrap()
+        .unwrap();
+    let guard_fp = super::DirectCloudMarkerGuard {
+        expected_marker: Some(stored_fp.clone()),
+        ..guard_empty
+    };
+    assert!(
+        !store
+            .put_cloud_marker_checked(&cloud_v1, &guard_fp, &[obs])
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .get_file_marker(file_id, UnitKey::WHOLE)
+            .unwrap()
+            .unwrap(),
+        stored_fp
+    );
+}
+
 fn seed_locked_versions(store: &Store, root: &std::path::Path) -> (MediaId, Vec<LedgerId>) {
     let fixture = seed_fixture(store, root, MediaKind::Tv);
     let file_ids = (0..3)

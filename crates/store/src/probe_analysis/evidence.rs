@@ -99,6 +99,7 @@ impl crate::LibraryConnection<'_> {
                 id: format!("details:{file}"),
                 values: vec![],
             });
+        let mut rows = Vec::new();
         if request.sampling_mode == "full_window" {
             let guard = self
                 .library
@@ -113,15 +114,15 @@ impl crate::LibraryConnection<'_> {
                     },
                 )
                 .optional()?;
-            return guard
-                .map(|guard| vec![guard, details, library])
-                .ok_or_else(|| StoreError::Missing("analysis capture missing".into()));
+            if let Some(guard) = guard {
+                rows.push(guard);
+            }
         }
         let mut statement = self.library.prepare(&format!(
             "SELECT sample_id,{SAMPLE_COLUMNS}
             FROM fingerprint_samples WHERE file_id=?1 AND source_version=?2 ORDER BY rowid DESC"
         ))?;
-        let mut rows = statement
+        let sample_rows = statement
             .query_map(
                 params![file, request.target.file.version.source_version],
                 |row| {
@@ -132,8 +133,15 @@ impl crate::LibraryConnection<'_> {
                 },
             )?
             .collect::<Result<Vec<_>, _>>()?;
+        rows.extend(sample_rows);
         if rows.is_empty() {
-            return Err(StoreError::Missing("analysis samples missing".into()));
+            return Err(StoreError::Missing(
+                if request.sampling_mode == "full_window" {
+                    "analysis capture missing".into()
+                } else {
+                    "analysis samples missing".into()
+                },
+            ));
         }
         rows.push(details);
         rows.push(library);

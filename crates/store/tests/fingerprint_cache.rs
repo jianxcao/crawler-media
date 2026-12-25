@@ -209,3 +209,298 @@ fn owned_capture_columns_outlive_snapshot_and_prepared_publication_is_immutable(
         "publication binds immutable preencoded captures"
     );
 }
+
+#[test]
+fn insert_cached_sample_if_current_checks_active_unit_source_cache_and_conflict() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    let root = temp.path().join("media");
+    let media = Media {
+        id: MediaId::new(),
+        kind: MediaKind::Tv,
+        title: "cached-sample".into(),
+        year: None,
+        original_title: None,
+        aliases: Vec::new(),
+        tmdb_id: None,
+        douban_id: None,
+        tvdb_id: None,
+        bangumi_id: None,
+        anilist_id: None,
+    };
+    store.insert_media(&media).unwrap();
+    let lib = store
+        .create_library(
+            MediaKind::Tv,
+            "lib-cached-sample",
+            &[root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap();
+    store
+        .set_library_intro_settings(&lib.id, true, true)
+        .unwrap();
+    let row = FixtureFile {
+        file_id: Some(LedgerId::new()),
+        media_id: media.id,
+        path: root.join("S01E01.mkv").display().to_string(),
+        season: Some(1),
+        episode: Some(1),
+        resolution: None,
+        codec: None,
+        hdr: None,
+        quality_source: QualitySource::Release,
+        confidence: Confidence::High,
+        filter_score: None,
+        ..Default::default()
+    };
+    store::test_support::publish_fixture_file(&store, &row).unwrap();
+    let id = row.file_id.expect("fixture file id").to_string();
+    let file = store
+        .file_coverage_by_id(id.parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .file;
+    let expected_source = marker::CaptureSourceFacts {
+        audio_stream_index: 0,
+        format_start_time_us: Some(0),
+        stream_start_pts: Some(0),
+        stream_time_base: Some("1/16000".into()),
+        codec_name: Some("aac".into()),
+        native_sample_rate: Some(48_000),
+        audio_channels: Some(2),
+        provenance: "fixture".into(),
+    };
+    let tracks = library::Tracks {
+        video: Some(library::VideoTrack {
+            stream_index: Some(0),
+            codec: Some("h264".into()),
+            width: Some(1920),
+            height: Some(1080),
+            ..Default::default()
+        }),
+        audio: vec![library::AudioTrack {
+            capture_source: Some(expected_source),
+            stream_index: Some(0),
+            codec: Some("aac".into()),
+            channels: Some(2),
+            sample_rate: Some("48000".into()),
+            is_default: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    store
+        .put_file_meta_versioned(
+            &id,
+            &tracks,
+            Some(&file.version.source_version),
+            Some(2_700_000),
+        )
+        .unwrap();
+    let expected_source = library::capture_source(&tracks, Some(0)).unwrap();
+    let cache = entry("cache-key-1");
+    store.put_fingerprint_cache(&id, &cache).unwrap();
+    let raw = store.read_fingerprint_cache(&id).unwrap().unwrap();
+    assert!(raw.captured_at_ms() > 0);
+    let sample = store::StoredFingerprintSample {
+        sample_id: "samp-cache-1".into(),
+        ledger_id: id.clone(),
+        source_version: file.version.source_version.clone(),
+        capture_profile_key: "prof-1".into(),
+        kind: "intro".into(),
+        window_start_ms: 0,
+        window_end_ms: 180_000,
+        pcm_duration_ms: Some(180_000),
+        fingerprint: vec![1, 3, 5, 7],
+        captured_job_id: "cache:cache-key-1".into(),
+        captured_at_ms: raw.captured_at_ms(),
+        metrics_json: "{}".into(),
+    };
+    let fp_json = serde_json::to_string(&sample.fingerprint).unwrap();
+
+    // Without an active fingerprint unit, insert is rejected as SourceChanged.
+    let res = store
+        .library_write(|db| {
+            db.insert_cached_sample_if_current(
+                "job-1",
+                &file,
+                Some(0),
+                &expected_source,
+                &raw,
+                &sample,
+                &fp_json,
+            )
+        })
+        .unwrap();
+    assert_eq!(res, store::CachedSampleInsert::SourceChanged);
+
+    let unit = store::ProbeJobUnitSpec {
+        ledger_id: &id,
+        kind: "tv",
+        force_fingerprint: true,
+        reuse_fingerprint_cache: true,
+        overwrite_markers: false,
+        reuse_media_info_cache: true,
+    };
+    assert!(
+        store
+            .library_write(|db| {
+                db.create_probe_job_at_stage(
+                    "job-1",
+                    "fingerprint_probe",
+                    &file.media_id.to_string(),
+                    Some(1),
+                    &format!("ledger:{id}"),
+                    &[unit],
+                    store::ProbeDispatchStage::Fingerprint,
+                )
+            })
+            .unwrap()
+    );
+
+    // Matching active unit, file version, audio track, and cache row succeeds.
+    let inserted = store
+        .library_write(|db| {
+            db.insert_cached_sample_if_current(
+                "job-1",
+                &file,
+                Some(0),
+                &expected_source,
+                &raw,
+                &sample,
+                &fp_json,
+            )
+        })
+        .unwrap();
+    assert_eq!(inserted, store::CachedSampleInsert::Inserted);
+    assert_eq!(
+        store
+            .fingerprint_sample_by_id("samp-cache-1")
+            .unwrap()
+            .unwrap()
+            .captured_job_id,
+        "cache:cache-key-1"
+    );
+
+    // Second insert on the same unique key returns Conflict without overwriting.
+    let mut competing = sample.clone();
+    competing.sample_id = "samp-cache-2".into();
+    competing.captured_job_id = "job-other".into();
+    let conflict = store
+        .library_write(|db| {
+            db.insert_cached_sample_if_current(
+                "job-1",
+                &file,
+                Some(0),
+                &expected_source,
+                &raw,
+                &competing,
+                &fp_json,
+            )
+        })
+        .unwrap();
+    assert_eq!(conflict, store::CachedSampleInsert::Conflict);
+    assert!(
+        store
+            .fingerprint_sample_by_id("samp-cache-2")
+            .unwrap()
+            .is_none()
+    );
+
+    // Exact existing row can be conditionally replaced; wrong snapshot conflicts.
+    let existing = store
+        .find_exact_fingerprint_sample_read(
+            &id,
+            &sample.source_version,
+            "prof-1",
+            "intro",
+            0,
+            180_000,
+        )
+        .unwrap()
+        .unwrap();
+    let mut stale_existing = existing.clone();
+    // Corrupt fingerprint JSON mismatch simulates concurrent update.
+    let db = rusqlite::Connection::open(store.data_dir().join("library.db")).unwrap();
+    db.execute(
+        "UPDATE fingerprint_samples SET metrics_json = '{\"changed\":true}' WHERE sample_id = 'samp-cache-1'",
+        [],
+    )
+    .unwrap();
+    let wrong = store
+        .library_write(|db| {
+            db.replace_invalid_cached_sample_if_current(
+                "job-1",
+                &file,
+                Some(0),
+                &expected_source,
+                &raw,
+                &stale_existing,
+                &competing,
+                &fp_json,
+            )
+        })
+        .unwrap();
+    assert_eq!(wrong, store::CachedSampleInsert::Conflict);
+    stale_existing = store
+        .find_exact_fingerprint_sample_read(
+            &id,
+            &sample.source_version,
+            "prof-1",
+            "intro",
+            0,
+            180_000,
+        )
+        .unwrap()
+        .unwrap();
+    let replaced = store
+        .library_write(|db| {
+            db.replace_invalid_cached_sample_if_current(
+                "job-1",
+                &file,
+                Some(0),
+                &expected_source,
+                &raw,
+                &stale_existing,
+                &competing,
+                &fp_json,
+            )
+        })
+        .unwrap();
+    assert_eq!(replaced, store::CachedSampleInsert::Inserted);
+    assert_eq!(
+        store
+            .fingerprint_sample_by_id("samp-cache-2")
+            .unwrap()
+            .unwrap()
+            .captured_job_id,
+        "job-other"
+    );
+
+    // Mutated cache row is detected even if captured_at_ms happens to match.
+    let mut changed_cache = cache.clone();
+    changed_cache.intro.words = vec![9, 9, 9];
+    store.put_fingerprint_cache(&id, &changed_cache).unwrap();
+    db.execute(
+        "UPDATE fingerprint_cache SET captured_at_ms = ?1 WHERE file_id = ?2",
+        rusqlite::params![raw.captured_at_ms(), id],
+    )
+    .unwrap();
+    let stale_cache = store
+        .library_write(|db| {
+            db.insert_cached_sample_if_current(
+                "job-1",
+                &file,
+                Some(0),
+                &expected_source,
+                &raw,
+                &competing,
+                &fp_json,
+            )
+        })
+        .unwrap();
+    assert_eq!(stale_cache, store::CachedSampleInsert::CacheChanged);
+}

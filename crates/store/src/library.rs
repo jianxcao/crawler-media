@@ -6,8 +6,8 @@ use rusqlite::{OptionalExtension, params};
 pub mod markers;
 mod missing;
 pub use markers::{
-    MarkerAnalysisScope, MarkerResultReplacement, SourceObservation, SourceSnapshot,
-    StoredFileMarker, observe_sources, observe_sources_with,
+    DirectCloudMarkerGuard, MarkerAnalysisScope, MarkerResultReplacement, SourceObservation,
+    SourceSnapshot, StoredFileMarker, observe_sources, observe_sources_with,
 };
 pub use missing::MissingFile;
 

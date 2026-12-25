@@ -26,6 +26,20 @@ impl super::super::Store {
             library.delete_files_with_references(library_id, file_ids)
         })
     }
+
+    /// Version-checked ledger-only delete that records a durable coverage review
+    /// (`exclude_saved_path = false`) inside the same Library write transaction.
+    pub fn delete_ledger_file_for_review(
+        &self,
+        file_id: LedgerId,
+        library_id: LibraryId,
+        path: &str,
+        expected_version: &domain::FileVersion,
+    ) -> Result<(), StoreError> {
+        self.with_library_write(|library| {
+            library.delete_ledger_file_for_review(file_id, library_id, path, expected_version)
+        })
+    }
 }
 
 /// Remove files of one Library inside the caller's transaction, then reduce

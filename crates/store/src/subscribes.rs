@@ -6,6 +6,7 @@ use std::str::FromStr;
 use super::maps::{map_subscribe, torrent_from_json};
 use super::{Store, StoreError};
 
+#[derive(Clone)]
 pub struct PendingDownload {
     pub torrent: Torrent,
     pub release_override: Option<Release>,
@@ -13,6 +14,50 @@ pub struct PendingDownload {
     pub downloader_id: Option<DownloaderId>,
     /// 投递给下载器的时间（unix secs；resource_timing 用）。
     pub submitted_at: Option<i64>,
+}
+
+/// Immutable identity observed together with a pending Torrent. Local
+/// settlement uses this version, never the enclosure's value after RPC.
+#[derive(Clone)]
+pub struct ObservedPending {
+    pub score: i32,
+    pub pending: PendingDownload,
+    pub operation_id: Option<String>,
+    pub info_hash: Option<String>,
+    pub endpoint: Option<String>,
+    payload: String,
+    state: String,
+    confirmed_action: bool,
+}
+
+impl ObservedPending {
+    /// The operation matched this active row in the same snapshot. A pending
+    /// slot alone is never an action handle.
+    pub fn confirmed_operation_id(&self) -> Option<&str> {
+        if self.confirmed_action {
+            self.operation_id.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
+pub struct ReplayedPendingInput<'a> {
+    pub subscribe_id: SubscribeId,
+    pub score: i32,
+    pub pending: &'a PendingDownload,
+    pub info_hash: Option<&'a str>,
+    pub operation_id: Option<&'a str>,
+    pub is_unknown: bool,
+    pub submitted_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayedPendingOutcome {
+    PreservedTerminal,
+    AlreadyActive,
+    Inserted,
+    StaleOperation,
 }
 
 fn release_override_json(release: &Release) -> serde_json::Value {
@@ -49,7 +94,7 @@ fn release_from_json(value: Option<&serde_json::Value>) -> Option<Release> {
     })
 }
 
-fn pending_torrent_json(pending: &PendingDownload) -> String {
+pub(crate) fn pending_torrent_json(pending: &PendingDownload) -> String {
     let mut value = serde_json::json!({
         "site_id": pending.torrent.site_id.to_string(),
         "title": pending.torrent.title,
@@ -80,6 +125,78 @@ impl Store {
 
     pub fn list_all_subscribes(&self) -> Result<Vec<Subscribe>, StoreError> {
         self.with_subscribe_read(|db| db.list_all_subscribes())
+    }
+
+    /// Snapshot identity, not just the link: an explicit delivery may replace
+    /// the same enclosure while the subscription round is doing client IO.
+    pub fn pending_operation_owners(
+        &self,
+        subscribe_id: SubscribeId,
+        state: &str,
+    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
+        self.with_subscribe_read(|db| {
+            let mut query = db.subscribe.prepare(
+                "SELECT enclosure, operation_id FROM pending_downloads
+                 WHERE subscribe_id = ?1 AND state = ?2 AND operation_id IS NOT NULL",
+            )?;
+            let rows = query.query_map(params![subscribe_id.to_string(), state], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub fn settle_pending_collection(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+        operation_id: &str,
+        rejected: bool,
+    ) -> Result<bool, StoreError> {
+        let state = if rejected { "rejected" } else { "imported" };
+        self.with_subscribe_write(|db| {
+            Ok(db.subscribe.execute(
+                "UPDATE pending_downloads SET state = ?4
+                 WHERE subscribe_id = ?1 AND enclosure = ?2 AND operation_id = ?3
+                   AND state = 'active' AND submitted_at > 0",
+                params![subscribe_id.to_string(), enclosure, operation_id, state],
+            )? == 1)
+        })
+    }
+
+    /// Definitive source failures may happen before a client can be selected.
+    /// A late failed candidate must never overwrite a concurrent manual delivery.
+    pub fn record_rejected_source_if_current(
+        &self,
+        subscribe_id: SubscribeId,
+        score: i32,
+        torrent: &Torrent,
+        observed_orphan: Option<&String>,
+    ) -> Result<(), StoreError> {
+        let payload = pending_torrent_json(&PendingDownload {
+            torrent: torrent.clone(),
+            release_override: None,
+            downloader_id: None,
+            submitted_at: None,
+        });
+        self.with_subscribe_write(|db| {
+            db.subscribe.execute(
+                "INSERT INTO pending_downloads
+                    (subscribe_id, enclosure, title, score, torrent_json, submitted_at, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 'rejected')
+                 ON CONFLICT(subscribe_id, enclosure) DO UPDATE SET state = 'rejected'
+                 WHERE pending_downloads.state = 'orphan' AND pending_downloads.operation_id = ?6",
+                params![
+                    subscribe_id.to_string(),
+                    torrent.enclosure,
+                    torrent.title,
+                    score,
+                    payload,
+                    observed_orphan
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// 增量维护 pending：**绝不删除**已有行，只 upsert 本轮新候选（按
@@ -121,16 +238,114 @@ impl Store {
         self.with_subscribe_write(|db| db.record_manual_pending_submissions(subscribe_id, torrents))
     }
 
+    pub fn insert_unconfirmed_pending_if_absent(
+        &self,
+        subscribe_id: SubscribeId,
+        score: i32,
+        pending: &PendingDownload,
+    ) -> Result<(), StoreError> {
+        self.with_subscribe_write(|db| {
+            db.insert_unconfirmed_pending_if_absent(subscribe_id, score, pending)
+        })
+    }
+
     /// Confirm only an existing unconfirmed delivery intent; never recreate or revive it.
     pub fn confirm_pending_submission(
         &self,
         subscribe_id: SubscribeId,
         enclosure: &str,
         submitted_at: i64,
+        downloader_id: Option<DownloaderId>,
+        info_hash: Option<&str>,
     ) -> Result<(), StoreError> {
         self.with_subscribe_write(|db| {
-            db.confirm_pending_submission(subscribe_id, enclosure, submitted_at)
+            db.confirm_pending_submission(
+                subscribe_id,
+                enclosure,
+                submitted_at,
+                downloader_id,
+                info_hash,
+            )
         })
+    }
+
+    pub fn set_pending_downloader(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+        downloader_id: DownloaderId,
+    ) -> Result<(), StoreError> {
+        self.with_subscribe_write(|db| {
+            db.set_pending_downloader(subscribe_id, enclosure, downloader_id)
+        })
+    }
+
+    pub fn bind_unconfirmed_pending_operation(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+        operation_id: &str,
+    ) -> Result<(), StoreError> {
+        self.with_subscribe_write(|db| {
+            db.bind_unconfirmed_pending_operation(subscribe_id, enclosure, operation_id)
+        })
+    }
+
+    pub fn confirm_pending_submission_for_operation(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+        submitted_at: i64,
+        downloader_id: Option<DownloaderId>,
+        info_hash: Option<&str>,
+        operation_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.with_subscribe_write(|db| {
+            db.confirm_pending_submission_for_operation(
+                subscribe_id,
+                enclosure,
+                submitted_at,
+                downloader_id,
+                info_hash,
+                operation_id,
+            )
+        })
+    }
+
+    pub fn ensure_replayed_pending_submission(
+        &self,
+        input: &ReplayedPendingInput<'_>,
+    ) -> Result<ReplayedPendingOutcome, StoreError> {
+        self.with_writer(crate::Db::Subscribe, |conn| {
+            let tx = crate::write_tx(conn)?;
+            let outcome = crate::SubscribeConnection { subscribe: &tx }
+                .ensure_replayed_pending_submission_in_tx(input)?;
+            tx.commit()?;
+            Ok(outcome)
+        })
+    }
+
+    pub fn delete_pending_for_operation(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+        operation_id: &str,
+    ) -> Result<(), StoreError> {
+        self.with_subscribe_write(|db| {
+            db.delete_pending_for_operation(subscribe_id, enclosure, operation_id)
+        })
+    }
+
+    pub fn clear_operation_rollback_snapshots(&self, operation_id: &str) -> Result<(), StoreError> {
+        self.with_subscribe_write(|db| db.clear_operation_rollback_snapshots(operation_id))
+    }
+
+    pub fn delete_unconfirmed_pending(
+        &self,
+        subscribe_id: SubscribeId,
+        enclosure: &str,
+    ) -> Result<(), StoreError> {
+        self.with_subscribe_write(|db| db.delete_unconfirmed_pending(subscribe_id, enclosure))
     }
 
     /// Mark wash-cut arrivals vetoed by their probed quality (H2).
@@ -200,39 +415,6 @@ impl Store {
 
     pub fn list_all_pending(&self) -> Result<Vec<(SubscribeId, i32, Torrent)>, StoreError> {
         self.with_subscribe_read(|db| db.list_all_pending())
-    }
-
-    pub fn delete_subscribe(&self, id: SubscribeId) -> Result<bool, StoreError> {
-        let (deleted,release) = self.with_writer(crate::Db::Subscribe, |subscribe| {
-            let tx = crate::write_tx(subscribe)?;
-            let release=tx.query_row("SELECT jobs_sync_generation,lifecycle_epoch,media_id FROM subscribes WHERE id=?1",[id.to_string()],|row|Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?))).optional()?.map(|(generation,epoch,media)|Ok::<_,StoreError>(crate::SubscribeCreation{id,generation,epoch,media_id:media.parse()?})).transpose()?;
-
-            tx.execute("UPDATE subscribe_reference_ops SET state='releasing',release_mode='ordinary',compensation_json=NULL WHERE generation IN (SELECT jobs_sync_generation FROM subscribes WHERE id=?1) AND state='committed'",[id.to_string()])?;
-            tx.execute("INSERT OR REPLACE INTO subscribe_jobs_cleanup(id,generation) SELECT id,jobs_sync_generation FROM subscribes WHERE id=?1", [id.to_string()])?;
-            let n = tx.execute(
-                "DELETE FROM subscribes WHERE id = ?1",
-                params![id.to_string()],
-            )?;
-            tx.commit()?;
-            Ok((n > 0,release))
-        })?;
-        if let Some(release) = release
-            && let Err(error) = self.close_subscribe_retention(&release)
-        {
-            tracing::warn!(subscribe_id=%id,%error,"Subscribe release remains durably pending");
-        }
-        // L4: per-subscription settings (`subscribe.<name>:<id>`, e.g. the
-        // completion notice marker) live in the app database; drop them too.
-        if let Err(error) = self.with_app(|app| {
-            app.app.execute(
-                "DELETE FROM settings WHERE key LIKE 'subscribe.%:' || ?1",
-                params![id.to_string()],
-            )?;
-            Ok(())
-        }) {
-            tracing::warn!(subscribe_id=%id,%error,"Subscribe deleted; App setting cleanup failed");
-        }
-        Ok(deleted)
     }
 
     pub fn set_playback_progress(
@@ -336,9 +518,9 @@ impl Store {
         check_overlap: bool,
     ) -> Result<(), StoreError> {
         let creation = self.begin_subscribe_creation(subscribe)?;
-        let result = self
-            .retain_subscribe_creation(&creation)
-            .and_then(|()| self.commit_subscribe_creation(&creation, subscribe, check_overlap));
+        let result = self.retain_subscribe_creation(&creation).and_then(|()| {
+            self.commit_subscribe_creation(&creation, subscribe, check_overlap, false)
+        });
         if let Err(error) = result {
             if let Err(cleanup) = self.abort_subscribe_creation(&creation) {
                 tracing::error!(subscribe_id=%subscribe.id,%cleanup,"Subscribe creation abort remains pending");
@@ -355,26 +537,7 @@ impl Store {
     pub fn update_subscribe(&self, subscribe: &Subscribe) -> Result<(), StoreError> {
         self.with_writer(crate::Db::Subscribe, |conn| {
             let tx = crate::write_tx(conn)?;
-            let db = crate::SubscribeConnection { subscribe: &tx };
-            db.update_subscribe(subscribe)?;
-            tx.commit()?;
-            Ok(())
-        })
-    }
-
-    /// Decide coverage admission and update while owning the Subscribe writer.
-    pub fn update_nonoverlapping_subscribe(&self, subscribe: &Subscribe) -> Result<(), StoreError> {
-        self.with_writer(crate::Db::Subscribe, |conn| {
-            let tx = crate::write_tx(conn)?;
-            let db = crate::SubscribeConnection { subscribe: &tx };
-            let previous = db.get_subscribe(subscribe.id)?;
-            if previous.as_ref().is_some_and(|previous| {
-                previous.coverage != subscribe.coverage
-                    || previous.library_id != subscribe.library_id
-            }) {
-                admission::ensure_nonoverlapping(&tx, subscribe)?;
-            }
-            db.update_subscribe(subscribe)?;
+            crate::SubscribeConnection { subscribe: &tx }.update_subscribe(subscribe)?;
             tx.commit()?;
             Ok(())
         })
@@ -397,29 +560,44 @@ impl Store {
         facts: &SubscribeFacts,
     ) -> Result<(), StoreError> {
         self.persist_owned_quality(facts)?;
+        let rows: Vec<_> = facts
+            .entries()
+            .filter_map(|((season, episode), fact)| {
+                let path = fact.path.as_deref()?;
+                let path_key = self.recorded_path_key(path);
+                Some((season, episode, fact.score, path, path_key))
+            })
+            .collect();
         self.with_writer(crate::Db::Subscribe, |subscribe| {
             let tx = crate::write_tx(subscribe)?;
             let mut statement = tx.prepare(
-                "INSERT INTO subscribe_facts (subscribe_id, season, episode, score, path)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO subscribe_facts (subscribe_id, season, episode, score, path, path_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(subscribe_id, season, episode) DO UPDATE SET
                score = excluded.score,
-               path = excluded.path",
+               path = excluded.path,
+               path_key = excluded.path_key",
             )?;
-            for ((season, episode), fact) in facts.entries().filter(|(_, fact)| fact.path.is_some())
-            {
+            for (season, episode, score, path, path_key) in &rows {
                 statement.execute(params![
                     subscribe_id.to_string(),
                     season.map_or(-1i64, |s| s as i64),
                     episode.map_or(-1i64, |e| e as i64),
-                    fact.score,
-                    fact.path,
+                    score,
+                    path,
+                    path_key,
                 ])?;
             }
             drop(statement);
             tx.execute(
                 "DELETE FROM subscribe_facts WHERE subscribe_id = ?1 AND path IS NULL",
                 [subscribe_id.to_string()],
+            )?;
+            let now_ms = crate::time::unix_now_ms()?;
+            crate::subscribe_coverage_rechecks::refresh_coverage_due_in_tx(
+                &tx,
+                subscribe_id,
+                now_ms,
             )?;
             tx.commit()?;
             Ok(())
@@ -524,6 +702,14 @@ impl Store {
                 deleted += stmt.execute(params![&id, i64::from(season)])?;
             }
             drop(stmt);
+            if deleted > 0 {
+                let now_ms = crate::time::unix_now_ms()?;
+                crate::subscribe_coverage_rechecks::refresh_coverage_due_in_tx(
+                    &tx,
+                    subscribe_id,
+                    now_ms,
+                )?;
+            }
             tx.commit()?;
             Ok(deleted)
         })
@@ -549,6 +735,14 @@ impl Store {
                 deleted += stmt.execute(params![&id, path])?;
             }
             drop(stmt);
+            if deleted > 0 {
+                let now_ms = crate::time::unix_now_ms()?;
+                crate::subscribe_coverage_rechecks::refresh_coverage_due_in_tx(
+                    &tx,
+                    subscribe_id,
+                    now_ms,
+                )?;
+            }
             tx.commit()?;
             Ok(deleted)
         })
@@ -567,6 +761,13 @@ impl Store {
 
 #[path = "subscribes/connection.rs"]
 mod connection;
+#[path = "subscribes/facts_cleanup.rs"]
+mod facts_cleanup;
+pub use facts_cleanup::{ObservedSubscribeFact, RegisteredFact};
+pub(crate) use facts_cleanup::{delete_exact_subscribe_facts_in_tx, unit_to_sql};
+#[path = "subscribes/replay_pending.rs"]
+mod replay_pending;
+pub(crate) use connection::mark_pending_orphaned_in_tx;
 
 pub(crate) mod admission;
 mod media_batch;
@@ -574,3 +775,5 @@ mod media_batch;
 #[path = "subscribes/view_batch.rs"]
 mod view_batch;
 pub use view_batch::SubscribeViewInput;
+
+mod observed;

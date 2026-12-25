@@ -68,6 +68,11 @@ impl crate::LibraryConnection<'_> {
         let media_id = media_id_str.parse::<domain::MediaId>()?;
         ensure_media_writable(&tx, media_id)?;
 
+        if crate::scan_probe_obligations::is_watch_intake_pending_version(&cur_source) {
+            return Err(StoreError::Protected(
+                "Watch placement must publish its own file".into(),
+            ));
+        }
         let new_revision = cur_rev + 1;
         let new_source_version = observation.source_version.clone();
 

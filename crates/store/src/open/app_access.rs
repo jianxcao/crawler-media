@@ -9,6 +9,18 @@ impl Store {
         self.with_app(|app| app.delete_setting(key))
     }
 
+    pub fn delete_setting_if_value(
+        &self,
+        key: &str,
+        expected_value: &str,
+    ) -> Result<bool, StoreError> {
+        self.with_app(|app| app.delete_setting_if_value(key, expected_value))
+    }
+
+    pub fn claim_completion_notice(&self, key: &str, token: &str) -> Result<bool, StoreError> {
+        self.with_app(|app| app.claim_completion_notice(key, token))
+    }
+
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
         self.with_app_read(|app| app.get_setting(key))
     }

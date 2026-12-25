@@ -29,6 +29,9 @@ pub use writer_rank::{WriterRank, WriterRankGuard};
 pub use writers::{App, Db, Writers};
 mod pending_file_deletions;
 mod pending_progress;
+pub use pending_progress::{
+    DeferredFileSelection, PendingSelectionCheck, PendingSelectionEvidence,
+};
 mod protocol_index;
 mod query_projection;
 pub use chapter_frame_tasks::{
@@ -39,7 +42,10 @@ pub use chapter_frame_tasks::{
 mod collections;
 pub use collections::{CollectionItemFacts, CollectionItemPage, CollectionRead, UserCollection};
 mod data_retention;
+pub mod download_operations;
+pub use download_operations::*;
 mod downloaders;
+pub use downloaders::DeleteDownloaderStatus;
 mod episode_panorama;
 pub use episode_panorama::{
     EpisodeAvailability, EpisodeAvailabilityStatus, EpisodePanorama, OwnedEpisodeTarget,
@@ -92,6 +98,16 @@ mod library_paths;
 pub use library_paths::path_under_root;
 mod library_scope;
 pub use library_scope::{LibraryPathResolver, LibraryPathScope, StrictOwner};
+mod subscribe_completion;
+pub use subscribe_completion::{SubscribeCompletionCatalog, SubscribeCompletionEvent};
+mod subscribe_coverage_reviews;
+pub use subscribe_coverage_reviews::{DefaultLibraryReview, SubscribeCoverageReview};
+mod subscribe_coverage_rechecks;
+pub use subscribe_coverage_rechecks::SubscribeCoverageRecheck;
+mod path_registration_reviews;
+pub use path_registration_reviews::{PathRegistrationReview, PublishedCoverage};
+mod root_ownership_reviews;
+pub use root_ownership_reviews::RootOwnershipReview;
 mod subscribe_library_snapshot;
 pub use pending_file_deletions::{
     FileDeletionScope, MAX_FILE_DELETION_ATTEMPTS, QueuedFileDeletion, RequiredDeletionTarget,
@@ -100,10 +116,12 @@ pub use pending_file_deletions::{
 pub use subscribe_library_snapshot::SubscribeLibrarySnapshot;
 mod subscribe_library;
 pub use subscribe_library::{
-    ResolvedSubscribeFacts, resolve_subscribe_facts, resolve_subscribe_facts_with,
+    EvaluatedSubscribeFacts, ResolvedSubscribeFacts, SubscribePathPresence, SubscribeUnit,
+    resolve_subscribe_facts, resolve_subscribe_facts_with,
 };
 mod maps;
 mod media;
+pub use media::CatalogRefreshCandidate;
 mod media_operations;
 pub mod metadata;
 mod open;
@@ -118,6 +136,7 @@ pub use probe_analysis::{
     ProbeAnalysisClaim, ProbeAnalysisCommit, ProbeAnalysisContext, ProbeAnalysisCursor,
     ProbeAnalysisFile, ProbeAnalysisFollowups, ProbeAnalysisOutput, ProbeAnalysisParticipant,
     ProbeAnalysisRead, ProbeAnalysisReconcile, ProbeAnalysisRefreshState, ProbeAnalysisRequest,
+    ReferenceAudioSelection, ReusedStageEvidence,
 };
 mod probe_tasks;
 pub use probe_dispatch::{ProbeDispatchId, ProbeDispatchSnapshot, ProbeDispatchStage};
@@ -133,13 +152,27 @@ pub use scan_context::ScanWriteContext;
 mod scanned_ledger;
 pub mod schema;
 pub use scan_operations::{ScanOperation, ScanOperationStatus};
+mod auto_fingerprint;
+pub use auto_fingerprint::{AutoFingerprintBackfill, AutoFingerprintObligation};
 pub use scan_probe_obligations::ScannedLedger;
-pub use scan_probe_obligations::{MAX_SCAN_BATCH, ScanProbeObligation};
+pub use scan_probe_obligations::{
+    MAX_SCAN_BATCH, ScanProbeFingerprint, ScanProbeObligation, WATCH_INTAKE_PUBLICATION_REVISION,
+    WatchIntakeProof, WatchIntakeReservation, WatchIntakeSource,
+};
 mod search_history;
 pub use search_history::{HistoryDeleteOutcome, HistoryDeletePlan};
+mod site_maintenance_receipts;
+pub use site_maintenance_receipts::*;
 mod sites;
+pub use sites::{CredentialEpoch, ManualCredentialWrite, SiteObservation};
+pub mod plugin_events;
+pub mod plugins;
+pub use plugin_events::*;
 mod subscribe_compensation;
 mod subscribe_detach;
+pub use subscribe_detach::DetachedSubscribeReview;
+mod subscribe_edit;
+pub use subscribe_edit::SubscribeEdit;
 mod subscribe_job_sync;
 mod subscribe_retention;
 pub use subscribe_retention::SubscribeCreation;
@@ -177,11 +210,13 @@ pub use fingerprint_models::{
     FingerprintModelBundleData, FingerprintModelRead, StoredFingerprintModel,
     StoredFingerprintModelBundle, StoredFingerprintModelMember, StoredFingerprintModelSet,
 };
-pub use fingerprint_samples::{FingerprintSampleQuery, StoredFingerprintSample};
+pub use fingerprint_samples::{
+    CachedSampleInsert, FingerprintSampleQuery, FingerprintSampleRead, StoredFingerprintSample,
+};
 pub use libraries::{Library, PreparedLibraryRoots};
 pub use library::{
-    MarkerAnalysisScope, MarkerResultReplacement, MissingFile, SourceObservation, SourceSnapshot,
-    StoredFileMarker, observe_sources, observe_sources_with,
+    DirectCloudMarkerGuard, MarkerAnalysisScope, MarkerResultReplacement, MissingFile,
+    SourceObservation, SourceSnapshot, StoredFileMarker, observe_sources, observe_sources_with,
 };
 pub use library_ownership::{LibraryOwnership, classify_new_file};
 pub use playback::{
@@ -191,17 +226,22 @@ pub use playback::{
     WatchMember, WatchReport, WatchTotals, WatchWindow,
 };
 pub use probe_state::{
-    ProbeStage, ProbeStageCompletion, ProbeStageKey, ProbeStageState, ProbeStageStatus,
+    CaptureStageClaim, PlanSyncOutcome, ProbeRetryCursor, ProbeRetryTarget, ProbeStage,
+    ProbeStageCompletion, ProbeStageKey, ProbeStageState, ProbeStageStatus, UnitRetryLease,
     retry_delay_ms,
 };
 pub use probe_tasks::{
-    ProbeCancelSummary, ProbeJob, ProbeJobUnit, ProbeJobUnitSpec, ProbeLibraryQueueSummary,
-    ProbeQueueSummary,
+    BatchMarkerDiagnostics, DIAGNOSTICS_BATCH_CHUNK, FingerprintCancelScope,
+    FingerprintCancelSummary, FingerprintQueueCounts, MarkerDiagnosticTarget, ProbeCancelSummary,
+    ProbeJob, ProbeJobUnit, ProbeJobUnitSpec, ProbeLibraryQueueSummary, ProbeQueueSummary,
 };
 pub use read_freshness::{FileReadRevision, ReadFingerprint};
 pub use roots::LibraryRoot;
 pub use subscribe_wanted::WantedHistory;
-pub use subscribes::{PendingDownload, SubscribeViewInput};
+pub use subscribes::{
+    ObservedPending, ObservedSubscribeFact, PendingDownload, RegisteredFact, ReplayedPendingInput,
+    ReplayedPendingOutcome, SubscribeViewInput,
+};
 
 mod error;
 mod handle;
@@ -209,10 +249,16 @@ mod time;
 
 pub use error::StoreError;
 pub use handle::Store;
-pub use time::{now_rfc3339, rfc3339_from_secs, unix_now};
+pub use time::{now_rfc3339, rfc3339_from_secs, unix_now, unix_now_ms};
 
 mod metadata_language;
 pub use metadata_language::{MetadataLanguageOperation, MetadataLanguageState};
+mod notifications;
+pub use notifications::{
+    DeliveryLogFilter, NewNotificationChannel, NewNotificationDelivery, NotificationBindingRecord,
+    NotificationChannelPatchOutcome, NotificationChannelRecord, NotificationDeliveryRecord,
+    UpdateNotificationChannel, UpsertNotificationBinding,
+};
 
 pub use library_query::protocol::{
     ProtocolCounts, ProtocolEntity, ProtocolEntityKind, ProtocolEntityPage, ProtocolEntityQuery,

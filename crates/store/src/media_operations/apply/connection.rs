@@ -118,6 +118,14 @@ impl crate::LibraryConnection<'_> {
             )));
         }
 
+        if crate::subscribe_coverage_reviews::move_media_batch_in_tx(&tx, survivor, loser)? > 0 {
+            tx.commit()?;
+            return Ok(());
+        }
+        if crate::path_registration_reviews::move_media_batch_in_tx(&tx, survivor, loser)? > 0 {
+            tx.commit()?;
+            return Ok(());
+        }
         move_aliases(&tx, survivor, loser, &request.refresh_targets)?;
         let libraries = affected_libraries(&tx, survivor, loser)?;
         move_files(&tx, survivor, loser)?;

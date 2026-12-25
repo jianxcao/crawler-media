@@ -467,6 +467,10 @@ fn apply_moves(tx: &rusqlite::Connection, moves: Vec<Move>) -> Result<(), StoreE
         copy_shared_ancestor_inputs(tx, old_library, new_library, media_id, root_id)?;
     }
     for (file_id, old_library, media_id, root_id, new_library) in moves {
+        let cross_library = old_library != new_library;
+        if cross_library {
+            crate::subscribe_coverage_reviews::record_in_tx(tx, file_id.parse()?, true)?;
+        }
         tx.execute(
             "UPDATE library_files SET library_id = ?2, root_id = ?3 WHERE file_id = ?1",
             params![file_id, new_library, root_id],
@@ -475,6 +479,9 @@ fn apply_moves(tx: &rusqlite::Connection, moves: Vec<Move>) -> Result<(), StoreE
             "UPDATE library_file_units SET library_id = ?2 WHERE file_id = ?1",
             params![file_id, new_library],
         )?;
+        if cross_library {
+            crate::library_write::reassign::record_current_file_in_tx(tx, file_id.parse()?)?;
+        }
         affected.insert((old_library, media_id.clone()));
         affected.insert((new_library, media_id));
     }

@@ -75,6 +75,7 @@ pub(crate) fn insert_row(
     subscribe: &Subscribe,
     generation: &str,
     epoch: i64,
+    auto_next_season: bool,
 ) -> Result<(), StoreError> {
     ensure_library_open(subscribe_conn, subscribe.library_id)?;
     let (coverage_kind, season, episode_from, episode_to) = match &subscribe.coverage {
@@ -95,8 +96,8 @@ pub(crate) fn insert_row(
             "INSERT INTO subscribes (
                 id, user_id, media_id, coverage_kind, season, episode_from, episode_to,
                 fetch_mode, filter_id, wash_cut, wash_cut_filter_id, full_season_pack, downloader_id,
-                tracking_state, follow_future, search_interval_secs, keep_old_versions, library_id, created_at, updated_at, jobs_sync_generation, lifecycle_epoch
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                tracking_state, follow_future, search_interval_secs, keep_old_versions, library_id, created_at, updated_at, jobs_sync_generation, lifecycle_epoch, auto_next_season
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 subscribe.id.to_string(),
                 subscribe.user_id.to_string(),
@@ -118,8 +119,13 @@ pub(crate) fn insert_row(
                 subscribe.library_id.map(|id| id.to_string()),
                 timestamp,
                 timestamp,
-                generation, epoch,
+                generation, epoch, auto_next_season,
             ],
         )?;
+    crate::subscribe_coverage_rechecks::refresh_coverage_due_in_tx(
+        subscribe_conn,
+        subscribe.id,
+        timestamp,
+    )?;
     Ok(())
 }

@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use domain::{FileVersion, LedgerId, LibraryId, MediaId, MediaKind};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::probe_tasks::ProbeFileChange;
+
 use super::super::files::LibraryItemSummary;
 use super::super::{Store, StoreError};
 use super::publish_batch::{PendingChange, item_card_exists, reduce_publication_batch};
@@ -19,8 +21,8 @@ use super::{FilePublication, PublishReport, WriteScope};
 mod file_row;
 mod stats;
 
-use file_row::{RowPlan, plan_file_row, sorted_units, update_file_row};
-pub(crate) use file_row::{enqueue_probe, insert_file_row, sync_coverage};
+use file_row::{RowPlan, plan_file_row, sorted_units};
+pub(crate) use file_row::{enqueue_probe, insert_file_row, sync_coverage, update_file_row};
 pub(crate) use stats::PublicationCounters;
 #[cfg(feature = "test-support")]
 pub use stats::PublishStats;
@@ -288,6 +290,8 @@ struct BatchState {
     /// Media whose card row is missing, decided once per batch. An unchanged file still
     /// repairs a missing card: the card is derived, not a fact the caller published.
     card_present: HashMap<MediaId, bool>,
+    /// Media already checked writable in this `write_tx` batch.
+    writable_media: std::collections::HashSet<MediaId>,
 }
 
 impl BatchState {
@@ -309,7 +313,10 @@ impl BatchState {
         // A root-relative path is resolved once here; every key is absolute.
         let absolutized = super::root_ownership::ensure_root_owns_path(tx, file)?;
         let file = absolutized.as_ref().unwrap_or(file);
-        ensure_media_writable(tx, file.media_id)?;
+        if !self.writable_media.contains(&file.media_id) {
+            ensure_media_writable(tx, file.media_id)?;
+            self.writable_media.insert(file.media_id);
+        }
         let file_id = file.file_id.to_string();
         let before = read_file_summary_facts(tx, &file_id)?;
         let before_units = read_file_units(tx, &file_id)?;
@@ -326,41 +333,20 @@ impl BatchState {
             changed = !self.card_present(tx, scope, file.media_id)?;
         }
         if changed {
-            // Captured before this media's first write; unchanged files write nothing, so
-            // deferring to here still sees the batch-start projection.
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                self.before_projection.entry(file.media_id)
-            {
-                entry.insert(crate::query_projection::capture(
-                    tx,
-                    crate::query_projection::ProjectionKey {
-                        library_id: scope.library_id,
-                        media_id: file.media_id,
-                    },
-                )?);
-            }
+            self.capture_before_projection(tx, scope, file.media_id)?;
         }
-        match plan {
-            RowPlan::Insert => {
-                insert_file_row(tx, file)?;
-                self.report.inserted += 1;
-            }
-            RowPlan::Update {
-                revision,
-                report_unchanged,
-            } => {
-                update_file_row(tx, file, revision)?;
-                if report_unchanged {
-                    self.report.unchanged += 1;
-                } else {
-                    self.report.updated += 1;
-                }
-            }
-            RowPlan::Current => self.report.unchanged += 1,
+        if before.is_some() && coverage_changed {
+            record_removed_units_review(tx, file, &file_id, &before_units, &after_units)?;
         }
+        let mut record_path_review = self.apply_file_row_plan(tx, file, &file_id, plan)?;
         if coverage_changed {
             sync_coverage(tx, file, pub_item.units)?;
             counters.coverage_synced();
+        }
+        record_path_review |=
+            coverage_changed && file.publication == domain::FilePublication::Published;
+        if record_path_review {
+            record_path_registration_review(tx, file, &after_units)?;
         }
         if frame_changed {
             self.frame_updates.push((file_id.clone(), Vec::new()));
@@ -384,8 +370,119 @@ impl BatchState {
             return Ok(());
         }
         counters.file_changed();
-        let after = read_file_summary_facts(tx, &file_id)?
+        self.record_changed_file_effects(
+            tx,
+            file,
+            &file_id,
+            before,
+            before_units,
+            after_units,
+            coverage_changed,
+        )
+    }
+
+    /// Captured before this media's first write; unchanged files write nothing, so
+    /// deferring to here still sees the batch-start projection.
+    fn capture_before_projection(
+        &mut self,
+        tx: &Connection,
+        scope: &WriteScope,
+        media_id: MediaId,
+    ) -> Result<(), StoreError> {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.before_projection.entry(media_id)
+        {
+            entry.insert(crate::query_projection::capture(
+                tx,
+                crate::query_projection::ProjectionKey {
+                    library_id: scope.library_id,
+                    media_id,
+                },
+            )?);
+        }
+        Ok(())
+    }
+
+    fn apply_file_row_plan(
+        &mut self,
+        tx: &Connection,
+        file: &domain::LibraryFile,
+        file_id: &str,
+        plan: RowPlan,
+    ) -> Result<bool, StoreError> {
+        let pre_update: Option<(String, String)> = match plan {
+            RowPlan::Update { .. } => tx
+                .query_row(
+                    "SELECT path_key, publication_state FROM library_files WHERE file_id = ?1",
+                    params![file_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?,
+            RowPlan::Insert | RowPlan::Current => None,
+        };
+        let mut record_path_review = false;
+        match plan {
+            RowPlan::Insert => {
+                insert_file_row(tx, file)?;
+                record_path_review = true;
+                self.report.inserted += 1;
+            }
+            RowPlan::Update {
+                revision,
+                report_unchanged,
+            } => {
+                update_file_row(tx, file, revision)?;
+                if let Some((old_key, old_pub)) = pre_update {
+                    let new_key: String = tx.query_row(
+                        "SELECT path_key FROM library_files WHERE file_id = ?1",
+                        params![file_id],
+                        |r| r.get(0),
+                    )?;
+                    record_path_review = old_key != new_key
+                        || (old_pub != "published"
+                            && file.publication == domain::FilePublication::Published);
+                }
+                if report_unchanged {
+                    self.report.unchanged += 1;
+                } else {
+                    self.report.updated += 1;
+                }
+            }
+            RowPlan::Current => self.report.unchanged += 1,
+        }
+        Ok(record_path_review)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_changed_file_effects(
+        &mut self,
+        tx: &Connection,
+        file: &domain::LibraryFile,
+        file_id: &str,
+        before: Option<super::reduce_incremental::FileSummaryFacts>,
+        before_units: Vec<(i32, i32)>,
+        after_units: Vec<(i32, i32)>,
+        coverage_changed: bool,
+    ) -> Result<(), StoreError> {
+        let after = read_file_summary_facts(tx, file_id)?
             .ok_or_else(|| StoreError::Missing(format!("file {file_id}")))?;
+        // Only a source replacement advances the revision. A metadata-only
+        // rescan must not interrupt a capture already in progress.
+        if let Some(old) = &before {
+            if old.revision != after.revision {
+                super::source::cancel_stale_probe_work(
+                    tx,
+                    file_id,
+                    ProbeFileChange::SourceReplaced,
+                )?;
+            } else if coverage_changed {
+                super::source::cancel_stale_probe_work(
+                    tx,
+                    file_id,
+                    ProbeFileChange::CoverageChanged,
+                )?;
+            }
+        }
         self.affected
             .entry(file.media_id)
             .or_default()
@@ -413,6 +510,77 @@ impl BatchState {
             }
         }
     }
+}
+
+/// Capture removed episode/movie coordinates before update_file_row and
+/// sync_coverage overwrite the row in place (S5).
+fn record_removed_units_review(
+    tx: &Connection,
+    file: &domain::LibraryFile,
+    file_id: &str,
+    before_units: &[(i32, i32)],
+    after_units: &[(i32, i32)],
+) -> Result<(), StoreError> {
+    let removed_units: Vec<(i32, i32)> = before_units
+        .iter()
+        .copied()
+        .filter(|unit| after_units.binary_search(unit).is_err())
+        .collect();
+    if removed_units.is_empty() {
+        return Ok(());
+    }
+    if let Some((pre_media, pre_library, pre_revision, pre_path)) = tx
+        .query_row(
+            "SELECT media_id, library_id, file_revision, display_path
+               FROM library_files WHERE file_id = ?1",
+            params![file_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        crate::subscribe_coverage_reviews::record_units_in_tx(
+            tx,
+            file.file_id,
+            pre_media.parse()?,
+            pre_library.parse()?,
+            pre_revision,
+            &pre_path,
+            &removed_units,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+fn record_path_registration_review(
+    tx: &Connection,
+    file: &domain::LibraryFile,
+    after_units: &[(i32, i32)],
+) -> Result<(), StoreError> {
+    let coverage = (file.publication == domain::FilePublication::Published).then(|| {
+        crate::path_registration_reviews::PublishedCoverage {
+            file_id: file.file_id,
+            media_id: file.media_id,
+            library_id: file.library_id,
+            units: after_units
+                .iter()
+                .map(|&(season, episode)| domain::UnitKey::new(season, episode))
+                .collect(),
+        }
+    });
+    crate::path_registration_reviews::record_in_tx(
+        tx,
+        &file.path.to_string_lossy(),
+        coverage.as_ref(),
+    )?;
+    Ok(())
 }
 
 #[path = "publish/connection.rs"]

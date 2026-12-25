@@ -18,18 +18,15 @@ impl Store {
     /// 无法靠元数据识别，因此额外记录受限内容指纹（P2-3）。
     pub fn scan_seen_stamp(path: &Path) -> (i64, i64, Option<String>) {
         let (mtime_ms, file_size) = file_version(path);
-        let content_digest = path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("strm"))
-            .then(|| bounded_content_digest(path))
-            .flatten();
+        let content_digest = library::strm_content_digest(path);
         (mtime_ms, file_size, content_digest)
     }
 
     /// 已记录版本是否仍能证明当前版本是同一文件。
     ///
-    /// 有内容摘要时以「大小 + 摘要」定身份（STRM 同步改 mtime 不算变化）；否则退化为
-    /// size + 毫秒 mtime。0/0 且无摘要 = 版本未知，绝不视为同一版本。
+    /// `.strm` 有归一化目标摘要时直接以摘要定身份（换域名/端口/空白导致 size 或 mtime
+    /// 变化不算片源变更）；普通文件以 size + 毫秒 mtime 判定。0/0 且无摘要 = 版本未知，
+    /// 绝不视为同一版本。
     pub fn scan_seen_stamp_matches(
         recorded: &(i64, i64, Option<String>),
         current: &(i64, i64, Option<String>),
@@ -37,12 +34,9 @@ impl Store {
         if recorded.0 == 0 && recorded.1 == 0 && recorded.2.is_none() {
             return false;
         }
-        if recorded.1 != current.1 {
-            return false;
-        }
         match (&recorded.2, &current.2) {
             (Some(recorded), Some(observed)) => recorded == observed,
-            (None, None) => recorded.0 == current.0,
+            (None, None) => recorded.1 == current.1 && recorded.0 == current.0,
             // 一侧有摘要、另一侧没有：无法证明是同一版本，按变化处理。
             _ => false,
         }
@@ -162,31 +156,6 @@ fn file_version(path: &Path) -> (i64, i64) {
         }
         Err(_) => (0, 0),
     }
-}
-
-/// `.strm` 内容指纹的读取上限（与 B3 的 64KiB decoded 上限一致）。
-const STRM_DIGEST_LIMIT: usize = 64 * 1024;
-
-/// 前 64KiB 的 FNV-1a 64 指纹：只用于「文件是否变化」的判定，不是安全摘要。
-fn bounded_content_digest(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buffer = [0u8; STRM_DIGEST_LIMIT];
-    let mut filled = 0usize;
-    while filled < buffer.len() {
-        match file.read(&mut buffer[filled..]) {
-            Ok(0) => break,
-            Ok(read) => filled += read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in &buffer[..filled] {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    Some(format!("{filled:08x}:{hash:016x}"))
 }
 
 #[path = "scan_seen/connection.rs"]

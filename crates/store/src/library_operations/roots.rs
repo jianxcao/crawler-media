@@ -249,12 +249,9 @@ fn ensure_root_rows(
             [library],
             |row| row.get(0),
         )?;
-        crate::Store::reassign_files_under_root(
-            tx,
-            library,
-            kind.parse().map_err(StoreError::MediaKind)?,
-            &root.path_key,
-        )?;
+        let parsed_kind = kind.parse().map_err(StoreError::MediaKind)?;
+        crate::Store::reassign_files_under_root(tx, library, parsed_kind, &root.path_key)?;
+        crate::root_ownership_reviews::record_in_tx(tx, parsed_kind, &root.path_key, &display)?;
     }
     Ok(())
 }
@@ -348,13 +345,20 @@ fn prune_unreferenced_roots(
     library: &str,
     requested: &[PreparedRoot],
 ) -> Result<(), StoreError> {
-    let existing: Vec<(String, String)> = {
-        let mut stmt =
-            tx.prepare("SELECT root_id, path_key FROM library_roots WHERE library_id = ?1")?;
-        stmt.query_map(params![library], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let kind: String = tx.query_row(
+        "SELECT kind FROM libraries WHERE library_id = ?1",
+        params![library],
+        |r| r.get(0),
+    )?;
+    let parsed_kind = kind.parse().map_err(StoreError::MediaKind)?;
+    let existing: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT root_id, path_key, display_path FROM library_roots WHERE library_id = ?1",
+        )?;
+        stmt.query_map(params![library], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?
     };
-    for (root_id, key) in existing {
+    for (root_id, key, display) in existing {
         let recorded = crate::path_key::canonical_recorded_key(tx, &key);
         if requested
             .iter()
@@ -376,6 +380,7 @@ fn prune_unreferenced_roots(
                 "DELETE FROM library_roots WHERE root_id = ?1",
                 params![root_id],
             )?;
+            crate::root_ownership_reviews::record_in_tx(tx, parsed_kind, &key, &display)?;
         }
     }
     Ok(())

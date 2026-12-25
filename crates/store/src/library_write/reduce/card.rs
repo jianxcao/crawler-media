@@ -167,7 +167,7 @@ pub(crate) fn counts_of(files: &[FileFact]) -> Counts {
             .resolution_rank
             .max(resolution_rank(file.resolution.as_deref().unwrap_or("")));
         counts.added_ns = match (counts.added_ns, file.added_ns) {
-            (Some(current), Some(candidate)) => Some(current.min(candidate)),
+            (Some(current), Some(candidate)) => Some(current.max(candidate)),
             (None, candidate) => candidate,
             (current, None) => current,
         };

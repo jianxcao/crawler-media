@@ -75,7 +75,7 @@ CREATE TABLE libraries (
  detect_intros INTEGER NOT NULL DEFAULT 0, enable_fingerprint INTEGER NOT NULL DEFAULT 0,
  cover_path TEXT, cover_revision INTEGER NOT NULL DEFAULT 0, match_rules_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(match_rules_json)),
  default_filter_id TEXT, realtime_watch INTEGER NOT NULL DEFAULT 1, generate_thumbnails INTEGER NOT NULL DEFAULT 1,
- extract_chapter_images INTEGER NOT NULL DEFAULT 1, exclude_from_home INTEGER NOT NULL DEFAULT 0, auto_series_collections INTEGER NOT NULL DEFAULT 1,
+ extract_chapter_images INTEGER NOT NULL DEFAULT 0, exclude_from_home INTEGER NOT NULL DEFAULT 0, auto_series_collections INTEGER NOT NULL DEFAULT 1,
  UNIQUE(library_id,kind)
 );
 CREATE UNIQUE INDEX library_default ON libraries(kind) WHERE is_default=1;
@@ -434,6 +434,55 @@ CREATE TABLE library_removal_files (
  PRIMARY KEY(operation_id,file_id)
 );
 CREATE INDEX playback_session_file ON playback_sessions(file_id,user_id,device_id);
+-- Reidentification changes Library ownership before the separate Subscribe database
+-- can revalidate coverage. Keep the original coordinates until that repair commits.
+CREATE TABLE pending_subscribe_coverage_reviews (
+ review_id INTEGER PRIMARY KEY AUTOINCREMENT,
+ file_id TEXT NOT NULL, file_revision INTEGER NOT NULL,
+ media_id TEXT NOT NULL, library_id TEXT NOT NULL,
+ path TEXT NOT NULL, season INTEGER NOT NULL, episode INTEGER NOT NULL,
+ exclude_saved_path INTEGER NOT NULL DEFAULT 1 CHECK(exclude_saved_path IN (0,1)),
+ generation INTEGER NOT NULL DEFAULT 1,
+ ready_at_ms INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(file_id,file_revision,media_id,library_id,path,season,episode),
+ CHECK((season=-1 AND episode=-1) OR (season>=0 AND episode>=0))
+);
+CREATE INDEX subscribe_coverage_review_ready ON pending_subscribe_coverage_reviews(ready_at_ms,review_id);
+CREATE INDEX subscribe_coverage_review_scope ON pending_subscribe_coverage_reviews(media_id,library_id,path,season,episode);
+CREATE TABLE pending_default_library_reviews (
+ kind TEXT PRIMARY KEY, generation TEXT NOT NULL,
+ target_library_id TEXT NOT NULL, after_id TEXT,
+ scan_finished INTEGER NOT NULL DEFAULT 0 CHECK(scan_finished IN (0,1))
+);
+CREATE TABLE default_library_review_retries (
+ kind TEXT NOT NULL, generation TEXT NOT NULL,
+ subscribe_id TEXT NOT NULL, retry_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(kind,generation,subscribe_id)
+);
+CREATE INDEX default_library_review_retries_due ON default_library_review_retries(kind,generation,retry_at_ms,subscribe_id);
+CREATE TABLE pending_root_ownership_reviews (
+ kind TEXT NOT NULL, root_key TEXT NOT NULL, root_path TEXT NOT NULL,
+ generation TEXT NOT NULL, after_id TEXT,
+ scan_finished INTEGER NOT NULL DEFAULT 0 CHECK(scan_finished IN (0,1)),
+ PRIMARY KEY(kind,root_key)
+);
+CREATE TABLE root_ownership_review_retries (
+ kind TEXT NOT NULL, root_key TEXT NOT NULL, generation TEXT NOT NULL,
+ subscribe_id TEXT NOT NULL, retry_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(kind,root_key,generation,subscribe_id)
+);
+CREATE INDEX root_ownership_review_retries_due ON root_ownership_review_retries(kind,root_key,generation,retry_at_ms,subscribe_id);
+CREATE TABLE pending_path_registration_reviews (
+ path_key TEXT PRIMARY KEY NOT NULL,
+ path TEXT NOT NULL,
+ generation INTEGER NOT NULL DEFAULT 1,
+ ready_at_ms INTEGER NOT NULL DEFAULT 0,
+ published_coverage_json TEXT CHECK(published_coverage_json IS NULL OR json_valid(published_coverage_json))
+);
+CREATE INDEX path_registration_review_ready ON pending_path_registration_reviews(ready_at_ms,path_key);
+CREATE INDEX path_registration_review_media
+ ON pending_path_registration_reviews(json_extract(published_coverage_json,'$.media_id'),path_key)
+ WHERE published_coverage_json IS NOT NULL;
 CREATE TABLE pending_file_deletions (
  path TEXT PRIMARY KEY NOT NULL,
  path_key TEXT NOT NULL,
@@ -526,7 +575,7 @@ CREATE TABLE scan_seen (operation_id TEXT NOT NULL,path TEXT NOT NULL,path_key T
 CREATE TABLE probe_jobs (
  id TEXT PRIMARY KEY NOT NULL,kind TEXT NOT NULL,media_id TEXT NOT NULL,season INTEGER,scope_key TEXT NOT NULL,status TEXT NOT NULL,
  total INTEGER NOT NULL,completed INTEGER NOT NULL DEFAULT 0,succeeded INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,partial INTEGER NOT NULL DEFAULT 0,error TEXT,
- created_at_ms INTEGER NOT NULL,started_at_ms INTEGER,finished_at_ms INTEGER,analysis_policy_key TEXT,sampling_mode TEXT
+ created_at_ms INTEGER NOT NULL,started_at_ms INTEGER,finished_at_ms INTEGER,analysis_policy_key TEXT,sampling_mode TEXT,explicit_metadata_retry INTEGER NOT NULL DEFAULT 0,explicit_fingerprint_retry INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX probe_active_scope ON probe_jobs(scope_key) WHERE status IN ('queued','running');
 CREATE INDEX probe_media_created ON probe_jobs(media_id,created_at_ms DESC);
@@ -536,21 +585,45 @@ CREATE TABLE probe_job_units (
  job_id TEXT NOT NULL REFERENCES probe_jobs(id) ON DELETE CASCADE,file_id TEXT NOT NULL,kind TEXT NOT NULL,
  force_fingerprint INTEGER NOT NULL DEFAULT 0,reuse_fingerprint_cache INTEGER NOT NULL DEFAULT 0,overwrite_markers INTEGER NOT NULL DEFAULT 0,
  status TEXT NOT NULL,error TEXT,reuse_media_info_cache INTEGER NOT NULL DEFAULT 0,stage TEXT NOT NULL DEFAULT 'metadata',
+ file_revision INTEGER,source_version TEXT,
  sampling_plan_json TEXT,detection_outcome_json TEXT,
  analysis_context_json TEXT CHECK(analysis_context_json IS NULL OR json_valid(analysis_context_json)),
+ reference_audio_json TEXT CHECK(reference_audio_json IS NULL OR json_valid(reference_audio_json)),
  analysis_claim_token TEXT,analysis_refresh_json TEXT,
  PRIMARY KEY(job_id,file_id)
 );
 CREATE INDEX probe_unit_file ON probe_job_units(file_id,job_id);
+CREATE INDEX probe_unit_file_version ON probe_job_units(file_id,file_revision,source_version);
 CREATE UNIQUE INDEX probe_unit_active ON probe_job_units(file_id) WHERE status IN ('queued','running');
 CREATE INDEX probe_unit_dispatch ON probe_job_units(stage,status,job_id) WHERE status='queued';
 CREATE INDEX probe_unit_status ON probe_job_units(job_id,status);
 CREATE INDEX probe_analysis_season ON probe_job_units(
  json_extract(analysis_context_json,'$.media_id'),json_extract(analysis_context_json,'$.season'),job_id,file_id
 ) WHERE stage='analysis' AND status='queued';
-CREATE TABLE file_probe_obligations (file_id TEXT PRIMARY KEY NOT NULL REFERENCES library_files(file_id) ON DELETE CASCADE,created_at_ms INTEGER NOT NULL,reason TEXT NOT NULL);
+CREATE TABLE file_probe_obligations (file_id TEXT PRIMARY KEY NOT NULL REFERENCES library_files(file_id) ON DELETE CASCADE,created_at_ms INTEGER NOT NULL,reason TEXT NOT NULL,fingerprint_cancelled INTEGER NOT NULL DEFAULT 0 CHECK(fingerprint_cancelled IN (0,1)));
 CREATE INDEX probe_obligation_dispatch ON file_probe_obligations(created_at_ms,file_id);
-CREATE TABLE probe_stage_state (file_id TEXT NOT NULL,context_key TEXT NOT NULL,stage TEXT NOT NULL,status TEXT NOT NULL,failure_count INTEGER NOT NULL DEFAULT 0,next_retry_at_ms INTEGER,error_kind TEXT,error TEXT,active_job_id TEXT,dispatched_until_ms INTEGER,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(file_id,context_key,stage));
+CREATE TABLE auto_fingerprint_obligations (
+    file_id TEXT PRIMARY KEY NOT NULL REFERENCES library_files(file_id) ON DELETE CASCADE,
+    token TEXT NOT NULL,
+    file_revision INTEGER NOT NULL,
+    source_version TEXT NOT NULL,
+    next_retry_at_ms INTEGER NOT NULL
+);
+CREATE INDEX auto_fingerprint_obligation_due ON auto_fingerprint_obligations(next_retry_at_ms,file_id);
+
+CREATE TABLE auto_fingerprint_backfills (
+    library_id TEXT PRIMARY KEY NOT NULL REFERENCES libraries(library_id) ON DELETE CASCADE,
+    generation TEXT NOT NULL,
+    config_revision INTEGER,
+    after_file_id TEXT
+);
+CREATE TABLE auto_fingerprint_backfill_exclusions (
+    library_id TEXT NOT NULL REFERENCES auto_fingerprint_backfills(library_id) ON DELETE CASCADE,
+    file_id TEXT NOT NULL REFERENCES library_files(file_id) ON DELETE CASCADE,
+    PRIMARY KEY (library_id,file_id)
+);
+CREATE INDEX auto_fingerprint_backfill_exclusion_file ON auto_fingerprint_backfill_exclusions(file_id);
+CREATE TABLE probe_stage_state (file_id TEXT NOT NULL,context_key TEXT NOT NULL,stage TEXT NOT NULL,status TEXT NOT NULL,failure_count INTEGER NOT NULL DEFAULT 0,next_retry_at_ms INTEGER,error_kind TEXT,error TEXT,active_job_id TEXT,dispatched_until_ms INTEGER,dispatch_claim_token TEXT,updated_at_ms INTEGER NOT NULL,retry_fingerprint INTEGER NOT NULL DEFAULT 0 CHECK(retry_fingerprint IN (0,1)),retry_target_json TEXT CHECK(retry_target_json IS NULL OR json_valid(retry_target_json)),PRIMARY KEY(file_id,context_key,stage));
 CREATE INDEX probe_stage_active_job ON probe_stage_state(active_job_id) WHERE active_job_id IS NOT NULL;
 CREATE INDEX probe_retry ON probe_stage_state(next_retry_at_ms,file_id,context_key,stage) WHERE status='failed' AND next_retry_at_ms IS NOT NULL AND active_job_id IS NULL;
 CREATE TABLE probe_season_comparison_history (media_id TEXT NOT NULL,season INTEGER NOT NULL,comparison_digest TEXT NOT NULL,published_at_ms INTEGER NOT NULL,PRIMARY KEY(media_id,season));
@@ -632,5 +705,73 @@ CREATE TABLE reference_recovery_cursors(kind TEXT PRIMARY KEY,cursor TEXT NOT NU
 INSERT INTO reference_recovery_cursors VALUES('collection','');
 
 INSERT INTO reference_recovery_cursors VALUES('orphan','');
+INSERT INTO reference_recovery_cursors VALUES('probe.deferred.history','');
 
 CREATE TABLE subscribe_compensation_receipts(generation TEXT PRIMARY KEY NOT NULL,protected INTEGER NOT NULL CHECK(protected IN (0,1)));
+-- Plugin event outbox and per-subscriber delivery state (timestamps in Unix milliseconds).
+CREATE TABLE plugin_event_entity_sequences(
+  entity_type TEXT NOT NULL CHECK(length(entity_type)>0),
+  entity_id TEXT NOT NULL CHECK(length(entity_id)>0),
+  last_sequence INTEGER NOT NULL CHECK(last_sequence>0),
+  PRIMARY KEY(entity_type,entity_id)
+) WITHOUT ROWID;
+
+CREATE TABLE plugin_event_outbox(
+  event_id TEXT PRIMARY KEY NOT NULL CHECK(length(event_id)>0),
+  schema_version INTEGER NOT NULL DEFAULT 1 CHECK(schema_version>0),
+  event_domain TEXT NOT NULL CHECK(length(event_domain)>0),
+  event_kind TEXT NOT NULL CHECK(length(event_kind)>0),
+  entity_type TEXT NOT NULL CHECK(length(entity_type)>0),
+  entity_id TEXT NOT NULL CHECK(length(entity_id)>0),
+  entity_sequence INTEGER NOT NULL CHECK(entity_sequence>0),
+  entity_revision INTEGER NOT NULL DEFAULT 1 CHECK(entity_revision>=0),
+  cause_id TEXT NOT NULL CHECK(length(cause_id)>0),
+  subject TEXT NOT NULL DEFAULT 'system' CHECK(length(subject)>0),
+  site_id TEXT CHECK(site_id IS NULL OR length(site_id)>0),
+  subscribe_id TEXT CHECK(subscribe_id IS NULL OR length(subscribe_id)>0),
+  library_id TEXT CHECK(library_id IS NULL OR length(library_id)>0),
+  handles_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(handles_json) AND json_type(handles_json)='array'),
+  payload_json TEXT NOT NULL CHECK(json_valid(payload_json) AND json_type(payload_json)='object'),
+  occurred_at INTEGER NOT NULL CHECK(occurred_at>=0),
+  fanout_state TEXT NOT NULL DEFAULT 'pending' CHECK(fanout_state IN ('pending','seeded')),
+  created_at INTEGER NOT NULL CHECK(created_at>=0),
+  UNIQUE(entity_type,entity_id,entity_sequence)
+);
+CREATE INDEX plugin_event_outbox_pending_fanout_idx ON plugin_event_outbox(created_at,event_id) WHERE fanout_state='pending';
+CREATE INDEX plugin_event_outbox_created_idx ON plugin_event_outbox(created_at,event_id);
+CREATE INDEX plugin_event_outbox_domain_created_idx ON plugin_event_outbox(event_domain,event_kind,created_at,event_id);
+CREATE INDEX plugin_event_outbox_entity_created_idx ON plugin_event_outbox(entity_type,entity_id,created_at,event_id);
+
+CREATE TABLE plugin_event_deliveries(
+  event_id TEXT NOT NULL REFERENCES plugin_event_outbox(event_id) ON DELETE CASCADE,
+  plugin_id TEXT NOT NULL CHECK(length(plugin_id)>0),
+  entity_type TEXT NOT NULL CHECK(length(entity_type)>0),
+  entity_id TEXT NOT NULL CHECK(length(entity_id)>0),
+  entity_sequence INTEGER NOT NULL CHECK(entity_sequence>0),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivering','delivered','dead_letter')),
+  attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count>=0),
+  next_attempt_at INTEGER NOT NULL CHECK(next_attempt_at>=0),
+  claimed_at INTEGER CHECK(claimed_at IS NULL OR claimed_at>=0),
+  lease_until INTEGER CHECK(lease_until IS NULL OR lease_until>=0),
+  claim_nonce TEXT CHECK(claim_nonce IS NULL OR length(claim_nonce)>0),
+  last_error TEXT,
+  component_state_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(component_state_json) AND json_type(component_state_json)='object'),
+  delivered_at INTEGER CHECK(delivered_at IS NULL OR delivered_at>=0),
+  dead_lettered_at INTEGER CHECK(dead_lettered_at IS NULL OR dead_lettered_at>=0),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+  created_at INTEGER NOT NULL CHECK(created_at>=0),
+  updated_at INTEGER NOT NULL CHECK(updated_at>=0),
+  PRIMARY KEY(event_id,plugin_id),
+  CHECK((status='delivering')=(claimed_at IS NOT NULL)),
+  CHECK((status='delivering')=(lease_until IS NOT NULL)),
+  CHECK((status='delivering')=(claim_nonce IS NOT NULL)),
+  CHECK(status!='delivering' OR (attempt_count>0 AND lease_until>=claimed_at)),
+  CHECK((status='delivered')=(delivered_at IS NOT NULL)),
+  CHECK((status='dead_letter')=(dead_lettered_at IS NOT NULL)),
+  CHECK(status!='dead_letter' OR (last_error IS NOT NULL AND length(last_error)>0))
+);
+CREATE INDEX plugin_event_deliveries_due_idx ON plugin_event_deliveries(next_attempt_at,event_id,plugin_id) WHERE status='pending';
+CREATE INDEX plugin_event_deliveries_lease_idx ON plugin_event_deliveries(lease_until,event_id,plugin_id) WHERE status='delivering';
+CREATE INDEX plugin_event_deliveries_entity_order_idx ON plugin_event_deliveries(plugin_id,entity_type,entity_id,entity_sequence) WHERE status IN ('pending','delivering');
+CREATE INDEX plugin_event_deliveries_dead_letter_idx ON plugin_event_deliveries(dead_lettered_at DESC,event_id,plugin_id) WHERE status='dead_letter';
+CREATE INDEX plugin_event_deliveries_plugin_status_idx ON plugin_event_deliveries(plugin_id,status,updated_at DESC,event_id);

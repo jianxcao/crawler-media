@@ -190,9 +190,51 @@ fn terminate_bound_playback(
     Ok(ended)
 }
 
+/// Record a file's current `display_path` and (when published) its unit coverage
+/// into `pending_path_registration_reviews` inside the Library write transaction.
+pub(crate) fn record_current_file_in_tx(
+    tx: &Connection,
+    file_id: LedgerId,
+) -> Result<(), StoreError> {
+    let id = file_id.to_string();
+    let file_row: Option<(String, String, String, String)> = tx
+        .query_row(
+            "SELECT display_path, media_id, library_id, publication_state
+               FROM library_files WHERE file_id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    if let Some((display_path, media_id_raw, library_id_raw, publication_state)) = file_row {
+        let coverage = (publication_state == "published")
+            .then(|| -> Result<_, StoreError> {
+                let media_id = media_id_raw.parse()?;
+                let library_id = library_id_raw.parse()?;
+                let units = super::reduce_incremental::read_file_units(tx, &id)?
+                    .into_iter()
+                    .map(|(season, episode)| domain::UnitKey::new(season, episode))
+                    .collect();
+                Ok(crate::path_registration_reviews::PublishedCoverage {
+                    file_id,
+                    media_id,
+                    library_id,
+                    units,
+                })
+            })
+            .transpose()?;
+        crate::path_registration_reviews::record_in_tx(tx, &display_path, coverage.as_ref())?;
+    }
+    Ok(())
+}
+
 /// Point the file row and its unit coverage at the new Media. `library_id` never changes,
 /// so the Library-level foreign keys stay satisfied.
-fn move_file_ownership(tx: &Connection, file_id: LedgerId, to: MediaId) -> Result<(), StoreError> {
+pub(crate) fn move_file_ownership(
+    tx: &Connection,
+    file_id: LedgerId,
+    to: MediaId,
+) -> Result<(), StoreError> {
+    crate::subscribe_coverage_reviews::record_in_tx(tx, file_id, true)?;
     let id = file_id.to_string();
     let target = to.to_string();
     tx.execute(
@@ -203,7 +245,12 @@ fn move_file_ownership(tx: &Connection, file_id: LedgerId, to: MediaId) -> Resul
         "UPDATE library_file_units SET media_id = ?2 WHERE file_id = ?1",
         params![id, target],
     )?;
-    Ok(())
+    record_current_file_in_tx(tx, file_id)?;
+    super::source::cancel_stale_probe_work(
+        tx,
+        &id,
+        crate::probe_tasks::ProbeFileChange::MediaChanged,
+    )
 }
 
 #[path = "reassign/connection.rs"]

@@ -18,7 +18,7 @@ impl Fixture {
         let store = Store::open(temp.path().join("data")).unwrap();
         let root = temp.path().join("media");
         std::fs::create_dir(&root).unwrap();
-        store
+        let library = store
             .create_library(
                 MediaKind::Movie,
                 "Films",
@@ -27,6 +27,9 @@ impl Fixture {
                 true,
                 &[],
             )
+            .unwrap();
+        store
+            .set_library_switch_settings(&library.id, None, None, Some(true), None, None)
             .unwrap();
         let media = Media {
             id: MediaId::new(),

@@ -3,6 +3,8 @@
 
 #[path = "borrowed_root_aliases.rs"]
 mod borrowed_root_aliases;
+#[path = "catalog_refresh_candidates.rs"]
+mod catalog_refresh_candidates;
 #[path = "chapter_frame_tasks.rs"]
 mod chapter_frame_tasks;
 #[path = "configuration_result_cas.rs"]
@@ -47,6 +49,8 @@ mod media_merge_snapshots;
 mod metadata_adoption_compose;
 #[path = "nfo_export_work.rs"]
 mod nfo_export_work;
+#[path = "notification_channels.rs"]
+mod notification_channels;
 #[path = "open.rs"]
 mod open;
 #[path = "page_validate.rs"]
@@ -63,6 +67,14 @@ mod playback_event_watch_time;
 mod playback_scope;
 #[path = "playback_view_pages.rs"]
 mod playback_view_pages;
+#[path = "plugin_confirmed_effects.rs"]
+mod plugin_confirmed_effects;
+#[path = "plugin_quota.rs"]
+mod plugin_quota;
+#[path = "plugin_scoped_results.rs"]
+mod plugin_scoped_results;
+#[path = "plugin_staged_install.rs"]
+mod plugin_staged_install;
 #[path = "probe_counter_transitions.rs"]
 mod probe_counter_transitions;
 #[path = "probe_publication.rs"]

@@ -96,6 +96,7 @@ fn admitted_capture_owns_receipt_without_relaxing_timed_retry_admission() {
         store
             .library_write(|db| db.claim_admitted_capture_stage(&key, job, 1))
             .unwrap()
+            .is_claimed()
     };
     assert!(!claim("not-admitted"));
     assert!(
@@ -117,6 +118,9 @@ fn admitted_capture_owns_receipt_without_relaxing_timed_retry_admission() {
             )
             .unwrap()
     );
+    store
+        .library_write(|db| db.mark_explicit_fingerprint_retry("explicit"))
+        .unwrap();
     assert!(
         store
             .start_probe_unit("explicit", &ledger, store::ProbeDispatchStage::Metadata)
@@ -151,8 +155,165 @@ fn admitted_capture_owns_receipt_without_relaxing_timed_retry_admission() {
     );
     let stage = store.get_probe_stage(&key).unwrap().unwrap();
     assert_eq!(stage.status, ProbeStageStatus::Succeeded);
-    assert_eq!(stage.failure_count, 1);
+    assert_eq!(stage.failure_count, 0);
     assert_eq!(stage.next_retry_at_ms, None);
+}
+
+#[test]
+fn superseding_recovered_capture_releases_its_stage() {
+    check_capture_retirement(|store, ledger| {
+        let retired = store
+            .library_write(|db| {
+                db.cancel_dormant_queued_units_for_ledgers_scoped(
+                    &[ledger.to_owned()],
+                    &Default::default(),
+                    false,
+                    "superseded",
+                )
+            })
+            .unwrap();
+        assert_eq!(retired, vec![("old".into(), ledger.to_owned())]);
+    });
+}
+
+#[test]
+fn bulk_cancel_releases_recovered_capture_stage() {
+    check_capture_retirement(|store, _| {
+        assert_eq!(
+            store
+                .cancel_fingerprint_probe_work(&Default::default(), "cancelled")
+                .unwrap()
+                .cancelled_units,
+            1
+        );
+    });
+}
+
+#[test]
+fn cancelling_unit_releases_recovered_capture_stage() {
+    check_capture_retirement(|store, ledger| {
+        store
+            .cancel_probe_unit("old", ledger, "file_missing")
+            .unwrap();
+    });
+}
+
+#[test]
+fn cancelling_job_releases_recovered_capture_stage() {
+    check_capture_retirement(|store, _| {
+        store.cancel_probe_job("old", "cancelled").unwrap();
+    });
+}
+
+#[test]
+fn missing_then_restored_source_releases_recovered_capture_stage() {
+    check_capture_retirement(|store, ledger| {
+        let id = ledger.parse().unwrap();
+        let observe = |presence, missing_at, now| {
+            let file = store.file_coverage_by_id(id).unwrap().unwrap();
+            store
+                .apply_ledger_presence(
+                    &[store::LedgerPresenceObservation {
+                        path_key: file.path_key.clone(),
+                        file,
+                        presence,
+                        missing_at,
+                        observed_source: None,
+                    }],
+                    store::LedgerPresenceMode::Verify,
+                    now,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            observe(domain::FilePresence::Missing, None, 1200).missing,
+            1
+        );
+        assert_eq!(
+            observe(domain::FilePresence::Present, Some(1200), 1300).restored,
+            1
+        );
+    });
+}
+
+#[test]
+fn disabling_optional_detection_releases_recovered_capture_stage() {
+    for settings in [(false, true), (true, false)] {
+        check_capture_retirement(|store, ledger| {
+            let file = store
+                .file_coverage_by_id(ledger.parse().unwrap())
+                .unwrap()
+                .unwrap();
+            let library = file.file.library_id.to_string();
+            store
+                .set_library_intro_settings(&library, settings.0, settings.1)
+                .unwrap();
+            store
+                .set_library_intro_settings(&library, true, true)
+                .unwrap();
+        });
+    }
+}
+
+fn check_capture_retirement(cancel: impl FnOnce(&Store, &str)) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (media, row) = create_test_media_and_ledger(&store, "restart.strm");
+    let ledger = row.file_id.unwrap().to_string();
+    let key = ProbeStageKey {
+        ledger_id: ledger.clone(),
+        context_key: "capture".into(),
+        stage: ProbeStage::Intro,
+    };
+    let start = |job: &str| {
+        assert!(
+            store
+                .create_probe_job(
+                    job,
+                    "fingerprint_probe",
+                    &media.id.to_string(),
+                    Some(1),
+                    "scope",
+                    &[ProbeJobUnitSpec {
+                        ledger_id: &ledger,
+                        kind: "tv",
+                        force_fingerprint: true,
+                        reuse_fingerprint_cache: true,
+                        overwrite_markers: false,
+                        reuse_media_info_cache: true,
+                    }],
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .start_probe_unit(job, &ledger, store::ProbeDispatchStage::Fingerprint)
+                .unwrap()
+        );
+        assert!(
+            store
+                .library_write(|db| db.claim_admitted_capture_stage(&key, job, 1000))
+                .unwrap()
+                .is_claimed()
+        );
+    };
+    start("old");
+    store.reset_running_probe_units().unwrap();
+    cancel(&store, &ledger);
+    let stage = store.get_probe_stage(&key).unwrap().unwrap();
+    assert_eq!(stage.status, ProbeStageStatus::Cancelled);
+    assert!(stage.active_job_id.is_none());
+    start("new");
+    assert!(
+        !store
+            .finish_probe_stage(&key, "old", &ProbeStageCompletion::Succeeded, 2000)
+            .unwrap()
+    );
+    assert!(
+        store
+            .finish_probe_stage(&key, "new", &ProbeStageCompletion::Succeeded, 2000)
+            .unwrap()
+    );
 }
 
 #[test]
@@ -397,4 +558,178 @@ fn current_database_reopens_without_losing_probe_jobs() {
     let job = reopened.get_probe_job(job_id).unwrap().unwrap();
     assert_eq!(job.id, job_id);
     assert_eq!(job.status, "queued");
+}
+
+#[test]
+fn round35_pause_filter_does_not_lease_or_limit_out_earlier_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (_first, a) = create_test_media_and_ledger(&store, "round35-metadata.strm");
+    let (_second, b) = create_test_media_and_ledger(&store, "round35-outro.strm");
+    let metadata = ProbeStageKey {
+        ledger_id: a.file_id.unwrap().to_string(),
+        context_key: "metadata-fixture".into(),
+        stage: ProbeStage::Metadata,
+    };
+    let outro = ProbeStageKey {
+        ledger_id: b.file_id.unwrap().to_string(),
+        context_key: "outro-fixture".into(),
+        stage: ProbeStage::Outro,
+    };
+    for (key, now) in [(&metadata, 1_000_000), (&outro, 1_000_001)] {
+        assert!(store.claim_probe_stage(key, "first", now).unwrap());
+        assert!(
+            store
+                .finish_probe_stage(
+                    key,
+                    "first",
+                    &ProbeStageCompletion::Failed {
+                        error_kind: "fixture".into(),
+                        error: "synthetic failure".into(),
+                    },
+                    now
+                )
+                .unwrap()
+        );
+    }
+    let now = 1_060_001;
+    assert!(
+        store
+            .claim_due_probe_stages_for_queues(now, 600_000, 1, false, false, None)
+            .unwrap()
+            .is_empty()
+    );
+    let claimed = store
+        .claim_due_probe_stages_for_queues(now, 600_000, 1, false, true, None)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].key, outro);
+    let claimed = store
+        .claim_due_probe_stages_for_queues(now, 600_000, 1, true, false, None)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].key, metadata);
+}
+
+#[test]
+fn round35_only_an_explicit_running_metadata_job_can_fail_before_its_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (media, fixture) = create_test_media_and_ledger(&store, "round35-early-failure.strm");
+    let id = fixture.file_id.unwrap();
+    let row = store.file_coverage_by_id(id).unwrap().unwrap();
+    let key = ProbeStageKey {
+        ledger_id: id.to_string(),
+        context_key: row.file.version.source_version,
+        stage: ProbeStage::Metadata,
+    };
+    let failed = ProbeStageCompletion::Failed {
+        error_kind: "fixture".into(),
+        error: "synthetic failure".into(),
+    };
+    assert!(store.claim_probe_stage(&key, "first", 1_000_000).unwrap());
+    assert!(
+        store
+            .finish_probe_stage(&key, "first", &failed, 1_000_000)
+            .unwrap()
+    );
+    store
+        .library_write(|db| {
+            assert!(db.create_probe_job(
+                "current",
+                "media_probe",
+                &media.id.to_string(),
+                Some(1),
+                "round35-explicit-fixture",
+                &[ProbeJobUnitSpec {
+                    ledger_id: &key.ledger_id,
+                    kind: "tv",
+                    force_fingerprint: false,
+                    reuse_fingerprint_cache: true,
+                    overwrite_markers: false,
+                    reuse_media_info_cache: true,
+                }],
+            )?);
+            assert!(db.start_probe_unit(
+                "current",
+                &key.ledger_id,
+                store::ProbeDispatchStage::Metadata
+            )?);
+            assert!(!db.claim_metadata_failure(&key, "current", 1_000_001)?);
+            assert_eq!(db.get_probe_stage(&key)?.unwrap().failure_count, 1);
+            db.mark_explicit_metadata_retry("current")?;
+            assert!(!db.claim_metadata_failure(&key, "wrong-job", 1_000_001)?);
+            assert!(db.claim_metadata_failure(&key, "current", 1_000_001)?);
+            assert!(db.finish_probe_stage(&key, "current", &failed, 1_000_001)?);
+            assert_eq!(db.get_probe_stage(&key)?.unwrap().failure_count, 2);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn retry_cursor_does_not_repeat_same_deadline_stages_after_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (_, row) = create_test_media_and_ledger(&store, "retry-cursor.strm");
+    let id = row.file_id.unwrap().to_string();
+    let key = |context: &str, stage| ProbeStageKey {
+        ledger_id: id.clone(),
+        context_key: context.into(),
+        stage,
+    };
+    let expected = [
+        key("a", ProbeStage::Intro),
+        key("a", ProbeStage::Outro),
+        key("b", ProbeStage::Metadata),
+    ];
+    let at = 1_000_000;
+    let now = at + 60_000;
+    for stage in &expected {
+        assert!(store.claim_probe_stage(stage, "failed", at).unwrap());
+        assert!(
+            store
+                .finish_probe_stage(
+                    stage,
+                    "failed",
+                    &ProbeStageCompletion::Failed {
+                        error_kind: "fixture".into(),
+                        error: "synthetic".into()
+                    },
+                    at,
+                )
+                .unwrap()
+        );
+    }
+
+    let mut after = None;
+    for expected in expected {
+        let page = store
+            .claim_due_probe_stages_for_queues(now, 600_000, 1, true, true, after.as_ref())
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].key, expected);
+        let token = page[0].dispatch_claim_token.clone().unwrap();
+        assert!(
+            store
+                .library_write(|db| db.finish_due_probe_stage_claim(
+                    &expected,
+                    now + 600_000,
+                    page[0].retry_fingerprint,
+                    &token,
+                    false
+                ))
+                .unwrap()
+        );
+        after = Some(store::ProbeRetryCursor {
+            next_retry_at_ms: now,
+            key: expected,
+        });
+    }
+    assert!(
+        store
+            .claim_due_probe_stages_for_queues(now, 600_000, 1, true, true, after.as_ref())
+            .unwrap()
+            .is_empty()
+    );
 }

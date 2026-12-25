@@ -63,6 +63,36 @@ impl Store {
         self.with_library_read(|db| db.list_fingerprint_attempts_for_job(job_id))
     }
 
+    /// All attempts count toward the capture budget, including interrupted
+    /// tries. Keep duplicates: the caller deduplicates only distinct windows.
+    pub fn fingerprint_attempt_windows_for_target(
+        &self,
+        job_id: &str,
+        file_id: &str,
+        kind: &str,
+    ) -> Result<Vec<(i64, i64)>, StoreError> {
+        self.with_library_read(|db| {
+            db.fingerprint_attempt_windows_for_target(job_id, file_id, kind)
+        })
+    }
+
+    pub fn list_recent_library_fingerprint_attempts(
+        &self,
+        library_id: domain::LibraryId,
+        limit: usize,
+    ) -> Result<Vec<StoredFingerprintAttempt>, StoreError> {
+        self.with_library_read(|db| db.list_recent_library_fingerprint_attempts(library_id, limit))
+    }
+
+    pub fn list_season_fingerprint_attempts(
+        &self,
+        media_id: domain::MediaId,
+        season: u32,
+        limit: usize,
+    ) -> Result<Vec<StoredFingerprintAttempt>, StoreError> {
+        self.with_library_read(|db| db.list_season_fingerprint_attempts(media_id, season, limit))
+    }
+
     pub fn get_fingerprint_attempt(
         &self,
         attempt_id: &str,

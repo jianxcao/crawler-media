@@ -145,15 +145,37 @@ fn finalize(tx: &rusqlite::Connection, id: &str, library: &str) -> Result<(), St
     }
     tx.execute("DELETE FROM library_roots WHERE library_id=?1", [library])?;
     tx.execute("DELETE FROM libraries WHERE library_id=?1", [library])?;
-    tx.execute(
-        "UPDATE libraries SET is_default=1 WHERE library_id IN (
-         SELECT l.library_id FROM libraries l WHERE NOT EXISTS
-         (SELECT 1 FROM libraries d WHERE d.kind=l.kind AND d.is_default=1)
-         AND NOT EXISTS (SELECT 1 FROM library_removals r WHERE r.library_id=l.library_id AND r.state<>'succeeded')
-         AND l.library_id=(SELECT c.library_id FROM libraries c WHERE c.kind=l.kind
-         AND NOT EXISTS (SELECT 1 FROM library_removals r WHERE r.library_id=c.library_id AND r.state<>'succeeded')
-         ORDER BY c.sort_order,c.library_id LIMIT 1))",[],
-    )?;
+    let promoted: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "UPDATE libraries SET is_default=1 WHERE library_id IN (
+             SELECT l.library_id FROM libraries l WHERE NOT EXISTS
+             (SELECT 1 FROM libraries d WHERE d.kind=l.kind AND d.is_default=1)
+             AND NOT EXISTS (SELECT 1 FROM library_removals r WHERE r.library_id=l.library_id AND r.state<>'succeeded')
+             AND l.library_id=(SELECT c.library_id FROM libraries c WHERE c.kind=l.kind
+             AND NOT EXISTS (SELECT 1 FROM library_removals r WHERE r.library_id=c.library_id AND r.state<>'succeeded')
+             ORDER BY c.sort_order,c.library_id LIMIT 1))
+             RETURNING kind, library_id",
+        )?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (kind, target_library_id) in promoted {
+        tx.execute(
+            "INSERT INTO pending_default_library_reviews
+                 (kind, generation, target_library_id, after_id, scan_finished)
+             VALUES (?1, ?2, ?3, NULL, 0)
+             ON CONFLICT(kind) DO UPDATE SET
+                 generation = excluded.generation,
+                 target_library_id = excluded.target_library_id,
+                 after_id = NULL,
+                 scan_finished = 0",
+            params![kind, uuid::Uuid::new_v4().to_string(), target_library_id],
+        )?;
+        tx.execute(
+            "DELETE FROM default_library_review_retries WHERE kind = ?1",
+            params![kind],
+        )?;
+    }
     tx.execute("UPDATE library_removals SET state='succeeded',error=NULL,updated_at_ms=?2 WHERE operation_id=?1",params![id,crate::unix_now()*1000])?;
     Ok(())
 }

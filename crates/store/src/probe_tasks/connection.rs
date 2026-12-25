@@ -31,6 +31,28 @@ impl crate::LibraryConnection<'_> {
         scope_key: &str,
         units: &[ProbeJobUnitSpec<'_>],
     ) -> Result<bool, StoreError> {
+        self.create_probe_job_at_stage(
+            id,
+            kind,
+            media_id,
+            season,
+            scope_key,
+            units,
+            super::super::ProbeDispatchStage::for_job_kind(kind),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_probe_job_at_stage(
+        &self,
+        id: &str,
+        kind: &str,
+        media_id: &str,
+        season: Option<u32>,
+        scope_key: &str,
+        units: &[ProbeJobUnitSpec<'_>],
+        initial_stage: super::super::ProbeDispatchStage,
+    ) -> Result<bool, StoreError> {
         if units.is_empty() {
             return Ok(false);
         }
@@ -41,11 +63,9 @@ impl crate::LibraryConnection<'_> {
         let created = (|| -> Result<bool, StoreError> {
             if matches!(kind, "fingerprint_probe" | "marker_refresh") {
                 for unit in units {
-                    if !optional::file_accepts_optional_work(
-                        &tx,
-                        unit.ledger_id,
-                        kind == "fingerprint_probe",
-                    )? {
+                    let automatic =
+                        kind == "fingerprint_probe" && !unit.is_explicit_marker_detection();
+                    if !optional::file_accepts_optional_work(&tx, unit.ledger_id, automatic)? {
                         return Ok(false);
                     }
                 }
@@ -71,12 +91,25 @@ impl crate::LibraryConnection<'_> {
                 return Err(error.into());
             }
             for unit in units {
+                let file_version: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT file_revision, source_version FROM library_files
+                         WHERE file_id = ?1 AND (?2 <> 'marker_refresh' OR media_id = ?3)",
+                        params![unit.ledger_id, kind, media_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let (file_revision, source_version) = match file_version {
+                    Some((rev, sv)) => (Some(rev), Some(sv)),
+                    None if kind == "marker_refresh" => return Ok(false),
+                    None => (None, None),
+                };
                 if let Err(error) = tx.execute(
                     "INSERT INTO probe_job_units (
                          job_id, file_id, kind, force_fingerprint,
                          reuse_fingerprint_cache, overwrite_markers, status,
-                         reuse_media_info_cache, stage
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8)",
+                         reuse_media_info_cache, stage, file_revision, source_version
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10)",
                     params![
                         id,
                         unit.ledger_id,
@@ -85,13 +118,20 @@ impl crate::LibraryConnection<'_> {
                         unit.reuse_fingerprint_cache,
                         unit.overwrite_markers,
                         unit.reuse_media_info_cache,
-                        super::super::ProbeDispatchStage::for_job_kind(kind).as_str(),
+                        initial_stage.as_str(),
+                        file_revision,
+                        source_version,
                     ],
                 ) {
                     if is_constraint(&error) {
                         return Ok(false);
                     }
                     return Err(error.into());
+                }
+                let metadata_only =
+                    kind == "media_probe" && !unit.force_fingerprint && !unit.overwrite_markers;
+                if !metadata_only {
+                    crate::probe_analysis::deferred::forget(&tx, unit.ledger_id)?;
                 }
             }
             Ok(true)
@@ -306,52 +346,6 @@ impl crate::LibraryConnection<'_> {
         Ok(changed > 0)
     }
 
-    pub fn complete_media_probe_and_enqueue_fingerprint(
-        &self,
-        job_id: &str,
-        ledger_id: &str,
-        fingerprint_job_id: &str,
-    ) -> Result<bool, StoreError> {
-        let tx = crate::write_tx(self.library)?;
-        let changed = tx.execute(
-            "UPDATE probe_job_units SET status = 'succeeded'
-             WHERE job_id = ?1 AND file_id = ?2 AND status = 'running' AND stage = 'metadata'
-               AND EXISTS (SELECT 1 FROM probe_jobs WHERE id = ?1 AND kind = 'media_probe'
-                   AND total = 1 AND status IN ('queued', 'running'))
-               AND EXISTS (SELECT 1 FROM library_files WHERE file_id = ?2 AND missing_at IS NULL)",
-            params![job_id, ledger_id],
-        )?;
-        if changed == 0 {
-            return Ok(false);
-        }
-        let now = now_ms();
-        tx.execute(
-            "UPDATE probe_jobs SET status = 'succeeded', completed = 1, succeeded = 1,
-                    finished_at_ms = ?2 WHERE id = ?1",
-            params![job_id, now],
-        )?;
-        if !optional::file_accepts_optional_work(&tx, ledger_id, true)? {
-            tx.commit()?;
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO probe_jobs (id, kind, media_id, season, scope_key, status, total, created_at_ms)
-             SELECT ?2, 'fingerprint_probe', media_id, season, scope_key, 'queued', 1, ?3
-             FROM probe_jobs WHERE id = ?1",
-            params![job_id, fingerprint_job_id, now],
-        )?;
-        tx.execute(
-            "INSERT INTO probe_job_units (job_id, file_id, kind, force_fingerprint,
-                 reuse_fingerprint_cache, overwrite_markers, status, reuse_media_info_cache, stage)
-             SELECT ?3, file_id, kind, 1, reuse_fingerprint_cache, overwrite_markers,
-                    'queued', reuse_media_info_cache, 'fingerprint'
-             FROM probe_job_units WHERE job_id = ?1 AND file_id = ?2",
-            params![job_id, ledger_id, fingerprint_job_id],
-        )?;
-        tx.commit()?;
-        Ok(true)
-    }
-
     pub fn put_probe_sampling_plan(
         &self,
         job_id: &str,
@@ -360,7 +354,7 @@ impl crate::LibraryConnection<'_> {
     ) -> Result<bool, StoreError> {
         let changed = self.library.execute(
             "UPDATE probe_job_units SET sampling_plan_json = ?3
-             WHERE job_id = ?1 AND file_id = ?2",
+             WHERE job_id = ?1 AND file_id = ?2 AND status IN ('queued','running')",
             params![job_id, ledger_id, sampling_plan_json],
         )?;
         Ok(changed > 0)
@@ -374,7 +368,7 @@ impl crate::LibraryConnection<'_> {
     ) -> Result<bool, StoreError> {
         let changed = self.library.execute(
             "UPDATE probe_job_units SET detection_outcome_json = ?3
-             WHERE job_id = ?1 AND file_id = ?2",
+             WHERE job_id = ?1 AND file_id = ?2 AND status IN ('queued','running')",
             params![job_id, ledger_id, detection_outcome_json],
         )?;
         Ok(changed > 0)
@@ -408,16 +402,23 @@ impl crate::LibraryConnection<'_> {
 
     pub fn cancel_probe_job(&self, job_id: &str, reason: &str) -> Result<(), StoreError> {
         let tx = crate::write_tx(self.library)?;
-        tx.execute(
-            "UPDATE probe_job_units SET status = 'cancelled', error = ?2
-             WHERE job_id = ?1 AND status IN ('queued', 'running')
-             AND EXISTS (SELECT 1 FROM probe_jobs WHERE id = ?1 AND status IN ('queued', 'running'))",
-            params![job_id, reason],
-        )?;
+        let now = now_ms();
+        let cancelled = tx
+            .prepare(
+                "UPDATE probe_job_units SET status='cancelled', error=?2, analysis_claim_token=NULL
+                 WHERE job_id=?1 AND status IN ('queued','running')
+                 AND EXISTS (SELECT 1 FROM probe_jobs WHERE id=?1 AND status IN ('queued','running'))
+                 RETURNING file_id",
+            )?
+            .query_map(params![job_id, reason], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for file in cancelled {
+            fingerprint_control::cancel_stage_state_for_unit(&tx, &file, job_id, reason, now)?;
+        }
         tx.execute(
             "UPDATE probe_jobs SET status = 'cancelled', error = ?2, finished_at_ms = ?3
              WHERE id = ?1 AND status IN ('queued', 'running')",
-            params![job_id, reason, now_ms()],
+            params![job_id, reason, now],
         )?;
         counters::reconcile_counts_in_transaction(&tx, job_id)?;
         let files = tx
@@ -532,6 +533,48 @@ impl crate::LibraryConnection<'_> {
                    AND (season = ?2 OR season IS NULL)
                  ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
                 params![media_id, season],
+                map_probe_job,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn latest_marker_refresh_for_library_season(
+        &self,
+        library_id: domain::LibraryId,
+        media_id: &str,
+        season: u32,
+    ) -> Result<Option<ProbeJob>, StoreError> {
+        self.library
+            .query_row(
+                "SELECT j.id, j.kind, j.media_id, j.season, j.status, j.total, j.completed,
+                        j.succeeded, j.failed, j.partial, j.error, j.created_at_ms,
+                        j.started_at_ms, j.finished_at_ms
+                 FROM probe_jobs j
+                 WHERE j.kind = 'marker_refresh'
+                   AND j.media_id = ?1
+                   AND EXISTS (SELECT 1 FROM probe_job_units u WHERE u.job_id = j.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM probe_job_units u
+                       LEFT JOIN library_files f ON f.file_id = u.file_id
+                       WHERE u.job_id = j.id AND (f.library_id IS NULL OR f.library_id <> ?3)
+                   )
+                   AND (
+                       j.season = ?2
+                       OR (
+                           j.season IS NULL
+                           AND EXISTS (
+                               SELECT 1 FROM probe_job_units u
+                               JOIN library_file_units fu ON fu.file_id = u.file_id
+                               WHERE u.job_id = j.id
+                                 AND (fu.season = ?2 OR (fu.season = -1 AND ?2 = 1))
+                           )
+                       )
+                   )
+                 ORDER BY (j.status IN ('queued', 'running')) DESC,
+                          j.created_at_ms DESC, j.rowid DESC
+                 LIMIT 1",
+                params![media_id, season, library_id.to_string()],
                 map_probe_job,
             )
             .optional()

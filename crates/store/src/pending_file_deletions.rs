@@ -217,8 +217,12 @@ impl Store {
     }
 
     /// Complete only this generation, atomically removing its file facts and intent.
+    /// Returns the deleted `LedgerId` only when the matching file row was removed.
     /// The persisted key keeps recovery independent of the current root registry.
-    pub fn complete_file_deletion(&self, entry: &QueuedFileDeletion) -> Result<(), StoreError> {
+    pub fn complete_file_deletion(
+        &self,
+        entry: &QueuedFileDeletion,
+    ) -> Result<Option<domain::LedgerId>, StoreError> {
         self.with_library_write(|library| library.complete_file_deletion_with_references(entry))
     }
 }

@@ -3,8 +3,10 @@ use rusqlite::{OptionalExtension, params};
 
 pub(crate) mod alias;
 mod batch;
+mod catalog_refresh;
 mod retired;
 pub use alias::MEDIA_SELECT;
+pub use catalog_refresh::CatalogRefreshCandidate;
 
 use crate::maps::{aliases_json, map_media};
 use crate::{Store, StoreError};

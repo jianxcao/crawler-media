@@ -86,7 +86,7 @@ fn current_subscribe_definition_reopens_idempotently() {
             actual["subscribe"],
             store::schema::layout::SUBSCRIBE_USER_VERSION
         );
-        assert_eq!(actual["app"], 1);
+        assert_eq!(actual["app"], store::schema::layout::APP_USER_VERSION);
         assert_eq!(actual["cache"], 1);
         assert_eq!(
             actual["library"],
@@ -230,12 +230,14 @@ fn unknown_object_is_rejected() {
     }
     set_user_version(&app, 7);
     match Store::open(tmp.path()) {
-        Err(store::StoreError::Invalid(message)) => assert!(
+        Err(store::StoreError::LayoutMismatch(message)) => assert!(
             message.contains("app database layout mismatch"),
             "app refusals report the mismatch: {message}"
         ),
         other => {
-            panic!("expected StoreError::Invalid for a foreign app user_version, got {other:?}")
+            panic!(
+                "expected StoreError::LayoutMismatch for a foreign app user_version, got {other:?}"
+            )
         }
     }
 

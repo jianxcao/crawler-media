@@ -32,7 +32,7 @@ impl Store {
             (
                 "app",
                 schema::layout::APP_APPLICATION_ID,
-                schema::layout::V1_USER_VERSION,
+                schema::layout::APP_USER_VERSION,
                 schema::layout::APP_DDL,
             ),
             (
@@ -153,7 +153,7 @@ fn validate_app_reader(conn: &Connection) -> Result<(), StoreError> {
         "app",
         conn,
         schema::layout::APP_APPLICATION_ID,
-        schema::layout::V1_USER_VERSION,
+        schema::layout::APP_USER_VERSION,
     )
 }
 fn validate_subscribe_reader(conn: &Connection) -> Result<(), StoreError> {
@@ -452,6 +452,59 @@ impl crate::writers::App<'_> {
             .app
             .execute("DELETE FROM settings WHERE key = ?1", params![key])?;
         Ok(changed > 0)
+    }
+
+    pub fn delete_setting_if_value(
+        &self,
+        key: &str,
+        expected_value: &str,
+    ) -> Result<bool, StoreError> {
+        if matches!(
+            key,
+            "metadata.language" | "transfer.settings" | "metadata.scrape"
+        ) {
+            return Err(StoreError::Invalid(
+                "use dedicated Library configuration".into(),
+            ));
+        }
+        let changed = self.app.execute(
+            "DELETE FROM settings WHERE key = ?1 AND value = ?2",
+            params![key, expected_value],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically claim a completion notice marker for `token` in one App write
+    /// transaction. Returns `false` only when the exact same round `token` is
+    /// already recorded. Uses `ON CONFLICT DO UPDATE` so SQLite `BEFORE INSERT`
+    /// and `BEFORE UPDATE` triggers fire accurately.
+    pub fn claim_completion_notice(&self, key: &str, token: &str) -> Result<bool, StoreError> {
+        if matches!(
+            key,
+            "metadata.language" | "transfer.settings" | "metadata.scrape"
+        ) {
+            return Err(StoreError::Invalid(
+                "use dedicated Library configuration".into(),
+            ));
+        }
+        let tx = crate::write_tx(self.app)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.as_deref() == Some(token) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, token],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {

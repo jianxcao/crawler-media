@@ -21,6 +21,8 @@ fn make_test_torrent() -> Torrent {
         detail_url: None,
         category: None,
         poster_url: None,
+        free_2x: false,
+        free_until: None,
     }
 }
 
@@ -456,4 +458,338 @@ fn delete_subscribe_facts_for_seasons_clears_matching_seasons_only() {
             .get(Some(2), Some(1))
             .is_some()
     );
+}
+
+#[test]
+fn replayed_pending_backfill_preserves_original_grace_deadline_and_states() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (sub_id, torrent) = create_sub(&store);
+    let orig_ts = 1_700_000_000i64;
+    let replay_now = orig_ts + 20 * 60; // 20 min later (> 15 min grace window)
+    let dl_id = domain::DownloaderId::new();
+    let seed_op = |op_id: &str, enc: &str, hash: Option<&str>, state, sub_at: Option<i64>| {
+        let acc = store
+            .accept_download_operation(&store::AcceptDownloadOperationInput {
+                operation_id: op_id.into(),
+                idempotency_key: format!("ik-{op_id}"),
+                source_kind: "manual".into(),
+                subscribe_id: Some(sub_id),
+                plugin_id: None,
+                subject: "user:test".into(),
+                cause_id: "r17".into(),
+                site_id: None,
+                downloader_id: Some(dl_id),
+                endpoint_fingerprint: None,
+                enclosure: enc.into(),
+                ownership_tag: format!("cm-op:{op_id}"),
+                info_hash: hash.map(str::to_string),
+                bytes_digest: None,
+                verified_bytes: None,
+                request_digest: format!("req-{op_id}"),
+                now_utc: orig_ts,
+            })
+            .unwrap();
+        let sub = store
+            .transition_download_operation(&store::TransitionDownloadOperationInput {
+                operation_id: acc.operation.operation_id,
+                expected_revision: acc.operation.revision,
+                next_state: store::DownloadOperationState::Submitting,
+                downloader_id: Some(dl_id),
+                endpoint_fingerprint: None,
+                session_id: None,
+                task_instance_id: None,
+                submit_tags: None,
+                requested_paused: None,
+                info_hash: hash.map(str::to_string),
+                bytes_digest: None,
+                verified_bytes: None,
+                outcome_code: None,
+                error_message: None,
+                submitted_at: None,
+                now_utc: orig_ts,
+            })
+            .unwrap();
+        store
+            .transition_download_operation(&store::TransitionDownloadOperationInput {
+                operation_id: sub.operation_id,
+                expected_revision: sub.revision,
+                next_state: state,
+                downloader_id: Some(dl_id),
+                endpoint_fingerprint: None,
+                session_id: None,
+                task_instance_id: None,
+                submit_tags: None,
+                requested_paused: None,
+                info_hash: hash.map(str::to_string),
+                bytes_digest: None,
+                verified_bytes: None,
+                outcome_code: None,
+                error_message: None,
+                submitted_at: sub_at,
+                now_utc: orig_ts,
+            })
+            .unwrap();
+    };
+    seed_op(
+        "op-r17-1",
+        &torrent.enclosure,
+        Some("hash-r17"),
+        store::DownloadOperationState::Submitted,
+        Some(orig_ts),
+    );
+    let pending = PendingDownload {
+        torrent: torrent.clone(),
+        release_override: None,
+        downloader_id: None,
+        submitted_at: Some(orig_ts),
+    };
+
+    // Backfill with original submitted_at keeps the row eligible for cleanup under original deadline.
+    let outcome = store
+        .ensure_replayed_pending_submission(&store::ReplayedPendingInput {
+            subscribe_id: sub_id,
+            score: 10,
+            pending: &pending,
+            info_hash: Some("hash-r17"),
+            operation_id: Some("op-r17-1"),
+            is_unknown: false,
+            submitted_at: orig_ts,
+        })
+        .unwrap();
+    assert_eq!(outcome, store::ReplayedPendingOutcome::Inserted);
+    let rows = store.load_pending(sub_id).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1.submitted_at, Some(orig_ts));
+    assert!(
+        replay_now - rows[0].1.submitted_at.unwrap() >= 15 * 60,
+        "backfilled pending must remain past the 15-minute grace window"
+    );
+
+    // Control 1: active row already exists -> replay keeps original submitted_at.
+    let again = store
+        .ensure_replayed_pending_submission(&store::ReplayedPendingInput {
+            subscribe_id: sub_id,
+            score: 10,
+            pending: &pending,
+            info_hash: Some("hash-r17"),
+            operation_id: Some("op-r17-1"),
+            is_unknown: false,
+            submitted_at: orig_ts,
+        })
+        .unwrap();
+    assert_eq!(again, store::ReplayedPendingOutcome::AlreadyActive);
+    assert_eq!(
+        store.load_pending(sub_id).unwrap()[0].1.submitted_at,
+        Some(orig_ts)
+    );
+
+    // Control 2: imported row -> replay preserves terminal state.
+    store
+        .mark_pending_imported(sub_id, std::slice::from_ref(&torrent.enclosure))
+        .unwrap();
+    let terminal = store
+        .ensure_replayed_pending_submission(&store::ReplayedPendingInput {
+            subscribe_id: sub_id,
+            score: 10,
+            pending: &pending,
+            info_hash: Some("hash-r17"),
+            operation_id: Some("op-r17-1"),
+            is_unknown: false,
+            submitted_at: orig_ts,
+        })
+        .unwrap();
+    assert_eq!(terminal, store::ReplayedPendingOutcome::PreservedTerminal);
+    assert!(store.load_pending(sub_id).unwrap().is_empty());
+
+    // Control 3: Unknown operation -> zero timestamp (None) and stays None on repeat replay.
+    let mut t2 = torrent;
+    t2.enclosure = "https://pt.example/dl/unknown".into();
+    seed_op(
+        "op-r17-u",
+        &t2.enclosure,
+        None,
+        store::DownloadOperationState::Unknown,
+        None,
+    );
+    let pending_unknown = PendingDownload {
+        torrent: t2,
+        release_override: None,
+        downloader_id: None,
+        submitted_at: Some(0),
+    };
+    let u1 = store
+        .ensure_replayed_pending_submission(&store::ReplayedPendingInput {
+            subscribe_id: sub_id,
+            score: 10,
+            pending: &pending_unknown,
+            info_hash: None,
+            operation_id: Some("op-r17-u"),
+            is_unknown: true,
+            submitted_at: 0,
+        })
+        .unwrap();
+    assert_eq!(u1, store::ReplayedPendingOutcome::Inserted);
+    let u2 = store
+        .ensure_replayed_pending_submission(&store::ReplayedPendingInput {
+            subscribe_id: sub_id,
+            score: 10,
+            pending: &pending_unknown,
+            info_hash: None,
+            operation_id: Some("op-r17-u"),
+            is_unknown: true,
+            submitted_at: 0,
+        })
+        .unwrap();
+    assert_eq!(u2, store::ReplayedPendingOutcome::AlreadyActive);
+    let u_rows = store.load_pending(sub_id).unwrap();
+    assert_eq!(u_rows.len(), 1);
+    assert_eq!(u_rows[0].1.submitted_at, None);
+}
+
+#[test]
+fn unknown_operation_unproven_ownership_replays_while_deleted_is_stale() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let (sub_id, mut torrent) = create_sub(&store);
+    torrent.enclosure = "https://pt.example/dl/unknown-unproven".into();
+    let dl_id = domain::DownloaderId::new();
+    let now = 1_700_000_000i64;
+    let acc = store
+        .accept_download_operation(&store::AcceptDownloadOperationInput {
+            operation_id: "op-unk-own".into(),
+            idempotency_key: "ik-unk-own".into(),
+            source_kind: "manual".into(),
+            subscribe_id: Some(sub_id),
+            plugin_id: None,
+            subject: "user:test".into(),
+            cause_id: "r26".into(),
+            site_id: None,
+            downloader_id: Some(dl_id),
+            endpoint_fingerprint: None,
+            enclosure: torrent.enclosure.clone(),
+            ownership_tag: "cm-op:op-unk-own".into(),
+            info_hash: Some("hash-unk-own".into()),
+            bytes_digest: None,
+            verified_bytes: None,
+            request_digest: "req-unk-own".into(),
+            now_utc: now,
+        })
+        .unwrap();
+    let sub_op = store
+        .transition_download_operation(&store::TransitionDownloadOperationInput {
+            operation_id: acc.operation.operation_id,
+            expected_revision: acc.operation.revision,
+            next_state: store::DownloadOperationState::Submitting,
+            downloader_id: Some(dl_id),
+            endpoint_fingerprint: None,
+            session_id: None,
+            task_instance_id: None,
+            submit_tags: None,
+            requested_paused: None,
+            info_hash: Some("hash-unk-own".into()),
+            bytes_digest: None,
+            verified_bytes: None,
+            outcome_code: None,
+            error_message: None,
+            submitted_at: None,
+            now_utc: now,
+        })
+        .unwrap();
+    store
+        .transition_download_operation(&store::TransitionDownloadOperationInput {
+            operation_id: sub_op.operation_id,
+            expected_revision: sub_op.revision,
+            next_state: store::DownloadOperationState::Unknown,
+            downloader_id: Some(dl_id),
+            endpoint_fingerprint: None,
+            session_id: None,
+            task_instance_id: None,
+            submit_tags: None,
+            requested_paused: None,
+            info_hash: Some("hash-unk-own".into()),
+            bytes_digest: None,
+            verified_bytes: None,
+            outcome_code: Some("unknown".into()),
+            error_message: None,
+            submitted_at: None,
+            now_utc: now,
+        })
+        .unwrap();
+    store
+        .record_download_ownership(&store::RecordDownloadOwnershipInput {
+            downloader_id: dl_id,
+            ownership_tag: "cm-op:op-unk-own".into(),
+            info_hash: Some("hash-unk-own".into()),
+            operation_id: "op-unk-own".into(),
+            subscribe_id: Some(sub_id),
+            plugin_id: None,
+            subject: "user:test".into(),
+            site_id: None,
+            enclosure: torrent.enclosure.clone(),
+            ownership_state: store::DownloadOwnershipState::Unproven,
+            provenance_kind: store::DownloadProvenanceKind::Unproven,
+            verified_bytes: None,
+            bytes_digest: None,
+            endpoint_fingerprint: None,
+            session_id: None,
+            task_instance_id: None,
+            fresh_creation_proof: None,
+            now_utc: now,
+        })
+        .unwrap();
+
+    let pending = PendingDownload {
+        torrent: torrent.clone(),
+        release_override: None,
+        downloader_id: Some(dl_id),
+        submitted_at: Some(0),
+    };
+    let res = store
+        .ensure_replayed_pending_submission(&store::ReplayedPendingInput {
+            subscribe_id: sub_id,
+            score: 10,
+            pending: &pending,
+            info_hash: Some("hash-unk-own"),
+            operation_id: Some("op-unk-own"),
+            is_unknown: true,
+            submitted_at: 0,
+        })
+        .unwrap();
+    assert_eq!(res, store::ReplayedPendingOutcome::Inserted);
+
+    store
+        .record_download_ownership(&store::RecordDownloadOwnershipInput {
+            downloader_id: dl_id,
+            ownership_tag: "cm-op:op-unk-own".into(),
+            info_hash: Some("hash-unk-own".into()),
+            operation_id: "op-unk-own".into(),
+            subscribe_id: Some(sub_id),
+            plugin_id: None,
+            subject: "user:test".into(),
+            site_id: None,
+            enclosure: torrent.enclosure,
+            ownership_state: store::DownloadOwnershipState::Deleted,
+            provenance_kind: store::DownloadProvenanceKind::Unproven,
+            verified_bytes: None,
+            bytes_digest: None,
+            endpoint_fingerprint: None,
+            session_id: None,
+            task_instance_id: None,
+            fresh_creation_proof: None,
+            now_utc: now + 1,
+        })
+        .unwrap();
+    let stale = store
+        .ensure_replayed_pending_submission(&store::ReplayedPendingInput {
+            subscribe_id: sub_id,
+            score: 10,
+            pending: &pending,
+            info_hash: Some("hash-unk-own"),
+            operation_id: Some("op-unk-own"),
+            is_unknown: true,
+            submitted_at: 0,
+        })
+        .unwrap();
+    assert_eq!(stale, store::ReplayedPendingOutcome::StaleOperation);
 }

@@ -45,6 +45,7 @@ fn transfer_reconciliation_inner(
          WHERE old.job_id=?1 AND old.file_id=?2 AND old.stage='analysis'
            AND json_extract(old.analysis_refresh_json,'$.reconcile_done')=0
            AND live.stage='analysis' AND live.status IN ('queued','running')
+           AND json_extract(live.analysis_context_json,'$.marker_target_retired') IS NULL
            AND j.status IN ('queued','running') AND live.file_id<>?2
            AND f.presence_state='present' AND f.publication_state='published'
            AND l.lifecycle_state='ready' AND l.detect_intros=1 AND l.enable_fingerprint=1
@@ -107,7 +108,10 @@ fn create_reconciliation_successor(
          JOIN library_files f ON f.file_id=coverage.file_id
          JOIN libraries l ON l.library_id=f.library_id
          JOIN library_roots root ON root.root_id=f.root_id AND root.enabled=1
-         JOIN probe_job_units prior ON prior.file_id=f.file_id
+         JOIN probe_job_units prior ON prior.rowid=(
+             SELECT u.rowid FROM probe_job_units u
+             WHERE u.file_id=f.file_id AND u.file_revision=f.file_revision AND u.source_version=f.source_version
+             ORDER BY u.rowid DESC LIMIT 1)
          WHERE old.job_id=?1 AND old.file_id=?2 AND old.stage='analysis'
            AND json_extract(old.analysis_refresh_json,'$.reconcile_done')=0
            AND f.file_id<>?2 AND f.presence_state='present' AND f.publication_state='published'
@@ -116,10 +120,16 @@ fn create_reconciliation_successor(
            AND NOT EXISTS(SELECT 1 FROM library_removals r WHERE r.library_id=f.library_id)
            AND NOT EXISTS(SELECT 1 FROM probe_job_units active WHERE active.file_id=f.file_id AND active.status IN ('queued','running'))
            AND prior.stage='analysis' AND prior.status='succeeded'
+           AND json_extract(prior.analysis_context_json,'$.marker_target_retired') IS NULL
            AND json_extract(prior.analysis_context_json,'$.target.file.version.revision')=f.file_revision
            AND json_extract(prior.analysis_context_json,'$.target.file.version.source_version')=f.source_version
            AND json_extract(prior.analysis_context_json,'$.analysis_policy_key')=json_extract(old.analysis_context_json,'$.analysis_policy_key')
            AND json_extract(prior.analysis_context_json,'$.sampling_mode')=json_extract(old.analysis_context_json,'$.sampling_mode')
+           AND (json_extract(prior.analysis_context_json,'$.sampling_mode')<>'adaptive'
+                OR CASE WHEN json_valid(prior.sampling_plan_json) THEN
+                    json_extract(prior.sampling_plan_json,'$.sampling_mode')='adaptive'
+                    AND json_array_length(prior.sampling_plan_json,'$.selected_samples')>0
+                    ELSE 0 END)
            AND (EXISTS(SELECT 1 FROM fingerprint_cache c WHERE c.file_id=f.file_id)
              OR EXISTS(SELECT 1 FROM fingerprint_samples s WHERE s.file_id=f.file_id AND s.source_version=f.source_version))
          LIMIT 1",params![job,file,excluded_library_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
@@ -127,13 +137,30 @@ fn create_reconciliation_successor(
     let Some((previous, file, state, new_job)) = candidate else {
         return Ok(None);
     };
+    // A cursor transfer may also take over an outstanding capture. Only that
+    // exact owner can pass on explicit intent, never an ordinary past result.
+    let raw: Option<String> = tx.query_row(
+        "SELECT sampling_plan_json FROM probe_job_units WHERE job_id=?1 AND file_id=?2",
+        params![previous, file],
+        |r| r.get(0),
+    )?;
+    let plan = raw
+        .as_deref()
+        .map(|raw| super::deferred::inherit_prior_attempts(tx, &previous, &file, raw))
+        .transpose()?;
+    let owner = super::deferred::pending_owner(tx, &file)?;
     tx.execute("INSERT INTO probe_jobs(id,kind,media_id,season,scope_key,status,total,created_at_ms)
         SELECT ?1,'fingerprint_probe',media_id,season,'ledger:'||?2,'queued',1,?4 FROM probe_jobs WHERE id=?3",
         params![new_job,file,previous,crate::unix_now()*1000])?;
     tx.execute("INSERT INTO probe_job_units(job_id,file_id,kind,force_fingerprint,reuse_fingerprint_cache,
-        overwrite_markers,status,reuse_media_info_cache,stage,sampling_plan_json,analysis_context_json,analysis_refresh_json)
-        SELECT ?1,file_id,kind,1,1,0,'queued',1,'analysis',sampling_plan_json,analysis_context_json,?4
-        FROM probe_job_units WHERE job_id=?2 AND file_id=?3",params![new_job,previous,file,state])?;
+        overwrite_markers,status,reuse_media_info_cache,stage,sampling_plan_json,analysis_context_json,analysis_refresh_json,
+        file_revision,source_version)
+        SELECT ?1,file_id,kind,1,
+               CASE WHEN job_id=?5 THEN reuse_fingerprint_cache ELSE 1 END,
+               CASE WHEN job_id=?5 THEN overwrite_markers ELSE 0 END,
+               'queued',1,'analysis',?6,analysis_context_json,?4,file_revision,source_version
+        FROM probe_job_units WHERE job_id=?2 AND file_id=?3",params![new_job,previous,file,state,owner,plan])?;
+    super::deferred::forget(tx, &file)?;
     Ok(Some((new_job, file, state)))
 }
 
@@ -310,11 +337,20 @@ impl crate::LibraryConnection<'_> {
                 }
                 continue;
             }
-            let previous:Option<String>=tx.query_row("SELECT json_extract(u.detection_outcome_json,'$.available_reference_key')
-                FROM probe_job_units u JOIN probe_jobs j ON j.id=u.job_id WHERE u.file_id=?1
-                  AND u.detection_outcome_json IS NOT NULL ORDER BY j.created_at_ms DESC,j.id DESC LIMIT 1",
-                [id],|row|row.get(0)).optional()?.flatten();
-            if reference_key.is_some() && previous.as_deref() == reference_key {
+            let Some(history) =
+                self.current_probe_analysis_history(&candidate.context.target.file)?
+            else {
+                continue;
+            };
+            let outcome: serde_json::Value = serde_json::from_str(&history.outcome)?;
+            if reference_key.is_some()
+                && outcome["available_reference_key"].as_str() == reference_key
+            {
+                continue;
+            }
+            // The deferred owner will use the latest references when its
+            // siblings finish. An ordinary reservation would erase its cursor.
+            if super::deferred::pending_owner(tx, id)?.is_some() {
                 continue;
             }
             let spec = crate::ProbeJobUnitSpec {
@@ -335,10 +371,29 @@ impl crate::LibraryConnection<'_> {
             )? {
                 continue;
             }
-            tx.execute("UPDATE probe_job_units SET stage='analysis',analysis_context_json=?3,analysis_refresh_json=?4
-                ,sampling_plan_json=(SELECT old.sampling_plan_json FROM probe_job_units old JOIN probe_jobs j ON j.id=old.job_id
-                    WHERE old.file_id=?2 AND old.job_id<>?1 AND old.sampling_plan_json IS NOT NULL ORDER BY j.created_at_ms DESC,j.id DESC LIMIT 1)
-                WHERE job_id=?1 AND file_id=?2",params![job_id,id,candidate.encoded,wanted])?;
+            let plan = history
+                .reusable_plan(&candidate.context)
+                .map(|raw| super::deferred::inherit_prior_attempts(tx, &history.job_id, id, raw))
+                .transpose()?;
+            if candidate.context.sampling_mode == "adaptive" && plan.is_none() {
+                // A real current result can still be reconsidered. Let the
+                // usual capture path pin a plan instead of feeding Analysis NULL.
+                continue;
+            }
+            tx.execute(
+                "UPDATE probe_job_units SET stage='analysis',analysis_context_json=?3,
+                analysis_refresh_json=?4,file_revision=?5,source_version=?6,sampling_plan_json=?7
+                WHERE job_id=?1 AND file_id=?2",
+                params![
+                    job_id,
+                    id,
+                    candidate.encoded,
+                    wanted,
+                    candidate.context.target.file.version.revision,
+                    candidate.context.target.file.version.source_version,
+                    plan,
+                ],
+            )?;
         }
         Ok(true)
     }

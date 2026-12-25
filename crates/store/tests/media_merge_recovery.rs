@@ -724,5 +724,7 @@ fn merge_restart_at_every_persisted_phase_keeps_counts_stable() {
     }
 }
 
+#[path = "media_merge_recovery/probe_work.rs"]
+mod probe_work;
 #[path = "media_merge_recovery/watch_facts.rs"]
 mod watch_facts;

@@ -215,6 +215,8 @@ pub(super) fn map_subscribe(row: &rusqlite::Row<'_>) -> rusqlite::Result<Subscri
     })
 }
 
+pub(super) const SITE_COLUMNS: &str = "id, name, url, profile_id, cookie, api_key, rss_url, proxy, rate_limit_per_minute, cdp_url, downloader_id, enabled, maintenance_via, browser_search, timezone";
+
 pub(super) fn map_site(row: &rusqlite::Row<'_>) -> rusqlite::Result<Site> {
     Ok(Site {
         id: parse_id(row.get(0)?, 0)?,
@@ -237,6 +239,8 @@ pub(super) fn map_site(row: &rusqlite::Row<'_>) -> rusqlite::Result<Site> {
             .as_deref()
             .and_then(|s| s.parse().ok())
             .unwrap_or_default(),
+        browser_search: row.get::<_, i64>(13)? != 0,
+        timezone: row.get(14)?,
     })
 }
 
@@ -419,5 +423,10 @@ pub(super) fn torrent_from_json(value: &serde_json::Value) -> Result<Torrent, St
             .get("poster_url")
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        free_2x: value
+            .get("free_2x")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        free_until: value.get("free_until").and_then(|v| v.as_i64()),
     })
 }

@@ -3,8 +3,9 @@ use std::fs;
 use std::path::Path;
 use store::Store;
 use store::schema::layout::{
-    APP_APPLICATION_ID, LIBRARY_APPLICATION_ID, LIBRARY_USER_VERSION, SUBSCRIBE_APPLICATION_ID,
-    SUBSCRIBE_USER_VERSION, V1_USER_VERSION, validate_cache_layout, validate_database_layout,
+    APP_APPLICATION_ID, APP_USER_VERSION, LIBRARY_APPLICATION_ID, LIBRARY_USER_VERSION,
+    SUBSCRIBE_APPLICATION_ID, SUBSCRIBE_USER_VERSION, validate_cache_layout,
+    validate_database_layout,
 };
 
 #[path = "support/mod.rs"]
@@ -98,7 +99,7 @@ fn controlled_snapshot(src: &Path, dst: &Path) {
 
 fn validate_cluster_layout_and_consistency(dir: &Path) -> (usize, usize, usize) {
     let app_conn = Connection::open(dir.join("app.db")).unwrap();
-    validate_database_layout("app", &app_conn, APP_APPLICATION_ID, V1_USER_VERSION).unwrap();
+    validate_database_layout("app", &app_conn, APP_APPLICATION_ID, APP_USER_VERSION).unwrap();
 
     let lib_conn = Connection::open(dir.join("library.db")).unwrap();
     validate_database_layout(

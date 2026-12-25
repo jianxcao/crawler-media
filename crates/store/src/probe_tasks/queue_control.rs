@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusqlite::{OptionalExtension, params};
 
+use super::fingerprint_control::cancel_stage_state_for_unit;
 use super::{Store, StoreError, counters, now_ms};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -86,11 +87,8 @@ impl crate::LibraryConnection<'_> {
                 .then_with(|| left.1.library_id.cmp(&right.1.library_id))
         });
         summary.libraries = libraries.into_iter().map(|(_, item)| item).collect();
-        summary.total_pending = summary.queued_metadata
-            + summary.running_metadata
-            + summary.queued_fingerprint
-            + summary.running_fingerprint
-            + summary.pending_obligations;
+        summary.total_pending =
+            summary.queued_metadata + summary.running_metadata + summary.pending_obligations;
         Ok(summary)
     }
 
@@ -101,6 +99,7 @@ impl crate::LibraryConnection<'_> {
     ) -> Result<ProbeCancelSummary, StoreError> {
         let tx = crate::write_tx(self.library)?;
         let targets = select_queued_units(&tx, library_id)?;
+        let now = now_ms();
         let mut cancelled_file_ids = Vec::with_capacity(targets.len());
         let mut cancelled_seen = BTreeSet::new();
         let mut affected_jobs = BTreeSet::new();
@@ -112,6 +111,7 @@ impl crate::LibraryConnection<'_> {
             )?;
             for (job_id, file_id, stage) in targets {
                 if update.execute(params![job_id, file_id, reason])? > 0 {
+                    cancel_stage_state_for_unit(&tx, &file_id, &job_id, reason, now)?;
                     if stage == "analysis" {
                         analysis_targets.push((job_id.clone(), file_id.clone()));
                     }
@@ -135,6 +135,7 @@ impl crate::LibraryConnection<'_> {
             )?;
             for (job_id, file_id, _) in residual {
                 if update.execute(params![job_id, file_id, reason])? > 0 {
+                    cancel_stage_state_for_unit(&tx, &file_id, &job_id, reason, now)?;
                     affected_jobs.insert(job_id);
                     if cancelled_seen.insert(file_id.clone()) {
                         cancelled_file_ids.push(file_id);
@@ -142,7 +143,6 @@ impl crate::LibraryConnection<'_> {
                 }
             }
         }
-        let now = now_ms();
         for job_id in affected_jobs {
             reconcile_cancelled_job(&tx, &job_id, reason, now)?;
         }
@@ -150,9 +150,9 @@ impl crate::LibraryConnection<'_> {
             Some(lib_id) => tx.execute(
                 "DELETE FROM file_probe_obligations
                  WHERE EXISTS (
-                     SELECT 1 FROM library_files f
-                     WHERE f.file_id = file_probe_obligations.file_id AND f.library_id = ?1
-                 )",
+                       SELECT 1 FROM library_files f
+                       WHERE f.file_id = file_probe_obligations.file_id AND f.library_id = ?1
+                   )",
                 [lib_id],
             )?,
             None => tx.execute("DELETE FROM file_probe_obligations", [])?,
@@ -213,12 +213,56 @@ impl crate::LibraryConnection<'_> {
         exempt_job_ids: &HashSet<String>,
         reason: &str,
     ) -> Result<Vec<(String, String)>, StoreError> {
-        if ledger_ids.is_empty() {
+        self.cancel_dormant_queued_units_for_ledgers_scoped(
+            ledger_ids,
+            exempt_job_ids,
+            true,
+            reason,
+        )
+    }
+
+    /// Like [`Self::cancel_dormant_queued_units_for_ledgers`], but when only the
+    /// standalone fingerprint queue is paused (`include_metadata == false`),
+    /// runnable `stage = 'metadata'` units are preserved rather than cancelled.
+    pub fn cancel_dormant_queued_units_for_ledgers_scoped(
+        &self,
+        ledger_ids: &[String],
+        exempt_job_ids: &HashSet<String>,
+        include_metadata: bool,
+        reason: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        self.cancel_dormant_queued_units_for_ledgers_by_pause(
+            ledger_ids,
+            exempt_job_ids,
+            include_metadata,
+            true,
+            reason,
+        )
+    }
+
+    /// Supersede dormant queued units whose own queue is currently paused:
+    /// `include_metadata` covers `stage = 'metadata'` units, and
+    /// `include_fingerprint` covers `stage IN ('fingerprint', 'analysis')` units.
+    pub fn cancel_dormant_queued_units_for_ledgers_by_pause(
+        &self,
+        ledger_ids: &[String],
+        exempt_job_ids: &HashSet<String>,
+        include_metadata: bool,
+        include_fingerprint: bool,
+        reason: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        if ledger_ids.is_empty() || (!include_metadata && !include_fingerprint) {
             return Ok(Vec::new());
         }
         let tx = crate::write_tx(self.library)?;
         let ledger_json = serde_json::to_string(ledger_ids)?;
-        let targets = select_non_exempt_queued_for_ledgers(&tx, &ledger_json, exempt_job_ids)?;
+        let targets = select_non_exempt_queued_for_ledgers(
+            &tx,
+            &ledger_json,
+            exempt_job_ids,
+            include_metadata,
+            include_fingerprint,
+        )?;
         if targets.is_empty() {
             tx.commit()?;
             return Ok(Vec::new());
@@ -239,7 +283,13 @@ impl crate::LibraryConnection<'_> {
         for (job_id, file_id) in analysis_targets {
             crate::probe_analysis::transfer_reconciliation(&tx, &job_id, &file_id)?;
         }
-        let residual = select_non_exempt_queued_for_ledgers(&tx, &ledger_json, exempt_job_ids)?;
+        let residual = select_non_exempt_queued_for_ledgers(
+            &tx,
+            &ledger_json,
+            exempt_job_ids,
+            include_metadata,
+            include_fingerprint,
+        )?;
         if !residual.is_empty() {
             cancel_selected_targets(
                 &tx,
@@ -266,17 +316,20 @@ fn accumulate_active_units(
     per_lib: &mut BTreeMap<String, LibraryAccumulator>,
 ) -> Result<(), StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT l.library_id, l.name, l.sort_order, u.stage, u.status, COUNT(*)
+        "SELECT l.library_id, l.name, l.sort_order, u.status, COUNT(*)
          FROM probe_job_units u
          JOIN probe_jobs j ON j.id = u.job_id
          JOIN library_files f ON f.file_id = u.file_id
          JOIN libraries l ON l.library_id = f.library_id
-         WHERE u.status IN ('queued', 'running')
+         WHERE u.stage = 'metadata'
+           AND j.kind = 'media_probe'
+           AND NOT (u.force_fingerprint <> 0 AND u.overwrite_markers <> 0)
+           AND u.status IN ('queued', 'running')
            AND j.status IN ('queued', 'running')
            AND f.missing_at IS NULL
            AND l.lifecycle_state = 'ready'
            AND NOT EXISTS (SELECT 1 FROM library_removals r WHERE r.library_id = l.library_id)
-         GROUP BY l.library_id, l.name, l.sort_order, u.stage, u.status",
+         GROUP BY l.library_id, l.name, l.sort_order, u.status",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -284,30 +337,21 @@ fn accumulate_active_units(
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,
             row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?.max(0) as usize,
+            row.get::<_, i64>(4)?.max(0) as usize,
         ))
     })?;
     for row in rows {
-        let (lib_id, lib_name, sort_order, stage, status, count) = row?;
+        let (lib_id, lib_name, sort_order, status, count) = row?;
         let entry = per_lib.entry(lib_id).or_default();
         entry.name = lib_name;
         entry.sort_order = sort_order;
-        match (stage.as_str(), status.as_str()) {
-            ("metadata", "queued") => {
+        match status.as_str() {
+            "queued" => {
                 summary.queued_metadata += count;
                 entry.queued_count += count;
             }
-            ("metadata", "running") => {
+            "running" => {
                 summary.running_metadata += count;
-                entry.running_count += count;
-            }
-            (_, "queued") => {
-                summary.queued_fingerprint += count;
-                entry.queued_count += count;
-            }
-            (_, "running") => {
-                summary.running_fingerprint += count;
                 entry.running_count += count;
             }
             _ => {}
@@ -335,6 +379,9 @@ fn accumulate_pending_obligations(
                WHERE u.file_id = o.file_id
                  AND u.status IN ('queued', 'running')
                  AND j.status IN ('queued', 'running')
+                 AND u.stage = 'metadata'
+                 AND j.kind = 'media_probe'
+                 AND NOT (u.force_fingerprint <> 0 AND u.overwrite_markers <> 0)
            )
          GROUP BY l.library_id, l.name, l.sort_order",
     )?;
@@ -370,7 +417,10 @@ fn select_queued_units(
                 "SELECT u.job_id, u.file_id, u.stage
                  FROM probe_job_units u
                  JOIN probe_jobs j ON j.id = u.job_id
-                 WHERE u.status = 'queued'
+                 WHERE u.stage = 'metadata'
+                   AND j.kind = 'media_probe'
+                   AND NOT (u.force_fingerprint <> 0 AND u.overwrite_markers <> 0)
+                   AND u.status = 'queued'
                    AND j.status IN ('queued', 'running')
                    AND EXISTS (
                        SELECT 1 FROM library_files f
@@ -386,7 +436,10 @@ fn select_queued_units(
                 "SELECT u.job_id, u.file_id, u.stage
                  FROM probe_job_units u
                  JOIN probe_jobs j ON j.id = u.job_id
-                 WHERE u.status = 'queued'
+                 WHERE u.stage = 'metadata'
+                   AND j.kind = 'media_probe'
+                   AND NOT (u.force_fingerprint <> 0 AND u.overwrite_markers <> 0)
+                   AND u.status = 'queued'
                    AND j.status IN ('queued', 'running')",
             )?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
@@ -452,20 +505,56 @@ fn select_non_exempt_queued_for_ledgers(
     tx: &rusqlite::Connection,
     ledger_json: &str,
     exempt_job_ids: &HashSet<String>,
+    include_metadata: bool,
+    include_fingerprint: bool,
 ) -> Result<Vec<(String, String, String)>, StoreError> {
     let mut stmt = tx.prepare(
         "SELECT u.job_id, u.file_id, u.stage
          FROM probe_job_units u
+         JOIN probe_jobs j ON j.id = u.job_id
          WHERE u.file_id IN (SELECT value FROM json_each(?1))
-           AND u.status = 'queued'",
+           AND u.status = 'queued'
+           AND j.status IN ('queued', 'running')
+           AND (
+               (
+                   ?2 != 0
+                   AND u.stage = 'metadata'
+                   AND j.kind = 'media_probe'
+                   AND NOT (u.force_fingerprint <> 0 AND u.overwrite_markers <> 0)
+               )
+               OR (
+                   ?3 != 0
+                   AND (
+                       u.stage IN ('fingerprint', 'analysis')
+                       OR (
+                           u.stage = 'metadata'
+                           AND (
+                               j.kind IN ('marker_refresh', 'fingerprint_probe')
+                               OR (
+                                   j.kind = 'media_probe'
+                                   AND u.force_fingerprint <> 0
+                                   AND u.overwrite_markers <> 0
+                               )
+                           )
+                       )
+                   )
+               )
+           )",
     )?;
-    let rows = stmt.query_map([ledger_json], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
+    let rows = stmt.query_map(
+        params![
+            ledger_json,
+            i64::from(include_metadata),
+            i64::from(include_fingerprint)
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
     let mut out = Vec::new();
     for row in rows {
         let (job_id, file_id, stage) = row?;
@@ -491,6 +580,7 @@ fn cancel_selected_targets(
     )?;
     for (job_id, file_id, stage) in targets {
         if update.execute(params![job_id, file_id, reason])? > 0 {
+            cancel_stage_state_for_unit(tx, &file_id, &job_id, reason, now_ms())?;
             if stage == "analysis"
                 && let Some(list) = analysis_targets.as_deref_mut()
             {
@@ -507,259 +597,5 @@ fn cancel_selected_targets(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use crate::{ProbeDispatchStage, ProbeJobUnitSpec, Store};
-
-    #[test]
-    fn cancel_dormant_queued_units_returns_job_and_file_pairs_while_preserving_exempt_and_running()
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("data")).unwrap();
-        for (job_id, file_id) in [
-            ("job-dormant", "file-1"),
-            ("job-exempt", "file-2"),
-            ("job-running", "file-3"),
-        ] {
-            assert!(
-                store
-                    .create_probe_job(
-                        job_id,
-                        "media_probe",
-                        "media-1",
-                        None,
-                        &format!("ledger:{file_id}"),
-                        &[ProbeJobUnitSpec {
-                            ledger_id: file_id,
-                            kind: "movie",
-                            force_fingerprint: false,
-                            reuse_fingerprint_cache: true,
-                            overwrite_markers: false,
-                            reuse_media_info_cache: true,
-                        }],
-                    )
-                    .unwrap()
-            );
-        }
-        assert!(
-            store
-                .start_probe_unit("job-running", "file-3", ProbeDispatchStage::Metadata)
-                .unwrap()
-        );
-        let exempt = HashSet::from(["job-exempt".to_string()]);
-        let target_ids = vec![
-            "file-1".to_string(),
-            "file-2".to_string(),
-            "file-3".to_string(),
-        ];
-        let cancelled = store
-            .with_library_write(|db| {
-                db.cancel_dormant_queued_units_for_ledgers(&target_ids, &exempt, "superseded")
-            })
-            .unwrap();
-        assert_eq!(
-            cancelled,
-            vec![("job-dormant".to_string(), "file-1".to_string())]
-        );
-        assert_eq!(
-            store.get_probe_job("job-dormant").unwrap().unwrap().status,
-            "cancelled"
-        );
-        assert!(store.is_probe_unit_active("job-exempt", "file-2").unwrap());
-        assert!(store.is_probe_unit_active("job-running", "file-3").unwrap());
-    }
-
-    #[test]
-    fn with_write_tx_rolls_back_nested_mutations_when_borrowed_inside_library_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("data")).unwrap();
-        assert!(
-            store
-                .create_probe_job(
-                    "job-dormant",
-                    "media_probe",
-                    "media-1",
-                    None,
-                    "ledger:file-1",
-                    &[ProbeJobUnitSpec {
-                        ledger_id: "file-1",
-                        kind: "movie",
-                        force_fingerprint: false,
-                        reuse_fingerprint_cache: true,
-                        overwrite_markers: false,
-                        reuse_media_info_cache: true,
-                    }],
-                )
-                .unwrap()
-        );
-        let target_ids = vec!["file-1".to_string()];
-        let exempt = HashSet::new();
-        store
-            .library_write(|db| {
-                let nested: Result<(), crate::StoreError> =
-                    db.with_write_tx(std::convert::identity, |db| {
-                        let cancelled = db.cancel_dormant_queued_units_for_ledgers(
-                            &target_ids,
-                            &exempt,
-                            "superseded_by_manual_probe",
-                        )?;
-                        assert_eq!(
-                            cancelled,
-                            vec![("job-dormant".to_string(), "file-1".to_string())]
-                        );
-                        Err(crate::StoreError::Invalid("conflict".into()))
-                    });
-                assert!(nested.is_err());
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            store.get_probe_job("job-dormant").unwrap().unwrap().status,
-            "queued",
-            "aborted nested with_write_tx must roll back dormant unit cancellation"
-        );
-        assert!(store.is_probe_unit_active("job-dormant", "file-1").unwrap());
-    }
-
-    fn seed_cross_lib_marker_refresh(
-        dir: &std::path::Path,
-        store: &Store,
-    ) -> (String, Vec<String>) {
-        use crate::test_support::{FixtureFile, publish_fixture_file};
-        use domain::{Media, MediaId, MediaKind};
-
-        let root_a = dir.join("tv-a");
-        let root_b = dir.join("tv-b");
-        std::fs::create_dir_all(&root_a).unwrap();
-        std::fs::create_dir_all(&root_b).unwrap();
-        store
-            .create_library(
-                MediaKind::Tv,
-                "TV-A",
-                &[root_a.to_str().unwrap()],
-                "everyone",
-                true,
-                &[],
-            )
-            .unwrap();
-        let lib_b = store
-            .create_library(
-                MediaKind::Tv,
-                "TV-B",
-                &[root_b.to_str().unwrap()],
-                "everyone",
-                true,
-                &[],
-            )
-            .unwrap();
-        let media_id = MediaId::new();
-        store
-            .insert_media(&Media {
-                id: media_id,
-                kind: MediaKind::Tv,
-                title: "Refresh Cancel Show".into(),
-                year: Some(2026),
-                original_title: None,
-                aliases: Vec::new(),
-                tmdb_id: None,
-                douban_id: None,
-                tvdb_id: None,
-                bangumi_id: None,
-                anilist_id: None,
-            })
-            .unwrap();
-        let ids: Vec<String> = [(1, &root_a), (2, &root_a), (3, &root_b)]
-            .into_iter()
-            .map(|(ep, root)| {
-                let p = root.join(format!("S01E{ep:02}.mkv"));
-                std::fs::write(&p, b"tv").unwrap();
-                publish_fixture_file(
-                    store,
-                    &FixtureFile {
-                        media_id,
-                        path: p.display().to_string(),
-                        season: Some(1),
-                        episode: Some(ep),
-                        ..Default::default()
-                    },
-                )
-                .unwrap()
-                .file_id
-                .to_string()
-            })
-            .collect();
-        let specs: Vec<_> = ids
-            .iter()
-            .map(|lid| ProbeJobUnitSpec {
-                ledger_id: lid,
-                kind: "tv",
-                force_fingerprint: true,
-                reuse_fingerprint_cache: false,
-                overwrite_markers: true,
-                reuse_media_info_cache: false,
-            })
-            .collect();
-        assert!(
-            store
-                .create_probe_job(
-                    "refresh-cross-lib",
-                    "marker_refresh",
-                    &media_id.to_string(),
-                    Some(1),
-                    "marker:cross-lib",
-                    &specs,
-                )
-                .unwrap()
-        );
-        (lib_b.id, ids)
-    }
-
-    #[test]
-    fn cancel_queued_probe_work_fails_marker_refresh_when_prior_unit_partial_and_only_analysis_remains()
-     {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("data")).unwrap();
-        let (lib_b_id, ids) = seed_cross_lib_marker_refresh(dir.path(), &store);
-        store
-            .with_library_write(|db| {
-                db.library.execute(
-                    "UPDATE probe_job_units SET stage = 'analysis', status = 'queued'
-                     WHERE job_id = 'refresh-cross-lib' AND file_id = ?1",
-                    [&ids[0]],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        assert!(
-            store
-                .start_probe_unit("refresh-cross-lib", &ids[1], ProbeDispatchStage::Metadata)
-                .unwrap()
-        );
-        store
-            .finish_probe_unit_with_status(
-                "refresh-cross-lib",
-                &ids[1],
-                "partial",
-                Some("timeout"),
-                Some("tail unavailable"),
-            )
-            .unwrap();
-
-        let summary = store
-            .library_write(|db| db.cancel_queued_probe_work(Some(&lib_b_id), "manual_cancel"))
-            .unwrap();
-        assert_eq!(summary.cancelled_units, 1);
-        let job = store.get_probe_job("refresh-cross-lib").unwrap().unwrap();
-        assert_eq!(
-            job.status, "failed",
-            "cancelling last non-analysis unit when a prior unit was partial must fail marker_refresh"
-        );
-        assert!(
-            store
-                .active_probe_unit_for_ledger(&ids[0])
-                .unwrap()
-                .is_none()
-        );
-    }
-}
+#[path = "queue_control/tests.rs"]
+mod tests;

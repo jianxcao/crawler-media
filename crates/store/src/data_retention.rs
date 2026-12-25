@@ -575,7 +575,9 @@ fn probe_job_protected(
         // scope 内终态不足 3 条：当前行必然在保留集合里。
         None => true,
         // `>=` 让与第 3 新时间并列的行全部保留（时间 tie 全部保护）。
-        Some(floor) => finished_at_ms >= floor,
+        Some(floor) => {
+            finished_at_ms >= floor || crate::probe_analysis::deferred::protects_job(tx, job_id)?
+        }
     })
 }
 

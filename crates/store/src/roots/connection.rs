@@ -46,6 +46,7 @@ impl crate::LibraryConnection<'_> {
     }
 
     pub fn delete_extra_library_root(&self, id: &str) -> Result<bool, StoreError> {
+        let tx = crate::write_tx(self.library)?;
         let root = match self.get_library_root(id)? {
             Some(r) => r,
             None => return Ok(false),
@@ -54,10 +55,23 @@ impl crate::LibraryConnection<'_> {
             return Ok(false);
         }
         self.ensure_library_mutable(&root.library_id)?;
-        let n = self
-            .library
-            .execute("DELETE FROM library_roots WHERE root_id = ?1", params![id])?;
+        let (root_key, display_path): (String, String) = tx.query_row(
+            "SELECT path_key, display_path FROM library_roots WHERE root_id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let n = tx.execute("DELETE FROM library_roots WHERE root_id = ?1", params![id])?;
+        if n > 0 {
+            Store::reassign_files_under_root(&tx, &root.library_id, root.kind, &root_key)?;
+            crate::root_ownership_reviews::record_in_tx(&tx, root.kind, &root_key, &display_path)?;
+        }
+        tx.commit()?;
         crate::path_key::reload_root_aliases(self.library)?;
+        if n > 0
+            && let Err(error) = self.drain_one_root_batch()
+        {
+            tracing::error!(%error, root_id = id, "Root reassignment queued after deleting extra root");
+        }
         Ok(n > 0)
     }
 
@@ -181,6 +195,7 @@ impl crate::LibraryConnection<'_> {
             ],
         )?;
         Store::reassign_files_under_root(&tx, &library.id, kind, key)?;
+        crate::root_ownership_reviews::record_in_tx(&tx, kind, key, path)?;
         tx.commit()?;
         crate::path_key::reload_root_aliases(self.library)?;
         let _ = self.drain_one_root_batch()?;

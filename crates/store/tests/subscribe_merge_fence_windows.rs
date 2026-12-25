@@ -89,11 +89,11 @@ fn failed_later_abort_window_keeps_merge_fence_across_reopen() {
     let peer = Store::open(dir.path()).unwrap();
     let (last_sub, last_token) = creators.last().unwrap();
     assert!(
-        peer.commit_subscribe_creation(last_token, last_sub, false)
+        peer.commit_subscribe_creation(last_token, last_sub, false, false)
             .is_err(),
         "durable merge fence must reject the later retained token even when abort draining failed"
     );
-    peer.commit_subscribe_creation(&unaffected_token, &unaffected, false)
+    peer.commit_subscribe_creation(&unaffected_token, &unaffected, false, false)
         .unwrap();
     assert!(peer.get_subscribe(unaffected.id).unwrap().is_some());
     assert!(peer.unfinished_media_merges().unwrap().contains(&op));
@@ -105,7 +105,10 @@ fn failed_later_abort_window_keeps_merge_fence_across_reopen() {
         "succeeded"
     );
     for (sub, token) in &creators {
-        assert!(peer.commit_subscribe_creation(token, sub, false).is_err());
+        assert!(
+            peer.commit_subscribe_creation(token, sub, false, false)
+                .is_err()
+        );
         assert!(peer.get_subscribe(sub.id).unwrap().is_none());
     }
     assert!(
@@ -195,7 +198,7 @@ fn measure_merge_fence_drain_with_1025_retained_creators() {
     assert!(
         Store::open(dir.path())
             .unwrap()
-            .commit_subscribe_creation(&token, &sub, false)
+            .commit_subscribe_creation(&token, &sub, false, false)
             .is_err()
     );
 }

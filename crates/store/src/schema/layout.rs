@@ -9,7 +9,7 @@ use crate::StoreError;
 pub const APP_APPLICATION_ID: u32 = 1129139248;
 pub const LIBRARY_APPLICATION_ID: u32 = 1129139249;
 pub const SUBSCRIBE_APPLICATION_ID: u32 = 1129139250;
-pub const V1_USER_VERSION: i64 = 1;
+pub const APP_USER_VERSION: i64 = 2;
 pub const LIBRARY_USER_VERSION: i64 = 8;
 pub const SUBSCRIBE_USER_VERSION: i64 = 2;
 
@@ -64,6 +64,7 @@ pub fn validate_database_layout(
 /// Invalid files never get adopted, rewritten or repaired during normal open.
 pub(super) fn layout_error(name: &str, message: String) -> StoreError {
     let expected_version = match name {
+        "app" => APP_USER_VERSION,
         "library" => LIBRARY_USER_VERSION,
         "subscribe" => SUBSCRIBE_USER_VERSION,
         _ => return StoreError::Invalid(message),

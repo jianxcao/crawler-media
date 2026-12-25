@@ -44,6 +44,9 @@ impl crate::LibraryConnection<'_> {
         ensure_rename_libraries_admitted(&tx, request, true)?;
         ensure_media_writable(&tx, request.media_id)?;
         refuse_occupied(&tx, &to_str, &id)?;
+        if from_library != to_library {
+            crate::subscribe_coverage_reviews::record_in_tx(&tx, request.file_id, true)?;
+        }
         let was_unavailable = owned.presence_state != "present" || owned.missing_at.is_some();
         let changed = tx.execute(
             "UPDATE library_files
@@ -81,6 +84,7 @@ impl crate::LibraryConnection<'_> {
             "UPDATE library_file_units SET library_id = ?2 WHERE file_id = ?1",
             params![id, to_library],
         )?;
+        crate::library_write::reassign::record_current_file_in_tx(&tx, request.file_id)?;
         // References follow only sidecars whose verified decision placed them.
         let placed: Vec<RenameSidecar> = effective_sidecars
             .iter()

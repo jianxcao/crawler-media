@@ -30,6 +30,27 @@ impl crate::LibraryConnection<'_> {
         contexts: &[crate::ScanWriteContext],
         now_ms: i64,
     ) -> Result<(), StoreError> {
+        self.insert_scanned_files_in_contexts_with_outbox(rows, contexts, now_ms, &[])
+    }
+
+    pub fn insert_scanned_files_in_contexts_with_outbox(
+        &self,
+        rows: &[ScannedLedger],
+        contexts: &[crate::ScanWriteContext],
+        now_ms: i64,
+        outbox: &[crate::plugin_events::EmitOutboxEventInput],
+    ) -> Result<(), StoreError> {
+        self.record_scanned_files(rows, contexts, now_ms, outbox, None)
+    }
+
+    pub(super) fn record_scanned_files(
+        &self,
+        rows: &[ScannedLedger],
+        contexts: &[crate::ScanWriteContext],
+        now_ms: i64,
+        outbox: &[crate::plugin_events::EmitOutboxEventInput],
+        watch_proofs: Option<&[Option<WatchIntakeProof>]>,
+    ) -> Result<(), StoreError> {
         if rows.len() != contexts.len() {
             return Err(StoreError::Invalid(
                 "scan context count does not match files".into(),
@@ -45,7 +66,7 @@ impl crate::LibraryConnection<'_> {
         }
         let tx = crate::write_tx(self.library)?;
         let mut affected: HashMap<(String, MediaId), BatchChange> = HashMap::new();
-        for (scanned, context) in rows.iter().zip(contexts) {
+        for (i, (scanned, context)) in rows.iter().zip(contexts).enumerate() {
             let kind = media_kind(&tx, scanned.media_id)?;
             context.validate(&tx, Path::new(&scanned.path), kind)?;
             let path_key = crate::path_key::canonical_recorded_key(&tx, &scanned.path);
@@ -59,8 +80,12 @@ impl crate::LibraryConnection<'_> {
             }
             let library_id = context.library_id.to_string();
             ensure_media_writable(&tx, scanned.media_id)?;
-            let file = scanned_file(scanned, context);
-            insert_file_row(&tx, &file)?;
+            let mut file = scanned_file(scanned, context);
+            if let Some(proof) = watch_proofs.and_then(|proofs| proofs[i].as_ref()) {
+                super::watch::finalize_pending_watch(&tx, &mut file, proof)?;
+            } else {
+                insert_file_row(&tx, &file)?;
+            }
             let units = if kind == MediaKind::Video {
                 vec![UnitKey::WHOLE]
             } else {
@@ -113,6 +138,9 @@ impl crate::LibraryConnection<'_> {
                 reduce_library_media(&tx, library_id, media_id)?;
             }
         }
+        for ev in outbox {
+            crate::plugin_events::emit_outbox_event_in_tx(&tx, ev)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -131,7 +159,7 @@ impl crate::LibraryConnection<'_> {
     ) -> Result<(Vec<ScanProbeObligation>, i64), StoreError> {
         let limit = limit.clamp(1, 100);
         let mut stmt = self.library.prepare(
-            "SELECT file_id, created_at_ms, reason FROM file_probe_obligations
+            "SELECT file_id, created_at_ms, reason, fingerprint_cancelled FROM file_probe_obligations
              ORDER BY created_at_ms ASC, file_id ASC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], map_obligation)?;
@@ -159,7 +187,7 @@ impl crate::LibraryConnection<'_> {
         };
         let limit = limit.clamp(1, 100);
         let mut stmt = self.library.prepare(
-            "SELECT file_id, created_at_ms, reason FROM file_probe_obligations
+            "SELECT file_id, created_at_ms, reason, fingerprint_cancelled FROM file_probe_obligations
              WHERE (created_at_ms, file_id) > (?1, ?2)
              ORDER BY created_at_ms ASC, file_id ASC LIMIT ?3",
         )?;
@@ -172,6 +200,25 @@ impl crate::LibraryConnection<'_> {
         Ok((obligations, vm_steps))
     }
 
+    pub fn scan_probe_obligation_allows_fingerprint(
+        &self,
+        obligation: &ScanProbeObligation,
+    ) -> Result<bool, StoreError> {
+        self.library
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM file_probe_obligations
+                 WHERE file_id = ?1 AND created_at_ms = ?2 AND reason = ?3
+                   AND fingerprint_cancelled = 0)",
+                params![
+                    obligation.ledger_id.to_string(),
+                    obligation.created_at_ms,
+                    obligation.reason,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
     pub fn discard_scan_probe_obligation_if_source_unavailable(
         &self,
         obligation: &ScanProbeObligation,
@@ -179,12 +226,14 @@ impl crate::LibraryConnection<'_> {
         let changed = self.library.execute(
             "DELETE FROM file_probe_obligations
              WHERE file_id = ?1 AND created_at_ms = ?2 AND reason = ?3
+               AND fingerprint_cancelled = ?4
                AND NOT EXISTS (SELECT 1 FROM library_files f
                                WHERE f.file_id = ?1 AND f.missing_at IS NULL)",
             params![
                 obligation.ledger_id.to_string(),
                 obligation.created_at_ms,
-                obligation.reason
+                obligation.reason,
+                i64::from(obligation.fingerprint_cancelled),
             ],
         )?;
         Ok(changed > 0)
@@ -197,12 +246,14 @@ impl crate::LibraryConnection<'_> {
         let changed = self.library.execute(
             "DELETE FROM file_probe_obligations
              WHERE file_id = ?1 AND created_at_ms = ?2 AND reason = ?3
+               AND fingerprint_cancelled = ?4
                AND EXISTS (SELECT 1 FROM library_files f
                            WHERE f.file_id = ?1 AND f.missing_at IS NULL)",
             params![
                 obligation.ledger_id.to_string(),
                 obligation.created_at_ms,
-                obligation.reason
+                obligation.reason,
+                i64::from(obligation.fingerprint_cancelled),
             ],
         )?;
         Ok(changed > 0)
@@ -212,29 +263,59 @@ impl crate::LibraryConnection<'_> {
         &self,
         obligation: &ScanProbeObligation,
         job_id: Option<&str>,
+        fingerprint: ScanProbeFingerprint,
     ) -> Result<bool, StoreError> {
-        let changed = self.library.execute(
+        let cancelled = fingerprint == ScanProbeFingerprint::Cancelled;
+        if cancelled != obligation.fingerprint_cancelled {
+            return Ok(false);
+        }
+        let tx = crate::write_tx(self.library)?;
+        let file_id = obligation.ledger_id.to_string();
+        let changed = tx.execute(
             "DELETE FROM file_probe_obligations
              WHERE file_id = ?1 AND created_at_ms = ?2 AND reason = ?3
-               AND EXISTS (SELECT 1 FROM library_files f
-                           WHERE f.file_id = ?1 AND f.missing_at IS NULL)
+               AND fingerprint_cancelled = ?7
                AND EXISTS (
-                   SELECT 1 FROM probe_job_units u JOIN probe_jobs j ON j.id = u.job_id
-                   WHERE u.file_id = ?1 AND (
-                       (?4 IS NOT NULL AND u.job_id = ?4
-                        AND u.status IN ('queued', 'running', 'succeeded', 'failed', 'partial')
-                        AND j.status IN ('queued', 'running', 'succeeded', 'failed', 'partial'))
-                       OR (?4 IS NULL AND u.status IN ('queued', 'running')
-                           AND j.status IN ('queued', 'running'))
-                   )
+                   SELECT 1 FROM probe_job_units u
+                   JOIN probe_jobs j ON j.id = u.job_id
+                   JOIN library_files f ON f.file_id = u.file_id
+                   JOIN libraries l ON l.library_id = f.library_id
+                   WHERE u.file_id = ?1 AND f.missing_at IS NULL
+                     AND u.file_revision = f.file_revision AND u.source_version = f.source_version
+                     AND json_extract(u.analysis_context_json, '$.marker_target_retired') IS NULL
+                     AND j.media_id = f.media_id
+                     AND (?7 <> 0 OR (f.kind = 'tv' AND l.detect_intros <> 0 AND l.enable_fingerprint <> 0
+                          AND (SELECT COUNT(*) FROM library_file_units lu
+                               WHERE lu.file_id = f.file_id) = 1) = ?5)
+                     AND (?6 = 0 OR u.stage IN ('fingerprint', 'analysis') OR (
+                         u.stage = 'metadata' AND u.status IN ('queued', 'running')
+                         AND (u.force_fingerprint <> 0 OR j.kind IN ('marker_refresh', 'fingerprint_probe'))
+                     ))
+                     AND (
+                         (?4 IS NOT NULL AND u.job_id = ?4
+                          AND u.status IN ('queued', 'running', 'succeeded', 'failed', 'partial')
+                          AND j.status IN ('queued', 'running', 'succeeded', 'failed', 'partial'))
+                         OR (?4 IS NULL AND u.status IN ('queued', 'running')
+                             AND j.status IN ('queued', 'running'))
+                     )
                )",
             params![
-                obligation.ledger_id.to_string(),
+                file_id,
                 obligation.created_at_ms,
                 obligation.reason,
-                job_id
+                job_id,
+                matches!(
+                    fingerprint,
+                    ScanProbeFingerprint::AlreadyCovered | ScanProbeFingerprint::Required
+                ),
+                fingerprint == ScanProbeFingerprint::Required,
+                i64::from(obligation.fingerprint_cancelled),
             ],
         )?;
+        if changed > 0 {
+            crate::probe_tasks::record_scan_metadata_ack(&tx, &file_id, job_id)?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -267,5 +348,6 @@ fn map_obligation(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScanProbeObligati
             .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, 0))?,
         created_at_ms: row.get(1)?,
         reason: row.get(2)?,
+        fingerprint_cancelled: row.get::<_, i64>(3)? != 0,
     })
 }

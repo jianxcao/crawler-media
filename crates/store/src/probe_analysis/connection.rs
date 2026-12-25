@@ -11,6 +11,8 @@ impl crate::LibraryConnection<'_> {
     pub(super) fn advance_probe_unit_to_analysis(
         &self,
         participant: &ProbeAnalysisParticipant,
+        reference_audio: Option<&ReferenceAudioSelection>,
+        reused_evidence: &[ReusedStageEvidence],
     ) -> Result<bool, StoreError> {
         if participant.dispatch.stage != ProbeDispatchStage::Fingerprint {
             return Ok(false);
@@ -18,15 +20,27 @@ impl crate::LibraryConnection<'_> {
         if participant.dispatch.ledger_id != participant.context.target.file.file_id.to_string() {
             return Ok(false);
         }
+        let ref_audio_json = match validate_reference_audio(participant, reference_audio)? {
+            RefAudioCheck::Valid(pair) => pair,
+            RefAudioCheck::Invalid => return Ok(false),
+        };
         let tx = crate::write_tx(self.library)?;
         if !self.analysis_target_current(&participant.context)?
             || !self.analysis_evidence_matches(&participant.guards)?
         {
             return Ok(false);
         }
+        for reused in reused_evidence {
+            if !reused_evidence_valid_in_tx(&tx, participant, &reused.kind, reused)? {
+                return Ok(false);
+            }
+        }
         for kind in &participant.context.required_kinds {
             if !matches!(kind.as_str(), "intro" | "outro") {
                 return Ok(false);
+            }
+            if reused_evidence.iter().any(|r| r.kind == *kind) {
+                continue;
             }
             let complete: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM probe_stage_state
                 WHERE file_id=?1 AND context_key=?2 AND stage=?3 AND status IN ('succeeded','not_applicable'))",
@@ -39,6 +53,7 @@ impl crate::LibraryConnection<'_> {
             "UPDATE probe_job_units SET stage='analysis',status='queued',
             analysis_context_json=?3,analysis_claim_token=NULL,analysis_refresh_json=NULL
             WHERE job_id=?1 AND file_id=?2 AND stage='fingerprint' AND status='running'
+              AND json_extract(analysis_context_json,'$.marker_target_retired') IS NULL
               AND EXISTS(SELECT 1 FROM probe_jobs WHERE id=?1 AND status IN ('queued','running'))",
             params![
                 participant.dispatch.job_id,
@@ -46,6 +61,28 @@ impl crate::LibraryConnection<'_> {
                 participant.encoded
             ],
         )?;
+        if changed == 1
+            && let Some((refresh_job_id, encoded_ref)) = ref_audio_json
+        {
+            tx.execute(
+                "UPDATE probe_job_units
+                 SET reference_audio_json = COALESCE(reference_audio_json, ?3)
+                 WHERE job_id = ?1 AND file_id = ?2",
+                params![
+                    participant.dispatch.job_id,
+                    participant.dispatch.ledger_id,
+                    encoded_ref
+                ],
+            )?;
+            if refresh_job_id != participant.dispatch.job_id {
+                tx.execute(
+                    "UPDATE probe_job_units
+                     SET reference_audio_json = COALESCE(reference_audio_json, ?3)
+                     WHERE job_id = ?1 AND file_id = ?2",
+                    params![refresh_job_id, participant.dispatch.ledger_id, encoded_ref],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(changed == 1)
     }
@@ -66,13 +103,8 @@ impl crate::LibraryConnection<'_> {
         let Some(current) = self.file_coverage_by_id(expected.file.file_id)? else {
             return Ok(false);
         };
-        if current.file.version != expected.file.version
-            || current.file.library_id != expected.file.library_id
-            || current.file.root_id != expected.file.root_id
-            || current.path_key != expected.path_key
-            || current.file.path != expected.file.path
-            || current.file.media_id != expected.file.media_id
-            || current.units != expected.units
+        let current = super::read::analysis_target(current);
+        if &current != expected
             || current.file.presence != domain::FilePresence::Present
             || current.file.publication != domain::FilePublication::Published
         {
@@ -175,6 +207,7 @@ impl crate::LibraryConnection<'_> {
         let sql=format!("SELECT u.job_id,u.file_id,u.analysis_context_json
             FROM probe_job_units u INDEXED BY probe_analysis_season WHERE u.stage='analysis' AND u.status='queued'
             AND json_extract(u.analysis_context_json,'$.media_id')=?1
+            AND json_extract(u.analysis_context_json,'$.marker_target_retired') IS NULL
             AND json_extract(u.analysis_context_json,'$.season')=?2 AND (u.job_id,u.file_id)>(?3,?4)
             AND EXISTS(SELECT 1 FROM probe_jobs j WHERE j.id=u.job_id AND j.status IN ('queued','running'))
             {} ORDER BY u.job_id,u.file_id LIMIT ?5",if job_filter.is_some(){"AND u.job_id=?6"}else{"AND ?6 IS NULL"});
@@ -215,14 +248,17 @@ impl crate::LibraryConnection<'_> {
                     analysis_policy_json: context.analysis_policy_json.clone(),
                     capture_context_key: context.capture_context_key.clone(),
                     required_kinds: context.required_kinds.clone(),
+                    selected_audio_index: context.selected_audio_index,
                 }) {
                     Ok(mut guards) => {
+                        let is_capture_guard =
+                            |id: &str| id.starts_with("sample:") || id.starts_with("cache:");
                         guards.retain(|guard| {
-                            !guard.id.starts_with("sample:")
+                            !is_capture_guard(&guard.id)
                                 || context.evidence.iter().any(|(id, _)| id == &guard.id)
                         });
                         let missing = context.evidence.iter().any(|(id, _)| {
-                            id.starts_with("sample:") && !guards.iter().any(|guard| &guard.id == id)
+                            is_capture_guard(id) && !guards.iter().any(|guard| &guard.id == id)
                         });
                         (!missing).then_some(guards)
                     }
@@ -276,4 +312,172 @@ impl crate::LibraryConnection<'_> {
         tx.commit()?;
         Ok(())
     }
+}
+
+enum RefAudioCheck<'a> {
+    Valid(Option<(&'a str, String)>),
+    Invalid,
+}
+
+fn validate_reference_audio<'a>(
+    participant: &ProbeAnalysisParticipant,
+    reference_audio: Option<&'a ReferenceAudioSelection>,
+) -> Result<RefAudioCheck<'a>, StoreError> {
+    let Some(selection) = reference_audio else {
+        return Ok(RefAudioCheck::Valid(None));
+    };
+    if selection.file_id != participant.dispatch.ledger_id
+        || selection.file_version != participant.context.target.file.version
+        || selection.media_id != participant.context.media_id
+        || selection.season != participant.context.season
+        || selection.analysis_policy_key != participant.context.analysis_policy_key
+        || selection.sampling_mode != participant.context.sampling_mode
+        || Some(selection.selected_audio_index) != participant.context.selected_audio_index
+        || selection.source_profile_key.is_empty()
+        || selection.refresh_job_id.is_empty()
+    {
+        return Ok(RefAudioCheck::Invalid);
+    }
+    Ok(RefAudioCheck::Valid(Some((
+        selection.refresh_job_id.as_str(),
+        serde_json::to_string(selection)?,
+    ))))
+}
+
+fn reused_evidence_valid_in_tx(
+    tx: &rusqlite::Connection,
+    participant: &ProbeAnalysisParticipant,
+    kind: &str,
+    reused: &ReusedStageEvidence,
+) -> Result<bool, StoreError> {
+    if reused.kind != kind || !matches!(kind, "intro" | "outro") {
+        return Ok(false);
+    }
+    if !participant
+        .context
+        .evidence
+        .iter()
+        .any(|(id, _)| id == &reused.evidence_id)
+        || !participant
+            .guards
+            .iter()
+            .any(|g| g.id == reused.evidence_id)
+    {
+        return Ok(false);
+    }
+    if let Some(sample_id) = reused.evidence_id.strip_prefix("sample:") {
+        return reused_sample_valid_in_tx(tx, participant, kind, reused, sample_id);
+    }
+    if let Some(file_id) = reused.evidence_id.strip_prefix("cache:") {
+        return reused_cache_valid_in_tx(tx, participant, kind, reused, file_id);
+    }
+    Ok(false)
+}
+
+fn audio_track_matches(
+    source_facts: Option<&marker::CaptureSourceFacts>,
+    expected_audio: Option<u32>,
+    selected_audio: Option<u32>,
+) -> bool {
+    let Some(facts) = source_facts else {
+        return false;
+    };
+    if let Some(expected) = expected_audio
+        && facts.audio_stream_index != expected
+    {
+        return false;
+    }
+    if let Some(selected) = selected_audio
+        && facts.audio_stream_index != selected
+    {
+        return false;
+    }
+    expected_audio.is_some()
+}
+
+fn reused_sample_valid_in_tx(
+    tx: &rusqlite::Connection,
+    participant: &ProbeAnalysisParticipant,
+    kind: &str,
+    reused: &ReusedStageEvidence,
+    sample_id: &str,
+) -> Result<bool, StoreError> {
+    type SampleRow = (String, String, String, String, i64, i64, String);
+    let row: Option<SampleRow> = tx
+        .query_row(
+            "SELECT file_id, source_version, capture_profile_key, kind, window_start_ms, window_end_ms, metrics_json
+             FROM fingerprint_samples WHERE sample_id = ?1",
+            params![sample_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((file_id, source_version, profile_key, sample_kind, start_ms, end_ms, metrics_json)) =
+        row
+    else {
+        return Ok(false);
+    };
+    if file_id != participant.dispatch.ledger_id
+        || source_version != participant.context.target.file.version.source_version
+        || sample_kind != kind
+        || profile_key != reused.source_profile_key
+        || start_ms != reused.window_start_ms
+        || end_ms != reused.window_end_ms
+    {
+        return Ok(false);
+    }
+    let Ok(metrics) = serde_json::from_str::<marker::CaptureMetrics>(&metrics_json) else {
+        return Ok(false);
+    };
+    Ok(audio_track_matches(
+        metrics.source_facts.as_ref(),
+        reused.expected_audio_stream_index,
+        participant.context.selected_audio_index,
+    ))
+}
+
+fn reused_cache_valid_in_tx(
+    tx: &rusqlite::Connection,
+    participant: &ProbeAnalysisParticipant,
+    kind: &str,
+    reused: &ReusedStageEvidence,
+    file_id: &str,
+) -> Result<bool, StoreError> {
+    if file_id != participant.dispatch.ledger_id {
+        return Ok(false);
+    }
+    let sql = if kind == "intro" {
+        "SELECT cache_key, intro_json FROM fingerprint_cache WHERE file_id = ?1"
+    } else {
+        "SELECT cache_key, outro_json FROM fingerprint_cache WHERE file_id = ?1"
+    };
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(sql, params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((cache_key, Some(cap_json))) = row else {
+        return Ok(false);
+    };
+    if cache_key != participant.context.capture_context_key {
+        return Ok(false);
+    }
+    let Ok(cap) = serde_json::from_str::<marker::CapturedFingerprint>(&cap_json) else {
+        return Ok(false);
+    };
+    if cap.window.start_ms != reused.window_start_ms || cap.window.end_ms != reused.window_end_ms {
+        return Ok(false);
+    }
+    Ok(audio_track_matches(
+        cap.metrics.source_facts.as_ref(),
+        reused.expected_audio_stream_index,
+        participant.context.selected_audio_index,
+    ))
 }

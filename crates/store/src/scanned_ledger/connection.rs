@@ -26,14 +26,7 @@ impl crate::LibraryConnection<'_> {
             return Ok(());
         }
 
-        tx.execute(
-            "UPDATE library_files SET media_id = ?1 WHERE file_id = ?2",
-            params![media_id.to_string(), file_id],
-        )?;
-        tx.execute(
-            "UPDATE library_file_units SET media_id = ?1 WHERE file_id = ?2",
-            params![media_id.to_string(), file_id],
-        )?;
+        crate::library_write::reassign::move_file_ownership(&tx, ledger_id, media_id)?;
 
         // Both summaries are rebuilt before commit; the deferred composite foreign keys
         // (preferred_file_id) are only satisfied once this finished.

@@ -1,10 +1,29 @@
 mod counters;
+#[path = "probe_tasks/diagnostics_batch.rs"]
+mod diagnostics_batch;
+#[path = "probe_tasks/fingerprint_control.rs"]
+mod fingerprint_control;
+mod handoff;
+mod marker_targets;
 mod optional;
 #[path = "probe_tasks/queue_control.rs"]
 mod queue_control;
+mod retirement;
 
 pub(crate) use counters::reconcile_counts_in_transaction;
+pub use diagnostics_batch::{
+    BatchMarkerDiagnostics, DIAGNOSTICS_BATCH_CHUNK, MarkerDiagnosticTarget,
+};
+pub(crate) use fingerprint_control::{
+    FINGERPRINT_HANDOFF_CANCEL_PREFIX, cancel_stage_state_for_unit,
+    finalize_cancelled_metadata_handoff_in_tx, record_scan_metadata_ack,
+};
+pub use fingerprint_control::{
+    FingerprintCancelScope, FingerprintCancelSummary, FingerprintQueueCounts,
+};
+pub(crate) use marker_targets::{retire_marker_targets_for_file, retire_marker_targets_for_media};
 pub use queue_control::{ProbeCancelSummary, ProbeLibraryQueueSummary, ProbeQueueSummary};
+pub(crate) use retirement::{ProbeFileChange, retire_stale_probe_units};
 
 use rusqlite::{OptionalExtension, params};
 
@@ -52,6 +71,35 @@ pub struct ProbeJobUnitSpec<'a> {
     pub reuse_fingerprint_cache: bool,
     pub overwrite_markers: bool,
     pub reuse_media_info_cache: bool,
+}
+
+impl ProbeJobUnit {
+    pub fn is_explicit_marker_detection(&self) -> bool {
+        self.force_fingerprint && self.overwrite_markers
+    }
+
+    pub fn has_cancelled_fingerprint_handoff(&self) -> bool {
+        self.stage == super::ProbeDispatchStage::Metadata
+            && self
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(FINGERPRINT_HANDOFF_CANCEL_PREFIX))
+    }
+
+    /// Whether this durable unit can still satisfy an explicit marker detection request
+    /// (i.e. it is active, targets explicit marker detection, and has not already had its
+    /// post-metadata fingerprint handoff cancelled).
+    pub fn can_satisfy_explicit_marker_request(&self) -> bool {
+        self.is_explicit_marker_detection()
+            && matches!(self.status.as_str(), "queued" | "running")
+            && !self.has_cancelled_fingerprint_handoff()
+    }
+}
+
+impl ProbeJobUnitSpec<'_> {
+    pub fn is_explicit_marker_detection(&self) -> bool {
+        self.force_fingerprint && self.overwrite_markers
+    }
 }
 
 impl ProbeJob {
@@ -106,6 +154,27 @@ impl Store {
                 .collect()
         })
     }
+    /// Reserve episode marker jobs, then publish their pure in-memory dispatch
+    /// hints after commit but before the metadata handoff can take this writer.
+    /// The publisher must not do I/O or re-enter Store.
+    pub fn reserve_episode_marker_batch<T, E>(
+        &self,
+        map_store_error: impl FnOnce(StoreError) -> E,
+        reserve: impl FnOnce(&crate::LibraryConnection<'_>) -> Result<T, E>,
+        publish_dispatch_hints: impl FnOnce(&T),
+    ) -> Result<T, E> {
+        self.with_writer(crate::Db::Library, |conn| {
+            let tx = crate::write_tx(conn)?;
+            let result = reserve(&self.library_connection(&tx));
+            if let Ok(ref committed) = result {
+                tx.commit()?;
+                publish_dispatch_hints(committed);
+            }
+            Ok(result)
+        })
+        .map_err(map_store_error)?
+    }
+
     pub fn create_probe_job(
         &self,
         id: &str,
@@ -296,6 +365,17 @@ impl Store {
         season: u32,
     ) -> Result<Option<ProbeJob>, StoreError> {
         self.with_library_read(|db| db.latest_marker_refresh_for_season(media_id, season))
+    }
+
+    pub fn latest_marker_refresh_for_library_season(
+        &self,
+        library_id: domain::LibraryId,
+        media_id: &str,
+        season: u32,
+    ) -> Result<Option<ProbeJob>, StoreError> {
+        self.with_library_read(|db| {
+            db.latest_marker_refresh_for_library_season(library_id, media_id, season)
+        })
     }
 
     pub fn active_probe_job_for_scope(

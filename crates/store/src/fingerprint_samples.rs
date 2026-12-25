@@ -26,10 +26,26 @@ pub struct FingerprintSampleRead {
 }
 
 impl FingerprintSampleRead {
+    pub fn sample(&self) -> &StoredFingerprintSample {
+        &self.sample
+    }
+
+    pub fn fingerprint_json(&self) -> &str {
+        &self.fingerprint_json
+    }
+
     pub fn decode(mut self) -> Result<StoredFingerprintSample, StoreError> {
         self.sample.fingerprint = serde_json::from_str(&self.fingerprint_json)?;
         Ok(self.sample)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CachedSampleInsert {
+    Inserted,
+    Conflict,
+    SourceChanged,
+    CacheChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +68,28 @@ impl Store {
             .map(FingerprintSampleRead::decode)
             .transpose()
     }
+
+    pub fn find_exact_fingerprint_sample_read(
+        &self,
+        ledger_id: &str,
+        source_version: &str,
+        capture_profile_key: &str,
+        kind: &str,
+        window_start_ms: i64,
+        window_end_ms: i64,
+    ) -> Result<Option<FingerprintSampleRead>, StoreError> {
+        self.with_library_read(|db| {
+            db.find_exact_fingerprint_sample_read(
+                ledger_id,
+                source_version,
+                capture_profile_key,
+                kind,
+                window_start_ms,
+                window_end_ms,
+            )
+        })
+    }
+
     pub fn find_covering_fingerprint_samples(
         &self,
         query: &FingerprintSampleQuery,

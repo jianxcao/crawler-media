@@ -147,10 +147,12 @@ impl crate::LibraryConnection<'_> {
         reason: &str,
     ) -> Result<(), StoreError> {
         self.library.execute(
-            "INSERT INTO file_probe_obligations (file_id, created_at_ms, reason)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO file_probe_obligations (file_id, created_at_ms, reason, fingerprint_cancelled)
+             VALUES (?1, ?2, ?3, 0)
              ON CONFLICT(file_id) DO UPDATE SET
-                 created_at_ms = excluded.created_at_ms, reason = excluded.reason",
+                 created_at_ms = excluded.created_at_ms,
+                 reason = excluded.reason,
+                 fingerprint_cancelled = 0",
             params![ledger_id, now_ms, reason],
         )?;
         Ok(())

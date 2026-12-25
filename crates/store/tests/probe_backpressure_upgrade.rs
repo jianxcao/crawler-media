@@ -144,7 +144,11 @@ fn capacity_cancelled_work_stays_armed_and_acked_work_stays_acked() {
     job(&store, "accepted", &ledger_id, setup.media_id);
     assert!(
         store
-            .ack_scan_probe_obligation_for_work(&obligations[0], Some("accepted"))
+            .ack_scan_probe_obligation_for_work(
+                &obligations[0],
+                Some("accepted"),
+                store::ScanProbeFingerprint::NotRequired
+            )
             .unwrap()
     );
     drop(store);
