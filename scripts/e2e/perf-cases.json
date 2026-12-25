@@ -1505,6 +1505,21 @@
     },
     {
       "surface": "self",
+      "route": "/plugins/{id}/process/logs",
+      "reason": "Requires installed process plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/process/status",
+      "reason": "Requires installed process plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/public/{*endpoint_path}",
+      "reason": "Requires running process plugin with public endpoint"
+    },
+    {
+      "surface": "self",
       "route": "/plugins/{id}/tasks",
       "reason": "Requires installed plugin ID"
     },

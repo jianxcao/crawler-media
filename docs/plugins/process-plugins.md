@@ -227,7 +227,8 @@ title = "115 网盘"
 
 与现有 `plugin_ui_trust` 保持同一安全等级与交互模式：
 - 原生子进程不受 Wasmtime 内存/文件系统沙箱约束，安装后默认 `installed-disabled`。
-- 管理员在启用或升级 `process` 插件时，必须经过现有 Reauth 流程，按 `(plugin_id, package_sha256, binary_sha256)` 显式确认信任后，宿主才允许 `spawn` 子进程。
+- 管理员在启用或升级 `process` 插件时，必须经过现有 Reauth 流程（`POST /api/v1/plugin-reauth` 传 `purpose = "plugin-process-trust"`），再调用 `POST /api/v1/plugins/{id}/process-trust/grant`（请求体含 `expected_revision`、`reauth_token` 及可选 `package_sha256` / `binary_sha256` 校验）显式确认信任后，宿主才允许 `spawn` 子进程。
+- 撤销执行信任（`POST /api/v1/plugins/{id}/process-trust/revoke`）会立即停止运行中的子进程并将已启用插件持久化置为停用状态。
 - 每次 `spawn` 前宿主必须**再次计算磁盘上二进制文件的 SHA-256**，与 `plugin_process_trust.binary_sha256` 比对不一致时拒绝启动并置为 `disabled` / 记录 `error!` 日志。
 - 升级产生新 `package_sha256` 或 `binary_sha256` 时，旧信任记录不自动延续，需重新确认。
 

@@ -748,10 +748,16 @@ export function getProcessPluginStatus(pluginId: string): Promise<ProcessPluginS
   return unwrap(request<ApiEnvelope<ProcessPluginStatusResponse>>(`/plugins/${encodeURIComponent(pluginId)}/process/status`));
 }
 
-export function grantProcessPluginTrust(pluginId: string, expectedRevision: number): Promise<{ revision: number }> {
-  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/process-trust/grant`, {
-    expected_revision: expectedRevision,
-  });
+export function grantProcessPluginTrust(
+  pluginId: string,
+  body: {
+    expected_revision: number;
+    reauth_token: string;
+    package_sha256: string;
+    binary_sha256: string;
+  },
+): Promise<{ revision: number }> {
+  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/process-trust/grant`, body);
 }
 
 export function revokeProcessPluginTrust(pluginId: string, expectedRevision: number): Promise<{ revision: number }> {

@@ -460,6 +460,7 @@ function PluginDetailPane({ pluginId, preferredSurfaceId }: PluginDetailProps) {
           <PluginProcessPanel
             pluginId={pluginId}
             writableDirSlots={state.detail.writable_dir_slots}
+            onChanged={() => void state.loadAll()}
           />
         )}
 

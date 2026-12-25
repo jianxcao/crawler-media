@@ -37,6 +37,8 @@
 - [plugin_event_outbox](#plugin_event_outbox) — 18 个字段
 - [plugin_event_deliveries](#plugin_event_deliveries) — 18 个字段
 - [plugin_ui_trust](#plugin_ui_trust) — 7 个字段
+- [plugin_process_trust](#plugin_process_trust) — 8 个字段
+- [plugin_action_receipts](#plugin_action_receipts) — 9 个字段
 - [plugin_cleanup_plan_reservations](#plugin_cleanup_plan_reservations) — 5 个字段
 - [notification_channels](#notification_channels) — 15 个字段
 - [notification_channel_bindings](#notification_channel_bindings) — 11 个字段
@@ -712,6 +714,70 @@ CREATE TABLE plugin_ui_trust(
   revoked_at TEXT CHECK(revoked_at IS NULL OR length(revoked_at)>0),
   revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
   PRIMARY KEY(plugin_id,package_sha256)
+);
+```
+
+## plugin_process_trust
+
+按 `(plugin_id, package_sha256)` 持久化托管子进程插件（`runtime = "process"`）的执行信任授权、平台与二进制 SHA-256 绑定、撤销时间与 CAS 修订号；升级或 dev-reload 更换包哈希后需经管理员重鉴权重新授权。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `plugin_id` | `TEXT` | 1 | 是 | 无 | 插件 ID，CHECK 非空。 |
+| `package_sha256` | `TEXT` | 2 | 是 | 无 | 对应 `.cmplugin` 包 SHA-256，CHECK 非空。 |
+| `binary_sha256` | `TEXT` | — | 是 | 无 | 目标平台可执行二进制 SHA-256，CHECK 非空。 |
+| `platform` | `TEXT` | — | 是 | 无 | CHECK `linux-amd64`/`linux-arm64`/`darwin-arm64`。 |
+| `granted_by_user_id` | `TEXT` | — | 是 | 无 | 最近授予信任的管理员用户 ID，CHECK 非空。 |
+| `granted_at` | `TEXT` | — | 是 | 无 | 最近授予信任时间（RFC 3339），CHECK 非空。 |
+| `revoked_at` | `TEXT` | — | 否 | 无 | 撤销时间（RFC 3339），NULL 表示当前生效，CHECK 非空。 |
+| `revision` | `INTEGER` | — | 是 | `1` | CAS 修订号，CHECK `> 0`。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE plugin_process_trust(
+  plugin_id TEXT NOT NULL CHECK(length(plugin_id)>0),
+  package_sha256 TEXT NOT NULL CHECK(length(package_sha256)>0),
+  binary_sha256 TEXT NOT NULL CHECK(length(binary_sha256)>0),
+  platform TEXT NOT NULL CHECK(platform IN ('linux-amd64','linux-arm64','darwin-arm64')),
+  granted_by_user_id TEXT NOT NULL CHECK(length(granted_by_user_id)>0),
+  granted_at TEXT NOT NULL CHECK(length(granted_at)>0),
+  revoked_at TEXT CHECK(revoked_at IS NULL OR length(revoked_at)>0),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+  PRIMARY KEY(plugin_id,package_sha256)
+);
+```
+
+## plugin_action_receipts
+
+按 `(plugin_id, action_id)` 记录托管子进程插件回传动作（`replace_with_strm` / `library_refresh`）的幂等执行回执，防止重复重放。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `plugin_id` | `TEXT` | 1 | 是 | 无 | 插件 ID，CHECK 非空。 |
+| `action_id` | `TEXT` | 2 | 是 | 无 | 插件动作唯一 ID，CHECK 非空。 |
+| `action_kind` | `TEXT` | — | 是 | 无 | CHECK `replace_with_strm`/`library_refresh`。 |
+| `library_id` | `TEXT` | — | 否 | 无 | 目标 Library ID。 |
+| `root_id` | `TEXT` | — | 否 | 无 | 目标 Library root ID。 |
+| `relative_path` | `TEXT` | — | 否 | 无 | 目标相对路径。 |
+| `outcome` | `TEXT` | — | 是 | 无 | CHECK `applied`/`duplicate`/`rejected`。 |
+| `detail` | `TEXT` | — | 否 | 无 | 拒绝原因或补充说明。 |
+| `created_at` | `INTEGER` | — | 是 | 无 | 写入时间戳（毫秒），CHECK `>= 0`。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE plugin_action_receipts(
+  plugin_id TEXT NOT NULL CHECK(length(plugin_id)>0),
+  action_id TEXT NOT NULL CHECK(length(action_id)>0),
+  action_kind TEXT NOT NULL CHECK(action_kind IN ('replace_with_strm','library_refresh')),
+  library_id TEXT,
+  root_id TEXT,
+  relative_path TEXT,
+  outcome TEXT NOT NULL CHECK(outcome IN ('applied','duplicate','rejected')),
+  detail TEXT,
+  created_at INTEGER NOT NULL CHECK(created_at>=0),
+  PRIMARY KEY(plugin_id,action_id)
 );
 ```
 

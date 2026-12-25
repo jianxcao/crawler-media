@@ -1,6 +1,6 @@
 # ADR-0014 托管子进程插件运行时与统一流式代理
 
-状态：提议（待实施）。
+状态：已采纳并实施（宿主 M1–M5）。
 
 设计：[托管子进程插件规范](../plugins/process-plugins.md)；实施：[详细实现文档](../superpowers/plans/2026-12-25-process-plugin-and-115-implementation.md)。
 

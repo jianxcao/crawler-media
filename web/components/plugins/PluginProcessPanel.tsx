@@ -1,12 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 
+import { Modal } from "@/components/modal";
 import {
   getProcessPluginLogs,
   getProcessPluginStatus,
   grantProcessPluginTrust,
+  notifyPluginsChanged,
   type ProcessPluginStatusResponse,
+  reauthPluginAdmin,
   restartProcessPlugin,
   revokeProcessPluginTrust,
 } from "@/lib/api/plugins";
@@ -22,14 +25,19 @@ const PROCESS_BADGE: Record<string, { text: string; cls: string }> = {
 export function PluginProcessPanel({
   pluginId,
   writableDirSlots,
+  onChanged,
 }: {
   pluginId: string;
   writableDirSlots?: string[];
+  onChanged?: () => void;
 }) {
   const [info, setInfo] = useState<ProcessPluginStatusResponse | null>(null);
   const [logs, setLogs] = useState<string[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [grantOpen, setGrantOpen] = useState(false);
+  const [password, setPassword] = useState("");
+  const [grantError, setGrantError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -44,19 +52,53 @@ export function PluginProcessPanel({
     void load();
   }, [load]);
 
-  const handleTrustToggle = async () => {
+  const handleTrustClick = async () => {
     if (!info?.trust) return;
+    if (!info.trust.trusted) {
+      setPassword("");
+      setGrantError(null);
+      setGrantOpen(true);
+      return;
+    }
     setBusy("trust");
     setError(null);
     try {
-      if (info.trust.trusted) {
-        await revokeProcessPluginTrust(pluginId, info.trust.trust_revision);
-      } else {
-        await grantProcessPluginTrust(pluginId, info.trust.trust_revision);
-      }
+      await revokeProcessPluginTrust(pluginId, info.trust.trust_revision);
       await load();
+      notifyPluginsChanged();
+      onChanged?.();
     } catch (err) {
-      setError((err as Error).message || "更新进程执行信任失败");
+      setError((err as Error).message || "撤销进程执行信任失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleConfirmGrant = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!info?.trust) return;
+    if (!password) {
+      setGrantError("请输入管理员密码");
+      return;
+    }
+    setBusy("trust");
+    setGrantError(null);
+    setError(null);
+    try {
+      const reauth = await reauthPluginAdmin(password, "plugin-process-trust");
+      await grantProcessPluginTrust(pluginId, {
+        expected_revision: info.trust.trust_revision,
+        reauth_token: reauth.reauth_token,
+        package_sha256: info.trust.package_sha256,
+        binary_sha256: info.trust.binary_sha256,
+      });
+      setGrantOpen(false);
+      setPassword("");
+      await load();
+      notifyPluginsChanged();
+      onChanged?.();
+    } catch (err) {
+      setGrantError((err as Error).message || "授予进程执行信任失败");
     } finally {
       setBusy(null);
     }
@@ -170,7 +212,7 @@ export function PluginProcessPanel({
               <button
                 type="button"
                 disabled={busy !== null}
-                onClick={() => void handleTrustToggle()}
+                onClick={() => void handleTrustClick()}
                 className={
                   info.trust.trusted
                     ? "btn-glass btn-glass--danger px-3.5 py-1.5 text-caption font-medium"
@@ -188,6 +230,60 @@ export function PluginProcessPanel({
         <pre className="max-h-64 overflow-auto rounded-lg border border-white/10 bg-black/50 p-3 font-mono text-[11px] leading-relaxed text-[var(--text-muted)] scroll-thin">
           {logs.length ? logs.join("\n") : "（暂无日志输出）"}
         </pre>
+      )}
+
+      {grantOpen && info?.trust && (
+        <Modal
+          open
+          onClose={() => {
+            if (busy !== "trust") setGrantOpen(false);
+          }}
+          label="确认授予独立进程执行信任"
+          width="md"
+        >
+          <form onSubmit={(e) => void handleConfirmGrant(e)} className="space-y-4 p-6">
+            <h3 className="text-title font-bold text-[var(--text)]">确认授予独立进程执行信任</h3>
+            <p className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-caption text-amber-100">
+              此操作将允许该原生二进制以宿主 UID / GID / 附加组 / umask 直接运行（不在 Wasmtime 沙箱内）。请核对以下摘要：
+            </p>
+            <dl className="space-y-1.5 break-all rounded-lg border border-white/10 bg-white/[0.03] p-3 font-mono text-[11px] text-[var(--text-muted)]">
+              <div><dt className="inline text-[var(--text-faint)]">平台：</dt><dd className="inline">{info.trust.platform}</dd></div>
+              <div><dt className="inline text-[var(--text-faint)]">包摘要：</dt><dd className="inline">{info.trust.package_sha256}</dd></div>
+              <div><dt className="inline text-[var(--text-faint)]">二进制摘要：</dt><dd className="inline">{info.trust.binary_sha256}</dd></div>
+            </dl>
+            <label className="block space-y-1.5 text-caption">
+              <span className="text-[var(--text-muted)]">管理员密码</span>
+              <input
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full rounded-lg border border-white/15 bg-black/30 px-3 py-2 text-sub text-[var(--text)]"
+                placeholder="输入当前管理员密码以确认授权"
+              />
+            </label>
+            {grantError && (
+              <p role="alert" className="text-caption text-[var(--danger)]">{grantError}</p>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={busy === "trust"}
+                onClick={() => setGrantOpen(false)}
+                className="btn-glass px-3.5 py-1.5 text-caption"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={busy === "trust"}
+                className="btn-accent rounded-full px-4 py-1.5 text-caption font-semibold disabled:opacity-50"
+              >
+                {busy === "trust" ? "验证中…" : "确认授予"}
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
     </section>
   );

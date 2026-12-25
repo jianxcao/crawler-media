@@ -1,0 +1,141 @@
+import "./plugin-ui-env";
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+
+import { PluginProcessPanel } from "../components/plugins/PluginProcessPanel";
+
+const PLUGIN_ID = "cm.pan115";
+const PKG_SHA = "a".repeat(64);
+const BIN_SHA = "b".repeat(64);
+
+function okEnvelope(data: unknown): Response {
+  return new Response(JSON.stringify({ ok: true, data }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+test("PluginProcessPanel requires password reauth and hash confirmation before granting process trust", async (t) => {
+  const calls: Array<{ url: string; method: string; body: Record<string, unknown> | null }> = [];
+  let trusted = false;
+  let trustRevision = 0;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body =
+      typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+    calls.push({ url, method, body });
+
+    if (url.endsWith(`/plugins/${PLUGIN_ID}/process/status`)) {
+      return okEnvelope({
+        status: {
+          plugin_id: PLUGIN_ID,
+          state: trusted ? "ready" : "stopped",
+          pid: trusted ? 4321 : null,
+          platform: "darwin-arm64",
+          socket_path: null,
+          restart_count: 0,
+          last_exit_code: null,
+          last_error: null,
+          active_jobs: 0,
+          started_at: null,
+        },
+        trust: {
+          platform: "darwin-arm64",
+          binary_path: "bin/pan115",
+          binary_sha256: BIN_SHA,
+          package_sha256: PKG_SHA,
+          trusted,
+          trust_revision: trustRevision,
+        },
+      });
+    }
+    if (url.endsWith("/plugin-reauth")) {
+      return okEnvelope({
+        reauth_token: "reauth-proc-123",
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        purpose: "plugin-process-trust",
+      });
+    }
+    if (url.endsWith(`/plugins/${PLUGIN_ID}/process-trust/grant`)) {
+      trusted = true;
+      trustRevision += 1;
+      return okEnvelope({ revision: trustRevision });
+    }
+    if (url.endsWith(`/plugins/${PLUGIN_ID}/process-trust/revoke`)) {
+      trusted = false;
+      trustRevision += 1;
+      return okEnvelope({ revision: trustRevision });
+    }
+    if (url.includes(`/plugins/${PLUGIN_ID}/process/logs`)) {
+      return okEnvelope({ lines: ["1000 [stdout] ready"] });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  };
+
+  let changedCount = 0;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    cleanup();
+  });
+
+  const view = render(
+    <PluginProcessPanel
+      pluginId={PLUGIN_ID}
+      writableDirSlots={["cache_dir"]}
+      onChanged={() => {
+        changedCount += 1;
+      }}
+    />,
+  );
+
+  const grantBtn = await view.findByRole("button", { name: "授予执行信任" });
+  fireEvent.click(grantBtn);
+
+  // Clicking grant must open the password confirmation dialog instead of immediately POSTing grant.
+  assert.equal(
+    calls.some((c) => c.url.endsWith("/process-trust/grant")),
+    false,
+    "grant must not fire before admin reauth password confirmation",
+  );
+  const dialog = await view.findByRole("dialog");
+  assert.ok(dialog.textContent?.includes(PKG_SHA));
+  assert.ok(dialog.textContent?.includes(BIN_SHA));
+
+  const pwInput = within(dialog).getByLabelText(/管理员密码|密码/);
+  fireEvent.change(pwInput, { target: { value: "admin-secret-pw" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: /确认授予|确认信任/ }));
+
+  await waitFor(() => {
+    assert.ok(calls.some((c) => c.url.endsWith("/process-trust/grant")));
+  });
+
+  const reauthCall = calls.find((c) => c.url.endsWith("/plugin-reauth"));
+  assert.deepEqual(reauthCall?.body, {
+    password: "admin-secret-pw",
+    purpose: "plugin-process-trust",
+  });
+  const grantCall = calls.find((c) => c.url.endsWith("/process-trust/grant"));
+  assert.deepEqual(grantCall?.body, {
+    expected_revision: 0,
+    reauth_token: "reauth-proc-123",
+    package_sha256: PKG_SHA,
+    binary_sha256: BIN_SHA,
+  });
+  assert.equal(changedCount, 1);
+
+  const revokeBtn = await view.findByRole("button", { name: "撤销执行信任" });
+  fireEvent.click(revokeBtn);
+  await waitFor(() => {
+    assert.ok(calls.some((c) => c.url.endsWith("/process-trust/revoke")));
+  });
+  assert.equal(changedCount, 2);
+
+  fireEvent.click(view.getByRole("button", { name: "查看日志" }));
+  await view.findByText(/1000 \[stdout\] ready/);
+});

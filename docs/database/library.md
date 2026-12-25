@@ -75,7 +75,7 @@ Subscribe retention 是孤儿 Media 保留权威；创建、释放、补偿和�
 - [media_metadata_overrides](#media_metadata_overrides) — 7 字段；实体/locale 人工字段覆盖；写入后同事务重合成/归约，Media merge 预检已有人工锁冲突拒绝。
 - [media_metadata_sources](#media_metadata_sources) — 13 字段；每实体/locale/来源的当前规范化快照与选择来源；不是响应缓存或历史表。
 - [media_operations](#media_operations) — 10 字段；Media 合并/改挂持久计划与阶段。冲突/冻结在 Store 内落库，HTTP（`POST /media/merges`、`GET /media/operations/{id}`）与 job loop 推进已接线；改挂仍非独立操作类型。
-- [pending_file_deletions](#pending_file_deletions) — 20 字段；待删除磁盘文件意图、作用域、源与去重目标磁盘身份检查及重试状态；不是浏览事件流。
+- [pending_file_deletions](#pending_file_deletions) — 21 字段；待删除磁盘文件意图、作用域、源与去重目标磁盘身份检查、活跃播放延迟标记及重试状态；不是浏览事件流。
 - [playback_logs](#playback_logs) — 23 字段；终态会话历史；按稳定会话/generation 去重，不依赖文件仍存在。
 - [playback_metrics](#playback_metrics) — 13 字段；Playback QoE 指标；随保留策略或用户清除播放历史一并清理，不作为用户播放次数来源。
 - [playback_session_ids](#playback_session_ids) — 17 字段；签发会话的逻辑目标、物理源、生命周期、generation 与已提交事件序号。`Store::commit_playback_event` 写入前校验 `(user, device, session)` 的 generation/目标单元/文件版本/source_version 与库 `lifecycle_state`+`config_revision`+ACL，不匹配或序号不递增一律 `IgnoredStale` 不落事实；`pending` 会话的首个 progress 视为 Start 原子激活；`Stop` 只关闭上报会话并归档一条 play log，重复 Stop 因会话已 `closed` 而幂等。
@@ -1400,6 +1400,7 @@ CREATE INDEX media_operations_terminal_age ON media_operations(updated_at_ms,ope
 | `require_target_inode` | `INTEGER` | — | 否 | 无 | 替代目标预期 inode。 |
 | `require_target_mtime_ns` | `INTEGER` | — | 否 | 无 | 替代目标预期修改时间（纳秒）。 |
 | `companion_file_id` | `TEXT` | — | 否 | 无 | 替代目标消失放弃删除时用于恢复侧车引用的关联文件 ID。 |
+| `wait_for_playback_file_id` | `TEXT` | — | 否 | 无 | 原地转 `.strm` 时若存在活跃本地播放会话，等待该文件 ID 会话结束后再物理删除本地副本。 |
 
 **生产表定义**
 
@@ -1424,7 +1425,8 @@ CREATE TABLE pending_file_deletions (
  require_target_device INTEGER,
  require_target_inode INTEGER,
  require_target_mtime_ns INTEGER,
- companion_file_id TEXT
+ companion_file_id TEXT,
+ wait_for_playback_file_id TEXT
 );
 ```
 

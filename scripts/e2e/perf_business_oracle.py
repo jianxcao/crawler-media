@@ -20,8 +20,8 @@ TOOL_FILES = ('perfgate.py', 'perf_business.py', 'perf_business_oracle.py', 'per
 DDL_HASHES = {
     ('old', 'app'): '2c2f1b12c06e804da679d188e9be6db8f9b66a2ed86f68c4b8f5bce15e268615',
     ('old', 'library'): '94df4d238f3f40134c08cdd5ec03cf002d7a12863c54f0c8f9ff7df6c8efb5df',
-    ('new', 'app'): 'febab36483d0617b8c92e79927c72a79ee61a1dae9f4486990b7ef31f851dcb0',
-    ('new', 'library'): '25081a62eaf6b651fc49a185e9a306a965b55fc46e8120c55fe546afd60771d6',
+    ('new', 'app'): '3a39ab20cf22d8a22a8b14d14616cbb123966c966fc49227aa1f5d7acba0c27a',
+    ('new', 'library'): 'b98c467031fc055a0335e0a03cf587e75f1dc989af1742b254ba07b328198dc9',
 }
 
 

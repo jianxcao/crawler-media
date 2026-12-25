@@ -13,13 +13,13 @@
 
 | 文件 | application_id / user_version | 表数 | 字段数 | 职责 | 可按缓存清空 |
 |---|---|---:|---:|---|---|
-| [app.db](app.md) | 1129139248 / 2 | 33 | 254 | User/凭证、Site、Downloader、Filter、设置、搜索快照、实例锁、通知渠道/绑定/投递日志、Plugin 元数据/UI信任/权限/操作/维护回执与事件 outbox | 否 |
-| [library.db](library.md) | 1129139249 / 8 | 78 | 781 | Media/采用元数据、Library/根、文件/覆盖/摘要、Collection、Playback、Transfer/Scrape 配置、探测与自动声纹义务、持久工作与事件 outbox | 否 |
+| [app.db](app.md) | 1129139248 / 2 | 35 | 271 | User/凭证、Site、Downloader、Filter、设置、搜索快照、实例锁、通知渠道/绑定/投递日志、Plugin 元数据/UI信任/进程信任/动作回执/权限/操作/维护回执与事件 outbox | 否 |
+| [library.db](library.md) | 1129139249 / 8 | 78 | 782 | Media/采用元数据、Library/根、文件/覆盖/摘要、Collection、Playback、Transfer/Scrape 配置、探测与自动声纹义务、持久工作与事件 outbox | 否 |
 | [subscribe.db](subscribe.md) | 1129139250 / 2 | 28 | 329 | Subscribe 策略与完结/覆盖复核、下载操作/所有权与回滚快照、Boost 预留/事实/清理回执、延迟候选与事件 outbox | 否 |
 | [cache.db](cache.md) | 1129139251 / 1 | 6 | 30 | 五个 Metadata source 与 fanart 的原始响应 | 是，受控清理 |
 | [jobs.db](jobs.md) | 1129139252 / 1（Jobs自有预检） | 8 | 50 | Job 定义/执行/重试、更新计数、保留游标、Plugin 操作回执与任务围栏 | 否 |
 
-合计 153 张业务表、1,444 字段（按 `PRAGMA table_info` 统计；另含 `library_files.parent_dir_key` 1 个 `VIRTUAL` 生成列），含 Library 的 FTS5 虚拟表，不计 4 张影子表、隐藏列及 `sqlite_sequence`。Store 四库 225 个命名索引、87 组 FK、483 个 CHECK、0 触发器；Jobs 另 11 个命名索引、0 FK、9 个 CHECK、6 触发器。SQLite 自动索引不计入命名索引；跨文件没有 FK 或原子提交。
+合计 155 张业务表、1,462 字段（按 `PRAGMA table_info` 统计；另含 `library_files.parent_dir_key` 1 个 `VIRTUAL` 生成列），含 Library 的 FTS5 虚拟表，不计 4 张影子表、隐藏列及 `sqlite_sequence`。Store 四库 225 个命名索引、87 组 FK、495 个 CHECK、0 触发器；Jobs 另 11 个命名索引、0 FK、9 个 CHECK、6 触发器。SQLite 自动索引不计入命名索引；跨文件没有 FK 或原子提交。
 
 `probe_job_units` 使用 `analysis_context_json`、`analysis_claim_token`、`analysis_refresh_json` 持久化 Analysis 上下文、领取身份与刷新需求。`probe_analysis_season` 对排队 Analysis 上下文中的 Media/season 建部分表达式索引，窗口16逐页派发；`season_model_lookup` 包含 policy/model 排序键。持久上下文、wanted-reference 与 keyset 游标承担采集交接、独立后续 Job 及重启恢复。
 
