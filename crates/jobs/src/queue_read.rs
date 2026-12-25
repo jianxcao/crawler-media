@@ -15,6 +15,10 @@ impl<'a> QueueRead<'a> {
         Self { conn }
     }
 
+    pub(crate) fn with_connection<T>(&self, work: impl FnOnce(&Connection) -> T) -> T {
+        work(self.conn)
+    }
+
     pub fn list_defs(&self) -> Result<Vec<JobDef>, JobError> {
         crate::schedule::list_defs(self.conn)
     }
@@ -29,6 +33,10 @@ impl<'a> QueueRead<'a> {
 
     pub fn get(&self, id: JobId) -> Result<Option<Job>, JobError> {
         crate::store::get_job(self.conn, id)
+    }
+
+    pub fn recent_jobs(&self, limit: usize) -> Result<Vec<Job>, JobError> {
+        crate::store::recent_jobs(self.conn, limit)
     }
 
     pub fn def_for_identity(

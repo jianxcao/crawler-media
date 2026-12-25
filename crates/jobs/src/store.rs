@@ -21,6 +21,7 @@ pub fn insert_job(
     let job = Job {
         id: JobId::new(),
         def_id,
+        periodic_task_claim: None,
         kind: identity.kind,
         scope: identity.scope,
         payload: payload.to_string(),
@@ -137,8 +138,14 @@ pub fn claim(conn: &Connection, now: i64, limit: usize) -> Result<Vec<Job>, JobE
             params![now, job.id.to_string()],
         )?;
         if changed == 1
-            && let Some(taken) = get_job(c, job.id)?
+            && let Some(mut taken) = get_job(c, job.id)?
         {
+            // Only the writer changing queued -> running can bind a periodic
+            // attempt to the projection it actually claimed. Leave its stored
+            // payload, due time, and retry state untouched.
+            if let (Some(_), crate::JobScope::PluginTask(binding)) = (taken.def_id, taken.scope) {
+                taken.periodic_task_claim = crate::plugin_tasks::read_fence(c, binding)?;
+            }
             claimed.push(taken);
         }
     }
@@ -224,6 +231,17 @@ pub fn get_job(conn: &Connection, id: JobId) -> Result<Option<Job>, JobError> {
     .map_err(Into::into)
 }
 
+pub fn recent_jobs(conn: &Connection, limit: usize) -> Result<Vec<Job>, JobError> {
+    let limit = limit.clamp(1, 100);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {JOB_COLS} FROM jobs
+         ORDER BY COALESCE(finished_at, started_at, run_after) DESC, rowid DESC
+         LIMIT ?1"
+    ))?;
+    let rows = stmt.query_map(params![limit as i64], map_job)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
 pub fn delete_def(conn: &Connection, identity: crate::JobIdentity) -> Result<usize, JobError> {
     identity.validate()?;
     let tx = if conn.is_autocommit() {
@@ -245,6 +263,11 @@ pub fn delete_def(conn: &Connection, identity: crate::JobIdentity) -> Result<usi
     if let crate::JobScope::Subscribe(id) = identity.scope {
         conn.execute(
             "DELETE FROM subscribe_config_receipts WHERE subscribe_id=?1",
+            [id.to_string()],
+        )?;
+    } else if let crate::JobScope::PluginTask(id) = identity.scope {
+        conn.execute(
+            "UPDATE plugin_task_fences SET def_id = NULL, closed = 1 WHERE binding_id = ?1",
             [id.to_string()],
         )?;
     }
@@ -352,7 +375,7 @@ pub fn set_def_payload_by_id(
 }
 
 /// 按 JSON 结构比较两段 payload；任一侧不是合法 JSON 时退化为逐字比较。
-fn same_payload(current: &str, expected: &str) -> bool {
+pub(crate) fn same_payload(current: &str, expected: &str) -> bool {
     match (
         serde_json::from_str::<serde_json::Value>(current),
         serde_json::from_str::<serde_json::Value>(expected),

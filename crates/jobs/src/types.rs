@@ -42,6 +42,9 @@ impl std::str::FromStr for JobStatus {
 pub struct Job {
     pub id: JobId,
     pub def_id: Option<JobDefId>,
+    /// Ephemeral execution proof, populated only by claim, never by a later
+    /// read of the Job under a potentially different projection.
+    pub periodic_task_claim: Option<crate::PluginTaskFence>,
     pub kind: JobKind,
     pub scope: crate::JobScope,
     pub payload: String,
@@ -75,6 +78,8 @@ pub enum JobError {
     Identity(String),
     #[error("Job definition already exists: {0}")]
     Conflict(String),
+    #[error("plugin task dispatch was closed without a Job")]
+    PluginTaskDispatchClosed,
     #[error("invalid jobs database: {0}")]
     Layout(String),
     #[error(transparent)]

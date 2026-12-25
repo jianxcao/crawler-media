@@ -315,3 +315,82 @@ fn disabling_definition_is_atomic_if_queued_cancellation_fails() {
         "failed cancellation must roll back toggle"
     );
 }
+
+#[test]
+fn catalog_refresh_allows_both_global_and_media_scopes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let q = Queue::open(tmp.path().join("jobs.db")).unwrap();
+    let global_id = jobs::JobIdentity::catalog_refresh_global();
+    assert_eq!(global_id.kind, JobKind::CatalogRefresh);
+    assert_eq!(global_id.scope, JobScope::Global);
+    let global_def = q
+        .ensure_def(def(global_id.kind, global_id.scope, "{}"))
+        .unwrap();
+    assert_eq!(global_def.scope, JobScope::Global);
+
+    let media_id = MediaId::new();
+    let media_scope = jobs::JobIdentity::catalog_refresh(media_id);
+    let job = q
+        .enqueue(media_scope, &format!("{{\"media_id\":\"{media_id}\"}}"), 0)
+        .unwrap();
+    assert_eq!(job.scope, JobScope::Media(media_id));
+    assert!(job.def_id.is_none());
+}
+
+#[test]
+fn purge_legacy_scheduled_catalog_refresh_defs_only_removes_scheduled_media_defs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let q = Queue::open(tmp.path().join("jobs.db")).unwrap();
+    let global_def = q
+        .ensure_def(def(JobKind::CatalogRefresh, JobScope::Global, "{}"))
+        .unwrap();
+    let scheduled_media = MediaId::new();
+    let unscheduled_media = MediaId::new();
+    let oneshot_media = MediaId::new();
+    let scheduled_def = q
+        .create_def(def(
+            JobKind::CatalogRefresh,
+            JobScope::Media(scheduled_media),
+            &format!("{{\"media_id\":\"{scheduled_media}\"}}"),
+        ))
+        .unwrap();
+    q.ensure_scheduled_for(0, scheduled_def.id).unwrap();
+    q.with_connection(|c| {
+        c.execute(
+            "INSERT INTO retention_cursors (def_id, cutoff, finished_at, last_rowid, cycle_started_at)
+             VALUES (?1, 0, 0, 0, 0)",
+            [scheduled_def.id.to_string()],
+        )
+        .unwrap();
+    });
+    let unscheduled_def = q
+        .create_def(NewDef {
+            kind: JobKind::CatalogRefresh,
+            scope: JobScope::Media(unscheduled_media),
+            name: "unscheduled".into(),
+            enabled: false,
+            schedule: None,
+            payload: format!("{{\"media_id\":\"{unscheduled_media}\"}}"),
+            timeout_secs: None,
+            concurrency_key: None,
+        })
+        .unwrap();
+    let oneshot_job = q
+        .enqueue(
+            JobIdentity::catalog_refresh(oneshot_media),
+            &format!("{{\"media_id\":\"{oneshot_media}\"}}"),
+            0,
+        )
+        .unwrap();
+
+    assert_eq!(q.purge_legacy_scheduled_catalog_refresh_defs().unwrap(), 1);
+    assert!(q.def(scheduled_def.id).unwrap().is_none());
+    assert!(q.def(global_def.id).unwrap().is_some());
+    assert!(q.def(unscheduled_def.id).unwrap().is_some());
+    assert!(q.get(oneshot_job.id).unwrap().is_some());
+    let cursors: i64 = q.with_connection(|c| {
+        c.query_row("SELECT count(*) FROM retention_cursors", [], |r| r.get(0))
+            .unwrap()
+    });
+    assert_eq!(cursors, 0);
+}

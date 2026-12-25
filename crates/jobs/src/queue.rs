@@ -211,6 +211,39 @@ impl Queue {
         store::delete_def(&self.conn, identity)
     }
 
+    /// Remove legacy scheduled per-Media `catalog_refresh` definitions (and their
+    /// cursors and def-owned jobs) while keeping the unified global definition,
+    /// def-less one-shot jobs, and unscheduled test fixture definitions intact.
+    pub fn purge_legacy_scheduled_catalog_refresh_defs(&self) -> Result<usize, JobError> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        tx.execute(
+            "DELETE FROM retention_cursors
+             WHERE def_id IN (
+                 SELECT id FROM job_defs
+                 WHERE kind = 'catalog_refresh' AND scope_key <> 'global' AND schedule IS NOT NULL
+             )",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM jobs
+             WHERE def_id IN (
+                 SELECT id FROM job_defs
+                 WHERE kind = 'catalog_refresh' AND scope_key <> 'global' AND schedule IS NOT NULL
+             )",
+            [],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM job_defs
+             WHERE kind = 'catalog_refresh' AND scope_key <> 'global' AND schedule IS NOT NULL",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     pub fn set_def_enabled_by_id(
         &self,
         def_id: JobDefId,
@@ -351,6 +384,38 @@ impl Queue {
         if changed == 0 {
             return Err(JobError::UnknownJob(id));
         }
+        Ok(())
+    }
+
+    pub fn set_queued_job_payload(&self, id: JobId, payload: &str) -> Result<(), JobError> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        if let Some(job) = store::get_job(&tx, id)?
+            && job.status == JobStatus::Queued
+        {
+            if job.kind == crate::JobKind::PluginTask
+                && job.def_id.is_none()
+                && serde_json::from_str::<serde_json::Value>(&job.payload)?
+                    .get("manual")
+                    .is_some()
+            {
+                return Err(JobError::Conflict(
+                    "manual task payload is immutable".into(),
+                ));
+            }
+            crate::JobIdentity {
+                kind: job.kind,
+                scope: job.scope,
+            }
+            .validate_payload(payload)?;
+            tx.execute(
+                "UPDATE jobs SET payload = ?2 WHERE id = ?1 AND status = 'queued'",
+                rusqlite::params![id.to_string(), payload],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

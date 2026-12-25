@@ -1,0 +1,19 @@
+[package]
+name = "plugin-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+plugin-api.workspace = true
+plugin-package.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+wasmparser.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
