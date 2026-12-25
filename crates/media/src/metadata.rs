@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
 use crate::client::TmdbError;
+use crate::parse::{clean_opt_text, strip_zero_width};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EpisodeMeta {
@@ -42,8 +43,8 @@ pub fn season_details(body: &str) -> Result<Vec<EpisodeMeta>, TmdbError> {
         .into_iter()
         .map(|row| EpisodeMeta {
             episode_number: row.episode_number,
-            name: row.name.filter(|n| !n.is_empty()),
-            overview: row.overview.filter(|o| !o.is_empty()),
+            name: clean_opt_text(row.name),
+            overview: clean_opt_text(row.overview),
             still_path: row.still_path.filter(|p| !p.is_empty()),
             air_date: row.air_date.filter(|date| !date.is_empty()),
             runtime_minutes: row.runtime.and_then(|runtime| u32::try_from(runtime).ok()),
@@ -287,15 +288,9 @@ pub fn details_meta_for(
         .runtime
         .or_else(|| episode_run_time.first().copied())
         .map(|runtime| runtime.to_string());
-    let overview = parsed
-        .overview
-        .clone()
-        .filter(|text| !text.trim().is_empty())
+    let overview = clean_opt_text(parsed.overview.clone())
         .or_else(|| translated_text(&parsed, metadata_languages, TranslationField::Overview));
-    let tagline = parsed
-        .tagline
-        .clone()
-        .filter(|text| !text.trim().is_empty())
+    let tagline = clean_opt_text(parsed.tagline.clone())
         .or_else(|| translated_text(&parsed, metadata_languages, TranslationField::Tagline));
     let content_rating = selected_content_rating(&parsed, rating_countries);
     let parsed_genres = parsed.genres.unwrap_or_default();
@@ -403,29 +398,27 @@ fn translated_text(
     field: TranslationField,
 ) -> Option<String> {
     let translations = &details.translations.as_ref()?.translations;
+    let cleaned = |row: &TranslationItem| {
+        clean_opt_text(translation_value(&row.data, field).map(str::to_owned))
+    };
     for priority in priorities
         .iter()
         .filter(|language| !language.trim().is_empty())
     {
         let (language, region) = priority.split_once('-').unwrap_or((priority, ""));
-        let exact = translations.iter().find(|row| {
-            row.iso_639_1.as_deref() == Some(language)
-                && !region.is_empty()
-                && row.iso_3166_1.as_deref() == Some(region)
-        });
-        if let Some(value) = exact
-            .and_then(|row| translation_value(&row.data, field))
-            .filter(|value| !value.trim().is_empty())
-        {
-            return Some(value.trim().to_string());
-        }
-        if let Some(value) = translations
+        let mut same_language = translations
             .iter()
-            .filter(|row| row.iso_639_1.as_deref() == Some(language))
-            .find_map(|row| translation_value(&row.data, field))
-            .filter(|value| !value.trim().is_empty())
+            .filter(|row| row.iso_639_1.as_deref() == Some(language));
+        if !region.is_empty()
+            && let Some(value) = same_language
+                .clone()
+                .filter(|row| row.iso_3166_1.as_deref() == Some(region))
+                .find_map(cleaned)
         {
-            return Some(value.trim().to_string());
+            return Some(value);
+        }
+        if let Some(value) = same_language.find_map(cleaned) {
+            return Some(value);
         }
     }
     None
@@ -546,20 +539,107 @@ pub struct TvSeason {
     pub poster_path: Option<String>,
 }
 
-/// `/tv/{id}/season/{s}` → (episode_number, air_date) 列表。
-pub fn season_episodes(body: &str) -> Result<Vec<SeasonEpisode>, TmdbError> {
+/// Status and counts from one fresh series response, not joined across
+/// separately aged catalog keys. A season's count may legitimately be unknown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TvCompletionDetails {
+    pub status: Option<String>,
+    pub number_of_seasons: Option<u32>,
+    pub number_of_episodes: Option<u32>,
+    pub season_counts: Vec<(u32, Option<u32>)>,
+}
+
+pub(crate) fn tv_completion_details(body: &str) -> Result<TvCompletionDetails, TmdbError> {
     #[derive(Deserialize)]
-    struct EpisodesBody {
+    struct Series {
+        status: Option<String>,
+        number_of_seasons: Option<u32>,
+        number_of_episodes: Option<u32>,
         #[serde(default)]
-        episodes: Vec<EpisodeRow>,
+        seasons: Vec<SeasonCount>,
     }
     #[derive(Deserialize)]
-    struct EpisodeRow {
-        episode_number: i64,
-        #[serde(default)]
+    struct SeasonCount {
+        season_number: u32,
+        episode_count: Option<u32>,
+    }
+    let series: Series = serde_json::from_str(body)?;
+    Ok(TvCompletionDetails {
+        status: series.status,
+        number_of_seasons: series.number_of_seasons,
+        number_of_episodes: series.number_of_episodes,
+        season_counts: series
+            .seasons
+            .into_iter()
+            .filter(|season| season.season_number != 0)
+            .map(|season| (season.season_number, season.episode_count))
+            .collect(),
+    })
+}
+
+/// Unlike display, a malformed coordinate must not silently disappear from
+/// the ordered evidence for a complete season.
+pub(crate) fn completion_season_episodes(
+    body: &str,
+    expected_season: u32,
+) -> Result<Vec<SeasonEpisode>, TmdbError> {
+    #[derive(Deserialize)]
+    struct CompletionSeason {
+        season_number: Option<u32>,
+        episodes: Vec<CompletionEpisode>,
+    }
+    #[derive(Deserialize)]
+    struct CompletionEpisode {
+        season_number: Option<u32>,
+        episode_number: u32,
         air_date: Option<String>,
     }
-    let parsed: EpisodesBody = serde_json::from_str(body)?;
+    let parsed: CompletionSeason = serde_json::from_str(body)?;
+    if parsed
+        .season_number
+        .is_some_and(|season| season != expected_season)
+    {
+        return Err(TmdbError::Parse(
+            "wrong season in completion evidence".into(),
+        ));
+    }
+    parsed
+        .episodes
+        .into_iter()
+        .map(|row| {
+            if row.episode_number == 0
+                || row
+                    .season_number
+                    .is_some_and(|season| season != expected_season)
+            {
+                return Err(TmdbError::Parse(
+                    "wrong episode coordinate in completion evidence".into(),
+                ));
+            }
+            Ok(SeasonEpisode {
+                episode_number: row.episode_number,
+                air_date: row.air_date.filter(|date| !date.is_empty()),
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct SeasonEpisodesBody {
+    #[serde(default)]
+    episodes: Vec<SeasonEpisodeRow>,
+}
+
+#[derive(Deserialize)]
+struct SeasonEpisodeRow {
+    episode_number: i64,
+    #[serde(default)]
+    air_date: Option<String>,
+}
+
+/// `/tv/{id}/season/{s}` → (episode_number, air_date) 列表。
+pub fn season_episodes(body: &str) -> Result<Vec<SeasonEpisode>, TmdbError> {
+    let parsed: SeasonEpisodesBody = serde_json::from_str(body)?;
     Ok(parsed
         .episodes
         .into_iter()
@@ -588,10 +668,10 @@ pub fn tv_seasons(body: &str) -> Result<Vec<TvSeason>, TmdbError> {
         .filter(|row| row.season_number > 0)
         .map(|row| TvSeason {
             season_number: row.season_number as u32,
-            name: row.name.unwrap_or_default(),
+            name: strip_zero_width(row.name.as_deref().unwrap_or_default()),
             episode_count: row.episode_count.and_then(|n| u32::try_from(n).ok()),
             air_date: row.air_date,
-            overview: row.overview.filter(|overview| !overview.is_empty()),
+            overview: clean_opt_text(row.overview),
             poster_path: row.poster_path.filter(|path| !path.is_empty()),
         })
         .collect())

@@ -1,7 +1,9 @@
 mod backend;
+mod force_refresh;
 mod refresh;
 mod swr;
 pub use backend::CacheBackend;
+pub use force_refresh::with_force_refresh;
 pub use swr::{PreferStaleOutcome, with_prefer_stale};
 
 use std::path::Path;
@@ -140,6 +142,22 @@ impl CatalogCache {
         }
     }
 
+    /// Trust a durable response only while its cache entry is fresh.
+    /// Use the shared refresh flight in the live path, then read the fresh
+    /// entry: a refresh that served stale display bytes must not supply evidence.
+    pub(crate) fn get_fresh_for_decision<T>(
+        &self,
+        http: &impl crate::client::CatalogGet,
+        key: &str,
+        cached_only: bool,
+        decode: impl Fn(&str) -> Result<T, TmdbError>,
+    ) -> Result<Option<T>, TmdbError> {
+        if !cached_only {
+            self.get_or_fetch(http, key, &decode)?;
+        }
+        self.get_fresh(key)?.as_deref().map(decode).transpose()
+    }
+
     fn get_or_fetch_in_scope<T>(
         &self,
         http: &impl crate::client::CatalogGet,
@@ -147,8 +165,9 @@ impl CatalogCache {
         decode: impl Fn(&str) -> Result<T, TmdbError>,
     ) -> Result<T, TmdbError> {
         crate::catalog_request::check_current()?;
+        let force = force_refresh::is_force_refresh() && !force_refresh::already_refreshed(key);
         let mut malformed_fresh = false;
-        if let Some(body) = self.get_fresh(key)? {
+        if !force && let Some(body) = self.get_fresh(key)? {
             match decode(&body) {
                 Ok(value) => {
                     tracing::debug!(source = %self.source, path = key, "Metadata cache hit");
@@ -161,7 +180,8 @@ impl CatalogCache {
                 }
             }
         }
-        if !malformed_fresh
+        if !force
+            && !malformed_fresh
             && swr::is_prefer_stale()
             && is_discover_or_list_key(key)
             && let Some(body) = self.get_stale(key)?
@@ -173,27 +193,30 @@ impl CatalogCache {
         }
         let refresh = self.flights.run(key, || {
             // Recheck after election: another leader may have populated the cache.
-            if let Some(body) = self.get_fresh(key)? {
+            if !force && let Some(body) = self.get_fresh(key)? {
                 match decode(&body) {
                     Ok(_) => return Ok(Arc::from(body)),
                     Err(error @ TmdbError::NotFound(_)) => return Err(error),
                     Err(_) => {}
                 }
             }
-            self.refresh_body(http, key, &decode)
+            self.refresh_body(http, key, force, &decode)
         });
         let body = match refresh {
             Ok(Ok(body)) => body,
             Ok(Err(error @ TmdbError::OriginTimeout)) => {
+                if force {
+                    return Err(error);
+                }
                 return self.stale_or_error(key, error, &decode);
             }
             Ok(Err(error)) => return Err(error),
             Err(refresh::CapacityExhausted) => {
-                return self.stale_or_error(
-                    key,
-                    TmdbError::Http("catalog refresh capacity exhausted".into()),
-                    &decode,
-                );
+                let error = TmdbError::Http("catalog refresh capacity exhausted".into());
+                if force {
+                    return Err(error);
+                }
+                return self.stale_or_error(key, error, &decode);
             }
         };
         decode(&body)
@@ -203,6 +226,7 @@ impl CatalogCache {
         &self,
         http: &impl crate::client::CatalogGet,
         key: &str,
+        force: bool,
         decode: &impl Fn(&str) -> Result<T, TmdbError>,
     ) -> Result<Arc<str>, TmdbError> {
         let response = refresh::OriginPermit::acquire().and_then(|_permit| http.get(key));
@@ -214,27 +238,35 @@ impl CatalogCache {
             Ok(body) => match decode(&body) {
                 Ok(_) => {
                     self.put(key, &body)?;
+                    if force {
+                        force_refresh::mark_refreshed(key);
+                    }
                     Ok(Arc::from(body))
                 }
                 Err(error @ TmdbError::NotFound(_)) => {
-                    self.put(key, &body)?;
+                    if !force {
+                        self.put(key, &body)?;
+                    }
                     return Err(error);
                 }
                 Err(error) => Err(error),
             },
             Err(TmdbError::NotFound(message)) => {
-                let body = serde_json::json!({
-                    "success": false,
-                    "status_code": 34,
-                    "status_message": message,
-                });
-                self.put(key, &body.to_string())?;
+                if !force {
+                    let body = serde_json::json!({
+                        "success": false,
+                        "status_code": 34,
+                        "status_message": message,
+                    });
+                    self.put(key, &body.to_string())?;
+                }
                 return Err(TmdbError::NotFound(message));
             }
             Err(error) => Err(error),
         };
         match fetched {
             Ok(body) => Ok(body),
+            Err(error) if force => Err(error),
             Err(error) => {
                 self.stale_or_error(key, error, &|body| decode(body).map(|_| Arc::from(body)))
             }

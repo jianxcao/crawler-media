@@ -320,6 +320,14 @@ impl QueryTiming {
     }
 }
 
+/// An authenticated stream target and an optional best-effort notification that
+/// the client actually requested playable bytes. Resolving it alone has no side effects.
+pub struct ResolvedVideoStream {
+    pub path: PathBuf,
+    pub is_strm: bool,
+    pub on_playback: Option<Box<dyn FnOnce() + Send>>,
+}
+
 #[async_trait::async_trait]
 pub trait MediaServerProvider: Send + Sync + 'static {
     fn server_id(&self) -> String;
@@ -596,6 +604,27 @@ pub trait MediaServerProvider: Send + Sync + 'static {
         self.resolve_stream_source(user_id, id).await
     }
 
+    /// Stream-only playback observation. The route calls the hook after validating
+    /// the byte request; HEAD, browsing and failed streams do not call it.
+    async fn prepare_video_stream(
+        &self,
+        user_id: UserId,
+        id: &str,
+        media_source_id: Option<&str>,
+        play_session_id: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<Option<ResolvedVideoStream>, String> {
+        self.resolve_stream_source_bound(user_id, id, media_source_id, play_session_id, device_id)
+            .await
+            .map(|stream| {
+                stream.map(|(path, is_strm)| ResolvedVideoStream {
+                    path,
+                    is_strm,
+                    on_playback: None,
+                })
+            })
+    }
+
     /// A05: 检查特定设备是否已被用户撤销
     async fn is_device_revoked(&self, _user_id: UserId, _device_id: &str) -> Result<bool, String> {
         Ok(false)
@@ -608,6 +637,17 @@ pub trait MediaServerProvider: Send + Sync + 'static {
         played: Option<bool>,
         favorite: Option<bool>,
     ) -> Result<bool, UserMarksError>;
+
+    /// Trigger and briefly wait for high-priority metadata probing on an unprobed
+    /// playable item before returning `PlaybackInfo`.
+    async fn await_playback_metadata_if_needed(
+        &self,
+        _user_id: UserId,
+        _item_id: &str,
+        _snapshot: &MediaItemSnapshot,
+    ) -> Result<Option<MediaItemSnapshot>, String> {
+        Ok(None)
+    }
 
     async fn issue_play_session(
         &self,

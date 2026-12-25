@@ -146,7 +146,7 @@ fn to_hit(hit: SearchHit) -> Result<CatalogHit, TmdbError> {
         media: Media {
             id: MediaId::new(),
             kind,
-            title,
+            title: crate::parse::strip_zero_width(&title),
             year: hit.season_year,
             original_title: None,
             aliases: Vec::new(),
@@ -159,6 +159,8 @@ fn to_hit(hit: SearchHit) -> Result<CatalogHit, TmdbError> {
         poster_path: poster,
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     })
 }

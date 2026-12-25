@@ -127,7 +127,7 @@ fn to_hit(
         media: Media {
             id: MediaId::new(),
             kind,
-            title,
+            title: crate::parse::strip_zero_width(&title),
             year: year.and_then(|value| value.parse().ok()),
             original_title: None,
             aliases: Vec::new(),
@@ -140,6 +140,8 @@ fn to_hit(
         poster_path: poster.filter(|path| !path.is_empty()),
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     })
 }

@@ -21,7 +21,8 @@ pub fn extract_direct_string(
     let key = pointer.trim_start_matches('/');
     if let Some(v) = json.get(key) {
         if let Some(s) = v.as_str() {
-            if s.is_empty() {
+            let cleaned = crate::parse::strip_zero_width(s);
+            if cleaned.is_empty() {
                 set_field(fields, field_name, FieldValue::Empty);
                 origins.insert(
                     field_name.to_string(),
@@ -33,7 +34,7 @@ pub fn extract_direct_string(
                     },
                 );
             } else {
-                set_field(fields, field_name, FieldValue::Value(s.to_string()));
+                set_field(fields, field_name, FieldValue::Value(cleaned));
                 origins.insert(
                     field_name.to_string(),
                     SourceFieldOrigin {

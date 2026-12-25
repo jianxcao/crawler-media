@@ -7,7 +7,13 @@ use crate::scrape::scrape_beside;
 use crate::{LibraryError, TransferMode, resolve_mode};
 pub mod report;
 pub use report::{ScanIssue, ScanReport, ScanRootReport, ScanRootStatus};
+#[path = "watch/intake_place.rs"]
+mod intake_place;
+#[path = "watch/intake_transfer.rs"]
+mod intake_transfer;
 pub mod walker;
+use intake_transfer::{PlacementAdmission, transfer_intake_file};
+
 pub use walker::{ScanChunk, ScanWalkBudget, ScanWalker};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -82,6 +88,8 @@ pub struct WatchOutcome {
     pub transferred: Vec<TransferredFile>,
     pub unidentified: Vec<Unidentified>,
     pub errors: Vec<FileError>,
+    /// Managed placement tokens captured from the very inode staged for a Watch plan.
+    pub placement_versions: std::collections::HashMap<PathBuf, String>,
 }
 
 pub fn scan_watch(job: &WatchJob, media: &Media) -> Result<WatchOutcome, LibraryError> {
@@ -316,8 +324,140 @@ pub(crate) fn identify_local(
 
 fn intake(job: &WatchJob, media: &Media) -> Result<WatchOutcome, LibraryError> {
     let mut outcome = WatchOutcome::default();
-    walk_intake(&job.path, job, media, &mut outcome, None)?;
+    let empty = std::collections::HashMap::new();
+    walk_intake(&job.path, job, media, &mut outcome, None, &empty)?;
     Ok(outcome)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchIntakeCandidate {
+    pub source_path: PathBuf,
+    pub target_root: PathBuf,
+    pub proposed_relative_path: PathBuf,
+    pub is_tv: bool,
+    canonical_source: PathBuf,
+    source_version: String,
+    parsed: Release,
+    nfo_identity: Option<crate::NfoIdentity>,
+}
+
+impl WatchIntakeCandidate {
+    pub fn is_identified(&self) -> bool {
+        self.parsed.confidence != Confidence::Low
+    }
+
+    pub fn source_identity(&self) -> (&std::path::Path, &str) {
+        (&self.canonical_source, &self.source_version)
+    }
+
+    pub fn source_is_current(&self) -> bool {
+        fs::symlink_metadata(&self.source_path).is_ok_and(|meta| meta.is_file())
+            && self
+                .source_path
+                .canonicalize()
+                .is_ok_and(|path| path == self.canonical_source)
+            && crate::current_source_version(&self.source_path) == self.source_version
+    }
+
+    pub fn is_hardlinked_at(&self, destination: &std::path::Path) -> bool {
+        fs::symlink_metadata(destination).is_ok_and(|meta| meta.is_file())
+            && same_entity(&self.source_path, destination)
+    }
+
+    /// Preserve the first-scan identification of a placement proven by the caller.
+    pub fn into_transferred_file(self, destination: PathBuf) -> TransferredFile {
+        TransferredFile {
+            path: destination,
+            identified_release: Some(self.parsed),
+            nfo_identity: self.nfo_identity,
+        }
+    }
+}
+
+pub fn plan_watch_intake_candidates(
+    job: &WatchJob,
+    media: &Media,
+) -> Result<Vec<WatchIntakeCandidate>, LibraryError> {
+    let mut candidates = Vec::new();
+    collect_intake_candidates(&job.path, job, media.kind, &mut candidates)?;
+    Ok(candidates)
+}
+
+fn identify_intake_file(
+    path: &std::path::Path,
+    job: &WatchJob,
+    media_kind: MediaKind,
+) -> (Release, Option<crate::NfoIdentity>, bool) {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let mut parsed = release::parse(name);
+    if let Some(parent) = path.parent() {
+        enrich_from_ancestors(&mut parsed, parent, &job.path);
+    }
+    let local_kind = if parsed.season.is_some()
+        || parsed.episode.is_some()
+        || media_kind == MediaKind::Tv
+        || path
+            .parent()
+            .is_some_and(|dir| has_ancestor_tvshow_nfo(dir, &job.path))
+    {
+        MediaKind::Tv
+    } else {
+        media_kind
+    };
+    let nfo_identity = identify_local(&mut parsed, path, &job.path, local_kind);
+    let is_tv = local_kind == MediaKind::Tv || parsed.season.is_some() || parsed.episode.is_some();
+    (parsed, nfo_identity, is_tv)
+}
+
+fn collect_intake_candidates(
+    current_dir: &std::path::Path,
+    job: &WatchJob,
+    media_kind: domain::MediaKind,
+    out: &mut Vec<WatchIntakeCandidate>,
+) -> Result<(), LibraryError> {
+    for entry in fs::read_dir(current_dir)? {
+        let path = entry?.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_intake_candidates(&path, job, media_kind, out)?;
+            continue;
+        }
+        if !meta.is_file() || !is_video_file(&path) {
+            continue;
+        }
+        let (Ok(canonical_source), Ok(observed)) =
+            (path.canonicalize(), crate::observe_source(&path))
+        else {
+            continue;
+        };
+        let (parsed, nfo_identity, is_tv) = identify_intake_file(&path, job, media_kind);
+        let target_root = if is_tv {
+            job.tv_library_root.as_ref().unwrap_or(&job.library_root)
+        } else {
+            &job.library_root
+        };
+        let rel_path = path.strip_prefix(&job.path).unwrap_or(&path).to_path_buf();
+        out.push(WatchIntakeCandidate {
+            source_path: path,
+            target_root: target_root.clone(),
+            proposed_relative_path: rel_path,
+            is_tv,
+            canonical_source,
+            source_version: observed.source_version,
+            parsed,
+            nfo_identity,
+        });
+    }
+    Ok(())
 }
 
 pub fn scan_watch_intake_controlled(
@@ -326,9 +466,27 @@ pub fn scan_watch_intake_controlled(
     movie: &crate::WorkControl,
     tv: Option<&crate::WorkControl>,
 ) -> Result<WatchOutcome, LibraryError> {
+    let empty = std::collections::HashMap::new();
+    scan_watch_intake_controlled_with_destinations(job, media, movie, tv, &empty)
+}
+
+pub fn scan_watch_intake_controlled_with_destinations(
+    job: &WatchJob,
+    media: &Media,
+    movie: &crate::WorkControl,
+    tv: Option<&crate::WorkControl>,
+    renamed_destinations: &std::collections::HashMap<PathBuf, PathBuf>,
+) -> Result<WatchOutcome, LibraryError> {
     movie.check()?;
     let mut outcome = WatchOutcome::default();
-    walk_intake(&job.path, job, media, &mut outcome, Some((movie, tv)))?;
+    walk_intake(
+        &job.path,
+        job,
+        media,
+        &mut outcome,
+        Some((movie, tv)),
+        renamed_destinations,
+    )?;
     Ok(outcome)
 }
 
@@ -355,6 +513,7 @@ fn walk_intake(
     media: &Media,
     outcome: &mut WatchOutcome,
     controls: Option<(&crate::WorkControl, Option<&crate::WorkControl>)>,
+    renamed_destinations: &std::collections::HashMap<PathBuf, PathBuf>,
 ) -> Result<(), LibraryError> {
     for entry in fs::read_dir(current_dir)? {
         if let Some((movie, tv)) = controls {
@@ -372,15 +531,84 @@ fn walk_intake(
             continue;
         }
         if meta.is_dir() {
-            walk_intake(&path, job, media, outcome, controls)?;
+            walk_intake(&path, job, media, outcome, controls, renamed_destinations)?;
             continue;
         }
         if !meta.is_file() || !is_video_file(&path) {
             continue;
         }
-        intake_video_file(path, job, media, outcome, controls)?;
+        intake_video_file(path, job, media, outcome, controls, renamed_destinations)?;
     }
     Ok(())
+}
+
+fn canonicalize_watch_target_root(target_root: &std::path::Path) -> Option<PathBuf> {
+    let mut cur = target_root;
+    let mut missing = Vec::new();
+    loop {
+        if cur.as_os_str().is_empty() {
+            let mut canon = fs::canonicalize(".").ok()?;
+            for seg in missing.into_iter().rev() {
+                canon.push(seg);
+            }
+            return Some(canon);
+        }
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let mut canon = fs::canonicalize(cur).ok()?;
+                for seg in missing.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return Some(canon);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let name = cur.file_name()?.to_os_string();
+                if name == "." || name == ".." {
+                    return None;
+                }
+                missing.push(name);
+                cur = cur.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn valid_watch_destination(dest: &std::path::Path, target_root: &std::path::Path) -> bool {
+    let Ok(rel) = dest.strip_prefix(target_root) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty()
+        || !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    let Some(canon_root) = canonicalize_watch_target_root(target_root) else {
+        return false;
+    };
+    let mut cur = canon_root.clone();
+    for comp in rel.components() {
+        let std::path::Component::Normal(name) = comp else {
+            return false;
+        };
+        cur.push(name);
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => {
+                let Ok(resolved) = cur.canonicalize() else {
+                    return false;
+                };
+                if !resolved.starts_with(&canon_root) {
+                    return false;
+                }
+                cur = resolved;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    cur.starts_with(&canon_root) && cur != canon_root
 }
 
 fn intake_video_file(
@@ -389,27 +617,38 @@ fn intake_video_file(
     media: &Media,
     outcome: &mut WatchOutcome,
     controls: Option<(&crate::WorkControl, Option<&crate::WorkControl>)>,
+    renamed_destinations: &std::collections::HashMap<PathBuf, PathBuf>,
 ) -> Result<(), LibraryError> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let mut parsed = release::parse(name);
-    if let Some(parent) = path.parent() {
-        enrich_from_ancestors(&mut parsed, parent, &job.path);
-    }
-    let local_kind = if parsed.season.is_some()
-        || parsed.episode.is_some()
-        || media.kind == MediaKind::Tv
-        || path
-            .parent()
-            .is_some_and(|dir| has_ancestor_tvshow_nfo(dir, &job.path))
-    {
-        MediaKind::Tv
-    } else {
-        media.kind
-    };
-    let nfo_identity = identify_local(&mut parsed, &path, &job.path, local_kind);
+    let identification = identify_intake_file(&path, job, media.kind);
+    place_intake_video(
+        path,
+        job,
+        media,
+        outcome,
+        controls,
+        identification,
+        IntakeDestination::Hint(renamed_destinations),
+    )
+}
+
+enum IntakeDestination<'a> {
+    Hint(&'a std::collections::HashMap<PathBuf, PathBuf>),
+    Approved {
+        destination: Option<PathBuf>,
+        source_version: String,
+        admit_placement: &'a PlacementAdmission<'a>,
+    },
+}
+
+fn place_intake_video(
+    path: PathBuf,
+    job: &WatchJob,
+    media: &Media,
+    outcome: &mut WatchOutcome,
+    controls: Option<(&crate::WorkControl, Option<&crate::WorkControl>)>,
+    (parsed, nfo_identity, is_tv): (Release, Option<crate::NfoIdentity>, bool),
+    destination: IntakeDestination<'_>,
+) -> Result<(), LibraryError> {
     if parsed.confidence == Confidence::Low {
         outcome.unidentified.push(Unidentified {
             path,
@@ -417,7 +656,6 @@ fn intake_video_file(
         });
         return Ok(());
     }
-    let is_tv = local_kind == MediaKind::Tv || parsed.season.is_some() || parsed.episode.is_some();
     let control = match controls {
         Some((_, None)) if is_tv => {
             return Err(LibraryError::Naming("TV Library is not configured".into()));
@@ -432,38 +670,38 @@ fn intake_video_file(
     } else {
         &job.library_root
     };
-    let rel_path = path.strip_prefix(&job.path).unwrap_or(&path);
-    let dest = target_root.join(rel_path);
+    let Some(intake_place::ResolvedIntakeDestination {
+        dest,
+        approved_source,
+        accepts_same_existing,
+    }) = intake_place::resolve_intake_destination(&path, job, target_root, destination, outcome)
+    else {
+        return Ok(());
+    };
     if dest.exists() {
-        if same_entity(&path, &dest) {
-            outcome.transferred.push(TransferredFile {
-                path: dest,
-                identified_release: Some(parsed),
-                nfo_identity,
-            });
-        } else {
-            tracing::error!(src=%path.display(), dest=%dest.display(), "Watch intake 目标冲突，拒绝覆盖");
-            outcome.errors.push(FileError {
-                path,
-                error: format!(
-                    "watch intake destination already exists: {}",
-                    dest.display()
-                ),
-            });
-        }
+        intake_place::record_existing_destination(
+            path,
+            dest,
+            accepts_same_existing,
+            parsed,
+            nfo_identity,
+            outcome,
+        );
         return Ok(());
     }
-    let mode = resolve_mode(&path, target_root, Some(TransferMode::Hardlink));
-    if let Err(err) = crate::transfer_file_controlled(&path, &dest, mode, &control) {
-        tracing::error!(
-            src = %path.display(),
-            dest = %dest.display(),
-            error = %err,
-            "Watch intake transfer file failed"
-        );
+    if let Err(error) = transfer_intake_file(
+        &path,
+        &dest,
+        target_root,
+        approved_source,
+        &control,
+        outcome,
+    ) {
+        tracing::error!(src = %path.display(), dest = %dest.display(), %error,
+            "Watch intake transfer file failed");
         outcome.errors.push(FileError {
             path,
-            error: err.to_string(),
+            error: error.to_string(),
         });
         return Ok(());
     }

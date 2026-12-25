@@ -8,6 +8,7 @@ mod contracts;
 mod douban;
 pub mod fanart;
 mod metadata;
+pub use metadata::TvCompletionDetails;
 pub mod normalized;
 mod parse;
 pub use normalized::normalize_metadata;

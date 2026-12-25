@@ -401,7 +401,7 @@ fn parse_subject_collection(kind: MediaKind, body: &str) -> Result<Vec<CatalogHi
                 media: Media {
                     id: MediaId::new(),
                     kind,
-                    title: item.title,
+                    title: crate::parse::strip_zero_width(&item.title),
                     year,
                     original_title: None,
                     aliases: Vec::new(),
@@ -414,7 +414,9 @@ fn parse_subject_collection(kind: MediaKind, body: &str) -> Result<Vec<CatalogHi
                 poster_path: poster.filter(|path| !path.is_empty()),
                 backdrop_path: None,
                 rating,
-                overview: item.description.filter(|d| !d.is_empty()),
+                vote_count: None,
+                popularity: None,
+                overview: crate::parse::clean_opt_text(item.description),
             })
         })
         .collect()
@@ -440,7 +442,7 @@ fn to_hit(
         media: Media {
             id: MediaId::new(),
             kind,
-            title,
+            title: crate::parse::strip_zero_width(&title),
             year: year.and_then(|value| value.parse().ok()),
             original_title: None,
             aliases: Vec::new(),
@@ -453,6 +455,8 @@ fn to_hit(
         poster_path: poster.filter(|path| !path.is_empty()),
         backdrop_path: None,
         rating: rate.and_then(|value| value.parse::<f32>().ok()),
+        vote_count: None,
+        popularity: None,
         overview: None,
     })
 }

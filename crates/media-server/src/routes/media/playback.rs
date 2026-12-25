@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::extract::{Extension, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::auth::{AuthUser, authenticate};
 use crate::dto;
-use crate::provider::{MediaServerProvider, SubtitleDeliveryError};
+use crate::provider::{MediaServerProvider, ResolvedVideoStream, SubtitleDeliveryError};
 
 use super::super::AppState;
 
@@ -315,15 +315,16 @@ async fn stream(
     Path(StreamPath { id }): Path<StreamPath>,
     axum::extract::Query(query): axum::extract::Query<StreamQuery>,
     headers: HeaderMap,
+    method: Method,
 ) -> Result<Response, StatusCode> {
     check_device_revocation(state.provider.as_ref(), &user, &headers, "Jellyfin 取流").await?;
 
     let client = user.playback_client(&headers);
     let device_id = client.device_id.as_str();
 
-    let (path, is_strm) = state
+    let ResolvedVideoStream { path, is_strm, on_playback } = state
         .provider
-        .resolve_stream_source_bound(
+        .prepare_video_stream(
             user.id,
             &id,
             query.media_source_id.as_deref().filter(|id| !id.is_empty()),
@@ -357,7 +358,7 @@ async fn stream(
             tracing::error!(%error, user_id = %user.id, item_id = %id, "Jellyfin STRM read task failed");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-        return match outcome {
+        let response = match outcome {
             StrmOutcome::TooLarge(len) => {
                 tracing::warn!(path = %path.display(), len, "STRM file exceeds 64KiB limit");
                 Err(StatusCode::BAD_GATEWAY)
@@ -369,11 +370,24 @@ async fn stream(
                 tracing::warn!(user_id = %user.id, item_id = %id, "Jellyfin STRM file has no usable URL");
                 Err(StatusCode::NOT_FOUND)
             }
-        };
+        }?;
+        if method == Method::GET
+            && let Some(on_playback) = on_playback
+        {
+            on_playback();
+        }
+        return Ok(response);
     }
 
     let file = File::open(&path).await.map_err(|_| StatusCode::NOT_FOUND)?;
-    stream_file(file, &path, headers).await
+    let response = stream_file(file, &path, headers).await?;
+    if method == Method::GET
+        && response.status().is_success()
+        && let Some(on_playback) = on_playback
+    {
+        on_playback();
+    }
+    Ok(response)
 }
 
 async fn stream_file(
@@ -458,7 +472,7 @@ pub async fn playback_info(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, StatusCode> {
     check_device_revocation(state.provider.as_ref(), &user, &headers, "PlaybackInfo").await?;
-    let snapshot = state
+    let mut snapshot = state
         .provider
         .resolve_single_item(user.id, &id)
         .await
@@ -467,6 +481,22 @@ pub async fn playback_info(
             StatusCode::INTERNAL_SERVER_ERROR
         })?
         .ok_or(StatusCode::NOT_FOUND)?;
+    if !snapshot.is_series
+        && snapshot.metadata.tracks.video.is_none()
+        && snapshot.metadata.tracks.audio.is_empty()
+    {
+        match state
+            .provider
+            .await_playback_metadata_if_needed(user.id, &id, &snapshot)
+            .await
+        {
+            Ok(Some(refreshed)) => snapshot = refreshed,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, user_id = %user.id, item_id = %id, "PlaybackInfo metadata wait skipped");
+            }
+        }
+    }
     let source_item_id = match snapshot.unit {
         Some(key) => domain::TypedItemId::Unit {
             media: snapshot.media.id,
