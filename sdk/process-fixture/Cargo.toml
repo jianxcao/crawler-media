@@ -1,0 +1,12 @@
+[package]
+name = "process-fixture"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+axum = { version = "0.8", features = ["json"] }
+crawler-process-plugin-sdk = { path = "../crawler-process-plugin-sdk" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-stream = { version = "0.1", features = ["sync"] }

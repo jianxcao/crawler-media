@@ -111,6 +111,29 @@ CREATE TABLE plugin_ui_trust(
   revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
   PRIMARY KEY(plugin_id,package_sha256)
 );
+CREATE TABLE plugin_process_trust(
+  plugin_id TEXT NOT NULL CHECK(length(plugin_id)>0),
+  package_sha256 TEXT NOT NULL CHECK(length(package_sha256)>0),
+  binary_sha256 TEXT NOT NULL CHECK(length(binary_sha256)>0),
+  platform TEXT NOT NULL CHECK(platform IN ('linux-amd64','linux-arm64','darwin-arm64')),
+  granted_by_user_id TEXT NOT NULL CHECK(length(granted_by_user_id)>0),
+  granted_at TEXT NOT NULL CHECK(length(granted_at)>0),
+  revoked_at TEXT CHECK(revoked_at IS NULL OR length(revoked_at)>0),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+  PRIMARY KEY(plugin_id,package_sha256)
+);
+CREATE TABLE plugin_action_receipts(
+  plugin_id TEXT NOT NULL CHECK(length(plugin_id)>0),
+  action_id TEXT NOT NULL CHECK(length(action_id)>0),
+  action_kind TEXT NOT NULL CHECK(action_kind IN ('replace_with_strm','library_refresh')),
+  library_id TEXT,
+  root_id TEXT,
+  relative_path TEXT,
+  outcome TEXT NOT NULL CHECK(outcome IN ('applied','duplicate','rejected')),
+  detail TEXT,
+  created_at INTEGER NOT NULL CHECK(created_at>=0),
+  PRIMARY KEY(plugin_id,action_id)
+);
 CREATE TABLE plugin_cleanup_plan_reservations(
   plugin_id TEXT NOT NULL REFERENCES plugins(plugin_id) ON DELETE CASCADE,
   plan_handle TEXT NOT NULL CHECK(length(plan_handle)>0),

@@ -3,7 +3,7 @@ use crate::digest::hex_lower;
 use crate::ui_manifest::validate_ui_manifest_with_policy;
 use crate::yaml_guard::reject_yaml_anchors_and_aliases;
 use crate::{
-    PackageError, PackagePolicy, PluginManifest, UiAssetManifest, UiManifest,
+    PackageError, PackagePolicy, PluginManifest, PluginRuntime, UiAssetManifest, UiManifest,
     ValidatedConfigSchema, validate_config_schema, validate_manifest_toml_with_policy,
 };
 use serde::Deserialize;
@@ -92,6 +92,7 @@ pub struct ValidatedPackage {
     pub sites: Vec<ValidatedSiteProfile>,
     pub ui: Option<ValidatedUiBundle>,
     pub component_bytes: BTreeMap<String, Vec<u8>>,
+    pub process_binaries: BTreeMap<String, Vec<u8>>,
     pub site_yaml_bytes: BTreeMap<String, Vec<u8>>,
     pub ui_asset_bytes: BTreeMap<String, Vec<u8>>,
 }
@@ -123,6 +124,15 @@ pub fn validate_cmplugin_bytes(
     validate_cmplugin_reader(bytes, policy)
 }
 
+pub fn validate_cmplugin_file(
+    path: &std::path::Path,
+    policy: impl Borrow<PackagePolicy>,
+) -> Result<ValidatedPackage, PackageError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| PackageError::InvalidArchive(format!("failed opening package: {e}")))?;
+    validate_cmplugin_reader(file, policy)
+}
+
 pub fn validate_cmplugin_reader<R: Read>(
     reader: R,
     policy: impl Borrow<PackagePolicy>,
@@ -144,7 +154,8 @@ pub fn validate_cmplugin_reader<R: Read>(
     let config_schema = read_and_validate_schema(&entries, &manifest.config_schema)?;
     let config_schema_json = config_schema.canonical_json().to_string();
 
-    let (components, component_bytes, declared_wasm) = validate_components(&manifest, &entries)?;
+    let (components, component_bytes, declared_wasm, process_binaries, declared_process_bins) =
+        validate_components_for_runtime(&manifest, &entries)?;
     let ValidatedSitesOutput {
         profiles: sites,
         yaml_map: site_yaml_bytes,
@@ -162,7 +173,12 @@ pub fn validate_cmplugin_reader<R: Read>(
     let (ui, ui_asset_bytes, declared_ui_paths) =
         validate_ui_bundle(&manifest, &entries, &entry_metas, policy)?;
 
-    reject_undeclared_executables(&entries, &declared_wasm, &declared_ui_paths)?;
+    reject_undeclared_executables(
+        &entries,
+        &declared_wasm,
+        &declared_process_bins,
+        &declared_ui_paths,
+    )?;
 
     Ok(ValidatedPackage {
         package_sha256: bounded.package_sha256,
@@ -178,6 +194,7 @@ pub fn validate_cmplugin_reader<R: Read>(
         sites,
         ui,
         component_bytes,
+        process_binaries,
         site_yaml_bytes,
         ui_asset_bytes,
     })
@@ -199,6 +216,85 @@ fn read_and_validate_schema(
         PackageError::InvalidSchema(format!("invalid JSON in schema `{path}`: {e}"))
     })?;
     validate_config_schema(&json)
+}
+
+#[allow(clippy::type_complexity)]
+fn validate_components_for_runtime(
+    manifest: &PluginManifest,
+    entries: &BTreeMap<String, ExtractedEntry>,
+) -> Result<
+    (
+        Vec<ValidatedComponent>,
+        BTreeMap<String, Vec<u8>>,
+        HashSet<String>,
+        BTreeMap<String, Vec<u8>>,
+        HashSet<String>,
+    ),
+    PackageError,
+> {
+    if manifest.runtime == PluginRuntime::Process {
+        let mut process_binaries = BTreeMap::new();
+        let mut declared_bins = HashSet::new();
+        if let Some(proc_cfg) = &manifest.process {
+            for (platform, bin) in &proc_cfg.binaries {
+                let entry = entries.get(&bin.path).ok_or_else(|| {
+                    PackageError::InvalidManifest(format!(
+                        "process binary `{platform}` path `{}` missing from archive",
+                        bin.path
+                    ))
+                })?;
+                if entry.sha256_hex != bin.sha256 {
+                    return Err(PackageError::InvalidManifest(format!(
+                        "process binary `{platform}` sha256 mismatch: expected {}, got {}",
+                        bin.sha256, entry.sha256_hex
+                    )));
+                }
+                declared_bins.insert(bin.path.clone());
+                process_binaries.insert(platform.clone(), entry.bytes.clone());
+            }
+        }
+        let mut components = Vec::with_capacity(manifest.components.len());
+        for comp in &manifest.components {
+            let mut endpoint_input_schemas = BTreeMap::new();
+            for ep in &comp.endpoints {
+                let schema = if ep.input_schema == "{}" {
+                    validate_config_schema(&serde_json::json!({
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }))?
+                } else {
+                    read_and_validate_schema(entries, &ep.input_schema)?
+                };
+                endpoint_input_schemas.insert(ep.id.clone(), schema);
+            }
+            components.push(ValidatedComponent {
+                id: comp.id.clone(),
+                entry: comp.entry.clone(),
+                world: comp.world.clone(),
+                permissions: comp.permissions.clone(),
+                wasm_bytes: Vec::new(),
+                task_input_schemas: BTreeMap::new(),
+                endpoint_input_schemas,
+                indexer_site_schemas: BTreeMap::new(),
+            });
+        }
+        return Ok((
+            components,
+            BTreeMap::new(),
+            HashSet::new(),
+            process_binaries,
+            declared_bins,
+        ));
+    }
+    let (components, component_bytes, declared_wasm) = validate_components(manifest, entries)?;
+    Ok((
+        components,
+        component_bytes,
+        declared_wasm,
+        BTreeMap::new(),
+        HashSet::new(),
+    ))
 }
 
 #[allow(clippy::type_complexity)]
@@ -422,9 +518,15 @@ fn validate_ui_bundle(
 fn reject_undeclared_executables(
     entries: &BTreeMap<String, ExtractedEntry>,
     declared_wasm: &HashSet<String>,
+    declared_process_bins: &HashSet<String>,
     declared_ui_paths: &HashSet<String>,
 ) -> Result<(), PackageError> {
-    for path in entries.keys() {
+    for (path, entry) in entries {
+        if (entry.unix_mode & 0o0111) != 0 && !declared_process_bins.contains(path) {
+            return Err(PackageError::ForbiddenExecutable(format!(
+                "{path} (unix executable mode bit)"
+            )));
+        }
         let lower = path.to_ascii_lowercase();
         if lower.ends_with(".wasm") && !declared_wasm.contains(path) {
             return Err(PackageError::ForbiddenExecutable(format!(

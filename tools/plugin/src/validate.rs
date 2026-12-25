@@ -5,7 +5,7 @@ pub(crate) use crate::path_guard::{
     read_project_file_no_symlinks_optional,
 };
 use plugin_package::{
-    ArchiveEntryMeta, PackageError, PackagePolicy, PluginManifest,
+    ArchiveEntryMeta, PackageError, PackagePolicy, PluginManifest, PluginRuntime,
     build_deterministic_cmplugin_zip, is_forbidden_ui_asset_path, validate_cmplugin_reader,
     validate_config_schema, validate_manifest_toml_with_policy, validate_safe_package_path,
     validate_site_profile_yaml, validate_ui_manifest_with_policy,
@@ -169,16 +169,28 @@ fn validate_manifest_declared_paths(
     check_non_ui_manifest_path(&manifest.config_schema, false)?;
     registry.register(&manifest.config_schema)?;
 
+    let is_process = manifest.runtime == PluginRuntime::Process;
+    if is_process && let Some(proc_cfg) = &manifest.process {
+        for bin in proc_cfg.binaries.values() {
+            check_non_ui_manifest_path(&bin.path, false)?;
+            registry.register(&bin.path)?;
+        }
+    }
+
     for comp in &manifest.components {
-        check_non_ui_manifest_path(&comp.entry, true)?;
-        registry.register(&comp.entry)?;
+        if !is_process {
+            check_non_ui_manifest_path(&comp.entry, true)?;
+            registry.register(&comp.entry)?;
+        }
         for task in &comp.tasks {
             check_non_ui_manifest_path(&task.input_schema, false)?;
             registry.register(&task.input_schema)?;
         }
         for ep in &comp.endpoints {
-            check_non_ui_manifest_path(&ep.input_schema, false)?;
-            registry.register(&ep.input_schema)?;
+            if !(is_process && ep.input_schema == "{}") {
+                check_non_ui_manifest_path(&ep.input_schema, false)?;
+                registry.register(&ep.input_schema)?;
+            }
         }
         for idx in &comp.indexers {
             check_non_ui_manifest_path(&idx.site_schema, false)?;
@@ -240,6 +252,39 @@ fn validate_components_in_dir(
     manifest: &PluginManifest,
     require_built_artifacts: bool,
 ) -> Result<(), CliError> {
+    if manifest.runtime == PluginRuntime::Process {
+        if let Some(proc_cfg) = &manifest.process {
+            for (platform, bin) in &proc_cfg.binaries {
+                check_non_ui_manifest_path(&bin.path, false)?;
+                match read_project_file_no_symlinks_optional(dir, &bin.path)? {
+                    Some(bytes) => {
+                        let actual = sha256_hex(&bytes);
+                        if actual != bin.sha256 {
+                            return Err(CliError::Validation(format!(
+                                "process binary `{platform}` sha256 mismatch: expected {}, got {actual}",
+                                bin.sha256
+                            )));
+                        }
+                    }
+                    None if require_built_artifacts => {
+                        return Err(CliError::Validation(format!(
+                            "process binary `{platform}` missing at `{}`",
+                            bin.path
+                        )));
+                    }
+                    None => {}
+                }
+            }
+        }
+        for comp in &manifest.components {
+            for ep in &comp.endpoints {
+                if ep.input_schema != "{}" {
+                    validate_schema_file(dir, &ep.input_schema)?;
+                }
+            }
+        }
+        return Ok(());
+    }
     for comp in &manifest.components {
         check_non_ui_manifest_path(&comp.entry, true)?;
         for task in &comp.tasks {

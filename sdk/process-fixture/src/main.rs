@@ -1,0 +1,133 @@
+//! Minimal managed process plugin fixture for host supervisor & proxy integration tests.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use crawler_process_plugin_sdk::{
+    ActionHub, HealthResponse, HostEvent, HostIdentity, PluginAction, PluginRuntimeEnv,
+    ReplaceWithStrmAction, serve,
+};
+
+#[derive(Clone)]
+struct FixtureState {
+    version: String,
+    active_jobs: Arc<AtomicU64>,
+    hub: ActionHub,
+}
+
+#[tokio::main]
+async fn main() {
+    let env = PluginRuntimeEnv::from_env_and_args().expect("valid plugin env");
+    let state = FixtureState {
+        version: env.version.clone(),
+        active_jobs: Arc::new(AtomicU64::new(0)),
+        hub: ActionHub::default(),
+    };
+    let hub_router = state.hub.router();
+    let router = Router::new()
+        .route("/healthz", get(health))
+        .route("/health", get(health))
+        .route("/events", post(receive_event))
+        .route("/admin/echo", any(admin_echo))
+        .route("/admin/set-cookie", get(bad_set_cookie))
+        .route("/play/redirect", get(play_redirect))
+        .route("/play/stream", get(play_stream))
+        .with_state(state)
+        .merge(hub_router);
+    serve(&env.listen, router).await.expect("serve fixture");
+}
+
+async fn health(State(state): State<FixtureState>) -> Json<HealthResponse> {
+    Json(HealthResponse::ok(
+        state.version,
+        state.active_jobs.load(Ordering::Relaxed),
+    ))
+}
+
+async fn receive_event(
+    State(state): State<FixtureState>,
+    Json(event): Json<HostEvent>,
+) -> StatusCode {
+    if let HostEvent::TransferCompleted(ev) = event
+        && !ev.is_strm
+    {
+        state
+            .hub
+            .enqueue(PluginAction::ReplaceWithStrm(ReplaceWithStrmAction {
+                action_id: format!("act-{}", ev.event_id),
+                library_id: ev.library_id,
+                root_id: ev.root_id,
+                relative_path: ev.relative_path,
+                strm_url: "http://127.0.0.1:18765/api/v1/plugins/cm.fixture/public/play/redirect"
+                    .into(),
+                delete_local: true,
+                expected_size_bytes: Some(ev.total_bytes),
+            }));
+    }
+    StatusCode::ACCEPTED
+}
+
+async fn admin_echo(identity: HostIdentity, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let cookie_leaked = headers.contains_key(header::COOKIE);
+    let auth_leaked = headers.contains_key(header::AUTHORIZATION);
+    let json = serde_json::json!({
+        "user_id": identity.user_id,
+        "role": identity.role,
+        "cookie_leaked": cookie_leaked,
+        "auth_leaked": auth_leaked,
+        "body_len": body.len(),
+    });
+    Json(json).into_response()
+}
+
+async fn bad_set_cookie() -> Response {
+    ([(header::SET_COOKIE, "evil=1; Path=/")], "bad").into_response()
+}
+
+async fn play_redirect(headers: HeaderMap) -> Response {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("none");
+    let target = format!("https://cdn.example.invalid/video?ua={ua}");
+    (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
+}
+
+async fn play_stream(headers: HeaderMap) -> Response {
+    let data = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        && let Some(spec) = range.strip_prefix("bytes=")
+        && let Some((s, e)) = spec.split_once('-')
+        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+        && start <= end
+        && end < data.len()
+    {
+        let slice = data[start..=end].to_vec();
+        let len = slice.len();
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{}", data.len()),
+                ),
+                (header::CONTENT_LENGTH, len.to_string()),
+                (header::CONTENT_TYPE, "application/octet-stream".into()),
+            ],
+            Body::from(slice),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        Body::from(data.to_vec()),
+    )
+        .into_response()
+}

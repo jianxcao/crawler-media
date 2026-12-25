@@ -69,6 +69,8 @@ mod playback_scope;
 mod playback_view_pages;
 #[path = "plugin_confirmed_effects.rs"]
 mod plugin_confirmed_effects;
+#[path = "plugin_process_trust.rs"]
+mod plugin_process_trust;
 #[path = "plugin_quota.rs"]
 mod plugin_quota;
 #[path = "plugin_scoped_results.rs"]

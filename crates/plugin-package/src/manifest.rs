@@ -2,6 +2,53 @@ use crate::manifest_rules::validate_manifest_rules;
 use crate::toml_parse::parse_toml_to_json;
 use crate::{PackageError, PackagePolicy};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginRuntime {
+    #[default]
+    Wasm,
+    Process,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessBinaryManifest {
+    pub path: String,
+    pub sha256: String,
+}
+
+fn default_startup_timeout_secs() -> u64 {
+    10
+}
+fn default_drain_timeout_secs() -> u64 {
+    30
+}
+fn default_max_restart_attempts() -> u32 {
+    5
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessManifest {
+    pub health_path: String,
+    #[serde(default = "default_startup_timeout_secs")]
+    pub startup_timeout_secs: u64,
+    #[serde(default = "default_drain_timeout_secs")]
+    pub drain_timeout_secs: u64,
+    #[serde(default = "default_max_restart_attempts")]
+    pub max_restart_attempts: u32,
+    #[serde(default)]
+    pub writable_dir_slots: Vec<String>,
+    pub binaries: BTreeMap<String, ProcessBinaryManifest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventSubscriptionManifest {
+    pub id: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +63,10 @@ pub struct PluginManifest {
     pub description: String,
     pub config_schema: String,
     pub state_schema: u32,
+    #[serde(default)]
+    pub runtime: PluginRuntime,
+    #[serde(default)]
+    pub process: Option<ProcessManifest>,
     #[serde(default)]
     pub credential_binding: Option<String>,
     #[serde(default)]
@@ -60,6 +111,8 @@ pub struct ComponentManifest {
     pub permissions: Vec<String>,
     #[serde(default)]
     pub hooks: Vec<HookManifest>,
+    #[serde(default)]
+    pub events: Vec<EventSubscriptionManifest>,
     #[serde(default)]
     pub tasks: Vec<TaskManifest>,
     #[serde(default)]
@@ -125,6 +178,10 @@ pub struct EndpointManifest {
     pub input_schema: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub allow_external_redirect: bool,
+    #[serde(default)]
+    pub streaming: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

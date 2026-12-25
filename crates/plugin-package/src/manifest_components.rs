@@ -1,9 +1,15 @@
 use crate::archive::validate_safe_rel_path;
 use crate::manifest_rules::{validate_plain_text, validate_slug_id};
-use crate::{ComponentManifest, PackageError, PackagePolicy};
+use crate::{ComponentManifest, PackageError, PackagePolicy, PluginRuntime};
 use std::collections::HashSet;
 
 const ENDPOINT_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE"];
+const PROCESS_ENDPOINT_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "ANY"];
+const PROCESS_STATIC_CAPS: &[&str] = &[
+    "library:read",
+    "endpoints:public",
+    "endpoints:external-redirect",
+];
 const INDEXER_CAPS: &[&str] = &[
     "search",
     "rss",
@@ -46,6 +52,7 @@ const CREDENTIAL_CAPS: &[&str] = &[
 pub(crate) fn validate_component(
     c: &ComponentManifest,
     api: &str,
+    runtime: PluginRuntime,
     policy: &PackagePolicy,
     comp_ids: &mut HashSet<String>,
     task_ids: &mut HashSet<String>,
@@ -58,12 +65,20 @@ pub(crate) fn validate_component(
             c.id
         )));
     }
+    if runtime == PluginRuntime::Process {
+        return validate_process_component(c, api, policy);
+    }
     validate_safe_rel_path(&c.entry, &c.entry)?;
     if !c.entry.ends_with(".wasm") {
         return Err(PackageError::InvalidManifest(format!(
             "component entry `{}` must end with .wasm",
             c.entry
         )));
+    }
+    if c.world == "process-plugin" {
+        return Err(PackageError::InvalidManifest(
+            "world `process-plugin` requires runtime = \"process\"".into(),
+        ));
     }
     if !policy.allowed_worlds.iter().any(|w| w == &c.world) {
         return Err(PackageError::UnsupportedWorld {
@@ -74,7 +89,7 @@ pub(crate) fn validate_component(
 
     let mut perm_set = HashSet::new();
     for cap in &c.permissions {
-        validate_component_capability(cap, policy)?;
+        validate_component_capability(cap, false, policy)?;
         if CREDENTIAL_CAPS.contains(&cap.as_str()) {
             *needs_cred_binding = true;
         }
@@ -82,6 +97,80 @@ pub(crate) fn validate_component(
     }
 
     validate_component_world_tables(c, policy, &perm_set, task_ids, needs_cred_binding)
+}
+
+fn validate_process_component(
+    c: &ComponentManifest,
+    api: &str,
+    policy: &PackagePolicy,
+) -> Result<(), PackageError> {
+    if c.entry != "process" {
+        return Err(PackageError::InvalidManifest(format!(
+            "process component entry `{}` must be \"process\"",
+            c.entry
+        )));
+    }
+    if c.world != "process-plugin" {
+        return Err(PackageError::UnsupportedWorld {
+            api: api.to_string(),
+            world: c.world.clone(),
+        });
+    }
+    if !c.hooks.is_empty()
+        || !c.tasks.is_empty()
+        || !c.indexers.is_empty()
+        || !c.maintenance.is_empty()
+        || !c.lists.is_empty()
+        || !c.channels.is_empty()
+    {
+        return Err(PackageError::InvalidManifest(
+            "process-plugin only supports `events` and `endpoints` tables".into(),
+        ));
+    }
+    let mut perm_set = HashSet::new();
+    for cap in &c.permissions {
+        validate_component_capability(cap, true, policy)?;
+        perm_set.insert(cap.as_str());
+    }
+    validate_process_events_table(c, policy, &perm_set)?;
+    if !c.endpoints.is_empty() {
+        validate_endpoints_table(c, true, &perm_set)?;
+    }
+    Ok(())
+}
+
+fn validate_process_events_table(
+    c: &ComponentManifest,
+    policy: &PackagePolicy,
+    perm_set: &HashSet<&str>,
+) -> Result<(), PackageError> {
+    let mut seen = HashSet::new();
+    for ev in &c.events {
+        if !policy
+            .allowed_events
+            .iter()
+            .any(|allowed| allowed == &ev.id)
+        {
+            return Err(PackageError::InvalidManifest(format!(
+                "unsupported event subscription `{}`",
+                ev.id
+            )));
+        }
+        if !seen.insert(ev.id.as_str()) {
+            return Err(PackageError::InvalidManifest(format!(
+                "duplicate event subscription `{}`",
+                ev.id
+            )));
+        }
+        let req_perm = format!("events:{}", ev.id);
+        if !perm_set.contains(req_perm.as_str()) {
+            return Err(PackageError::InvalidManifest(format!(
+                "event subscription `{}` requires permission `{req_perm}`",
+                ev.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_component_world_tables(
@@ -118,6 +207,7 @@ fn validate_component_world_tables(
         }
     };
     check_empty(world_name == "hook-plugin" || c.hooks.is_empty(), "hooks")?;
+    check_empty(c.events.is_empty(), "events")?;
     check_empty(world_name == "task-plugin" || c.tasks.is_empty(), "tasks")?;
     check_empty(
         world_name == "endpoint-plugin" || c.endpoints.is_empty(),
@@ -135,7 +225,7 @@ fn validate_component_world_tables(
     match world_name {
         "hook-plugin" => validate_hooks_table(c, policy),
         "task-plugin" => validate_tasks_table(c, task_ids),
-        "endpoint-plugin" => validate_endpoints_table(c, perm_set),
+        "endpoint-plugin" => validate_endpoints_table(c, false, perm_set),
         "indexer-plugin" => validate_indexers_table(c, perm_set),
         "maintenance-plugin" => validate_maintenance_table(c, perm_set),
         other => Err(PackageError::UnsupportedWorld {
@@ -209,13 +299,19 @@ fn validate_tasks_table(
 
 fn validate_endpoints_table(
     c: &ComponentManifest,
+    is_process: bool,
     perm_set: &HashSet<&str>,
 ) -> Result<(), PackageError> {
     if c.endpoints.is_empty() || c.endpoints.len() > 32 {
         return Err(PackageError::InvalidManifest(
-            "endpoint-plugin must declare 1..=32 endpoints".into(),
+            "endpoint table must declare 1..=32 endpoints".into(),
         ));
     }
+    let allowed_methods = if is_process {
+        PROCESS_ENDPOINT_METHODS
+    } else {
+        ENDPOINT_METHODS
+    };
     let mut ids = HashSet::new();
     let mut routes = HashSet::new();
     for ep in &c.endpoints {
@@ -226,7 +322,7 @@ fn validate_endpoints_table(
                 ep.id
             )));
         }
-        if !ENDPOINT_METHODS.contains(&ep.method.as_str()) {
+        if !allowed_methods.contains(&ep.method.as_str()) {
             return Err(PackageError::InvalidManifest(format!(
                 "invalid endpoint method `{}`",
                 ep.method
@@ -249,13 +345,10 @@ fn validate_endpoints_table(
                 ep.method, ep.path
             )));
         }
-        if !matches!(ep.auth.as_str(), "admin" | "user") {
-            return Err(PackageError::InvalidManifest(format!(
-                "invalid endpoint auth `{}`; allowed: admin/user",
-                ep.auth
-            )));
+        validate_endpoint_auth_and_flags(ep, is_process, perm_set)?;
+        if !(is_process && ep.input_schema == "{}") {
+            validate_safe_rel_path(&ep.input_schema, &ep.input_schema)?;
         }
-        validate_safe_rel_path(&ep.input_schema, &ep.input_schema)?;
         for cap in &ep.capabilities {
             if !(cap.starts_with("read:") || cap.starts_with("command:"))
                 || !perm_set.contains(cap.as_str())
@@ -266,6 +359,57 @@ fn validate_endpoints_table(
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_endpoint_auth_and_flags(
+    ep: &crate::EndpointManifest,
+    is_process: bool,
+    perm_set: &HashSet<&str>,
+) -> Result<(), PackageError> {
+    if ep.auth == "public" {
+        if !is_process {
+            return Err(PackageError::InvalidManifest(
+                "endpoint auth `public` is only allowed on process plugins".into(),
+            ));
+        }
+        if !matches!(ep.method.as_str(), "GET" | "HEAD") {
+            return Err(PackageError::InvalidManifest(format!(
+                "public endpoint `{}` must use GET or HEAD",
+                ep.id
+            )));
+        }
+        if !perm_set.contains("endpoints:public") {
+            return Err(PackageError::InvalidManifest(format!(
+                "public endpoint `{}` requires `endpoints:public` permission",
+                ep.id
+            )));
+        }
+    } else if !matches!(ep.auth.as_str(), "admin" | "user") {
+        return Err(PackageError::InvalidManifest(format!(
+            "invalid endpoint auth `{}`; allowed: admin/user{}",
+            ep.auth,
+            if is_process { "/public" } else { "" }
+        )));
+    }
+    if ep.allow_external_redirect {
+        if !is_process {
+            return Err(PackageError::InvalidManifest(
+                "endpoint `allow_external_redirect` is only allowed on process plugins".into(),
+            ));
+        }
+        if !perm_set.contains("endpoints:external-redirect") {
+            return Err(PackageError::InvalidManifest(format!(
+                "endpoint `{}` with allow_external_redirect requires `endpoints:external-redirect` permission",
+                ep.id
+            )));
+        }
+    }
+    if ep.streaming && !is_process {
+        return Err(PackageError::InvalidManifest(
+            "endpoint `streaming` is only allowed on process plugins".into(),
+        ));
     }
     Ok(())
 }
@@ -351,11 +495,18 @@ fn validate_maintenance_table(
     Ok(())
 }
 
-fn validate_component_capability(cap: &str, policy: &PackagePolicy) -> Result<(), PackageError> {
+fn validate_component_capability(
+    cap: &str,
+    is_process: bool,
+    policy: &PackagePolicy,
+) -> Result<(), PackageError> {
     if cap.is_empty() || cap.contains('*') || cap.starts_with("task:run:") {
         return Err(PackageError::UnknownCapability(cap.to_string()));
     }
-    if STATIC_CAPS.contains(&cap) || READ_CAPS.contains(&cap) {
+    if STATIC_CAPS.contains(&cap)
+        || READ_CAPS.contains(&cap)
+        || (is_process && PROCESS_STATIC_CAPS.contains(&cap))
+    {
         return Ok(());
     }
     if let Some(hook_id) = cap.strip_prefix("hooks:") {
@@ -371,7 +522,8 @@ fn validate_component_capability(cap: &str, policy: &PackagePolicy) -> Result<()
         return Err(PackageError::UnknownCapability(cap.to_string()));
     }
     if let Some(cmd) = cap.strip_prefix("command:")
-        && policy.allowed_commands.iter().any(|c| c == cmd)
+        && (policy.allowed_commands.iter().any(|c| c == cmd)
+            || (is_process && crate::policy::PROCESS_ALLOWED_COMMANDS.contains(&cmd)))
     {
         return Ok(());
     }

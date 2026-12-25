@@ -1,7 +1,10 @@
 use crate::archive::validate_safe_rel_path;
 use crate::manifest_components::{validate_component, validate_credential_binding};
 use crate::ui_manifest::validate_ui_declaration;
-use crate::{HttpDestinationManifest, LimitsManifest, PackageError, PackagePolicy, PluginManifest};
+use crate::{
+    ALLOWED_PROCESS_PLATFORMS, HttpDestinationManifest, LimitsManifest, PackageError,
+    PackagePolicy, PluginManifest, PluginRuntime, ProcessManifest,
+};
 use std::collections::HashSet;
 use url::Url;
 
@@ -13,6 +16,7 @@ pub(crate) fn validate_manifest_rules(
     policy: &PackagePolicy,
 ) -> Result<(), PackageError> {
     validate_top_level(m, policy)?;
+    validate_process_declaration(m.runtime, m.process.as_ref())?;
     validate_http_and_limits(m)?;
     validate_sites_list(&m.sites)?;
 
@@ -33,6 +37,7 @@ pub(crate) fn validate_manifest_rules(
         validate_component(
             comp,
             &m.api,
+            m.runtime,
             policy,
             &mut comp_ids,
             &mut task_ids,
@@ -89,6 +94,101 @@ fn validate_top_level(m: &PluginManifest, policy: &PackagePolicy) -> Result<(), 
         return Err(PackageError::InvalidManifest(
             "state_schema must be >= 1".into(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_process_declaration(
+    runtime: PluginRuntime,
+    process: Option<&ProcessManifest>,
+) -> Result<(), PackageError> {
+    let Some(proc_cfg) = process else {
+        if runtime == PluginRuntime::Process {
+            return Err(PackageError::InvalidManifest(
+                "runtime = \"process\" requires a [process] table".into(),
+            ));
+        }
+        return Ok(());
+    };
+    if runtime != PluginRuntime::Process {
+        return Err(PackageError::InvalidManifest(
+            "[process] table is only allowed when runtime = \"process\"".into(),
+        ));
+    }
+    if !proc_cfg.health_path.starts_with('/')
+        || proc_cfg.health_path.contains("..")
+        || proc_cfg.health_path.contains('?')
+        || proc_cfg.health_path.contains('#')
+        || proc_cfg
+            .health_path
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(PackageError::InvalidManifest(format!(
+            "invalid process.health_path `{}`",
+            proc_cfg.health_path
+        )));
+    }
+    if !(1..=60).contains(&proc_cfg.startup_timeout_secs) {
+        return Err(PackageError::InvalidManifest(
+            "process.startup_timeout_secs must be in 1..=60".into(),
+        ));
+    }
+    if !(1..=300).contains(&proc_cfg.drain_timeout_secs) {
+        return Err(PackageError::InvalidManifest(
+            "process.drain_timeout_secs must be in 1..=300".into(),
+        ));
+    }
+    if proc_cfg.max_restart_attempts > 10 {
+        return Err(PackageError::InvalidManifest(
+            "process.max_restart_attempts must be in 0..=10".into(),
+        ));
+    }
+    if proc_cfg.writable_dir_slots.len() > 16 {
+        return Err(PackageError::InvalidManifest(
+            "process.writable_dir_slots exceeds max 16".into(),
+        ));
+    }
+    let mut slot_seen = HashSet::new();
+    for slot in &proc_cfg.writable_dir_slots {
+        if slot.is_empty()
+            || slot.len() > 64
+            || !slot
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            return Err(PackageError::InvalidManifest(format!(
+                "invalid writable_dir_slot `{slot}`"
+            )));
+        }
+        if !slot_seen.insert(slot.as_str()) {
+            return Err(PackageError::InvalidManifest(format!(
+                "duplicate writable_dir_slot `{slot}`"
+            )));
+        }
+    }
+    if proc_cfg.binaries.is_empty() {
+        return Err(PackageError::InvalidManifest(
+            "process.binaries must declare at least one platform".into(),
+        ));
+    }
+    for (platform, bin) in &proc_cfg.binaries {
+        if !ALLOWED_PROCESS_PLATFORMS.contains(&platform.as_str()) {
+            return Err(PackageError::InvalidManifest(format!(
+                "unsupported process platform `{platform}`"
+            )));
+        }
+        validate_safe_rel_path(&bin.path, &bin.path)?;
+        if bin.sha256.len() != 64
+            || !bin
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(PackageError::InvalidManifest(format!(
+                "invalid lowercase sha256 digest for process binary `{platform}`"
+            )));
+        }
     }
     Ok(())
 }

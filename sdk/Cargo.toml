@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
   "crawler-plugin-sdk",
+  "crawler-process-plugin-sdk",
+  "process-fixture",
   "policy-fixture",
   "task-fixture",
   "endpoint-fixture",

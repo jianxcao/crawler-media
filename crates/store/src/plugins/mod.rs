@@ -1,4 +1,5 @@
 //! Authoritative plugin metadata and durable host intents. No package or runtime IO.
+mod action_receipts;
 mod admin_reads;
 mod audit;
 mod authority;
@@ -9,6 +10,7 @@ mod grants;
 mod idempotency;
 mod lifecycle;
 pub(crate) mod paging;
+mod process_trust;
 mod quota;
 pub(crate) use quota::purge_retired_site_scopes;
 mod records;
@@ -18,6 +20,9 @@ mod state;
 mod state_types;
 mod ui_trust;
 mod upgrade;
+pub use action_receipts::{
+    PluginActionOutcome, PluginActionReceiptRecord, RecordPluginActionReceipt,
+};
 pub use admin_reads::{PluginAuditEvent, PluginConfigSummary, PluginTaskReceiptSummary};
 pub use audit::RecordPluginAudit;
 pub use authority::{
@@ -28,6 +33,7 @@ pub use developer_mode::{PLUGIN_DEVELOPER_MODE_SETTING_KEY, PluginDeveloperMode}
 pub use grants::{PluginGrantRecord, PluginGrantStatus};
 pub use idempotency::{PluginIdempotencyEnvelope, validate_idempotency_input};
 pub use lifecycle::UninstalledPlugin;
+pub use process_trust::{GrantPluginProcessTrust, PluginProcessTrustRecord};
 pub use staged_operations::{
     AcceptStagedPluginOperation, AcceptedStagedPluginOperation, PluginAdminOperation,
     StagedPluginIntent, StagedPluginOpKind,

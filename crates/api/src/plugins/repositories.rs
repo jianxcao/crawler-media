@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 pub(crate) use self::catalog::build_repo_http_policy;
 use self::catalog::{
-    MAX_INDEX_BYTES, MAX_PACKAGE_BYTES, UrlErrMode, download_repo_artifacts_sync,
+    MAX_INDEX_BYTES, MAX_PROCESS_PACKAGE_BYTES, UrlErrMode, download_repo_artifacts_sync,
     fetch_url_bounded_sync, invalid_arg, merge_catalog_item, parse_and_validate_catalog,
     validate_remote_url,
 };
@@ -63,16 +63,28 @@ pub struct PluginCatalogItemView {
     pub id: String,
     pub name: String,
     pub version: String,
+    #[serde(default = "default_wasm_runtime")]
+    pub runtime: String,
     pub description: String,
     pub authors: Vec<String>,
     pub license: String,
     pub package_url: String,
     pub sha256: String,
+    #[serde(default = "default_true")]
+    pub platform_supported: bool,
     pub capabilities: Vec<String>,
     pub homepage: Option<String>,
     pub installed_version: Option<String>,
     pub lifecycle: Option<PluginLifecycle>,
     pub update_available: bool,
+}
+
+fn default_wasm_runtime() -> String {
+    "wasm".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,7 +274,7 @@ pub(super) async fn download_and_stage_from_repo(
         .map(str::to_string);
     let repo = load_enabled_repository(state, repo_id).await?;
     let allow_loopback = state.plugin_http_policy_override.is_some();
-    let policy = build_repo_http_policy(state, MAX_PACKAGE_BYTES);
+    let policy = build_repo_http_policy(state, MAX_PROCESS_PACKAGE_BYTES);
     let index_url = repo.index_url.clone();
 
     let downloaded = run_blocking(move || {

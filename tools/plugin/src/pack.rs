@@ -4,8 +4,8 @@ use crate::validate::{
     validate_project_dir,
 };
 use plugin_package::{
-    PackageError, PackagePolicy, PluginManifest, UiAssetManifest, build_deterministic_cmplugin_zip,
-    validate_cmplugin_bytes,
+    PackageError, PackagePolicy, PluginManifest, PluginRuntime, UiAssetManifest,
+    build_deterministic_cmplugin_zip, validate_cmplugin_bytes,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -44,11 +44,23 @@ pub fn pack_project_to_bytes(dir: &Path) -> Result<(PluginManifest, Vec<u8>), Cl
         read_project_file_no_symlinks(dir, &manifest.config_schema)?,
     );
 
+    let is_process = manifest.runtime == PluginRuntime::Process;
+    if is_process && let Some(proc_cfg) = &manifest.process {
+        for bin in proc_cfg.binaries.values() {
+            entries.insert(
+                bin.path.clone(),
+                read_project_file_no_symlinks(dir, &bin.path)?,
+            );
+        }
+    }
+
     for comp in &manifest.components {
-        entries.insert(
-            comp.entry.clone(),
-            read_project_file_no_symlinks(dir, &comp.entry)?,
-        );
+        if !is_process {
+            entries.insert(
+                comp.entry.clone(),
+                read_project_file_no_symlinks(dir, &comp.entry)?,
+            );
+        }
         for task in &comp.tasks {
             entries.insert(
                 task.input_schema.clone(),
@@ -56,10 +68,12 @@ pub fn pack_project_to_bytes(dir: &Path) -> Result<(PluginManifest, Vec<u8>), Cl
             );
         }
         for ep in &comp.endpoints {
-            entries.insert(
-                ep.input_schema.clone(),
-                read_project_file_no_symlinks(dir, &ep.input_schema)?,
-            );
+            if !(is_process && ep.input_schema == "{}") {
+                entries.insert(
+                    ep.input_schema.clone(),
+                    read_project_file_no_symlinks(dir, &ep.input_schema)?,
+                );
+            }
         }
         for idx in &comp.indexers {
             entries.insert(

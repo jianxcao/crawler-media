@@ -11,6 +11,7 @@ pub(crate) struct ExtractedEntry {
     pub path: String,
     pub size: u64,
     pub sha256_hex: String,
+    pub unix_mode: u32,
     pub bytes: Vec<u8>,
 }
 
@@ -87,6 +88,7 @@ struct CdRecord {
     crc32: u32,
     compressed_size: u32,
     uncompressed_size: u32,
+    unix_mode: u32,
     lfh_offset: usize,
 }
 
@@ -187,6 +189,7 @@ fn parse_central_directory(
             crc32,
             compressed_size,
             uncompressed_size,
+            unix_mode: external_attr >> 16,
             lfh_offset,
         });
         pos = header_end;
@@ -347,9 +350,9 @@ fn check_entry_security(
                 reason: "DOS directory attribute set on non-directory entry".into(),
             });
         }
-        if (unix_mode & 0o7111) != 0 {
+        if (unix_mode & 0o7000) != 0 {
             return Err(PackageError::ForbiddenExecutable(format!(
-                "{name} (unix executable or special mode bits)"
+                "{name} (unix special mode bits)"
             )));
         }
         if let Some(ext) = trimmed.rsplit('.').next()
@@ -453,6 +456,7 @@ fn extract_single_entry(
         path: rec.name.clone(),
         size: out.len() as u64,
         sha256_hex: hex_lower(sha.as_slice()),
+        unix_mode: rec.unix_mode,
         bytes: out,
     })
 }

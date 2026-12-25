@@ -13,13 +13,15 @@ impl Default for ArchiveLimits {
         Self {
             max_package_bytes: 64 * 1024 * 1024,
             max_entries: 2048,
-            max_entry_uncompressed_bytes: 32 * 1024 * 1024,
+            max_entry_uncompressed_bytes: 48 * 1024 * 1024,
             max_total_uncompressed_bytes: 128 * 1024 * 1024,
             max_compression_ratio: 100,
             ratio_check_min_bytes: 4096,
         }
     }
 }
+
+pub const ALLOWED_PROCESS_PLATFORMS: &[&str] = &["linux-amd64", "linux-arm64", "darwin-arm64"];
 
 #[derive(Clone, Debug)]
 pub struct PackagePolicy {
@@ -53,6 +55,8 @@ pub const DEFAULT_ALLOWED_COMMANDS: &[&str] = &[
     "schedule.disable",
 ];
 
+pub const PROCESS_ALLOWED_COMMANDS: &[&str] = &["library.replace-with-strm", "library.refresh"];
+
 pub const DEFAULT_ALLOWED_UI_ICONS: &[&str] = &[
     "calendar-check",
     "activity",
@@ -75,6 +79,7 @@ pub const DEFAULT_ALLOWED_EVENTS: &[&str] = &[
     "download.completed",
     "subscribe.completed",
     "library.item-added",
+    "host.libraries.updated",
 ];
 
 pub const DEFAULT_RESERVED_REMOTE_NAMES: &[&str] = &[

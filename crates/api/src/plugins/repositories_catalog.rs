@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use net_guard::{
@@ -13,6 +14,16 @@ use crate::plugins::types::PluginServiceError;
 
 pub(super) const MAX_INDEX_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const MAX_PACKAGE_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_PROCESS_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(super) fn current_catalog_platform() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("linux-amd64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        _ => None,
+    }
+}
 
 #[derive(Deserialize)]
 struct RawCatalogDocument {
@@ -23,18 +34,31 @@ struct RawCatalogDocument {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawPlatformPackage {
+    package_url: String,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCatalogPlugin {
     id: String,
     name: String,
     version: String,
+    #[serde(default)]
+    runtime: Option<String>,
     #[serde(default)]
     description: String,
     #[serde(default)]
     authors: Vec<String>,
     #[serde(default)]
     license: String,
-    package_url: String,
-    sha256: String,
+    #[serde(default)]
+    package_url: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    platforms: Option<BTreeMap<String, RawPlatformPackage>>,
     #[serde(default)]
     capabilities: Vec<String>,
     #[serde(default)]
@@ -75,11 +99,25 @@ pub(super) fn download_repo_artifacts_sync(
     let entries = parse_and_validate_catalog(&index_bytes, allow_loopback)?;
     let entry = select_catalog_entry(entries, plugin_id, requested_version)?;
 
+    let max_pkg_bytes = if entry.item.runtime == "process" {
+        MAX_PROCESS_PACKAGE_BYTES
+    } else {
+        MAX_PACKAGE_BYTES
+    };
+    if !entry.item.platform_supported || entry.item.package_url.is_empty() {
+        return Err(PluginServiceError::Unprocessable {
+            code: "plugin.platform_unsupported",
+            message: format!(
+                "plugin `{plugin_id}` has no package for platform `{}`",
+                current_catalog_platform().unwrap_or("unknown")
+            ),
+        });
+    }
     let package_bytes = fetch_url_bounded_sync(
         policy,
         &entry.item.package_url,
         "application/octet-stream",
-        MAX_PACKAGE_BYTES,
+        max_pkg_bytes,
         "plugin.package_too_large",
     )?;
     if sha256_hex(&package_bytes) != entry.item.sha256 {
@@ -261,6 +299,56 @@ pub(super) fn parse_and_validate_catalog(
         .collect()
 }
 
+fn validate_sha256_field(raw: &str, id: &str) -> Result<String, PluginServiceError> {
+    let sha256 = raw.trim().to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid_cat(format!("invalid sha256 digest for `{id}`")));
+    }
+    Ok(sha256)
+}
+
+fn resolve_catalog_artifact(
+    raw: &RawCatalogPlugin,
+    id: &str,
+    allow_loopback: bool,
+) -> Result<(String, String, bool), PluginServiceError> {
+    if let Some(platforms) = &raw.platforms {
+        for (plat, pkg) in platforms {
+            if !matches!(
+                plat.as_str(),
+                "linux-amd64" | "linux-arm64" | "darwin-arm64"
+            ) {
+                return Err(invalid_cat(format!(
+                    "unsupported platform `{plat}` in catalog entry `{id}`"
+                )));
+            }
+            validate_remote_url(&pkg.package_url, allow_loopback, UrlErrMode::Catalog)?;
+            validate_sha256_field(&pkg.sha256, id)?;
+        }
+        let Some(host_plat) = current_catalog_platform() else {
+            return Ok((String::new(), String::new(), false));
+        };
+        let Some(selected) = platforms.get(host_plat) else {
+            return Ok((String::new(), String::new(), false));
+        };
+        let url = validate_remote_url(&selected.package_url, allow_loopback, UrlErrMode::Catalog)?;
+        let sha = validate_sha256_field(&selected.sha256, id)?;
+        return Ok((url, sha, true));
+    }
+    let raw_url = raw.package_url.as_deref().ok_or_else(|| {
+        invalid_cat(format!(
+            "catalog entry `{id}` missing package_url or platforms"
+        ))
+    })?;
+    let raw_sha = raw
+        .sha256
+        .as_deref()
+        .ok_or_else(|| invalid_cat(format!("catalog entry `{id}` missing sha256 or platforms")))?;
+    let url = validate_remote_url(raw_url, allow_loopback, UrlErrMode::Catalog)?;
+    let sha = validate_sha256_field(raw_sha, id)?;
+    Ok((url, sha, true))
+}
+
 fn validate_catalog_entry(
     raw: RawCatalogPlugin,
     allow_loopback: bool,
@@ -273,13 +361,22 @@ fn validate_catalog_entry(
     if id.is_empty() || name.is_empty() {
         return Err(invalid_cat("catalog entry missing id or name"));
     }
+    let runtime = raw
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("wasm")
+        .to_string();
+    if !matches!(runtime.as_str(), "wasm" | "process") {
+        return Err(invalid_cat(format!(
+            "unsupported runtime `{runtime}` for `{id}`"
+        )));
+    }
     let semver = semver::Version::parse(&version)
         .map_err(|e| invalid_cat(format!("invalid version `{version}`: {e}")))?;
-    let sha256 = raw.sha256.trim().to_ascii_lowercase();
-    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(invalid_cat(format!("invalid sha256 digest for `{id}`")));
-    }
-    let package_url = validate_remote_url(&raw.package_url, allow_loopback, UrlErrMode::Catalog)?;
+    let (package_url, sha256, platform_supported) =
+        resolve_catalog_artifact(&raw, &id, allow_loopback)?;
     let homepage = match raw
         .homepage
         .map(|h| h.trim().to_string())
@@ -304,11 +401,13 @@ fn validate_catalog_entry(
             id,
             name,
             version,
+            runtime,
             description: raw.description,
             authors: raw.authors,
             license: raw.license,
             package_url,
             sha256,
+            platform_supported,
             capabilities: raw.capabilities,
             homepage,
             installed_version: None,
@@ -376,5 +475,107 @@ mod tests {
             let entries = parse_and_validate_catalog(&catalog_json(good), false).unwrap();
             assert_eq!(entries[0].item.homepage.as_deref(), Some(good));
         }
+    }
+
+    #[test]
+    fn catalog_process_plugin_selects_host_platform_and_detects_update() {
+        let host_plat = current_catalog_platform().expect("supported dev host");
+        let other_plat = if host_plat == "linux-amd64" {
+            "darwin-arm64"
+        } else {
+            "linux-amd64"
+        };
+        let host_sha = "b".repeat(64);
+        let doc = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "plugins": [
+                {
+                    "id": "cm.pan115",
+                    "name": "Pan 115",
+                    "version": "1.2.0",
+                    "runtime": "process",
+                    "platforms": {
+                        host_plat: {
+                            "package_url": "https://plugins.example.com/pan115-host.cmplugin",
+                            "sha256": host_sha
+                        },
+                        other_plat: {
+                            "package_url": "https://plugins.example.com/pan115-other.cmplugin",
+                            "sha256": "c".repeat(64)
+                        }
+                    }
+                },
+                {
+                    "id": "cm.other-os",
+                    "name": "Other OS",
+                    "version": "1.0.0",
+                    "runtime": "process",
+                    "platforms": {
+                        other_plat: {
+                            "package_url": "https://plugins.example.com/other.cmplugin",
+                            "sha256": "d".repeat(64)
+                        }
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut entries = parse_and_validate_catalog(&doc, false).unwrap();
+        assert_eq!(entries.len(), 2);
+        let missing_plat = entries.pop().unwrap();
+        assert!(!missing_plat.item.platform_supported);
+        assert!(missing_plat.item.package_url.is_empty());
+
+        let matched = entries.pop().unwrap();
+        assert_eq!(matched.item.runtime, "process");
+        assert!(matched.item.platform_supported);
+        assert_eq!(
+            matched.item.package_url,
+            "https://plugins.example.com/pan115-host.cmplugin"
+        );
+        assert_eq!(matched.item.sha256, host_sha);
+
+        let merged = merge_catalog_item(
+            matched,
+            Some(&(Some("1.0.0".into()), PluginLifecycle::Enabled)),
+        );
+        assert!(merged.update_available);
+        assert_eq!(merged.installed_version.as_deref(), Some("1.0.0"));
+    }
+
+    #[test]
+    fn catalog_rejects_bad_runtime_and_unknown_platform_key() {
+        let bad_runtime = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "plugins": [{
+                "id": "cm.bad",
+                "name": "Bad",
+                "version": "1.0.0",
+                "runtime": "docker",
+                "package_url": "https://plugins.example.com/bad.cmplugin",
+                "sha256": "a".repeat(64)
+            }]
+        }))
+        .unwrap();
+        assert!(parse_and_validate_catalog(&bad_runtime, false).is_err());
+
+        let bad_plat = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "plugins": [{
+                "id": "cm.badplat",
+                "name": "BadPlat",
+                "version": "1.0.0",
+                "runtime": "process",
+                "platforms": {
+                    "windows-amd64": {
+                        "package_url": "https://plugins.example.com/bad.cmplugin",
+                        "sha256": "a".repeat(64)
+                    }
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(parse_and_validate_catalog(&bad_plat, false).is_err());
     }
 }
