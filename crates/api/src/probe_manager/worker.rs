@@ -1,6 +1,9 @@
 #[path = "worker/fingerprint.rs"]
 mod fingerprint;
-use fingerprint::run_fingerprint_worker;
+#[path = "worker/retry.rs"]
+mod retry;
+use fingerprint::{run_fingerprint_worker, start_persisted_unit};
+use retry::retry_dispatch;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,7 +13,7 @@ use crate::library_lifecycle::BoundedLeaseError;
 use super::{ProbeManager, ProbeUnit, probe};
 
 pub(super) struct MetadataAdmission {
-    active: usize,
+    pub(super) active: usize,
     pub(super) limit: usize,
 }
 
@@ -31,25 +34,33 @@ async fn next_metadata_work(
             _ = wait_for_shutdown(manager) => return None,
             guard = manager.metadata_receiver.lock() => guard,
         };
-        let mut rx = manager.metadata_rx.lock().take()?;
-        let id = tokio::select! {
-            _ = wait_for_shutdown(manager) => return None,
-            id = rx.recv() => id,
+        let preferred = manager.playback_dispatch_ready.notified();
+        tokio::pin!(preferred);
+        preferred.as_mut().enable();
+        if manager.playback_dispatch.lock().is_empty() {
+            let mut rx = manager.metadata_rx.lock().take()?;
+            let ordinary = tokio::select! {
+                _ = wait_for_shutdown(manager) => return None,
+                _ = preferred => None,
+                id = rx.recv() => Some(id?),
+            };
+            *manager.metadata_rx.lock() = Some(rx);
+            if let Some(id) = ordinary {
+                manager.playback_dispatch.lock().ordinary_head = Some(id);
+            }
+        }
+        // Do not commit to the buffered ordinary head before capacity opens.
+        // A playback request arriving while this worker waits gets the next slot.
+        let permit = metadata_permit(manager).await?;
+        let Some(id) = manager.playback_dispatch.lock().pop() else {
+            continue;
         };
-        let id = id?;
-        *manager.metadata_rx.lock() = Some(rx);
         let pending = MetadataStageGuard(manager.clone());
         if manager.background_is_paused()
+            && manager.fingerprint_dispatch_paused()
             && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id)
         {
-            manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
-            continue;
-        }
-        let permit = metadata_permit(manager).await?;
-        if manager.background_is_paused()
-            && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id)
-        {
-            manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
+            manager.remove_seen_if_job_unless_running(&id.ledger_id, &id.job_id);
             continue;
         }
         return Some((id, permit, pending));
@@ -112,7 +123,8 @@ pub(super) fn try_start_observed(
         return true;
     }
     let settings_revision = manager.settings_revision();
-    let (persisted_settings, persisted_remote_reads) = read_persisted_admission_settings(manager);
+    let (persisted_settings, persisted_fp, persisted_remote_reads) =
+        read_persisted_admission_settings(manager);
     after_settings_loaded();
     let mut workers = manager.workers.lock();
     if manager.shutting_down.load(Ordering::SeqCst) {
@@ -133,10 +145,11 @@ pub(super) fn try_start_observed(
     manager.shutdown_signal.send_replace(false);
     // Discard the persisted snapshot if an HTTP save was published while it loaded.
     // Both `remote_reads_paused` and `remote_reads_wait_stopped` are published
-    // atomically inside `apply_startup_settings_if_unchanged`.
-    manager.apply_startup_settings_if_unchanged(
+    // atomically inside `apply_startup_all_settings_if_unchanged`.
+    manager.apply_startup_all_settings_if_unchanged(
         settings_revision,
         persisted_settings,
+        persisted_fp,
         persisted_remote_reads,
     );
     let bootstrap = manager.clone();
@@ -178,6 +191,7 @@ fn read_persisted_admission_settings(
     manager: &ProbeManager,
 ) -> (
     Option<crate::probe_settings::ProbeSettings>,
+    Option<crate::probe_settings::FingerprintProbeSettings>,
     Option<crate::probe_settings::RemoteReadsSettings>,
 ) {
     let settings = crate::probe_settings::ProbeSettings::load(&manager.store)
@@ -185,12 +199,17 @@ fn read_persisted_admission_settings(
             |error| tracing::error!(%error, "启动探测 worker 时读取媒体信息设置失败，沿用内存设置"),
         )
         .ok();
+    let fp = crate::probe_settings::FingerprintProbeSettings::load(&manager.store)
+        .map_err(
+            |error| tracing::error!(%error, "启动探测 worker 时读取声纹设置失败，沿用内存设置"),
+        )
+        .ok();
     let remote_reads = crate::probe_settings::RemoteReadsSettings::load(&manager.store)
         .map_err(|error| {
             tracing::error!(%error, "启动探测 worker 时读取远程读取设置失败，先暂停远程读取")
         })
         .ok();
-    (settings, remote_reads)
+    (settings, fp, remote_reads)
 }
 
 fn start_workers(manager: &Arc<ProbeManager>) {
@@ -198,6 +217,9 @@ fn start_workers(manager: &Arc<ProbeManager>) {
     if manager.shutting_down.load(Ordering::SeqCst) {
         return;
     }
+    manager
+        .fingerprint_queue_closed
+        .store(false, Ordering::Release);
     workers.push(tokio::spawn(run_fingerprint_worker(manager.clone())));
     workers.push(tokio::spawn(super::analysis::run(manager.clone())));
     workers.push(tokio::spawn(run_window_dispatcher(manager.clone())));
@@ -209,7 +231,7 @@ fn start_workers(manager: &Arc<ProbeManager>) {
     manager.wake.notify_waiters();
     tracing::info!(
         metadata_workers = manager.probe_settings.lock().metadata_workers,
-        fingerprint_workers = 1,
+        fingerprint_workers = manager.fingerprint_settings.lock().workers,
         "【媒体探测】高优先级媒体信息队列与低优先级声纹队列已启动"
     );
 }
@@ -221,22 +243,45 @@ fn start_workers(manager: &Arc<ProbeManager>) {
 /// included, which touches no store at all. Waiting on a blocking thread costs a
 /// thread, never the executor. `Err` is a worker panic; the durable dispatch row is
 /// untouched either way, so the unit is simply retried by the next window.
-pub(super) async fn step<T, F>(manager: &Arc<ProbeManager>, work: F) -> Result<T, String>
+async fn step_on<T, F>(
+    manager: &Arc<ProbeManager>,
+    budget: &crate::blocking_budget::BlockingBudget,
+    work: F,
+) -> Result<T, String>
 where
     F: FnOnce(&ProbeManager) -> T + Send + 'static,
     T: Send + 'static,
 {
     let manager = manager.clone();
-    let budget = loop {
-        match manager.dispatch_work.try_reserve() {
-            Ok(budget) => break budget,
+    let reservation = loop {
+        match budget.try_reserve() {
+            Ok(reservation) => break reservation,
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
         }
     };
-    budget
+    reservation
         .run_to_completion(move || work(&manager))
         .await
         .map_err(|error| format!("probe worker step failed: {error}"))
+}
+
+pub(super) async fn step<T, F>(manager: &Arc<ProbeManager>, work: F) -> Result<T, String>
+where
+    F: FnOnce(&ProbeManager) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    step_on(manager, &manager.dispatch_work, work).await
+}
+
+pub(super) async fn fingerprint_step<T, F>(
+    manager: &Arc<ProbeManager>,
+    work: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&ProbeManager) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    step_on(manager, &manager.fingerprint_work, work).await
 }
 
 async fn run_metadata_worker(manager: Arc<ProbeManager>) {
@@ -245,13 +290,14 @@ async fn run_metadata_worker(manager: Arc<ProbeManager>) {
             break;
         };
         if manager.shutting_down.load(Ordering::SeqCst) {
-            manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
+            manager.remove_seen_if_job_unless_running(&id.ledger_id, &id.job_id);
             continue;
         }
         if manager.background_is_paused()
+            && manager.fingerprint_dispatch_paused()
             && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id)
         {
-            manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
+            manager.remove_seen_if_job_unless_running(&id.ledger_id, &id.job_id);
             continue;
         }
         let (handed_off, owns_running) = process_metadata(&manager, &id).await;
@@ -278,6 +324,7 @@ async fn finish_metadata_outcome(
                 move |manager| manager.finish(&unit, true)
             })
             .await;
+            manager.obligation_wake.notify_waiters();
             (false, true)
         }
         probe::MetadataOutcome::Failed => {
@@ -303,6 +350,48 @@ async fn finish_metadata_outcome(
             (handed_off, true)
         }
     }
+}
+
+pub(super) fn try_start_metadata_unit(
+    manager: &ProbeManager,
+    guard_manager: Arc<ProbeManager>,
+    unit: &ProbeUnit,
+    id: &store::ProbeDispatchId,
+) -> Result<Option<RunningMetadataGuard>, ()> {
+    let is_marker_unit = unit.is_explicit_marker_detection()
+        || unit.job_id.as_deref().is_some_and(|job_id| {
+            manager
+                .store
+                .get_probe_job(job_id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| {
+                    matches!(job.kind.as_str(), "marker_refresh" | "fingerprint_probe")
+                })
+        });
+    let unit_paused = if is_marker_unit {
+        manager.fingerprint_dispatch_paused()
+    } else {
+        manager.background_is_paused()
+    };
+    if unit_paused && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id) {
+        manager.remove_seen_if_job_unless_running(&id.ledger_id, &id.job_id);
+        return Err(());
+    }
+    let key = (id.job_id.clone(), id.ledger_id.clone());
+    if !manager.running_metadata.lock().insert(key.clone()) {
+        return Ok(None);
+    }
+    let guard = RunningMetadataGuard {
+        manager: guard_manager,
+        key,
+    };
+    if !source_ready(manager, unit)
+        || !start_persisted_unit(manager, unit, store::ProbeDispatchStage::Metadata)
+    {
+        return Ok(None);
+    }
+    Ok(Some(guard))
 }
 
 async fn process_metadata(
@@ -345,26 +434,18 @@ async fn process_metadata(
             return (false, false);
         }
     };
+    let guard_manager = manager.clone();
     let ready = step(&manager, {
         let unit = unit.clone();
         let id = id.clone();
-        move |manager| {
-            if manager.background_is_paused()
-                && !manager.is_dispatch_paused_exempt(&id.job_id, &id.ledger_id)
-            {
-                manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
-                return Err(());
-            }
-            Ok(source_ready(manager, &unit)
-                && start_persisted_unit(manager, &unit, store::ProbeDispatchStage::Metadata))
-        }
+        move |manager| try_start_metadata_unit(manager, guard_manager, &unit, &id)
     })
     .await;
-    match ready {
-        Ok(Ok(true)) => {}
+    let _running_guard = match ready {
+        Ok(Ok(Some(guard))) => guard,
         Ok(Err(())) => return (true, false),
-        Ok(Ok(false)) | Err(_) => return (false, false),
-    }
+        Ok(Ok(None)) | Err(_) => return (false, false),
+    };
     let _refresh_leases = if unit.marker_refresh_id.is_some() {
         let leases = step(&manager, {
             let unit = unit.clone();
@@ -416,80 +497,6 @@ fn is_temporary_busy(error: &BoundedLeaseError) -> bool {
     )
 }
 
-async fn retry_dispatch(
-    manager: &Arc<ProbeManager>,
-    id: &store::ProbeDispatchId,
-    owns_running: bool,
-) {
-    loop {
-        let result = step(manager, {
-            let id = id.clone();
-            move |manager| {
-                manager.store.library_write(|store| {
-                    // Acquire the SQL scope first; never wait for seen while holding it.
-                    let Some(mut seen) = manager.seen.try_lock() else {
-                        return Err(store::StoreError::WriteBusy);
-                    };
-                    let active = store.active_probe_unit_for_ledger(&id.ledger_id).map_err(
-                        |error| {
-                            tracing::error!(%error, job_id = %id.job_id, "读取待重试探测单元失败");
-                            error
-                        },
-                    )?;
-                    if active
-                        .as_ref()
-                        .is_none_or(|unit| unit.job_id != id.job_id || unit.stage != id.stage)
-                    {
-                        if active.as_ref().is_none_or(|unit| unit.job_id != id.job_id) {
-                            super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
-                        }
-                        return Ok(false);
-                    }
-                    if active.as_ref().is_some_and(|unit| unit.status == "running") && !owns_running
-                    {
-                        return Ok(false);
-                    }
-                    store
-                        .retry_probe_unit(&id.job_id, &id.ledger_id)
-                        .map_err(|error| {
-                            tracing::error!(%error, job_id = %id.job_id, "重排探测单元失败");
-                            error
-                        })?;
-                    let is_paused_strm = manager.remote_reads_are_paused()
-                        && super::ledger_id(&id.ledger_id)
-                            .and_then(|file_id| store.file_coverage_by_id(file_id).ok().flatten())
-                            .is_some_and(|row| super::dispatch::is_strm_path(&row.file.path));
-                    if is_paused_strm {
-                        super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
-                    }
-                    Ok(!is_paused_strm)
-                })
-            }
-        })
-        .await;
-        if let Ok(Ok(should_backoff)) = result {
-            if should_backoff {
-                tokio::select! {
-                    _ = wait_for_shutdown(manager) => {
-                        manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
-                        return;
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-                }
-                manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
-            }
-            manager.wake.notify_one();
-            return;
-        }
-        if manager.shutting_down.load(Ordering::SeqCst) {
-            return;
-        }
-        tokio::select! {
-            _ = wait_for_shutdown(manager) => return,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-        }
-    }
-}
 pub(super) fn cancel_deleted_dispatch(manager: &ProbeManager, id: &store::ProbeDispatchId) {
     enum DeletedDispatchOutcome {
         StillPresent,
@@ -534,6 +541,7 @@ pub(super) fn cancel_deleted_dispatch(manager: &ProbeManager, id: &store::ProbeD
             } else if job.kind == "marker_refresh" {
                 let _ = manager.reconcile_marker_refresh_after_retirement(&id.job_id);
             }
+            manager.wake_ready_deferred_seasons();
         }
         Ok(DeletedDispatchOutcome::JobGone) => {
             manager.unmark_unit_paused_exempt(&id.job_id, &id.ledger_id);
@@ -541,6 +549,7 @@ pub(super) fn cancel_deleted_dispatch(manager: &ProbeManager, id: &store::ProbeD
             manager.unmark_job_paused_exempt(&id.job_id);
             manager.timings.drop_missing_job(&id.job_id);
             manager.remove_seen_if_job(&id.ledger_id, &id.job_id);
+            manager.wake_ready_deferred_seasons();
         }
         Ok(DeletedDispatchOutcome::StillPresent) => {}
         Err(error) => {
@@ -554,6 +563,17 @@ struct MetadataStageGuard(Arc<ProbeManager>);
 impl Drop for MetadataStageGuard {
     fn drop(&mut self) {
         self.0.metadata_stage_finished();
+    }
+}
+
+pub(super) struct RunningMetadataGuard {
+    manager: Arc<ProbeManager>,
+    key: (String, String),
+}
+
+impl Drop for RunningMetadataGuard {
+    fn drop(&mut self) {
+        self.manager.running_metadata.lock().remove(&self.key);
     }
 }
 
@@ -590,7 +610,10 @@ async fn run_window_dispatcher(manager: Arc<ProbeManager>) {
             if recover_completed {
                 manager.recover_completed_jobs();
             }
-            if !manager.background_is_paused() || manager.has_paused_exempt_work() {
+            if !manager.background_is_paused()
+                || !manager.fingerprint_dispatch_paused()
+                || manager.has_paused_exempt_work()
+            {
                 manager.refill_drained_windows();
             }
         })
@@ -669,10 +692,15 @@ pub(super) fn source_ready(manager: &ProbeManager, unit: &ProbeUnit) -> bool {
         }
         Err(error) => Err(error.to_string()),
     };
-    let availability =
-        recorded.and_then(|()| crate::fingerprint_job::source::observe_source(&unit.row));
+    let availability = recorded.and_then(|()| {
+        crate::fingerprint_job::source::observe_source_distinguishing_unavailable(&unit.row)
+    });
     match availability {
         Ok(()) => true,
+        Err(error) if crate::fingerprint_job::source::is_source_unavailable(&error) => {
+            manager.cancel_unit_or_rearm_auto(unit, "source_unavailable");
+            false
+        }
         Err(error) if crate::fingerprint_job::source::is_file_deleted(&error) => {
             manager.cancel_unit(unit, "file_deleted");
             false
@@ -732,36 +760,6 @@ pub(super) async fn wait_for_metadata_idle(manager: &ProbeManager) {
             return;
         }
         notified.await;
-    }
-}
-
-fn start_persisted_unit(
-    manager: &ProbeManager,
-    unit: &ProbeUnit,
-    stage: store::ProbeDispatchStage,
-) -> bool {
-    let ledger_id = unit.row.file.file_id.to_string();
-    let store = manager.store.as_ref();
-    let Some(job_id) = unit.job_id.as_deref() else {
-        tracing::error!(ledger_id, "队列单元缺少任务 ID，无法启动持久化任务");
-        return false;
-    };
-    let started = store.start_probe_unit(job_id, &ledger_id, stage);
-
-    match started {
-        Ok(true) => true,
-        Ok(false) => {
-            tracing::warn!(ledger_id, "队列单元已被处理或数据库状态缺失，跳过重复执行");
-            manager.remove_seen_if_job(&ledger_id, job_id);
-            false
-        }
-        Err(error) => {
-            tracing::error!(%error, ledger_id, job_id = ?unit.job_id, "探测任务开始状态写入失败");
-            if !super::store_access::is_busy(&error) {
-                manager.finish(unit, false);
-            }
-            false
-        }
     }
 }
 

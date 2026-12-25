@@ -25,15 +25,19 @@ pub use adaptive::{
     capture_episode_adaptive,
 };
 pub use cache::{
-    FingerprintCaptureOutcome, capture_or_reuse_fingerprints,
-    capture_or_reuse_fingerprints_from_source, current_source_version, observe_source,
+    FingerprintCaptureError, FingerprintCaptureOutcome, capture_or_reuse_fingerprints_from_source,
+    current_source_version, observe_source,
 };
 pub use cache_key::{
     FingerprintCaptureProfile, analysis_policy_key, capture_profile_key, fingerprint_cache_key,
     fingerprint_cache_key_with_profile, media_source_version,
 };
+pub(crate) use profile::{
+    cache_entry_matches, expected_outro_window, key_for_file, key_for_file_selected,
+    outro_expected, reusable_capture, source_for_connection, source_for_file_selected,
+    try_source_for_connection, try_source_for_file_selected, validate_capture,
+};
 pub use profile::{capture_source, profile_for_source};
-pub(crate) use profile::{key_for_file, reusable_capture, source_for_file_selected};
 
 fn episode_number(coverage: &FileCoverage) -> Result<u32, String> {
     crate::probe_manager::require_episode_coordinates(coverage)

@@ -21,12 +21,21 @@ impl PublicationRecorder<'_> {
         mode: library::TransferMode,
         plan: Option<&TransferPlan>,
         ignored_files: &std::collections::HashSet<String>,
-    ) -> Result<domain::FileCoverage, subscribe::SubscribeError> {
-        let result = (|| -> Result<domain::FileCoverage, String> {
+        observed: Option<&store::ObservedPending>,
+    ) -> Result<Option<domain::FileCoverage>, subscribe::SubscribeError> {
+        let result = (|| -> Result<Option<domain::FileCoverage>, String> {
             let guard = self.state.subscribe_guard(self.subscribe.id);
             let _guard = guard.lock();
             let store = self.state.store.as_ref();
             ensure_current(self.state, store, self.subscribe)?;
+            if let Some(row) = observed
+                && !store
+                    .observed_pending_is_current(self.subscribe.id, row)
+                    .map_err(|error| error.to_string())?
+            {
+                tracing::info!(torrent = %row.pending.torrent.title, "probe 后待处理下载已替换，跳过旧文件发布");
+                return Ok(None);
+            }
             if store
                 .load_subscribe_facts(self.subscribe.id)
                 .map_err(|error| error.to_string())?
@@ -66,6 +75,7 @@ impl PublicationRecorder<'_> {
                     mode,
                     crate::job_loop::unix_now() * 1000,
                 )
+                .map(Some)
                 .map_err(|error| error.to_string())
             })
         })();
@@ -93,6 +103,22 @@ impl PublicationRecorder<'_> {
         // retained by the recorder that actually published this reservation.
         let source = library::observe_source(&candidate.file.path)
             .map_err(|error| fail(error.to_string()))?;
+        let rel_path = crate::plugins::events::compute_relative_path(
+            self.state.store.as_ref(),
+            candidate.file.library_id,
+            &candidate.file.path,
+        );
+        let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
+        let outbox = crate::plugins::events::build_transfer_completed_event(
+            candidate.file.media_id,
+            candidate.file.library_id,
+            Some(self.subscribe.id),
+            rel_path,
+            1,
+            source.size_bytes.unwrap_or(0),
+            format!("transfer:subscribe:{}", self.subscribe.id),
+            now_ms,
+        );
         {
             let guard = self.state.subscribe_guard(self.subscribe.id);
             let _guard = guard.lock();
@@ -109,16 +135,20 @@ impl PublicationRecorder<'_> {
                     library_id: candidate.file.library_id,
                     config_revision,
                 };
-                db.finish_transfer(
+                db.finish_transfer_with_outbox(
                     &scope,
                     candidate,
                     &candidate.file.version,
-                    crate::job_loop::unix_now() * 1000,
+                    now_ms,
+                    outbox.as_ref(),
                 )
                 .map_err(|error| error.to_string())
             })
             .map_err(fail)
         }?;
+        if outbox.is_some() {
+            crate::plugins::events::wake(self.state);
+        }
         if let Some(plan) = plan {
             plan.published_removals.lock().insert(
                 candidate.file.path.clone(),
@@ -169,6 +199,7 @@ impl PublicationRecorder<'_> {
 pub(crate) struct PlannedPublicationRecorder<'a> {
     pub(crate) recorder: PublicationRecorder<'a>,
     pub(crate) plan: &'a TransferPlan,
+    observed: Option<&'a std::collections::HashMap<String, store::ObservedPending>>,
     /// File rows this round has already reserved/published. Their appearance in
     /// the scoped fingerprint is this round's own effect, not an external change.
     reserved: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -185,19 +216,26 @@ impl<'a> PlannedPublicationRecorder<'a> {
         PlannedPublicationRecorder {
             recorder,
             plan,
+            observed: None,
             reserved: std::sync::Mutex::new(std::collections::HashSet::new()),
             active_path: std::sync::Mutex::new(None),
         }
     }
-}
+    pub(crate) fn with_pending_observations(
+        mut self,
+        observed: &'a std::collections::HashMap<String, store::ObservedPending>,
+    ) -> Self {
+        self.observed = Some(observed);
+        self
+    }
 
-impl subscribe::TransferRecorder for PlannedPublicationRecorder<'_> {
-    fn prepare(
+    fn prepare_scoped(
         &self,
         candidate: &domain::FileCoverage,
         source: &std::path::Path,
         mode: library::TransferMode,
-    ) -> Result<domain::FileCoverage, subscribe::SubscribeError> {
+        observed: Option<&store::ObservedPending>,
+    ) -> Result<Option<domain::FileCoverage>, subscribe::SubscribeError> {
         // Retire a failed placement before an alternate-name attempt. No mutex
         // guard is retained while waiting, observing bytes or writing to Store.
         drop(
@@ -217,17 +255,67 @@ impl subscribe::TransferRecorder for PlannedPublicationRecorder<'_> {
                 "Transfer publication recorder poisoned".into(),
             ))
         })?;
-        let result =
-            self.recorder
-                .prepare_with_plan(candidate, source, mode, Some(self.plan), &reserved);
+        let result = self.recorder.prepare_with_plan(
+            candidate,
+            source,
+            mode,
+            Some(self.plan),
+            &reserved,
+            observed,
+        );
         // The returned coverage is the authoritative reservation: a restarted
         // round recovering a durable pending row gets that row's identity back,
         // not the fresh candidate UUID, so that is the id this round wrote.
-        if let Ok(reservation) = &result {
+        if let Ok(Some(reservation)) = &result {
             reserved.insert(reservation.file.file_id.to_string());
             *self.active_path.lock().unwrap_or_else(|p| p.into_inner()) = Some(claim);
         }
         result
+    }
+}
+
+impl subscribe::TransferRecorder for PlannedPublicationRecorder<'_> {
+    fn prepare(
+        &self,
+        candidate: &domain::FileCoverage,
+        source: &std::path::Path,
+        mode: library::TransferMode,
+    ) -> Result<domain::FileCoverage, subscribe::SubscribeError> {
+        self.prepare_scoped(candidate, source, mode, None)?
+            .ok_or_else(|| {
+                subscribe::SubscribeError::Downloader(downloader::DownloaderError::Message(
+                    "Transfer publication reservation disappeared".into(),
+                ))
+            })
+    }
+
+    fn source_is_current(&self, torrent: &domain::Torrent) -> bool {
+        self.observed.is_none_or(|observed| {
+            observed.get(&torrent.enclosure).is_some_and(|row| {
+                self.recorder.state.store.observed_pending_is_current(self.recorder.subscribe.id, row)
+                    .inspect_err(|error| tracing::error!(%error, torrent = %torrent.title, "重新验证收集归属失败"))
+                    .unwrap_or(false)
+            })
+        })
+    }
+
+    fn prepare_for_torrent(
+        &self,
+        torrent: &domain::Torrent,
+        candidate: &domain::FileCoverage,
+        source: &std::path::Path,
+        mode: library::TransferMode,
+    ) -> Result<Option<domain::FileCoverage>, subscribe::SubscribeError> {
+        let observed = match self.observed {
+            Some(rows) => {
+                let Some(row) = rows.get(&torrent.enclosure) else {
+                    return Ok(None);
+                };
+                Some(row)
+            }
+            None => None,
+        };
+        self.prepare_scoped(candidate, source, mode, observed)
     }
 
     fn published(&self, candidate: &domain::FileCoverage) -> Result<(), subscribe::SubscribeError> {

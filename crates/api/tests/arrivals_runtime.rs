@@ -12,7 +12,7 @@ use domain::{
     Coverage, FetchMode, Media, MediaId, MediaKind, Subscribe, SubscribeId, User, UserId, UserRole,
 };
 use downloader::MemoryDownloader;
-use indexer::{FetchRequest, Fetcher, IndexerError, ProfileSet};
+use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
 use media::{CatalogGet, Tmdb, TmdbError};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -32,7 +32,7 @@ fn make_state(root: &Path) -> ApiState {
     ApiState::new(
         Store::open(root.join("data")).unwrap(),
         TOKEN.into(),
-        ProfileSet::load(None).unwrap(),
+        RegistrySnapshot::builtin().unwrap(),
         Arc::new(NoFetch),
         Arc::new(MemoryDownloader::new(root.join("stage"))),
     )
@@ -546,6 +546,8 @@ async fn arrivals_emit_concrete_season_and_episode_for_grabbed_and_imported_unit
                         detail_url: None,
                         category: None,
                         poster_url: None,
+                        free_2x: false,
+                        free_until: None,
                     },
                     release_override: None,
                     downloader_id: None,

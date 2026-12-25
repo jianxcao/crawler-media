@@ -60,20 +60,28 @@ pub(crate) fn ensure_source_recorded_on(
     Ok(())
 }
 
-/// Disk-side source check. Must run without holding the store lock.
-pub(crate) fn observe_source(row: &FileCoverage) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceObservation {
+    Current,
+    Unavailable,
+    Replaced,
+}
+
+pub(crate) const SOURCE_UNAVAILABLE_PREFIX: &str = "source_unavailable:";
+
+/// Disk-side source classification. Must run without holding the store lock.
+pub(crate) fn classify_source(row: &FileCoverage) -> Result<SourceObservation, String> {
     match library::observe_source(&row.file.path) {
-        Ok(observed) if observed.source_version == row.file.version.source_version => Ok(()),
+        Ok(observed) if observed.source_version == row.file.version.source_version => {
+            Ok(SourceObservation::Current)
+        }
         Ok(_) => {
             tracing::warn!(file_id = %row.file.file_id, path = %row.file.path.display(),
                 "源文件内容已变化，拒绝发布原版本的探测结果");
-            Err(format!(
-                "file_deleted: source changed: {}",
-                row.file.path.display()
-            ))
+            Ok(SourceObservation::Replaced)
         }
         Err(library::LibraryError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(format!("file_deleted: {}", row.file.path.display()))
+            Ok(SourceObservation::Unavailable)
         }
         Err(error) => {
             tracing::error!(%error, path = %row.file.path.display(), "检查声纹源文件失败");
@@ -82,6 +90,37 @@ pub(crate) fn observe_source(row: &FileCoverage) -> Result<(), String> {
     }
 }
 
+/// Disk-side source check. Must run without holding the store lock.
+pub(crate) fn observe_source(row: &FileCoverage) -> Result<(), String> {
+    match classify_source(row)? {
+        SourceObservation::Current => Ok(()),
+        SourceObservation::Replaced => Err(format!(
+            "file_deleted: source changed: {}",
+            row.file.path.display()
+        )),
+        SourceObservation::Unavailable => Err(format!("file_deleted: {}", row.file.path.display())),
+    }
+}
+
+/// Disk-side source check distinguishing transient unavailability from replacement.
+pub(crate) fn observe_source_distinguishing_unavailable(row: &FileCoverage) -> Result<(), String> {
+    match classify_source(row)? {
+        SourceObservation::Current => Ok(()),
+        SourceObservation::Replaced => Err(format!(
+            "file_deleted: source changed: {}",
+            row.file.path.display()
+        )),
+        SourceObservation::Unavailable => Err(format!(
+            "{SOURCE_UNAVAILABLE_PREFIX} {}",
+            row.file.path.display()
+        )),
+    }
+}
+
 pub(crate) fn is_file_deleted(error: &str) -> bool {
     error.starts_with("file_deleted")
+}
+
+pub(crate) fn is_source_unavailable(error: &str) -> bool {
+    error.starts_with(SOURCE_UNAVAILABLE_PREFIX)
 }

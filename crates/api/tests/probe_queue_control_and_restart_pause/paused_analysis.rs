@@ -53,6 +53,8 @@ async fn promoting_one_episode_of_paused_marker_refresh_keeps_siblings_queued_an
     let state = production_state(dir.path(), tracks.clone());
     let clock = Arc::new(api::probe_manager::clock::FakeClock::new(1_000));
     state.probe.set_clock(clock.clone());
+    let app = api::router(state.clone());
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
     assert!(state.probe.try_start_workers());
     let ep1_row = state
         .store()
@@ -61,7 +63,7 @@ async fn promoting_one_episode_of_paused_marker_refresh_keeps_siblings_queued_an
         .unwrap();
     let promoted = state
         .probe
-        .request_probe(&ep1_row, ProbeRequestOrigin::Playback)
+        .request_probe(&ep1_row, ProbeRequestOrigin::ManualRetry)
         .unwrap();
     assert_eq!(
         promoted,
@@ -74,7 +76,7 @@ async fn promoting_one_episode_of_paused_marker_refresh_keeps_siblings_queued_an
         !state.probe.has_paused_exempt_work(),
         "promoted marker_refresh unit waiting on unpromoted siblings must clear unit exemption on handoff"
     );
-    assert!(state.probe.background_is_paused());
+    assert!(state.probe.fingerprint_is_paused());
     assert!(has_meta(&state, ep_ids[0]));
     for &sibling in &ep_ids[1..] {
         assert!(!has_meta(&state, sibling));
@@ -92,7 +94,7 @@ async fn promoting_one_episode_of_paused_marker_refresh_keeps_siblings_queued_an
     // Re-promoting an episode already in analysis also clears exemption via compute::refresh.
     state
         .probe
-        .request_probe(&ep1_row, ProbeRequestOrigin::Playback)
+        .request_probe(&ep1_row, ProbeRequestOrigin::ManualRetry)
         .unwrap();
     let mut now = 1_000;
     poll_until(|| {
@@ -113,6 +115,9 @@ async fn paused_analysis_runs_for_exempt_episode_sorting_after_16_non_exempt_row
     std::fs::create_dir_all(&tv_root).unwrap();
     let (show, ep_ids) = {
         let store = api::Store::open(dir.path().join("data")).unwrap();
+        store
+            .save_raw_scrape_settings(r#"{"fingerprint_sampling_mode":"full_window"}"#)
+            .unwrap();
         seed_tv_episodes(&store, &tv_root, 18)
     };
     let tracks = CountingTracks::new(false);
@@ -126,11 +131,11 @@ async fn paused_analysis_runs_for_exempt_episode_sorting_after_16_non_exempt_row
         let row = state.store().file_coverage_by_id(ep).unwrap().unwrap();
         state
             .probe
-            .request_probe(&row, ProbeRequestOrigin::Playback)
+            .request_probe(&row, ProbeRequestOrigin::ManualRetry)
             .unwrap();
     }
     poll_until(|| ep_ids.iter().all(|&ep| in_analysis(&state, ep))).await;
-    admin_json(&app, "POST", "/api/v1/probe/pause", json!({})).await;
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
     assert!(!state.probe.has_paused_exempt_work());
 
     let page1 = state
@@ -158,7 +163,7 @@ async fn paused_analysis_runs_for_exempt_episode_sorting_after_16_non_exempt_row
 
     state
         .probe
-        .request_probe(&tail_row, ProbeRequestOrigin::Playback)
+        .request_probe(&tail_row, ProbeRequestOrigin::ManualRetry)
         .unwrap();
     assert!(state.probe.has_paused_exempt_work());
 
@@ -235,20 +240,27 @@ async fn incomplete_or_non_exempt_marker_refresh_does_not_starve_exempt_fingerpr
     let state = production_state(dir.path(), CountingTracks::new(false));
     let clock = Arc::new(api::probe_manager::clock::FakeClock::new(1_000));
     state.probe.set_clock(clock.clone());
-    assert!(state.probe.try_start_workers());
     let app = api::router(state.clone());
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
+    assert!(state.probe.try_start_workers());
 
     let row_of = |ep| state.store().file_coverage_by_id(ep).unwrap().unwrap();
     state
         .probe
-        .request_probe(&row_of(ep_ids[0]), ProbeRequestOrigin::Playback)
+        .request_probe(&row_of(ep_ids[0]), ProbeRequestOrigin::ManualRetry)
         .unwrap();
     poll_until(|| in_analysis(&state, ep_ids[0])).await;
 
-    state
-        .probe
-        .request_probe(&row_of(ep_ids[2]), ProbeRequestOrigin::Playback)
-        .unwrap();
+    assert!(state.probe.enqueue_force(api::probe_manager::ProbeUnit {
+        row: row_of(ep_ids[2]),
+        kind: MediaKind::Tv,
+        force_fingerprint: true,
+        reuse_fingerprint_cache: false,
+        overwrite_markers: false,
+        reuse_media_info_cache: false,
+        marker_refresh_id: None,
+        job_id: None,
+    }));
     let mut now = 1_000;
     poll_until(|| {
         now += 2_500;
@@ -268,16 +280,22 @@ async fn incomplete_or_non_exempt_marker_refresh_does_not_starve_exempt_fingerpr
 
     state
         .probe
-        .request_probe(&row_of(ep_ids[1]), ProbeRequestOrigin::Playback)
+        .request_probe(&row_of(ep_ids[1]), ProbeRequestOrigin::ManualRetry)
         .unwrap();
     poll_until(|| in_analysis(&state, ep_ids[1])).await;
-    admin_json(&app, "POST", "/api/v1/probe/pause", json!({})).await;
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
     assert!(!state.probe.has_paused_exempt_work());
 
-    state
-        .probe
-        .request_probe(&row_of(ep_ids[3]), ProbeRequestOrigin::Playback)
-        .unwrap();
+    assert!(state.probe.enqueue_force(api::probe_manager::ProbeUnit {
+        row: row_of(ep_ids[3]),
+        kind: MediaKind::Tv,
+        force_fingerprint: true,
+        reuse_fingerprint_cache: false,
+        overwrite_markers: false,
+        reuse_media_info_cache: false,
+        marker_refresh_id: None,
+        job_id: None,
+    }));
     poll_until(|| {
         now += 2_500;
         clock.set(now);
@@ -316,6 +334,8 @@ async fn unit_promoted_marker_refresh_completes_on_sibling_cancel_and_fails_on_s
     let state = production_state(dir.path(), tracks.clone());
     let clock = Arc::new(api::probe_manager::clock::FakeClock::new(1_000));
     state.probe.set_clock(clock.clone());
+    let app = api::router(state.clone());
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
     assert!(state.probe.try_start_workers());
 
     let row_of = |ep| state.store().file_coverage_by_id(ep).unwrap().unwrap();
@@ -327,7 +347,7 @@ async fn unit_promoted_marker_refresh_completes_on_sibling_cancel_and_fails_on_s
     );
     state
         .probe
-        .request_probe(&row_of(ep_ids[0]), ProbeRequestOrigin::Playback)
+        .request_probe(&row_of(ep_ids[0]), ProbeRequestOrigin::ManualRetry)
         .unwrap();
     poll_until(|| in_analysis(&state, ep_ids[0])).await;
     assert!(!state.probe.has_paused_exempt_work());
@@ -355,13 +375,13 @@ async fn unit_promoted_marker_refresh_completes_on_sibling_cancel_and_fails_on_s
     create_season_marker_refresh(&state.store(), "refresh-fail-sibling", show, &ep_ids[2..4]);
     state
         .probe
-        .request_probe(&row_of(ep_ids[2]), ProbeRequestOrigin::Playback)
+        .request_probe(&row_of(ep_ids[2]), ProbeRequestOrigin::ManualRetry)
         .unwrap();
     poll_until(|| in_analysis(&state, ep_ids[2])).await;
     tracks.fail.store(true, Ordering::SeqCst);
     state
         .probe
-        .request_probe(&row_of(ep_ids[3]), ProbeRequestOrigin::Playback)
+        .request_probe(&row_of(ep_ids[3]), ProbeRequestOrigin::ManualRetry)
         .unwrap();
     poll_until(|| {
         state
@@ -435,11 +455,11 @@ async fn pause_stops_waiting_buffered_workers_and_halts_pending_analysis_and_rea
         let row = state.store().file_coverage_by_id(ep).unwrap().unwrap();
         state
             .probe
-            .request_probe(&row, ProbeRequestOrigin::Playback)
+            .request_probe(&row, ProbeRequestOrigin::ManualRetry)
             .unwrap();
     }
     poll_until(|| tv_eps.iter().all(|&ep| in_analysis(&state, ep))).await;
-    admin_json(&app, "POST", "/api/v1/probe/pause", json!({})).await;
+    admin_json(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
     clock.set(25_000);
     state.probe.wake_dispatch();
     tokio::time::sleep(Duration::from_millis(150)).await;

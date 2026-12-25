@@ -2,7 +2,8 @@
 #[path = "library_optional_probe_switches/support.rs"]
 mod support;
 
-use support::{Fixture, create_job, runtime};
+use std::time::Duration;
+use support::{Fixture, runtime};
 
 #[test]
 fn rejected_reconfiguration_does_not_cancel_optional_jobs() {
@@ -84,31 +85,55 @@ fn disabling_optional_work(field: &str) {
         );
         let fresh = fixture.state.acquire_library_work(&fixture.target).unwrap();
         drop(fresh);
-        fixture.patch(field, true).await;
-        let file = &fixture
+        let original = fixture
             .jobs
             .iter()
             .find(|job| job.library == fixture.target && job.kind == "fingerprint_probe")
-            .unwrap()
-            .file;
-        let fresh_id = uuid::Uuid::new_v4().to_string();
-        let handle = fixture.state.store();
-        let store = handle.as_ref();
-        create_job(store, &fresh_id, "fingerprint_probe", file);
-        assert_eq!(
-            store.get_probe_job(&fresh_id).unwrap().unwrap().status,
-            "queued"
+            .unwrap();
+        let ledger = original.file.file_id.to_string();
+        let store = fixture.state.store();
+        assert!(
+            store
+                .active_probe_unit_for_ledger(&ledger)
+                .unwrap()
+                .is_none()
         );
-        for old in fixture
-            .jobs
-            .iter()
-            .filter(|job| job.library == fixture.target && job.kind != "media_probe")
-        {
+
+        fixture.patch(field, true).await;
+        // PATCH schedules automatic admission independently of the response.
+        // Observe the durable unit instead of competing for its unique slot.
+        let fresh_unit = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(unit) = store.active_probe_unit_for_ledger(&ledger).unwrap() {
+                    break unit;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("re-enabling must automatically queue fingerprint work for the same file");
+        assert_eq!(fresh_unit.ledger_id, ledger);
+        assert_eq!(fresh_unit.status, "queued");
+        assert!(fixture.jobs.iter().all(|old| old.id != fresh_unit.job_id));
+        let fresh_job = store.get_probe_job(&fresh_unit.job_id).unwrap().unwrap();
+        assert_eq!(fresh_job.kind, "fingerprint_probe");
+        assert_eq!(fresh_job.status, "queued");
+        assert_eq!(store.probe_job_units(&fresh_unit.job_id).unwrap().len(), 1);
+
+        for old in &fixture.jobs {
+            let expected = if old.library == fixture.target && old.kind != "media_probe" {
+                "cancelled"
+            } else {
+                old.initial
+            };
             assert_eq!(
                 store.get_probe_job(&old.id).unwrap().unwrap().status,
-                "cancelled",
-                "re-enabling must not revive cancelled work"
+                expected,
+                "re-enabling must not revive cancelled work or affect unrelated jobs"
             );
+            let units = store.probe_job_units(&old.id).unwrap();
+            assert_eq!(units.len(), 1);
+            assert_eq!(units[0].status, expected);
         }
     });
 }

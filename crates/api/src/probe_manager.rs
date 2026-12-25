@@ -25,14 +25,18 @@ pub(crate) use projection::{
 pub(crate) use projection::{single_episode_opt, synthetic_coverage};
 
 mod admission;
+pub use admission::AutoFingerprintAdmission;
 mod analysis;
 pub mod clock;
 mod dispatch;
+mod fingerprint_control;
+mod full_window;
 mod lifecycle;
 mod markers;
 mod media_info;
 pub(crate) use media_info::MediaInfoRefreshError;
 mod pause_exemptions;
+use pause_exemptions::PauseQueueKind;
 pub mod policy;
 mod presence;
 mod probe;
@@ -42,11 +46,12 @@ mod query;
 mod queue;
 pub mod recovery;
 mod refresh;
+pub(crate) use refresh::MarkerDetectEnqueue;
 mod retry;
 pub mod season;
 pub mod season_schedule;
 pub mod stages;
-mod store_access;
+pub(crate) mod store_access;
 mod store_lease;
 pub(crate) mod timings;
 mod tracks;
@@ -81,6 +86,15 @@ pub struct ProbeUnit {
     pub job_id: Option<String>,
 }
 
+impl ProbeUnit {
+    /// True for any explicit marker detection request (season-wide `marker_refresh`
+    /// or single-episode explicit detect), distinct from automatic detection and plain
+    /// media-info probes.
+    pub(crate) fn is_explicit_marker_detection(&self) -> bool {
+        self.marker_refresh_id.is_some() || (self.force_fingerprint && self.overwrite_markers)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ProbeEnqueueError {
     AlreadyRunning,
@@ -100,42 +114,58 @@ pub struct ProbeManager {
     capture_engine: Arc<dyn FingerprintCaptureEngine>,
     tracks_probe: Arc<dyn TracksProbe>,
     metadata_tx: mpsc::Sender<store::ProbeDispatchId>,
-    fingerprint_tx: mpsc::Sender<(store::ProbeDispatchId, probe::FingerprintWork)>,
+    fingerprint_queue:
+        Mutex<std::collections::VecDeque<(store::ProbeDispatchId, probe::FingerprintWork)>>,
+    fingerprint_queue_closed: AtomicBool,
+    fingerprint_ready: Notify,
     metadata_overflowed: AtomicBool,
     fingerprint_overflowed: AtomicBool,
     /// 幂等去重：窗口内或执行中的 `ledger_id -> job_id`，不是全量积压。
     seen: Mutex<HashMap<String, String>>,
+    running_metadata: Mutex<HashSet<(String, String)>>,
     last_failure: Mutex<HashMap<String, Instant>>,
     next_marker_refresh_id: AtomicU64,
     pub(crate) metadata_pending: Arc<AtomicUsize>,
     pub(crate) metadata_idle: Arc<Notify>,
+    pub(crate) metadata_completed: Arc<Notify>,
     pub(crate) metadata_idle_generation: AtomicUsize,
     pub(crate) timings: timings::ProbeTimingLedger,
     metadata_rx: Mutex<Option<mpsc::Receiver<store::ProbeDispatchId>>>,
     metadata_receiver: tokio::sync::Mutex<()>,
+    playback_dispatch: Mutex<dispatch::PlaybackDispatch>,
+    playback_dispatch_ready: Notify,
     dispatch_work: crate::blocking_budget::BlockingBudget,
-    fingerprint_rx: Mutex<Option<mpsc::Receiver<(store::ProbeDispatchId, probe::FingerprintWork)>>>,
+    fingerprint_work: crate::blocking_budget::BlockingBudget,
     clock: Mutex<Arc<dyn clock::ProbeClock>>,
     pub comparison_runs: std::sync::atomic::AtomicUsize,
+    deferred_cursor: Mutex<Option<String>>,
+    retry_cursor: Mutex<Option<store::ProbeRetryCursor>>,
     analysis_schedule: Mutex<season_schedule::SeasonAnalysisSchedule>,
     /// Times `request_probe` assessed a row. Selection must not assess rows
     /// that are not on the selected page.
     pub assessments: AtomicUsize,
     workers_started: AtomicBool,
     background_paused: AtomicBool,
-    pause_epoch: AtomicU64,
+    fingerprint_paused: AtomicBool,
+    metadata_pause_epoch: AtomicU64,
+    fingerprint_pause_epoch: AtomicU64,
     pause_state_lock: Mutex<()>,
-    paused_exempt_jobs: std::sync::Mutex<HashSet<String>>,
-    paused_exempt_units: Mutex<HashSet<(String, String)>>,
-    promoted_units: Mutex<HashSet<(String, String)>>,
+    paused_exempt_jobs: std::sync::Mutex<HashMap<String, pause_exemptions::PauseQueueKind>>,
+    paused_exempt_units: Mutex<HashMap<(String, String), pause_exemptions::PauseQueueKind>>,
+    promoted_units: Mutex<HashMap<(String, String), pause_exemptions::PauseQueueKind>>,
     obligation_wake: Arc<Notify>,
     probe_settings: Mutex<crate::probe_settings::ProbeSettings>,
+    fingerprint_settings: Mutex<crate::probe_settings::FingerprintProbeSettings>,
     remote_reads_paused: Mutex<bool>,
     settings_publish_lock: Mutex<()>,
     settings_revision: AtomicU64,
     remote_reads_wait_stopped: Arc<AtomicBool>,
     metadata_admission: Mutex<worker::MetadataAdmission>,
     metadata_capacity: Notify,
+    fingerprint_admission: Mutex<worker::MetadataAdmission>,
+    fingerprint_capacity: Notify,
+    active_fingerprint_controls:
+        Mutex<HashMap<(String, String), fingerprint_control::ActiveFingerprintControl>>,
     shutting_down: Arc<AtomicBool>,
     shutdown_signal: tokio::sync::watch::Sender<bool>,
     shutdown_lock: tokio::sync::Mutex<()>,
@@ -252,6 +282,7 @@ impl ProbeManager {
     ) -> Result<Self, store::StoreError> {
         let channels = dispatch::channels();
         let settings = crate::probe_settings::ProbeSettings::load(&store)?;
+        let fingerprint_settings = crate::probe_settings::FingerprintProbeSettings::load(&store)?;
         let remote_reads = crate::probe_settings::RemoteReadsSettings::load(&store)?;
         let (shutdown_signal, _) = tokio::sync::watch::channel(false);
         let data_dir = store.data_dir().to_path_buf();
@@ -268,35 +299,48 @@ impl ProbeManager {
             capture_engine,
             tracks_probe: Arc::new(tracks::FfprobeTracks),
             metadata_tx: channels.metadata_tx,
-            fingerprint_tx: channels.fingerprint_tx,
+            fingerprint_queue: Mutex::new(std::collections::VecDeque::new()),
+            fingerprint_queue_closed: AtomicBool::new(false),
+            fingerprint_ready: Notify::new(),
             metadata_overflowed: AtomicBool::new(false),
             fingerprint_overflowed: AtomicBool::new(false),
             seen: Mutex::new(HashMap::new()),
+            running_metadata: Mutex::new(HashSet::new()),
             last_failure: Mutex::new(HashMap::new()),
             next_marker_refresh_id: AtomicU64::new(1),
             metadata_pending: Arc::new(AtomicUsize::new(0)),
             metadata_idle: Arc::new(Notify::new()),
+            metadata_completed: Arc::new(Notify::new()),
             metadata_idle_generation: AtomicUsize::new(0),
             timings: timings::ProbeTimingLedger::default(),
             metadata_rx: Mutex::new(Some(channels.metadata_rx)),
             metadata_receiver: tokio::sync::Mutex::new(()),
+            playback_dispatch: Mutex::new(dispatch::PlaybackDispatch::default()),
+            playback_dispatch_ready: Notify::new(),
             dispatch_work: crate::blocking_budget::BlockingBudget::new(12),
-            fingerprint_rx: Mutex::new(Some(channels.fingerprint_rx)),
+            fingerprint_work: crate::blocking_budget::BlockingBudget::new(
+                crate::probe_settings::MAX_FINGERPRINT_WORKERS,
+            ),
             clock: Mutex::new(Arc::new(clock::SystemClock)),
             comparison_runs: std::sync::atomic::AtomicUsize::new(0),
+            deferred_cursor: Mutex::new(None),
+            retry_cursor: Mutex::new(None),
             analysis_schedule: Mutex::new(season_schedule::SeasonAnalysisSchedule::new(
                 2_000, 10_000,
             )),
             assessments: AtomicUsize::new(0),
             workers_started: AtomicBool::new(false),
             background_paused: AtomicBool::new(initial_background_paused),
-            pause_epoch: AtomicU64::new(0),
+            fingerprint_paused: AtomicBool::new(fingerprint_settings.paused),
+            metadata_pause_epoch: AtomicU64::new(0),
+            fingerprint_pause_epoch: AtomicU64::new(0),
             pause_state_lock: Mutex::new(()),
-            paused_exempt_jobs: std::sync::Mutex::new(HashSet::new()),
-            paused_exempt_units: Mutex::new(HashSet::new()),
-            promoted_units: Mutex::new(HashSet::new()),
+            paused_exempt_jobs: std::sync::Mutex::new(HashMap::new()),
+            paused_exempt_units: Mutex::new(HashMap::new()),
+            promoted_units: Mutex::new(HashMap::new()),
             obligation_wake: Arc::new(Notify::new()),
             probe_settings: Mutex::new(settings),
+            fingerprint_settings: Mutex::new(fingerprint_settings),
             remote_reads_paused: Mutex::new(remote_reads.paused),
             settings_publish_lock: Mutex::new(()),
             settings_revision: AtomicU64::new(0),
@@ -305,6 +349,11 @@ impl ProbeManager {
                 settings.metadata_workers,
             )),
             metadata_capacity: Notify::new(),
+            fingerprint_admission: Mutex::new(worker::MetadataAdmission::new(
+                fingerprint_settings.workers,
+            )),
+            fingerprint_capacity: Notify::new(),
+            active_fingerprint_controls: Mutex::new(HashMap::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_signal,
             shutdown_lock: tokio::sync::Mutex::new(()),
@@ -337,9 +386,28 @@ impl ProbeManager {
         self.audio_selections.lock().insert(path, global_index);
     }
 
+    pub(super) fn selected_audio(&self, path: &std::path::Path) -> Option<u32> {
+        self.audio_selections.lock().get(path).copied()
+    }
+
+    pub(super) fn selected_audio_for_unit(&self, unit: &ProbeUnit) -> Option<u32> {
+        self.selected_audio(&unit.row.file.path).or_else(|| {
+            let job_id = unit.job_id.as_deref()?;
+            self.store
+                .probe_unit_selected_audio(job_id, &unit.row.file.file_id.to_string())
+                .ok()
+                .flatten()
+        })
+    }
+
     fn capture_source(&self, file: &domain::LibraryFile) -> Option<marker::CaptureSourceFacts> {
-        let selected = self.audio_selections.lock().get(&file.path).copied();
+        let selected = self.selected_audio(&file.path);
         crate::fingerprint_job::source_for_file_selected(&self.store, file, selected)
+    }
+
+    fn capture_source_for_unit(&self, unit: &ProbeUnit) -> Option<marker::CaptureSourceFacts> {
+        let selected = self.selected_audio_for_unit(unit);
+        crate::fingerprint_job::source_for_file_selected(&self.store, &unit.row.file, selected)
     }
 
     pub fn timing_snapshot(&self, job_id: &str) -> Option<timings::ProbeTimingSummary> {
@@ -424,6 +492,9 @@ impl ProbeManager {
         marker::media_read::set_remote_reads_paused(paused);
         drop(current);
         self.wake.notify_waiters();
+        if paused {
+            self.metadata_completed.notify_waiters();
+        }
     }
 
     fn sync_remote_reads_wait_stopped_locked(&self) {
@@ -438,10 +509,26 @@ impl ProbeManager {
         self.settings_revision.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_startup_settings_if_unchanged(
         &self,
         observed_revision: u64,
         settings: Option<crate::probe_settings::ProbeSettings>,
+        remote_reads: Option<crate::probe_settings::RemoteReadsSettings>,
+    ) -> bool {
+        self.apply_startup_all_settings_if_unchanged(
+            observed_revision,
+            settings,
+            None,
+            remote_reads,
+        )
+    }
+
+    pub(crate) fn apply_startup_all_settings_if_unchanged(
+        &self,
+        observed_revision: u64,
+        settings: Option<crate::probe_settings::ProbeSettings>,
+        fingerprint: Option<crate::probe_settings::FingerprintProbeSettings>,
         remote_reads: Option<crate::probe_settings::RemoteReadsSettings>,
     ) -> bool {
         let _publish = self.settings_publish_lock.lock();
@@ -451,6 +538,9 @@ impl ProbeManager {
         }
         if let Some(settings) = settings {
             self.apply_probe_settings_locked(settings);
+        }
+        if let Some(fingerprint) = fingerprint {
+            self.publish_fingerprint_settings_locked(fingerprint);
         }
         self.apply_remote_reads_pause_locked(remote_reads.is_none_or(|settings| settings.paused));
         self.settings_revision.fetch_add(1, Ordering::Release);
@@ -491,41 +581,49 @@ impl ProbeManager {
     pub fn pause_background(&self) {
         {
             let _guard = self.pause_state_lock.lock();
-            self.pause_epoch.fetch_add(1, Ordering::AcqRel);
+            self.metadata_pause_epoch.fetch_add(1, Ordering::AcqRel);
             self.background_paused.store(true, Ordering::Release);
-            self.clear_paused_exempt_jobs();
+            // Pure in-memory update under `pause_state_lock`: keeps active fingerprint
+            // exemptions intact with zero SQLite IO and no TOCTOU window.
+            self.clear_queue_exemptions(pause_exemptions::PauseQueueKind::Metadata);
         }
-        self.analysis_schedule.lock().clear_unstarted();
-        self.drain_buffered_dispatch();
+        self.drain_metadata_dispatch();
+        self.metadata_completed.notify_waiters();
     }
 
     pub(crate) fn pause_epoch(&self) -> u64 {
-        self.pause_epoch.load(Ordering::Acquire)
+        self.metadata_pause_epoch.load(Ordering::Acquire)
+    }
+
+    fn pause_epoch_for(&self, queue: pause_exemptions::PauseQueueKind) -> u64 {
+        match queue {
+            pause_exemptions::PauseQueueKind::Metadata => {
+                self.metadata_pause_epoch.load(Ordering::Acquire)
+            }
+            pause_exemptions::PauseQueueKind::Fingerprint => {
+                self.fingerprint_pause_epoch.load(Ordering::Acquire)
+            }
+        }
     }
 
     pub(crate) fn resume_background_if_epoch(&self, epoch: u64) -> bool {
         {
             let _guard = self.pause_state_lock.lock();
-            if self.pause_epoch.load(Ordering::Acquire) != epoch {
+            if self.metadata_pause_epoch.load(Ordering::Acquire) != epoch {
                 return false;
             }
             self.background_paused.store(false, Ordering::Release);
-            self.clear_paused_exempt_jobs();
+            self.clear_queue_exemptions(pause_exemptions::PauseQueueKind::Metadata);
         }
         self.finish_resume_after_epoch(epoch)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_background_paused_flag(&self, paused: bool) {
-        self.background_paused.store(paused, Ordering::Release);
     }
 
     pub fn resume_background(&self) {
         let epoch = {
             let _guard = self.pause_state_lock.lock();
             self.background_paused.store(false, Ordering::Release);
-            self.clear_paused_exempt_jobs();
-            self.pause_epoch.load(Ordering::Acquire)
+            self.clear_queue_exemptions(pause_exemptions::PauseQueueKind::Metadata);
+            self.metadata_pause_epoch.load(Ordering::Acquire)
         };
         let _ = self.finish_resume_after_epoch(epoch);
     }
@@ -567,6 +665,15 @@ impl ProbeManager {
         remove_seen_entry_if_job(&mut seen, ledger_id, job_id)
     }
 
+    pub(super) fn remove_seen_if_job_unless_running(&self, ledger_id: &str, job_id: &str) -> bool {
+        let running = self.running_metadata.lock();
+        if running.contains(&(job_id.to_string(), ledger_id.to_string())) {
+            return false;
+        }
+        let mut seen = self.seen.lock();
+        remove_seen_entry_if_job(&mut seen, ledger_id, job_id)
+    }
+
     pub(super) fn remove_seen_any(&self, ledger_id: &str) -> bool {
         self.seen.lock().remove(ledger_id).is_some()
     }
@@ -597,6 +704,14 @@ pub(crate) fn marker_refresh_scope(media_id: MediaId, season: u32) -> String {
     format!("marker-refresh:{media_id}:{season}")
 }
 
+pub(crate) fn marker_refresh_scope_for_library(
+    library_id: domain::LibraryId,
+    media_id: MediaId,
+    season: u32,
+) -> String {
+    format!("marker-refresh:{library_id}:{media_id}:{season}")
+}
+
 fn now_ms() -> i64 {
     clock::ProbeClock::now_ms(&clock::SystemClock)
 }
@@ -611,6 +726,8 @@ mod tests {
     mod queue {
         use super::*;
         include!("probe_manager/queue_tests.rs");
+        include!("probe_manager/queue_wait_tests.rs");
+        include!("probe_manager/deferred_pause_tests.rs");
     }
 
     mod marker_refresh {

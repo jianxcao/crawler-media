@@ -1,6 +1,7 @@
 //! Manual admission keeps ownership across IO without retaining a Subscribe lock.
-use domain::{Subscribe, SubscribeId, Torrent};
-use downloader::{Downloader, DownloaderError};
+use std::collections::HashMap;
+
+use domain::{Subscribe, SubscribeId};
 
 use crate::delivery::RoutedDownloader;
 use crate::management::{ApiError, ApiState};
@@ -30,7 +31,7 @@ impl Drop for ActiveRun<'_> {
 }
 
 /// Caller holds the Subscribe guard only while validating/publishing SQL facts.
-pub(super) fn ensure_current(state: &ApiState, expected: &Subscribe) -> Result<(), ApiError> {
+pub(crate) fn ensure_current(state: &ApiState, expected: &Subscribe) -> Result<(), ApiError> {
     super::reject_if_inactive(state, expected.id, expected)?;
     if state.store.get_subscribe(expected.id)?.as_ref() != Some(expected) {
         return Err(super::lifecycle_conflict(
@@ -41,58 +42,21 @@ pub(super) fn ensure_current(state: &ApiState, expected: &Subscribe) -> Result<(
     Ok(())
 }
 
-pub(super) struct AdmittedDownloader<'a, 'b> {
-    pub(super) state: &'a ApiState,
-    pub(super) expected: &'a Subscribe,
-    pub(super) routed: &'a RoutedDownloader<'b>,
-    pub(super) control: &'a library::WorkControl,
-}
-
-impl Downloader for AdmittedDownloader<'_, '_> {
-    fn add(&self, torrent: &Torrent) -> Result<(), DownloaderError> {
-        {
-            let guard = self.state.subscribe_guard(self.expected.id);
-            let _guard = guard.lock();
-            ensure_current(self.state, self.expected).map_err(|_| {
-                DownloaderError::Message("Subscribe changed before download submission".into())
-            })?;
-        }
-        self.control
-            .check()
-            .map_err(|error| DownloaderError::Message(error.to_string()))?;
-        self.routed.add(torrent)
-    }
-
-    fn completed_files(
-        &self,
-        torrent: &Torrent,
-    ) -> Result<Vec<std::path::PathBuf>, DownloaderError> {
-        self.routed.completed_files(torrent)
-    }
-
-    fn collectable_files(
-        &self,
-        torrent: &Torrent,
-    ) -> Result<(Vec<std::path::PathBuf>, bool), DownloaderError> {
-        self.routed.collectable_files(torrent)
-    }
-
-    fn is_claimed(&self, torrent: &Torrent) -> Result<bool, DownloaderError> {
-        self.routed.is_claimed(torrent)
-    }
-}
-
-/// An accepted remote task remains tracked if paused during IO. Definitive
-/// source rejections (`SourceRejected` / `ExistingTaskBroken`) are also
-/// persisted immediately so an unrelated transient error on another candidate
-/// never drops them. A deleted Subscribe must never be recreated.
+/// Accepted and unknown tasks are already tracked by their own operations.
+/// Keep pre-submit failures without overwriting a newer delivery or recreating
+/// a deleted subscription.
 pub(super) fn record_accepted(
     state: &ApiState,
-    id: SubscribeId,
-    outcome: &subscribe::RunOutcome,
+    (expected, library_id, policy_binding): (
+        &Subscribe,
+        &str,
+        &Option<store::SubscribePolicyBinding>,
+    ),
     broken_scored: &[filter::ScoredTorrent],
-    routed: &RoutedDownloader<'_>,
+    orphans: &std::collections::HashMap<String, String>,
+    select_deferred: &[(filter::ScoredTorrent, i64, String)],
 ) -> Result<(), ApiError> {
+    let id = expected.id;
     let guard = state.subscribe_guard(id);
     let _guard = guard.lock();
     if state.subscribe_is_deleting(id) || state.store.get_subscribe(id)?.is_none() {
@@ -102,70 +66,64 @@ pub(super) fn record_accepted(
         ));
     }
     let now = crate::job_loop::unix_now();
-    let pending: Vec<_> = outcome
-        .torrents_added
-        .iter()
-        .map(|(score, torrent)| {
-            (
-                *score,
-                crate::store::PendingDownload {
-                    torrent: torrent.clone(),
-                    release_override: None,
-                    downloader_id: routed.used_id(torrent),
-                    submitted_at: Some(now),
-                },
-            )
-        })
-        .collect();
-    state.store.record_pending_submissions(id, &pending)?;
-    for (_, item) in &pending {
-        if let Some(hash) = routed.submitted_hash(&item.torrent) {
-            state
-                .store
-                .set_pending_info_hash(id, &item.torrent.enclosure, &hash)?;
-        }
+    for scored in broken_scored {
+        state.store.record_rejected_source_if_current(
+            id,
+            scored.score,
+            &scored.torrent,
+            orphans.get(&scored.torrent.enclosure),
+        )?;
     }
-    let mut broken: Vec<(i32, crate::store::PendingDownload)> = broken_scored
-        .iter()
-        .map(|scored| {
-            (
-                scored.score,
-                crate::store::PendingDownload {
-                    torrent: scored.torrent.clone(),
-                    release_override: None,
-                    downloader_id: routed.used_id(&scored.torrent),
-                    submitted_at: Some(now),
-                },
-            )
-        })
-        .collect();
-    for torrent in routed.broken_torrents() {
-        if !broken
-            .iter()
-            .any(|(_, p)| p.torrent.enclosure == torrent.enclosure)
-        {
-            let downloader_id = routed.used_id(&torrent);
-            broken.push((
-                0,
-                crate::store::PendingDownload {
-                    torrent,
-                    release_override: None,
-                    downloader_id,
-                    submitted_at: Some(now),
-                },
-            ));
-        }
-    }
-    if !broken.is_empty() || !outcome.rejected_enclosures.is_empty() {
-        let broken_enclosures: Vec<String> = broken
-            .iter()
-            .map(|(_, p)| p.torrent.enclosure.clone())
-            .collect();
-        state.store.record_pending_submissions(id, &broken)?;
-        state
-            .store
-            .mark_pending_rejected(id, &outcome.rejected_enclosures)?;
-        state.store.mark_pending_rejected(id, &broken_enclosures)?;
+    if !select_deferred.is_empty()
+        && ensure_current(state, expected).is_ok()
+        && !state.library_work().is_cancelled(library_id)
+        && state.store.library_accepts_work(library_id)?
+    {
+        crate::worker::finish_search::record_select_defers(
+            state,
+            id,
+            policy_binding,
+            select_deferred,
+            now,
+        );
     }
     Ok(())
+}
+
+/// Retain only this run's exact accepted deliveries from one pending snapshot.
+pub(super) fn observe_current_deliveries(
+    store: &crate::Store,
+    id: SubscribeId,
+    added: &mut subscribe::Added<'_, RoutedDownloader<'_>>,
+) -> Result<HashMap<String, store::ObservedPending>, ApiError> {
+    if added.chosen.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let observed: HashMap<_, _> = store
+        .observe_pending(Some(id))?
+        .into_iter()
+        .filter_map(|(_, row)| {
+            let enclosure = row.pending.torrent.enclosure.clone();
+            let submitted = added.submitted_meta.get(&enclosure)?;
+            (row.pending.submitted_at.is_some()
+                && row.operation_id.is_some()
+                && row.operation_id == submitted.operation_id
+                && row.info_hash == submitted.info_hash
+                && row.pending.downloader_id == submitted.downloader_id)
+                .then_some((enclosure, row))
+        })
+        .collect();
+    added
+        .chosen
+        .retain(|scored| observed.contains_key(&scored.torrent.enclosure));
+    Ok(observed)
+}
+
+/// Shorten the admitted input's borrows to the local collection observation.
+pub(super) fn with_collection_downloader<'a>(
+    mut added: subscribe::Added<'a, RoutedDownloader<'a>>,
+    routed: &'a RoutedDownloader<'a>,
+) -> subscribe::Added<'a, RoutedDownloader<'a>> {
+    added.input.downloader = routed;
+    added
 }

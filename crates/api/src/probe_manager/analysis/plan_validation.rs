@@ -4,7 +4,7 @@ use marker::{SampleWindow, SamplingPolicy, SegmentKind};
 use std::collections::HashSet;
 use store::StoreError;
 
-fn invalid(reason: &str) -> StoreError {
+pub(super) fn invalid(reason: &str) -> StoreError {
     StoreError::Invalid(format!("invalid_capture_plan: {reason}"))
 }
 impl CapturePlan {
@@ -78,7 +78,7 @@ impl CapturePlan {
 }
 // Both capture modes feed these fields into candidate/boundary review. They
 // cannot bypass validation just because adaptive capture quotas are unused.
-fn validate_evidence_policy(policy: &SamplingPolicy) -> Result<(), StoreError> {
+pub(super) fn validate_evidence_policy(policy: &SamplingPolicy) -> Result<(), StoreError> {
     if policy.min_match_duration_ms < 15_000
         || policy.max_match_duration_ms > 240_000
         || policy.min_match_duration_ms > policy.max_match_duration_ms
@@ -91,7 +91,7 @@ fn validate_evidence_policy(policy: &SamplingPolicy) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn validate_adaptive_policy(policy: &SamplingPolicy) -> Result<(), StoreError> {
+pub(super) fn validate_adaptive_policy(policy: &SamplingPolicy) -> Result<(), StoreError> {
     if !(1..=3).contains(&policy.max_windows_per_kind)
         || !(1..=4).contains(&policy.max_attempts_per_kind)
         || policy.process_deadline_ms == 0
@@ -142,24 +142,28 @@ fn validate_search(
     }
     if let Some(window) = &search.pending {
         validate_window(window, search.kind, duration)?;
-        if !search.windows.contains(window) && search.windows.len() >= limit {
+        let counted = search.windows.contains(window) || search.consumed_windows.contains(window);
+        if !counted && search.distinct_window_count() >= limit {
             return Err(invalid("pending window exceeds budget"));
         }
     }
+    if let Some(phase) = search.pending_phase.as_deref()
+        && (search.pending.is_none()
+            || !matches!(
+                phase,
+                "fast_verify" | "full_window" | "fallback_full_window"
+            ))
+    {
+        return Err(invalid("invalid pending capture phase"));
+    }
     Ok(())
 }
-fn validate_window(
+pub(super) fn validate_window(
     window: &SampleWindow,
     kind: SegmentKind,
     duration: Option<i64>,
 ) -> Result<(), StoreError> {
-    if window.validate().is_err()
-        || window.duration_ms() > 300_000
-        || duration.is_some_and(|duration| window.end_ms > duration)
-        || kind == SegmentKind::Intro && window.end_ms > 600_000
-        || kind == SegmentKind::Outro
-            && duration.is_none_or(|duration| window.start_ms < (duration - 300_000).max(0))
-    {
+    if !crate::fingerprint_job::adaptive::valid_adaptive_window(window, kind, duration) {
         return Err(invalid("window outside bounded kind search"));
     }
     Ok(())

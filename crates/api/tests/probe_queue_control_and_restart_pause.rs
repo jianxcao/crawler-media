@@ -10,7 +10,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use domain::{Confidence, LedgerId, Media, MediaId, MediaKind, QualitySource, UnitKey};
 use downloader::MemoryDownloader;
-use indexer::ProfileSet;
+use indexer::RegistrySnapshot;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use store::ScannedLedger;
@@ -78,9 +78,25 @@ impl marker::FingerprintEngine for CountingTracks {
 }
 
 impl marker::FingerprintCaptureEngine for CountingTracks {
+    #[allow(clippy::result_large_err)]
     fn capture_window(
         &self,
         req: &marker::CaptureRequest,
+    ) -> Result<marker::CapturedFingerprint, marker::CaptureFailure> {
+        self.capture_window_after_metadata_controlled(
+            req,
+            None,
+            &marker::WorkControl::default(),
+            &mut || Ok(()),
+        )
+    }
+
+    fn capture_window_after_metadata_controlled(
+        &self,
+        req: &marker::CaptureRequest,
+        source: Option<&marker::CaptureSourceFacts>,
+        _control: &marker::WorkControl,
+        _begin: &mut dyn FnMut() -> Result<(), marker::CaptureFailure>,
     ) -> Result<marker::CapturedFingerprint, marker::CaptureFailure> {
         Ok(marker::CapturedFingerprint {
             window: req.window.clone(),
@@ -88,7 +104,8 @@ impl marker::FingerprintCaptureEngine for CountingTracks {
             pcm_duration_ms: Some(req.window.duration_ms()),
             metrics: marker::CaptureMetrics {
                 time_mapping_version: 3,
-                audio_stream_index: Some(0),
+                audio_stream_index: source.map(|s| s.audio_stream_index).or(Some(0)),
+                source_facts: source.cloned(),
                 pcm_timeline: marker::PcmTimeline::Contiguous,
                 contiguous_pcm_start_ms: Some(req.window.start_ms),
                 ..Default::default()
@@ -164,7 +181,7 @@ fn production_state_with_writable(
         .unwrap();
         api::ApiState::new_production_with_admin_bootstrap_writable(
             store,
-            ProfileSet::load(None).unwrap(),
+            RegistrySnapshot::builtin().unwrap(),
             Arc::new(common::Fixtures {
                 requests: Mutex::new(Vec::new()),
                 bodies: HashMap::new(),
@@ -559,13 +576,21 @@ async fn metadata_ffprobe_failure_persists_backoff_across_restarts_until_exhaust
     );
     restarted.set_clock(clock.clone());
     assert!(restarted.try_start_workers());
-    // Restart drops in-memory failure cooldown while preserving durable failure_count (1/5).
-    assert!(matches!(
+    // A restart may clear in-memory cooldown, but never changes the durable
+    // deadline or attempts another metadata read before it is due.
+    clock.set(1_059_999);
+    assert_eq!(
         restarted
             .request_probe(&row, ProbeRequestOrigin::Detail)
             .unwrap(),
-        ProbeRequestResult::Queued { .. }
-    ));
+        ProbeRequestResult::Waiting {
+            next_retry_at_ms: 1_060_000
+        }
+    );
+    assert_eq!(restarted.dispatch_due(1_059_999, 32).unwrap(), 0);
+    assert_eq!(tracks.calls(), 1);
+    clock.set(1_060_000);
+    assert_eq!(restarted.dispatch_due(1_060_000, 32).unwrap(), 1);
     poll_until(|| {
         store
             .active_probe_unit_for_ledger(&file_id.to_string())

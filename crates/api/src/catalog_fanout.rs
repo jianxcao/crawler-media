@@ -259,7 +259,14 @@ impl Catalog for FanoutCatalog {
             .collect()
     }
     fn search_movie(&self, query: &str) -> Result<Vec<CatalogHit>, String> {
-        merge(self.sources.iter().map(|source| source.search_movie(query)))
+        self.search_movie_year(query, None)
+    }
+    fn search_movie_year(&self, query: &str, year: Option<u16>) -> Result<Vec<CatalogHit>, String> {
+        merge(
+            self.sources
+                .iter()
+                .map(|source| source.search_movie_year(query, year)),
+        )
     }
     fn search_tv(&self, query: &str) -> Result<Vec<CatalogHit>, String> {
         self.search_tv_year(query, None)
@@ -513,6 +520,27 @@ impl Catalog for FanoutCatalog {
             return tmdb.season_episodes(tmdb_id, season);
         }
         Ok(Vec::new())
+    }
+    fn tv_completion_details(
+        &self,
+        tmdb_id: &str,
+        cached_only: bool,
+    ) -> Result<Option<media::TvCompletionDetails>, String> {
+        match self.source("tmdb") {
+            Some(source) => source.tv_completion_details(tmdb_id, cached_only),
+            None => Ok(None),
+        }
+    }
+    fn completion_season_episodes(
+        &self,
+        tmdb_id: &str,
+        season: u32,
+        cached_only: bool,
+    ) -> Result<Option<Vec<media::SeasonEpisode>>, String> {
+        match self.source("tmdb") {
+            Some(source) => source.completion_season_episodes(tmdb_id, season, cached_only),
+            None => Ok(None),
+        }
     }
     fn tvdb_id(&self, tmdb_id: &str) -> Result<Option<String>, String> {
         if let Some(tmdb) = self.source("tmdb") {

@@ -54,11 +54,11 @@ impl ProbeStoreAccess {
 
     pub(crate) fn source_available(&self, row: &FileCoverage) -> Result<(), String> {
         crate::fingerprint_job::source::ensure_source_recorded(&self.store, row)?;
-        crate::fingerprint_job::source::observe_source(row)
+        crate::fingerprint_job::source::observe_source_distinguishing_unavailable(row)
     }
 }
 
-pub(super) fn is_busy(error: &StoreError) -> bool {
+pub(crate) fn is_busy(error: &StoreError) -> bool {
     matches!(
         error,
         StoreError::WriteBusy | StoreError::ReadBusy | StoreError::ReadDeadline

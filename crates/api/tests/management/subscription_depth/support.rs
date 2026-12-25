@@ -47,6 +47,8 @@ impl Catalog for FakeCatalog {
             poster_path: None,
             backdrop_path: None,
             rating: None,
+            vote_count: None,
+            popularity: None,
             overview: None,
         }])
     }
@@ -60,6 +62,8 @@ impl Catalog for FakeCatalog {
                 poster_path: None,
                 backdrop_path: None,
                 rating: None,
+                vote_count: None,
+                popularity: None,
                 overview: None,
             })
             .collect())
@@ -212,6 +216,8 @@ pub(crate) fn seed_pending_torrent(
         detail_url: None,
         category: None,
         poster_url: None,
+        free_2x: false,
+        free_until: None,
     };
     store
         .merge_pending(

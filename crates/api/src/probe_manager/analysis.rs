@@ -3,10 +3,16 @@ mod capture;
 mod compute;
 mod intro_search;
 mod models;
+mod plan_reconcile;
+mod plan_sync;
 mod plan_validation;
 use super::{ProbeManager, ProbeUnit, season_schedule::SeasonKey};
-use crate::ScrapeStoreExt;
-pub(super) use capture::{capture_target, prepare_plan};
+pub(super) use capture::{CapturePlan, capture_target};
+pub(super) use plan_reconcile::{
+    is_budget_sampling_limit_reason, reconcile_plan_for_duration, reconciled_retry_target,
+    stage_segment_kind,
+};
+pub(super) use plan_sync::prepare_plan;
 use std::sync::{Arc, atomic::Ordering};
 
 fn metadata_duration(
@@ -21,12 +27,40 @@ fn metadata_duration(
         .filter(|duration| *duration > 0))
 }
 
+struct HandoffPayload {
+    participant: store::ProbeAnalysisParticipant,
+    reference_audio: Option<store::ReferenceAudioSelection>,
+    reused_evidence: Vec<store::ReusedStageEvidence>,
+}
+
+fn build_reference_audio(
+    refresh_job_id: Option<&str>,
+    selected_audio_index: Option<u32>,
+    request: &store::ProbeAnalysisRequest,
+    facts: Option<&marker::CaptureSourceFacts>,
+) -> Option<store::ReferenceAudioSelection> {
+    let (refresh_id, audio_idx, facts) = (refresh_job_id?, selected_audio_index?, facts?);
+    Some(store::ReferenceAudioSelection {
+        refresh_job_id: refresh_id.to_string(),
+        file_id: request.target.file.file_id.to_string(),
+        file_version: request.target.file.version.clone(),
+        media_id: request.target.file.media_id,
+        season: request.season,
+        analysis_policy_key: request.analysis_policy_key.clone(),
+        sampling_mode: request.sampling_mode.clone(),
+        selected_audio_index: audio_idx,
+        source_profile_key: crate::fingerprint_job::capture_profile_key(
+            &crate::fingerprint_job::profile_for_source(Some(facts)),
+        ),
+    })
+}
+
 fn prepare_handoff_participant(
     manager: &ProbeManager,
     unit: &ProbeUnit,
     id: &str,
     job: &str,
-) -> Result<Option<store::ProbeAnalysisParticipant>, store::StoreError> {
+) -> Result<Option<HandoffPayload>, store::StoreError> {
     let plan = manager
         .store
         .active_probe_unit_for_ledger(id)?
@@ -34,39 +68,92 @@ fn prepare_handoff_participant(
         .ok_or_else(|| {
             store::StoreError::Invalid("capture plan missing at analysis handoff".into())
         })?;
-    let Some(plan) = capture::CapturePlan::consume(
-        manager,
-        unit,
-        &plan,
-        metadata_duration(manager, &unit.row)?,
-    )?
-    else {
+    let duration = metadata_duration(manager, &unit.row)?;
+    let Some(plan) = capture::CapturePlan::consume(manager, unit, &plan, duration)? else {
         return Ok(None);
     };
-    let mode = plan.sampling_mode;
-    let cache = manager.store.get_fingerprint_cache(id)?;
-    let duration = manager
-        .store
-        .get_media_info_cache_version(id)?
-        .and_then(|v| v.format_duration_ms);
-    let key = if mode == "adaptive" {
-        crate::fingerprint_job::key_for_file(
-            &manager.store,
-            &unit.row.file,
-            plan.policy.full_window_duration_secs,
-            duration,
-        )
+    let selected_audio_index = manager.selected_audio_for_unit(unit);
+    let key = crate::fingerprint_job::key_for_file_selected(
+        &manager.store,
+        &unit.row.file,
+        plan.policy.full_window_duration_secs,
+        duration,
+        selected_audio_index,
+    );
+    let row = validated_handoff_row(manager, unit)?;
+    let expected_kinds = if crate::fingerprint_job::outro_expected(
+        duration,
+        plan.policy.full_window_duration_secs,
+    ) {
+        vec![
+            (marker::SegmentKind::Intro, store::ProbeStage::Intro),
+            (marker::SegmentKind::Outro, store::ProbeStage::Outro),
+        ]
     } else {
-        cache
-            .as_ref()
-            .map(|cache| cache.cache_key.clone())
-            .unwrap_or_default()
+        vec![(marker::SegmentKind::Intro, store::ProbeStage::Intro)]
     };
-    let required = if duration.is_some() {
-        vec!["intro".into(), "outro".into()]
-    } else {
-        vec!["intro".into()]
+    let base_request = store::ProbeAnalysisRequest {
+        dispatch: store::ProbeDispatchId {
+            job_id: job.to_string(),
+            ledger_id: id.to_string(),
+            stage: store::ProbeDispatchStage::Fingerprint,
+        },
+        target: row,
+        season: super::require_episode_coordinates(&unit.row)?.0,
+        sampling_mode: plan.sampling_mode.clone(),
+        analysis_policy_key: crate::fingerprint_job::analysis_policy_key(&plan.policy),
+        analysis_policy_json: serde_json::to_string(&plan.policy)?,
+        capture_context_key: key,
+        required_kinds: vec![],
+        selected_audio_index,
     };
+    if plan.sampling_mode == "adaptive" {
+        let required = collect_required_kinds(
+            manager,
+            id,
+            &base_request.capture_context_key,
+            &plan.sampling_mode,
+            &plan,
+            &expected_kinds,
+            None,
+        )?;
+        let request = store::ProbeAnalysisRequest {
+            required_kinds: required,
+            ..base_request
+        };
+        let participant = manager
+            .store
+            .prepare_probe_analysis(&request)?
+            .select_samples(&plan.selected_samples)?;
+        let facts = manager.capture_source_for_unit(unit);
+        let reference_audio = build_reference_audio(
+            plan.refresh_job_id.as_deref(),
+            selected_audio_index,
+            &request,
+            facts.as_ref(),
+        );
+        return Ok(Some(HandoffPayload {
+            participant,
+            reference_audio,
+            reused_evidence: Vec::new(),
+        }));
+    }
+    prepare_full_window_handoff(
+        manager,
+        id,
+        job,
+        duration,
+        &plan,
+        &expected_kinds,
+        base_request,
+    )
+    .map(Some)
+}
+
+fn validated_handoff_row(
+    manager: &ProbeManager,
+    unit: &ProbeUnit,
+) -> Result<domain::FileCoverage, store::StoreError> {
     let row = manager
         .store
         .file_coverage_by_id(unit.row.file.file_id)?
@@ -84,27 +171,167 @@ fn prepare_handoff_participant(
             "analysis target changed".into(),
         ));
     }
-    let request = store::ProbeAnalysisRequest {
-        dispatch: store::ProbeDispatchId {
-            job_id: job.to_string(),
-            ledger_id: id.to_string(),
-            stage: store::ProbeDispatchStage::Fingerprint,
+    Ok(row)
+}
+
+fn prepare_full_window_handoff(
+    manager: &ProbeManager,
+    id: &str,
+    job: &str,
+    duration: Option<i64>,
+    plan: &CapturePlan,
+    expected_kinds: &[(marker::SegmentKind, store::ProbeStage)],
+    read_request: store::ProbeAnalysisRequest,
+) -> Result<HandoffPayload, store::StoreError> {
+    let file = manager
+        .store
+        .read_probe_analysis(&read_request)?
+        .prepare()?;
+    let expected_source = library::capture_source(
+        &library::Tracks {
+            audio: file.audio.clone(),
+            ..Default::default()
         },
-        target: row,
-        season: super::require_episode_coordinates(&unit.row)?.0,
-        sampling_mode: mode,
-        analysis_policy_key: crate::fingerprint_job::analysis_policy_key(&plan.policy),
-        analysis_policy_json: serde_json::to_string(&plan.policy)?,
-        capture_context_key: key,
+        read_request.selected_audio_index,
+    )
+    .ok();
+    let hits = super::full_window::select_from_records(
+        id,
+        &read_request.target.file.version.source_version,
+        plan.policy.full_window_duration_secs,
+        file.duration_ms.or(duration),
+        expected_source.as_ref(),
+        file.cache.as_ref(),
+        &file.samples,
+        true,
+        Some(job),
+    );
+    let guard_ids = hits.guard_ids();
+    if guard_ids.is_empty() {
+        return Err(store::StoreError::Missing(
+            "no valid full-window evidence remains".into(),
+        ));
+    }
+    let required = collect_required_kinds(
+        manager,
+        id,
+        &read_request.capture_context_key,
+        &plan.sampling_mode,
+        plan,
+        expected_kinds,
+        Some(&hits),
+    )?;
+    let profile_key = crate::fingerprint_job::capture_profile_key(
+        &crate::fingerprint_job::profile_for_source(expected_source.as_ref()),
+    );
+    let reused_evidence = build_reused_full_window_evidence(
+        &required,
+        &hits,
+        &profile_key,
+        expected_source.as_ref().map(|s| s.audio_stream_index),
+    );
+    let final_request = store::ProbeAnalysisRequest {
         required_kinds: required,
+        ..read_request
     };
-    let prepared = manager.store.prepare_probe_analysis(&request)?;
-    let prepared = if request.sampling_mode == "adaptive" {
-        prepared.select_samples(&plan.selected_samples)?
-    } else {
-        prepared
-    };
-    Ok(Some(prepared))
+    let participant = manager
+        .store
+        .prepare_probe_analysis(&final_request)?
+        .select_evidence(&guard_ids)?;
+    let reference_audio = build_reference_audio(
+        plan.refresh_job_id.as_deref(),
+        final_request.selected_audio_index,
+        &final_request,
+        expected_source.as_ref(),
+    );
+    Ok(HandoffPayload {
+        participant,
+        reference_audio,
+        reused_evidence,
+    })
+}
+
+fn collect_required_kinds(
+    manager: &ProbeManager,
+    id: &str,
+    key: &str,
+    mode: &str,
+    plan: &CapturePlan,
+    expected_kinds: &[(marker::SegmentKind, store::ProbeStage)],
+    full_hits: Option<&super::full_window::FullWindowHits>,
+) -> Result<Vec<String>, store::StoreError> {
+    let mut required = Vec::with_capacity(expected_kinds.len());
+    for &(kind, stage) in expected_kinds {
+        let has_valid_full_hit = full_hits.is_some_and(|hits| match kind {
+            marker::SegmentKind::Intro => hits.intro.is_some(),
+            marker::SegmentKind::Outro => hits.outro.is_some(),
+        });
+        if has_valid_full_hit {
+            required.push(stage.as_str().to_string());
+            continue;
+        }
+        let exhausted_in_plan = mode == "adaptive"
+            && plan.searches.iter().any(|s| {
+                s.kind == kind
+                    && s.pending.is_none()
+                    && s.windows.is_empty()
+                    && s.terminal_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("sampling_limit:"))
+            });
+        let stage_key = store::ProbeStageKey {
+            ledger_id: id.to_string(),
+            context_key: key.to_string(),
+            stage,
+        };
+        let exhausted_in_store = manager
+            .store
+            .get_probe_stage(&stage_key)?
+            .is_some_and(|st| {
+                st.status == store::ProbeStageStatus::Failed
+                    && (st.failure_count >= 5 || super::policy::adaptive_attempts_exhausted(&st))
+            });
+        if exhausted_in_plan || exhausted_in_store {
+            tracing::info!(
+                ledger_id = id,
+                stage = stage.as_str(),
+                "标记阶段已耗尽预算，仅将可用阶段交接分析"
+            );
+            continue;
+        }
+        required.push(stage.as_str().to_string());
+    }
+    if required.is_empty() {
+        return Err(store::StoreError::Protected(
+            "no analyzable marker kinds remain".into(),
+        ));
+    }
+    Ok(required)
+}
+
+fn build_reused_full_window_evidence(
+    required: &[String],
+    hits: &super::full_window::FullWindowHits,
+    profile_key: &str,
+    expected_audio_stream_index: Option<u32>,
+) -> Vec<store::ReusedStageEvidence> {
+    let mut reused = Vec::new();
+    for (kind, hit) in [("intro", &hits.intro), ("outro", &hits.outro)] {
+        if !required.iter().any(|r| r == kind) {
+            continue;
+        }
+        if let Some(hit) = hit {
+            reused.push(store::ReusedStageEvidence {
+                kind: kind.to_string(),
+                evidence_id: hit.guard_id(),
+                source_profile_key: profile_key.to_string(),
+                window_start_ms: hit.capture().window.start_ms,
+                window_end_ms: hit.capture().window.end_ms,
+                expected_audio_stream_index,
+            });
+        }
+    }
+    reused
 }
 
 pub(super) fn handoff(manager: &ProbeManager, unit: &ProbeUnit) -> Result<(), store::StoreError> {
@@ -113,17 +340,22 @@ pub(super) fn handoff(manager: &ProbeManager, unit: &ProbeUnit) -> Result<(), st
         .job_id
         .as_ref()
         .ok_or_else(|| store::StoreError::Invalid("analysis job missing".into()))?;
-    let Some(prepared) = prepare_handoff_participant(manager, unit, &id, job)? else {
+    let Some(payload) = prepare_handoff_participant(manager, unit, &id, job)? else {
         return Ok(());
     };
+    let prepared = payload.participant;
     let dirty_at = manager.clock.lock().now_ms();
-    if !manager.store.advance_probe_unit_to_analysis(&prepared)? {
+    if !manager.store.advance_probe_unit_to_analysis_with_handoff(
+        &prepared,
+        payload.reference_audio.as_ref(),
+        &payload.reused_evidence,
+    )? {
         return Err(store::StoreError::Protected(
             "analysis handoff rejected".into(),
         ));
     }
     manager.remove_seen_if_job(&id, job);
-    if manager.background_is_paused()
+    if manager.fingerprint_dispatch_paused()
         && !manager.is_job_paused_exempt(job)
         && manager.is_unit_paused_exempt(job, &id)
         && manager
@@ -137,7 +369,7 @@ pub(super) fn handoff(manager: &ProbeManager, unit: &ProbeUnit) -> Result<(), st
     {
         manager.unmark_unit_paused_exempt(job, &id);
     }
-    if !manager.background_is_paused() || manager.is_dispatch_paused_exempt(job, &id) {
+    if !manager.fingerprint_dispatch_paused() || manager.is_dispatch_paused_exempt(job, &id) {
         observe_dirty(
             manager,
             SeasonKey {
@@ -249,9 +481,12 @@ fn scan_analysis_keys(
     manager: &ProbeManager,
     after: Option<(domain::MediaId, u32)>,
 ) -> Result<(Option<(domain::MediaId, u32)>, Vec<(SeasonKey, String)>), store::StoreError> {
-    let paused = manager.background_is_paused();
+    let paused = manager.fingerprint_dispatch_paused();
     if paused && !manager.has_paused_exempt_analysis_work() {
         return Ok((None, Vec::new()));
+    }
+    if after.is_none() && !paused {
+        manager.wake_ready_deferred_seasons();
     }
     let keys = manager.store.pending_probe_analysis_keys(after, 16)?;
     let mut result = Vec::new();
@@ -276,10 +511,17 @@ async fn execute_due_ticket(
     manager: &Arc<ProbeManager>,
     ticket: super::season_schedule::AnalysisTicket,
 ) {
-    super::worker::wait_for_metadata_idle(manager).await;
     let key = ticket.key;
+    let is_exempt = super::worker::step(manager, move |manager| {
+        season_has_paused_exempt_analysis(manager, key.media_id, key.season).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    if !is_exempt {
+        super::worker::wait_for_metadata_idle(manager).await;
+    }
     let result = super::worker::step(manager, move |manager| {
-        if manager.background_is_paused()
+        if manager.fingerprint_dispatch_paused()
             && !season_has_paused_exempt_analysis(manager, key.media_id, key.season)?
         {
             return Ok(None);
@@ -317,7 +559,7 @@ pub(super) async fn run(manager: Arc<ProbeManager>) {
         if manager.shutting_down.load(Ordering::SeqCst) {
             break;
         }
-        if manager.background_is_paused() && !manager.has_paused_exempt_analysis_work() {
+        if manager.fingerprint_dispatch_paused() && !manager.has_paused_exempt_analysis_work() {
             after = None;
             tokio::select! {
                 _ = super::worker::wait_for_shutdown(&manager) => break,

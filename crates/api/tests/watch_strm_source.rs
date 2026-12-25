@@ -171,3 +171,51 @@ fn changed_source_advances_version_and_durably_rearms_probe_even_when_memory_mat
         current.version
     );
 }
+
+#[test]
+fn origin_only_strm_change_preserves_probed_facts_and_skips_reprobe() {
+    let (fix, file) = probed_file();
+    let tracker = Arc::new(StrmGraceTracker::new());
+    // Change scheme, host, port, and file length while keeping the same target path.
+    std::fs::write(&file.path, "http://192.168.1.99:8082/first.mkv\n").unwrap();
+    observe(&fix, &file, &tracker);
+
+    let store = fix.state.store();
+    assert!(
+        store
+            .get_file_meta(&file.file_id.to_string())
+            .unwrap()
+            .is_some(),
+        "origin-only STRM change must preserve probed media info"
+    );
+    assert!(
+        store
+            .get_cached_chapters(&file.file_id.to_string())
+            .unwrap()
+            .is_some(),
+        "origin-only STRM change must preserve cached chapters"
+    );
+    assert!(
+        store
+            .get_file_marker(file.file_id, UnitKey::WHOLE)
+            .unwrap()
+            .is_some(),
+        "origin-only STRM change must preserve markers"
+    );
+    assert_eq!(
+        store
+            .file_coverage_by_id(file.file_id)
+            .unwrap()
+            .unwrap()
+            .file
+            .version,
+        file.version
+    );
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+    assert!(
+        store
+            .scan_operations_for_library(&fix.library_id)
+            .unwrap()
+            .is_empty()
+    );
+}

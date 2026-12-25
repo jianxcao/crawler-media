@@ -23,6 +23,7 @@ pub(crate) async fn cached_chapters(
 ) -> Response {
     // Review L2: a cache read on the player's hot path; off the executor.
     let inflight_registry = state.theintrodb_inflight.clone();
+    let inflight_before_read = inflight_registry.snapshot();
     let result = store_read(
         &state,
         &[store::Db::Library, store::Db::App],
@@ -80,26 +81,29 @@ pub(crate) async fn cached_chapters(
             {
                 return err(StatusCode::NOT_FOUND, "playback.item_missing", "条目不存在");
             }
-            match store.get_cached_chapters(&cov.file.file_id.to_string()) {
-                Ok(Some(mut chapters)) => {
-                    let marker = crate::marker_resolver::unit_marker(store, &cov, binding.unit);
-                    let inflight = marker.is_none()
-                        && media.tmdb_id.as_deref().is_some_and(|tmdb_id| {
-                            inflight_registry.is_active(
-                                cov.file.file_id,
-                                &cov.file.version,
-                                binding.unit,
-                                media.id,
-                                tmdb_id,
-                            )
-                        });
-                    crate::marker_resolver::append_marker_chapters(
-                        &mut chapters,
-                        marker.as_ref(),
-                        cov.file.duration_ms,
+            let projection = (|| {
+                let cached = store.get_cached_chapters(&cov.file.file_id.to_string())?;
+                let marker = crate::marker_resolver::unit_marker(store, &cov, binding.unit)?;
+                let has_physical_cache = cached.is_some();
+                let chapters = crate::marker_resolver::project_chapters(
+                    cached,
+                    marker.as_ref(),
+                    cov.file.duration_ms,
+                );
+                Ok::<_, store::StoreError>((has_physical_cache, chapters))
+            })();
+            match projection {
+                Ok((has_physical_cache, chapters)) => {
+                    let inflight = inflight_registry.was_or_is_active(
+                        &inflight_before_read,
+                        cov.file.file_id,
+                        &cov.file.version,
+                        binding.unit,
+                        media.id,
+                        media.tmdb_id.as_deref().unwrap_or_default(),
                     );
                     ok(json!({
-                        "ready": !inflight,
+                        "ready": !inflight && (has_physical_cache || !chapters.is_empty()),
                         "chapters": chapters.iter().map(|chapter| json!({
                             "start_ms": chapter.start_ms,
                             "title": chapter.title,
@@ -107,7 +111,6 @@ pub(crate) async fn cached_chapters(
                     }))
                     .into_response()
                 }
-                Ok(None) => ok(json!({ "ready": false, "chapters": [] })).into_response(),
                 Err(error) => err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "store.error",

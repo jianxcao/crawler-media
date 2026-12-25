@@ -152,7 +152,7 @@ impl ApiServerProvider {
         media_source_id: Option<&str>,
         play_session_id: Option<&str>,
         device_id: Option<&str>,
-    ) -> Result<Option<(PathBuf, bool)>, String> {
+    ) -> Result<Option<(domain::LibraryFile, bool)>, String> {
         // Must not accept bare file UUID as a logical ID
         if id.len() == 36
             && id.chars().filter(|c| *c == '-').count() == 4
@@ -202,12 +202,12 @@ impl ApiServerProvider {
             return Ok(None);
         }
 
-        let path = file.path.clone();
-        let is_strm = path
+        let is_strm = file
+            .path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
-        Ok(Some((path, is_strm)))
+        Ok(Some((file, is_strm)))
     }
 
     pub(super) fn resolve_playback_file_sync(
@@ -349,6 +349,19 @@ impl ApiServerProvider {
     }
 }
 
+pub(super) fn query_stage_error(
+    error: store::LibraryReadError,
+) -> media_server::provider::QueryError {
+    if crate::library_read_work::error_is_unavailable(&error) {
+        media_server::provider::QueryError::Unavailable
+    } else if matches!(error, store::LibraryReadError::Unauthorized) {
+        media_server::provider::QueryError::Unauthorized
+    } else {
+        tracing::error!(%error, "Jellyfin Library query stage failed");
+        media_server::provider::QueryError::Internal(error.to_string())
+    }
+}
+
 pub(super) fn store_query_error(error: store::StoreError) -> media_server::provider::QueryError {
     if crate::library_read_work::store_error_is_unavailable(&error) {
         media_server::provider::QueryError::Unavailable
@@ -357,16 +370,50 @@ pub(super) fn store_query_error(error: store::StoreError) -> media_server::provi
     }
 }
 
+thread_local! {
+    static READ_WAIT_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct RestoreReadDeadline(Option<std::time::Instant>);
+impl Drop for RestoreReadDeadline {
+    fn drop(&mut self) {
+        READ_WAIT_DEADLINE.with(|slot| slot.set(self.0));
+    }
+}
+
+pub(super) fn with_read_deadline<T>(deadline: std::time::Instant, work: impl FnOnce() -> T) -> T {
+    let previous = READ_WAIT_DEADLINE.with(|slot| {
+        let clamped = slot.get().map_or(deadline, |outer| outer.min(deadline));
+        slot.replace(Some(clamped))
+    });
+    let _restore = RestoreReadDeadline(previous);
+    work()
+}
+
+fn read_wait_budget() -> Result<std::time::Duration, media_server::provider::QueryError> {
+    match READ_WAIT_DEADLINE.with(std::cell::Cell::get) {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                Err(media_server::provider::QueryError::Unavailable)
+            } else {
+                Ok(remaining.min(crate::http::store_wait::STORE_READ_WAIT))
+            }
+        }
+        None => Ok(crate::http::store_wait::STORE_READ_WAIT),
+    }
+}
+
 pub(super) fn read_store_query<T>(
     state: &ApiState,
     databases: &[store::Db],
     work: impl FnOnce(&crate::Store) -> Result<T, media_server::provider::QueryError>,
 ) -> Result<T, media_server::provider::QueryError> {
+    let wait = read_wait_budget()?;
     state
         .store
-        .with_read_snapshot(databases, crate::http::store_wait::STORE_READ_WAIT, || {
-            work(&state.store)
-        })
+        .with_read_snapshot(databases, wait, || work(&state.store))
         .map_err(store_query_error)?
 }
 

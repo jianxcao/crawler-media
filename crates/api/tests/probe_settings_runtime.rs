@@ -768,10 +768,969 @@ async fn paused_remote_jobs_allow_local_metadata() {
     pausing_a_gate_waiter_releases_the_metadata_worker(tempfile::tempdir().unwrap().path()).await;
 }
 
-#[path = "probe_settings_runtime/pause_requeue.rs"]
-mod pause_requeue;
+mod pause_requeue {
+    use super::*;
+    use std::sync::mpsc::{Receiver, Sender};
 
-#[path = "probe_settings_runtime/stale_startup.rs"]
-mod stale_startup;
-#[path = "probe_settings_runtime/standby.rs"]
-mod standby;
+    struct DeferredAfterPause {
+        entered_probe: Sender<()>,
+        paused_applied: std::sync::Mutex<Receiver<()>>,
+        reached_gate: Sender<()>,
+        resume: std::sync::Mutex<Receiver<()>>,
+        calls: std::sync::atomic::AtomicUsize,
+        completed: Sender<()>,
+    }
+
+    impl api::probe_manager::TracksProbe for DeferredAfterPause {
+        fn probe(
+            &self,
+            path: &std::path::Path,
+            control: &library::WorkControl,
+        ) -> Result<(library::Tracks, Option<i64>), library::LibraryError> {
+            assert_eq!(
+                path.extension().and_then(|value| value.to_str()),
+                Some("strm"),
+                "{path:?}"
+            );
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.entered_probe.send(()).unwrap();
+                self.paused_applied
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                assert!(marker::media_read::remote_reads_paused());
+                let error = match marker::media_read::acquire_media_read(path, control.signal()) {
+                    Ok(_permit) => panic!("the request was paused before it entered the gate"),
+                    Err(error) => error,
+                };
+                assert_eq!(error, marker::media_read::READ_WAIT_STOPPED);
+                self.reached_gate.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                return Err(library::LibraryError::ReadWaitStopped);
+            }
+            self.completed.send(()).unwrap();
+            Ok((
+                library::Tracks {
+                    video: Some(library::VideoTrack::default()),
+                    ..Default::default()
+                },
+                Some(60_000),
+            ))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn immediate_resume_does_not_turn_a_stopped_strm_probe_into_failure() {
+        let _serial = PROCESS_GATE.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let base = std::thread::spawn({
+            let root = root.clone();
+            move || state(&root)
+        })
+        .join()
+        .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+        let state = base
+            .with_probe_engines(
+                Arc::new(marker::ChromaprintEngine),
+                Arc::new(marker::ChromaprintEngine),
+                Arc::new(DeferredAfterPause {
+                    entered_probe: entered_tx,
+                    paused_applied: std::sync::Mutex::new(paused_rx),
+                    reached_gate: reached_tx,
+                    resume: std::sync::Mutex::new(resume_rx),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                    completed: completed_tx,
+                }),
+            )
+            .unwrap();
+        assert!(state.probe.try_start_workers());
+        let app = api::router(state.clone());
+
+        let store = state.store();
+        let library_root = root.join("movies");
+        std::fs::create_dir_all(&library_root).unwrap();
+        store
+            .create_library(
+                domain::MediaKind::Movie,
+                "Movies",
+                &[library_root.to_str().unwrap()],
+                "everyone",
+                true,
+                &[],
+            )
+            .unwrap();
+        let row = queue_movie_source(
+            &state,
+            &store,
+            &library_root.join("paused.strm"),
+            0,
+            "https://fixture.invalid/movie.mkv",
+        );
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            remote_reads_request(&app, "PUT", json!({"paused": true})).await,
+            json!({"paused": true})
+        );
+        paused_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || {
+            reached_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        })
+        .await
+        .unwrap();
+
+        remote_reads_request(&app, "PUT", json!({"paused": false})).await;
+        resume_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || {
+            completed_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        })
+        .await
+        .unwrap();
+        let ledger_id = row.file.file_id.to_string();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store.get_file_meta(&ledger_id).unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the resumed probe must publish its stream details");
+        state.probe.shutdown_workers().await.unwrap();
+    }
+
+    fn publish_strm_file(
+        store: &api::Store,
+        kind: domain::MediaKind,
+        title: &str,
+        path: &std::path::Path,
+        season_ep: Option<(u32, u32)>,
+    ) -> domain::FileCoverage {
+        std::fs::write(path, "https://fixture.invalid/strm.mkv").unwrap();
+        let media_id = domain::MediaId::new();
+        store
+            .insert_media(&domain::Media {
+                id: media_id,
+                kind,
+                title: title.into(),
+                year: None,
+                original_title: None,
+                aliases: vec![],
+                tmdb_id: None,
+                douban_id: None,
+                tvdb_id: None,
+                bangumi_id: None,
+                anilist_id: None,
+            })
+            .unwrap();
+        let (season, episode) = season_ep.map_or((None, None), |(s, e)| (Some(s), Some(e)));
+        let file = store::test_support::publish_fixture_file(
+            store,
+            &store::test_support::FixtureFile {
+                media_id,
+                path: path.display().to_string(),
+                season,
+                episode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store.file_coverage_by_id(file.file_id).unwrap().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paused_remote_reads_keep_strm_probes_out_of_dispatch_channels() {
+        let _serial = PROCESS_GATE.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let base = std::thread::spawn({
+            let root = root.clone();
+            move || state(&root)
+        })
+        .join()
+        .unwrap();
+        let app = api::router(base.clone());
+        assert_eq!(
+            remote_reads_request(&app, "PUT", json!({"paused": true})).await,
+            json!({"paused": true})
+        );
+        let store = base.store();
+        let movies = root.join("movies");
+        let shows = root.join("shows");
+        std::fs::create_dir_all(&movies).unwrap();
+        std::fs::create_dir_all(&shows).unwrap();
+        store
+            .create_library(
+                domain::MediaKind::Movie,
+                "Movies",
+                &[movies.to_str().unwrap()],
+                "everyone",
+                true,
+                &[],
+            )
+            .unwrap();
+        let tv_lib = store
+            .create_library(
+                domain::MediaKind::Tv,
+                "Shows",
+                &[shows.to_str().unwrap()],
+                "everyone",
+                true,
+                &[],
+            )
+            .unwrap();
+        store
+            .set_library_intro_settings(&tv_lib.id, true, true)
+            .unwrap();
+
+        let meta_row = queue_movie_source(
+            &base,
+            &store,
+            &movies.join("meta.strm"),
+            0,
+            "https://fixture.invalid/meta.mkv",
+        );
+        let force_row = publish_strm_file(
+            &store,
+            domain::MediaKind::Movie,
+            "Force",
+            &movies.join("force.strm"),
+            None,
+        );
+        assert!(base.probe.enqueue_force(api::probe_manager::ProbeUnit {
+            row: force_row.clone(),
+            kind: domain::MediaKind::Movie,
+            force_fingerprint: false,
+            reuse_fingerprint_cache: false,
+            overwrite_markers: false,
+            reuse_media_info_cache: false,
+            marker_refresh_id: None,
+            job_id: None,
+        }));
+        let ep_row = publish_strm_file(
+            &store,
+            domain::MediaKind::Tv,
+            "Show",
+            &shows.join("Show.S01E01.strm"),
+            Some((1, 1)),
+        );
+        assert!(
+            base.probe
+                .enqueue_direct_fingerprint(
+                    api::probe_manager::ProbeUnit {
+                        row: ep_row.clone(),
+                        kind: domain::MediaKind::Tv,
+                        force_fingerprint: true,
+                        reuse_fingerprint_cache: true,
+                        overwrite_markers: false,
+                        reuse_media_info_cache: true,
+                        marker_refresh_id: None,
+                        job_id: None,
+                    },
+                    Some(120_000),
+                    ep_row.file.version.source_version.clone(),
+                    180,
+                )
+                .is_some()
+        );
+        assert_eq!(
+            base.probe.queued_ledger_count(),
+            0,
+            "paused remote reads must keep STRM units out of in-memory dispatch channels"
+        );
+        for id in [
+            meta_row.file.file_id,
+            force_row.file.file_id,
+            ep_row.file.file_id,
+        ] {
+            assert_eq!(
+                store
+                    .active_probe_unit_for_ledger(&id.to_string())
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "queued"
+            );
+        }
+        remote_reads_request(&app, "PUT", json!({"paused": false})).await;
+        base.probe.shutdown_workers().await.unwrap();
+    }
+}
+
+mod fingerprint_order {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const FP_SETTINGS: &str = "/api/v1/settings/probe/fingerprint";
+    const FP_STATUS: &str = "/api/v1/probe/fingerprint/status";
+
+    async fn fp_req(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let resp = app
+            .clone()
+            .oneshot(common::request(
+                method,
+                path,
+                Some("management-secret"),
+                body,
+            ))
+            .await
+            .unwrap();
+        let status = resp.status();
+        let data = common::json_data(resp).await;
+        (status, data)
+    }
+
+    struct GateFingerprint {
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        release: AtomicBool,
+        started_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    }
+
+    impl GateFingerprint {
+        fn new() -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<String>) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (
+                Arc::new(Self {
+                    active: AtomicUsize::new(0),
+                    max_active: AtomicUsize::new(0),
+                    release: AtomicBool::new(false),
+                    started_tx: Mutex::new(Some(tx)),
+                }),
+                rx,
+            )
+        }
+    }
+
+    impl marker::FingerprintEngine for GateFingerprint {
+        fn extract_at(
+            &self,
+            _path: &Path,
+            _start_secs: u32,
+            _duration_secs: u32,
+            _control: &marker::WorkControl,
+        ) -> Result<marker::AudioFingerprint, String> {
+            Ok((0..300).map(|i| i as u32 + 1).collect())
+        }
+
+        fn find_common_segment(
+            &self,
+            _first: &[u32],
+            _second: &[u32],
+            _min_duration_secs: f32,
+            _max_duration_secs: f32,
+        ) -> Option<marker::CommonSegment> {
+            None
+        }
+    }
+
+    impl marker::FingerprintCaptureEngine for GateFingerprint {
+        fn capture_window_controlled(
+            &self,
+            request: &marker::CaptureRequest,
+            control: &marker::WorkControl,
+        ) -> Result<marker::CapturedFingerprint, marker::CaptureFailure> {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(now, Ordering::SeqCst);
+            if let Some(tx) = self.started_tx.lock().as_ref() {
+                let _ = tx.send(request.path.display().to_string());
+            }
+            while !self.release.load(Ordering::Acquire) {
+                if control.is_cancelled() {
+                    self.active.fetch_sub(1, Ordering::SeqCst);
+                    return Err(marker::CaptureFailure {
+                        kind: marker::CaptureFailureKind::Cancelled,
+                        message: "cancelled".into(),
+                        metrics: marker::CaptureMetrics::default(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let dur_ms = request.window.duration_ms();
+            let num_words = (dur_ms / 120).max(32) as usize;
+            Ok(marker::CapturedFingerprint {
+                window: request.window.clone(),
+                words: (0..num_words).map(|i| i as u32 + 1).collect(),
+                pcm_duration_ms: Some(dur_ms),
+                metrics: marker::CaptureMetrics {
+                    time_mapping_version: 3,
+                    pcm_frame_ms: 20,
+                    audio_stream_index: Some(0),
+                    pcm_timeline: marker::PcmTimeline::Contiguous,
+                    contiguous_pcm_start_ms: Some(request.window.start_ms),
+                    elapsed_ms: 1,
+                    pcm_bytes: (num_words * 4) as u64,
+                    ..Default::default()
+                },
+            })
+        }
+
+        fn capture_window_from_source_controlled(
+            &self,
+            request: &marker::CaptureRequest,
+            _source: &marker::CaptureSourceFacts,
+            control: &marker::WorkControl,
+        ) -> Result<marker::CapturedFingerprint, marker::CaptureFailure> {
+            self.capture_window_controlled(request, control)
+        }
+
+        fn capture_window(
+            &self,
+            request: &marker::CaptureRequest,
+        ) -> Result<marker::CapturedFingerprint, marker::CaptureFailure> {
+            self.capture_window_controlled(request, &marker::WorkControl::default())
+        }
+    }
+
+    fn seed_tv_episodes_with_cached_meta(
+        store: &api::Store,
+        root: &Path,
+        episodes: &[u32],
+    ) -> (String, domain::MediaId, Vec<domain::LedgerId>) {
+        let tv_root = root.join("tv_order");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        let lib = store
+            .create_library(
+                domain::MediaKind::Tv,
+                "TV Order",
+                &[tv_root.to_str().unwrap()],
+                "everyone",
+                true,
+                &[],
+            )
+            .unwrap();
+        store
+            .set_library_intro_settings(&lib.id, true, true)
+            .unwrap();
+        let media_id = domain::MediaId::new();
+        store
+            .insert_media(&domain::Media {
+                id: media_id,
+                kind: domain::MediaKind::Tv,
+                title: "Order Test".into(),
+                year: Some(2025),
+                original_title: None,
+                aliases: Vec::new(),
+                tmdb_id: None,
+                douban_id: None,
+                tvdb_id: None,
+                bangumi_id: None,
+                anilist_id: None,
+            })
+            .unwrap();
+        let mut ids = Vec::new();
+        for &ep in episodes {
+            let path = tv_root.join(format!("Order.S01E{ep:02}.mkv"));
+            std::fs::write(&path, format!("ep-{ep}")).unwrap();
+            let fid = domain::LedgerId::new();
+            let sv = api::fingerprint_job::current_source_version(&path);
+            store
+                .insert_scanned_files(
+                    &[store::ScannedLedger {
+                        file_id: fid,
+                        media_id,
+                        path: path.to_string_lossy().into_owned(),
+                        units: vec![domain::UnitKey::new(1, ep as i32)],
+                        resolution: Some("1080p".into()),
+                        codec: None,
+                        hdr: None,
+                        quality_source: domain::QualitySource::Release,
+                        confidence: domain::Confidence::High,
+                        filter_score: None,
+                        source_version: sv.clone(),
+                        source_digest: None,
+                        size_bytes: None,
+                        created_ns: None,
+                        modified_ns: None,
+                        artwork: Default::default(),
+                        observations: Vec::new(),
+                    }],
+                    1,
+                )
+                .unwrap();
+            store
+                .put_file_meta_versioned(
+                    &fid.to_string(),
+                    &library::Tracks {
+                        video: Some(Default::default()),
+                        ..Default::default()
+                    },
+                    Some(&sv),
+                    Some(1_500_000),
+                )
+                .unwrap();
+            ids.push(fid);
+        }
+        (lib.id, media_id, ids)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fingerprint_settings_late_put_does_not_overwrite_newer_pause_and_worker_limit() {
+        let _serial = PROCESS_GATE.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(Mutex::new(Some(release_rx)));
+        let st = state(root.path()).with_fingerprint_settings_after_write_barrier(Arc::new(
+            move |workers, paused| {
+                if workers == 4 && !paused {
+                    if let Some(tx) = entered.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+            },
+        ));
+        let app = api::router(st.clone());
+
+        let app_a = app.clone();
+        let req_a = tokio::spawn(async move {
+            fp_req(
+                &app_a,
+                "PUT",
+                FP_SETTINGS,
+                json!({"workers": 4, "paused": false}),
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("request A must reach post-write barrier");
+
+        let (st_b, _) = fp_req(
+            &app,
+            "PUT",
+            FP_SETTINGS,
+            json!({"workers": 1, "paused": true}),
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::OK);
+
+        release_tx.send(()).unwrap();
+        let (st_a, _) = req_a.await.unwrap();
+        assert_eq!(st_a, StatusCode::OK);
+
+        let (_, saved) = fp_req(&app, "GET", FP_SETTINGS, Value::Null).await;
+        let (_, status) = fp_req(&app, "GET", FP_STATUS, Value::Null).await;
+        assert_eq!(saved["workers"], status["workers"]);
+        assert_eq!(saved["paused"], status["paused"]);
+        assert_eq!(status["workers"], 1);
+        assert_eq!(status["paused"], true);
+        st.probe.shutdown_workers().await.unwrap();
+
+        // Restarted ApiState must read back the exact same persisted settings.
+        let restarted = state(root.path());
+        let restarted_app = api::router(restarted.clone());
+        let (_, after_restart) = fp_req(&restarted_app, "GET", FP_SETTINGS, Value::Null).await;
+        let (_, restart_status) = fp_req(&restarted_app, "GET", FP_STATUS, Value::Null).await;
+        assert_eq!(after_restart, json!({"workers": 1, "paused": true}));
+        assert_eq!(restart_status["workers"], 1);
+        assert_eq!(restart_status["paused"], true);
+        restarted.probe.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fingerprint_settings_late_pause_does_not_drain_or_clobber_newer_resume() {
+        let _serial = PROCESS_GATE.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(Mutex::new(Some(release_rx)));
+        let (fp_engine, mut started_rx) = GateFingerprint::new();
+        fp_engine.release.store(true, Ordering::Release);
+
+        let base = state(root.path());
+        base.probe.shutdown_workers().await.unwrap();
+        let st = base
+            .with_probe_engines(
+                fp_engine.clone(),
+                fp_engine.clone(),
+                Arc::new(HeldTracks(tokio::sync::mpsc::unbounded_channel().0)),
+            )
+            .unwrap()
+            .with_fingerprint_settings_after_write_barrier(Arc::new(move |_workers, paused| {
+                if paused {
+                    if let Some(tx) = entered.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+            }));
+        assert!(st.probe.try_start_workers());
+        let app = api::router(st.clone());
+
+        let (_lib, media_id, fids) =
+            seed_tv_episodes_with_cached_meta(&st.store(), root.path(), &[1]);
+        let app_a = app.clone();
+        let req_pause = tokio::spawn(async move {
+            fp_req(&app_a, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("pause request must reach post-write barrier");
+
+        // Enqueue a fingerprint job while paused, then resume before the older pause returns.
+        assert!(
+            st.store()
+                .create_probe_job(
+                    "fp-after-resume",
+                    "fingerprint_probe",
+                    &media_id.to_string(),
+                    Some(1),
+                    &format!("ledger:{}", fids[0]),
+                    &[store::ProbeJobUnitSpec {
+                        ledger_id: &fids[0].to_string(),
+                        kind: "tv",
+                        force_fingerprint: true,
+                        reuse_fingerprint_cache: false,
+                        overwrite_markers: true,
+                        reuse_media_info_cache: true,
+                    }],
+                )
+                .unwrap()
+        );
+
+        let (st_res, _) = fp_req(&app, "POST", "/api/v1/probe/fingerprint/resume", json!({})).await;
+        assert_eq!(st_res, StatusCode::OK);
+        release_tx.send(()).unwrap();
+        let (st_p, _) = req_pause.await.unwrap();
+        assert_eq!(st_p, StatusCode::OK);
+
+        let (_, saved) = fp_req(&app, "GET", FP_SETTINGS, Value::Null).await;
+        let (_, status) = fp_req(&app, "GET", FP_STATUS, Value::Null).await;
+        assert_eq!(saved["paused"], false);
+        assert_eq!(status["paused"], false);
+
+        // The queued fingerprint job must actually run and complete after resume.
+        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+            .await
+            .expect("resumed fingerprint work must start")
+            .unwrap();
+        st.probe.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fingerprint_worker_decrease_and_paused_explicit_detect_exemption() {
+        let _serial = PROCESS_GATE.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (fp_engine, mut started_rx) = GateFingerprint::new();
+        let base = state(root.path());
+        base.probe.shutdown_workers().await.unwrap();
+        let st = base
+            .with_probe_engines(
+                fp_engine.clone(),
+                fp_engine.clone(),
+                Arc::new(HeldTracks(tokio::sync::mpsc::unbounded_channel().0)),
+            )
+            .unwrap();
+        assert!(st.probe.try_start_workers());
+        let app = api::router(st.clone());
+
+        let (st_put, _) = fp_req(
+            &app,
+            "PUT",
+            FP_SETTINGS,
+            json!({"workers": 2, "paused": false}),
+        )
+        .await;
+        assert_eq!(st_put, StatusCode::OK);
+
+        let (lib_id, media_id, fids) =
+            seed_tv_episodes_with_cached_meta(&st.store(), root.path(), &[1, 2, 3, 4]);
+        for (idx, fid) in fids[..3].iter().enumerate() {
+            let jid = format!("fp-lim-{idx}");
+            assert!(
+                st.store()
+                    .create_probe_job(
+                        &jid,
+                        "fingerprint_probe",
+                        &media_id.to_string(),
+                        Some(1),
+                        &format!("ledger:{fid}"),
+                        &[store::ProbeJobUnitSpec {
+                            ledger_id: &fid.to_string(),
+                            kind: "tv",
+                            force_fingerprint: true,
+                            reuse_fingerprint_cache: false,
+                            overwrite_markers: true,
+                            reuse_media_info_cache: true,
+                        }],
+                    )
+                    .unwrap()
+            );
+        }
+        st.probe.wake_dispatch();
+
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("two workers must start")
+                .unwrap();
+        }
+        assert_eq!(fp_engine.active.load(Ordering::SeqCst), 2);
+
+        // Decreasing workers to 1 must NOT interrupt active 2, and 3rd must not start while 2 active.
+        let (st_dec, _) = fp_req(
+            &app,
+            "PUT",
+            FP_SETTINGS,
+            json!({"workers": 1, "paused": false}),
+        )
+        .await;
+        assert_eq!(st_dec, StatusCode::OK);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), started_rx.recv())
+                .await
+                .is_err(),
+            "3rd unit must wait while active >= new limit 1"
+        );
+        fp_engine.release.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+            .await
+            .expect("3rd unit must run once active drops below 1")
+            .unwrap();
+
+        // Pause queue and verify explicit single-episode detect still runs as pause-exempt.
+        let (st_pause, _) =
+            fp_req(&app, "POST", "/api/v1/probe/fingerprint/pause", json!({})).await;
+        assert_eq!(st_pause, StatusCode::OK);
+        let (st_det, _) = fp_req(
+            &app,
+            "POST",
+            &format!("/api/v1/libraries/{lib_id}/items/{media_id}/markers/detect"),
+            json!({"season": 1, "episode": 4, "file_id": fids[3].to_string(), "mode": "recapture"}),
+        )
+        .await;
+        assert_eq!(st_det, StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+            .await
+            .expect("explicit detect must remain pause-exempt")
+            .unwrap();
+        st.probe.shutdown_workers().await.unwrap();
+    }
+}
+mod stale_startup {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_startup_does_not_publish_a_stale_pause_snapshot() {
+        let _serial = PROCESS_GATE.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path());
+        let handle = tokio::runtime::Handle::current();
+        let (loaded_tx, loaded_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            let _entered = handle.enter();
+            worker_state
+                .store()
+                .with_read_snapshot(&[store::Db::App], Duration::from_secs(5), || {
+                    assert_eq!(
+                        worker_state
+                            .store()
+                            .get_setting("probe.remote_reads")
+                            .unwrap(),
+                        None
+                    );
+                    loaded_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(worker_state.probe.try_start_workers());
+                })
+                .unwrap();
+        });
+        loaded_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            remote_reads_request(&api::router(state.clone()), "PUT", json!({"paused": true})).await,
+            json!({"paused": true})
+        );
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(marker::media_read::remote_reads_paused());
+        state.probe.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_does_not_clobber_concurrent_resume_remote_reads() {
+        let _serial = PROCESS_GATE.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().to_path_buf();
+        let media_dir = root.path().join("remote-resume");
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        // Persist `paused: true` and queue a `.strm` probe before workers start.
+        let (waiting, mut wait_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (reads, mut read_rx) = tokio::sync::mpsc::unbounded_channel();
+        let unstarted = std::thread::spawn(move || state(&root_path))
+            .join()
+            .unwrap()
+            .with_probe_engines(
+                Arc::new(marker::ChromaprintEngine),
+                Arc::new(marker::ChromaprintEngine),
+                Arc::new(GatedTracks {
+                    waiting,
+                    reads: HeldTracks(reads),
+                }),
+            )
+            .unwrap();
+        let app = api::router(unstarted.clone());
+        assert_eq!(
+            remote_reads_request(&app, "PUT", json!({"paused": true})).await,
+            json!({"paused": true})
+        );
+        let store = unstarted.store();
+        store
+            .create_library(
+                domain::MediaKind::Movie,
+                "RemoteResume",
+                &[media_dir.to_str().unwrap()],
+                "everyone",
+                true,
+                &[],
+            )
+            .unwrap();
+        let strm_path = media_dir.join("resume_me.strm");
+        let queued = queue_movie_source(
+            &unstarted,
+            &store,
+            &strm_path,
+            0,
+            "https://fixture.invalid/resume_me.mkv",
+        );
+
+        // Interleave `PUT {"paused": false}` between startup reading persisted `paused: true`
+        // and completing worker startup.
+        let handle = tokio::runtime::Handle::current();
+        let (loaded_tx, loaded_rx) = std::sync::mpsc::channel();
+        let (resumed_tx, resumed_rx) = std::sync::mpsc::channel();
+        let worker_state = unstarted.clone();
+        let starter = std::thread::spawn(move || {
+            let _entered = handle.enter();
+            assert!(worker_state.probe.try_start_workers_observed(|| {
+                loaded_tx.send(()).unwrap();
+                resumed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+        });
+        loaded_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            remote_reads_request(&app, "PUT", json!({"paused": false})).await,
+            json!({"paused": false})
+        );
+        resumed_tx.send(()).unwrap();
+        starter.join().unwrap();
+
+        // The queued STRM task must genuinely acquire its remote read permit and finish.
+        let _ = tokio::time::timeout(Duration::from_secs(3), wait_rx.recv()).await;
+        let (started_path, release) = tokio::time::timeout(Duration::from_secs(5), read_rx.recv())
+            .await
+            .expect("STRM task must acquire a remote read permit after concurrent resume")
+            .unwrap();
+        assert_eq!(started_path, queued.file.path);
+        release.send(()).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if store
+                .active_probe_unit_for_ledger(&queued.file.file_id.to_string())
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            store
+                .file_coverage_by_id(queued.file.file_id)
+                .unwrap()
+                .unwrap()
+                .file
+                .duration_ms
+                .is_some()
+        );
+        unstarted.probe.shutdown_workers().await.unwrap();
+    }
+}
+mod standby {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn promoted_standby_uses_recent_remote_pause() {
+        let _serial = PROCESS_GATE.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let primary = state(root.path());
+        let standby = api::ApiState::new_arc_with_admin_bootstrap_writable(
+            primary.store(),
+            indexer::RegistrySnapshot::builtin().unwrap(),
+            Arc::new(common::Fixtures {
+                requests: Mutex::new(Vec::new()),
+                bodies: HashMap::new(),
+            }),
+            Arc::new(MemoryDownloader::new(root.path().join("dl"))),
+            api::bootstrap_credentials::AdminBootstrapAction::Keep {
+                cli_token: "management-secret".into(),
+            },
+            false,
+        )
+        .unwrap();
+        remote_reads_request(
+            &api::router(primary.clone()),
+            "PUT",
+            json!({"paused": true}),
+        )
+        .await;
+        assert_eq!(
+            remote_reads_request(&api::router(primary.clone()), "GET", Value::Null).await,
+            json!({"paused": true})
+        );
+        primary.probe.shutdown_workers().await.unwrap();
+        assert_eq!(
+            remote_reads_request(&api::router(standby.clone()), "GET", Value::Null).await,
+            json!({"paused": true})
+        );
+        standby.ensure_writable_runtime_started().unwrap();
+
+        let path = root.path().join("movie.strm");
+        let stop = marker::WorkControl::default();
+        let waiter = tokio::task::spawn_blocking({
+            let stop = stop.clone();
+            move || marker::media_read::acquire_media_read(&path, &stop).is_ok()
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.cancel();
+        let admitted = waiter.await.unwrap();
+        standby.probe.shutdown_workers().await.unwrap();
+        assert!(!admitted, "takeover ignored the saved pause");
+    }
+}

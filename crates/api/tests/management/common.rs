@@ -15,7 +15,7 @@ use api::{ApiState, Store, router};
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use downloader::Downloader;
-use indexer::{FetchRequest, Fetcher, IndexerError, ProfileSet};
+use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -82,6 +82,39 @@ pub(crate) async fn json_error(response: axum::response::Response) -> Value {
     error
 }
 
+pub(crate) struct StubPayloadFetcher;
+
+impl api::download_service::fetcher::TorrentPayloadFetcher for StubPayloadFetcher {
+    fn prepare(
+        &self,
+        source: &downloader::TorrentSource,
+        purpose: downloader::SubmissionPurpose,
+        policy: &net_guard::TargetPolicy,
+    ) -> Result<downloader::PreparedTorrent, downloader::TorrentFetchError> {
+        match source {
+            downloader::TorrentSource::Http(http)
+                if !http.url.starts_with("http://127.0.0.1")
+                    && !http.url.starts_with("http://localhost") =>
+            {
+                let name = http.url.as_str();
+                let bytes = format!(
+                    "d8:announce20:https://tracker/test4:infod6:lengthi1024e4:name{}:{name}12:piece lengthi16384e6:pieces20:01234567890123456789ee",
+                    name.len()
+                );
+                Ok(downloader::PreparedTorrent::TorrentFile(
+                    downloader::parse_verified_torrent(bytes.as_bytes()).unwrap(),
+                ))
+            }
+            _ => downloader::prepare_download_payload(
+                &net_guard::NetGuardClient::new(),
+                source,
+                purpose,
+                policy,
+            ),
+        }
+    }
+}
+
 pub(crate) fn state(
     root: &Path,
     fetcher: Arc<Fixtures>,
@@ -90,11 +123,12 @@ pub(crate) fn state(
     ApiState::new(
         Store::open(root.join("data")).unwrap(),
         "management-secret".into(),
-        ProfileSet::load(None).unwrap(),
+        RegistrySnapshot::builtin().unwrap(),
         fetcher,
         downloader,
     )
     .unwrap()
+    .with_torrent_payload_fetcher(Arc::new(StubPayloadFetcher))
 }
 
 pub(crate) fn site_payload() -> Value {
@@ -284,7 +318,8 @@ pub(crate) async fn scan_and_wait(app: &axum::Router, lib_id: &str) -> Value {
 pub(crate) fn install_fake_ffprobe() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("crawler-media-e2e-bin-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("crawler-media-e2e-bin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("ffprobe");
         // Rename-into-place alone does not prevent ETXTBSY (a forked sibling
@@ -292,7 +327,22 @@ pub(crate) fn install_fake_ffprobe() {
         let staging = dir.join("ffprobe.tmp");
         std::fs::write(
             &staging,
-            "#!/bin/sh\nfor last; do :; done\nif grep -q SLOWPROBE \"$last\" 2>/dev/null; then sleep 2; fi\nif [ \"$(head -c 6 \"$last\" 2>/dev/null)\" = \"PROBE:\" ]; then tail -c +7 \"$last\"; exit 0; fi\necho 'Invalid data found when processing input' >&2\nexit 1\n",
+            r#"#!/bin/sh
+for last; do :; done
+if [ -f "$last.cm-probe-gate" ]; then
+    touch "$last.cm-probe-entered"
+    tries=0
+    while [ ! -f "$last.cm-probe-resume" ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 1000 ] || exit 1
+        sleep 0.01
+    done
+fi
+if grep -q SLOWPROBE "$last" 2>/dev/null; then sleep 2; fi
+if [ "$(head -c 6 "$last" 2>/dev/null)" = "PROBE:" ]; then tail -c +7 "$last"; exit 0; fi
+echo 'Invalid data found when processing input' >&2
+exit 1
+"#,
         )
         .unwrap();
         #[cfg(unix)]

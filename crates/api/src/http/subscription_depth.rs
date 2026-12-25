@@ -92,23 +92,6 @@ pub(crate) fn unit_wash_state(
     }
 }
 
-/// 一个种子标题（Release 解析后）是否覆盖给定单元。
-pub(crate) fn release_covers_unit(title: &str, season: Option<u32>, episode: Option<u32>) -> bool {
-    let r = release::parse(title);
-    match r.season {
-        Some(s) if season == Some(s) => match (r.episode, episode) {
-            (Some(_from), Some(ep)) => r
-                .episode_span()
-                .is_some_and(|(from, to)| ep >= from && ep <= to),
-            (Some(_), None) => false,
-            (None, None) => true,
-            (None, Some(_)) => false,
-        },
-        Some(_) => false,
-        None => season.is_none() && episode.is_none(),
-    }
-}
-
 fn upgrade_summary(
     counts: &std::collections::HashMap<&str, i64>,
     target_label: &str,

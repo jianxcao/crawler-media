@@ -190,7 +190,7 @@ fn failed_jobs_sql_and_failed_subscribe_compensation_recover_from_durable_dirty_
     let reopened = api::ApiState::new(
         api::Store::open(fixture.temp.path().join("data")).unwrap(),
         TOKEN.into(),
-        indexer::ProfileSet::load(None).unwrap(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
         std::sync::Arc::new(Offline),
         std::sync::Arc::new(downloader::MemoryDownloader::new(
             fixture.temp.path().join("stage"),
@@ -255,8 +255,11 @@ fn healthy_jobs_manual_config_survives_unrelated_subscribe_updates_and_tick() {
             .set_def_enabled(subscribe_identity(&payload), false)
             .unwrap();
     }
+    // Updating fields unrelated to Jobs scheduling (neither active/non-active state
+    // nor search_interval_secs) must not arm `jobs_sync_pending` or overwrite manual
+    // Jobs edits. (`active -> completed` intentionally disables the search JobDef.)
     subscribe.follow_future = true;
-    subscribe.tracking_state = "completed".into();
+    subscribe.wash_cut = true;
     fixture.state.store().update_subscribe(&subscribe).unwrap();
     assert!(
         fixture
@@ -339,7 +342,7 @@ fn committed_sync_receipt_preserves_later_manual_job_edit_after_ack_failure_and_
     let reopened = api::ApiState::new(
         api::Store::open(fixture.temp.path().join("data")).unwrap(),
         TOKEN.into(),
-        indexer::ProfileSet::load(None).unwrap(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
         std::sync::Arc::new(Offline),
         std::sync::Arc::new(downloader::MemoryDownloader::new(
             fixture.temp.path().join("stage"),
@@ -401,7 +404,7 @@ fn failed_create_compensation_keeps_a_recoverable_subscribe_and_atomic_jobs_seed
         StatusCode::OK
     );
     let jobs_db = rusqlite::Connection::open(fixture.temp.path().join("data/jobs.db")).unwrap();
-    jobs_db.execute_batch("CREATE TRIGGER reject_catalog BEFORE INSERT ON job_defs WHEN NEW.kind='catalog_refresh' BEGIN SELECT RAISE(FAIL,'fixture catalog failure'); END;").unwrap();
+    jobs_db.execute_batch("CREATE TRIGGER reject_catalog BEFORE INSERT ON jobs WHEN NEW.kind='catalog_refresh' AND NEW.def_id IS NULL BEGIN SELECT RAISE(FAIL,'fixture catalog failure'); END;").unwrap();
     let subscribe_db =
         rusqlite::Connection::open(fixture.temp.path().join("data/subscribe.db")).unwrap();
     subscribe_db.execute_batch("CREATE TRIGGER reject_subscribe_delete BEFORE DELETE ON subscribes BEGIN SELECT RAISE(FAIL,'fixture delete failure'); END;").unwrap();
@@ -477,14 +480,24 @@ fn failed_create_compensation_keeps_a_recoverable_subscribe_and_atomic_jobs_seed
             .is_some() as usize,
         1
     );
-    assert_eq!(
+    assert!(
         queue
             .def_for_identity(jobs::JobIdentity::catalog_refresh(
                 intent.subscribe.media_id
             ))
             .unwrap()
-            .is_some() as usize,
-        1
+            .is_none(),
+        "must not create a permanent per-Media catalog_refresh def"
+    );
+    assert!(
+        !queue
+            .jobs_for_identity(
+                jobs::JobIdentity::catalog_refresh(intent.subscribe.media_id),
+                10,
+            )
+            .unwrap()
+            .is_empty(),
+        "expected a one-shot per-Media catalog_refresh job"
     );
 }
 
@@ -696,7 +709,7 @@ fn deletion_jobs_busy_reports_external_cleanup_and_recovers_disabled_definition(
     let reopened = api::ApiState::new(
         api::Store::open(fixture.temp.path().join("data")).unwrap(),
         TOKEN.into(),
-        indexer::ProfileSet::load(None).unwrap(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
         std::sync::Arc::new(Offline),
         downloader,
     )

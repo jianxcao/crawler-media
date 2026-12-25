@@ -73,7 +73,13 @@ async fn admit_chosen_torrent_adds_to_downloader_and_downloads() {
     let rows = json_data(listed).await;
     let items = rows["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
-    assert!(items[0]["id"].as_str().unwrap().contains(enclosure));
+    let sub_id = domain::SubscribeId::from_str(subscribe["id"].as_str().unwrap()).unwrap();
+    let store = api::Store::open(tmp.path().join("data")).unwrap();
+    let owners = store.pending_operation_owners(sub_id, "active").unwrap();
+    let listed_id = items[0]["id"].as_str().unwrap();
+    assert_eq!(listed_id, format!("pending:{sub_id}:{}", owners[enclosure]));
+    assert_eq!(items[0]["actionable"], true);
+    assert!(!listed_id.contains(enclosure));
     assert_eq!(items[0]["subscriptions"][0]["id"], subscribe["id"]);
     assert_eq!(items[0]["media_title"], "The Matrix");
 }
@@ -327,7 +333,11 @@ async fn admit_without_override_keeps_parsed_release() {
 
 struct FailingAddDownloader;
 impl downloader::Downloader for FailingAddDownloader {
-    fn add(&self, _: &domain::Torrent) -> Result<(), downloader::DownloaderError> {
+    fn submit_verified(
+        &self,
+        _: &downloader::SubmitPayload,
+        _: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, downloader::DownloaderError> {
         Err(downloader::DownloaderError::Message(
             "simulated add failure".into(),
         ))
@@ -376,10 +386,25 @@ struct ConfirmThenFailDownloader {
     subscribe_id: domain::SubscribeId,
 }
 impl downloader::Downloader for ConfirmThenFailDownloader {
-    fn add(&self, torrent: &domain::Torrent) -> Result<(), downloader::DownloaderError> {
+    fn submit_verified(
+        &self,
+        payload: &downloader::SubmitPayload,
+        _: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, downloader::DownloaderError> {
         let store = self.store.get().unwrap();
+        let enclosure = store.load_pending(self.subscribe_id).unwrap()[0]
+            .1
+            .torrent
+            .enclosure
+            .clone();
         store
-            .confirm_pending_submission(self.subscribe_id, &torrent.enclosure, 12345)
+            .confirm_pending_submission(
+                self.subscribe_id,
+                &enclosure,
+                12345,
+                None,
+                Some(payload.info_hash()),
+            )
             .unwrap();
         Err(downloader::DownloaderError::Message(
             "post-confirm error".into(),

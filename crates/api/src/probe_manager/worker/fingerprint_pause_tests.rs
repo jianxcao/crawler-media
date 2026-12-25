@@ -138,8 +138,7 @@ fn enqueue_backlog(
             let ledger_id = unit.row.file.file_id.to_string();
             manager.set_seen(ledger_id.clone(), job_id.clone());
             manager
-                .fingerprint_tx
-                .try_send((
+                .dispatch_fingerprint_work(
                     store::ProbeDispatchId {
                         job_id: job_id.clone(),
                         ledger_id,
@@ -152,7 +151,7 @@ fn enqueue_backlog(
                         duration_secs: 180,
                         start_job: true,
                     },
-                ))
+                )
                 .unwrap();
         }
         remote_units.push(unit);

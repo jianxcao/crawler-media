@@ -12,7 +12,7 @@ use domain::{
     SubscribeId, UserId,
 };
 use downloader::MemoryDownloader;
-use indexer::{FetchRequest, Fetcher, IndexerError, ProfileSet};
+use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
 use parking_lot::{Condvar, Mutex};
 use store::test_support::{FixtureFile, publish_fixture_file};
 use store::{LibraryPathResolver, LibraryPathScope, StoreError};
@@ -81,12 +81,8 @@ impl FileStatRead for GatedFileStatRead {
     }
 
     fn metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
-        std::fs::metadata(path)
-    }
-
-    fn is_file(&self, path: &Path) -> bool {
         self.gate.enter_and_wait();
-        path.is_file()
+        std::fs::metadata(path)
     }
 }
 
@@ -94,7 +90,7 @@ fn make_state(root: &Path, files: Arc<GatedFileStatRead>) -> ApiState {
     ApiState::new(
         Store::open(root.join("data")).unwrap(),
         "management-secret".into(),
-        ProfileSet::load(None).unwrap(),
+        RegistrySnapshot::builtin().unwrap(),
         Arc::new(NoFetch),
         Arc::new(MemoryDownloader::new(root.join("stage"))),
     )

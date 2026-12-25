@@ -447,17 +447,12 @@ async fn manual_tv_probe_refreshes_both_merged_and_single_episode_files() {
         let merged_job = store
             .latest_probe_job_for_scope(&format!("manual-probe:{media_id}"))
             .unwrap();
-        let marker_job = store
-            .latest_probe_job_for_scope(&format!("marker-refresh:{media_id}:all"))
-            .unwrap();
-        if merged_job.as_ref().is_some_and(|j| j.status == "succeeded")
-            && marker_job.as_ref().is_some_and(|j| j.status == "succeeded")
-        {
+        if merged_job.as_ref().is_some_and(|j| j.status == "succeeded") {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "jobs did not complete cleanly: merged={merged_job:?}, marker={marker_job:?}"
+            "media probe job did not complete cleanly: merged={merged_job:?}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -470,16 +465,67 @@ async fn manual_tv_probe_refreshes_both_merged_and_single_episode_files() {
     }
     assert!(
         store
-            .get_fingerprint_cache(&merged_id.to_string())
+            .latest_probe_job_for_scope(&format!("marker-refresh:{media_id}:all"))
             .unwrap()
             .is_none(),
+        "manual media info probe must not trigger intro/outro marker refresh"
+    );
+
+    // Explicit marker detection refreshes single-episode files only and skips merged files.
+    let detect_response = router(st.clone())
+        .oneshot(request(
+            "POST",
+            &format!("/api/v1/libraries/{tv_lib_id}/items/{media_id}/markers/detect"),
+            Some("management-secret"),
+            serde_json::json!({ "season": 1, "mode": "recapture" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(detect_response.status(), StatusCode::OK);
+    let detect_body = json_body(detect_response).await;
+    let marker_job_id = detect_body["data"]["job"]["id"]
+        .as_str()
+        .expect("marker detect job id")
+        .to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let marker_job = st.store().get_probe_job(&marker_job_id).unwrap();
+        if marker_job.as_ref().is_some_and(|j| j.status == "succeeded") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "marker detect job did not complete cleanly: marker={marker_job:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let store = st.store();
+    let marker_job = store
+        .get_probe_job(&marker_job_id)
+        .unwrap()
+        .expect("marker refresh job");
+    let attempts = store
+        .list_fingerprint_attempts_for_job(&marker_job.id)
+        .unwrap();
+    assert!(
+        store
+            .get_fingerprint_cache(&merged_id.to_string())
+            .unwrap()
+            .is_none()
+            && attempts
+                .iter()
+                .all(|a| a.ledger_id != merged_id.to_string()),
         "merged episode file must not write per-episode fingerprint/markers"
     );
     assert!(
         store
             .get_fingerprint_cache(&single_id.to_string())
             .unwrap()
-            .is_some(),
+            .is_some()
+            || attempts
+                .iter()
+                .any(|a| a.ledger_id == single_id.to_string() && a.status == "succeeded"),
         "single-episode file must complete marker/fingerprint stage"
     );
     st.probe.shutdown_workers().await.unwrap();

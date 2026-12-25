@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use domain::{DownloaderId, SubscribeId};
+use domain::DownloaderId;
 
 use crate::management::ApiState;
 
@@ -18,9 +18,10 @@ pub(crate) fn snapshot_matches_pending_with_hash(
     stored_hash: Option<&str>,
     snapshot: &downloader::TaskSnapshot,
 ) -> bool {
-    stored_hash.is_some_and(|hash| {
-        !snapshot.info_hash.is_empty() && snapshot.info_hash.eq_ignore_ascii_case(hash)
-    }) || snapshot_matches_pending(torrent, snapshot)
+    match stored_hash {
+        Some(hash) => snapshot.info_hash.eq_ignore_ascii_case(hash),
+        None => snapshot_matches_pending(torrent, snapshot),
+    }
 }
 
 pub(crate) fn snapshot_matches_pending(
@@ -61,26 +62,6 @@ pub(crate) fn absence_is_provable(
         .any(|s| !s.owned_tags.is_empty() || s.tag.starts_with(downloader::OWNED_TAG_PREFIX))
 }
 
-/// Whether `item` is provably gone from `snapshots` (client reachable) and
-/// past the grace period at `now`.
-pub(crate) fn is_absent_and_stale(
-    item: &store::PendingDownload,
-    snapshots: Option<&[downloader::TaskSnapshot]>,
-    now: i64,
-) -> bool {
-    let Some(snapshots) = snapshots else {
-        return false; // client unreachable: absence proves nothing
-    };
-    let matched = snapshots
-        .iter()
-        .any(|s| snapshot_matches_pending(&item.torrent, s));
-    !matched
-        && absence_is_provable(&item.torrent, snapshots)
-        && item
-            .submitted_at
-            .is_some_and(|ts| now - ts >= ABSENT_CLEANUP_GRACE_SECS)
-}
-
 /// Review M-1: `is_absent_and_stale` that also honours the persisted info
 /// hash (D-M3). Shared by the task center and the background reconcile.
 pub(crate) fn is_absent_and_stale_with_hash(
@@ -89,12 +70,17 @@ pub(crate) fn is_absent_and_stale_with_hash(
     snapshots: Option<&[downloader::TaskSnapshot]>,
     now: i64,
 ) -> bool {
-    let hash_seen = hash.is_some()
-        && snapshots.is_some_and(|l| {
-            l.iter()
-                .any(|s| snapshot_matches_pending_with_hash(&item.torrent, hash, s))
-        });
-    !hash_seen && is_absent_and_stale(item, snapshots, now)
+    let Some(snapshots) = snapshots else {
+        return false;
+    };
+    let matched = snapshots
+        .iter()
+        .any(|snapshot| snapshot_matches_pending_with_hash(&item.torrent, hash, snapshot));
+    !matched
+        && absence_is_provable(&item.torrent, snapshots)
+        && item
+            .submitted_at
+            .is_some_and(|ts| now - ts >= ABSENT_CLEANUP_GRACE_SECS)
 }
 
 /// Observe Downloader tasks without a Subscribe guard, then revalidate and
@@ -102,14 +88,20 @@ pub(crate) fn is_absent_and_stale_with_hash(
 pub(crate) fn reconcile_subscribe(
     state: &ApiState,
     expected: &domain::Subscribe,
-    pending: Vec<(i32, store::PendingDownload)>,
-) -> Vec<(i32, store::PendingDownload)> {
+    pending: Vec<store::ObservedPending>,
+) -> Vec<store::ObservedPending> {
     let subscribe_id = expected.id;
-    let mut snapshots: HashMap<Option<DownloaderId>, Option<Vec<downloader::TaskSnapshot>>> =
-        HashMap::new();
-    for (_, item) in &pending {
-        snapshots.entry(item.downloader_id).or_insert_with(|| {
-            let client = crate::delivery::client_for_id(state, item.downloader_id).ok()?;
+    let mut snapshots: HashMap<
+        (Option<DownloaderId>, Option<String>),
+        Option<Vec<downloader::TaskSnapshot>>,
+    > = HashMap::new();
+    for row in &pending {
+        let item = &row.pending;
+        snapshots.entry((item.downloader_id, row.endpoint.clone())).or_insert_with(|| {
+            let client = crate::delivery::frozen_client_for_id(state, item.downloader_id).ok()?;
+            if !crate::download_service::client_matches_expected_endpoint(client.as_ref(), row.endpoint.as_deref()) {
+                return None;
+            }
             match client.task_snapshots() {
                 Ok(list) => Some(list),
                 Err(error) => {
@@ -124,69 +116,66 @@ pub(crate) fn reconcile_subscribe(
     if state.subscribe_is_deleting(subscribe_id) {
         return Vec::new();
     }
-    let active = {
-        let store = state.store.as_ref();
-        match store.get_subscribe(subscribe_id) {
-            Ok(Some(current)) if current == *expected => {}
-            Ok(_) => return Vec::new(),
-            Err(error) => {
-                tracing::error!(%subscribe_id, %error, "重新验证对账 Subscribe 失败");
-                return Vec::new();
-            }
+    match state.store.get_subscribe(subscribe_id) {
+        Ok(Some(current)) if current == *expected => {}
+        Ok(_) => return Vec::new(),
+        Err(error) => {
+            tracing::error!(%subscribe_id, %error, "重新验证对账 Subscribe 失败");
+            return Vec::new();
         }
-        match store.load_pending(subscribe_id) {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::error!(%subscribe_id, %error, "重新验证对账 pending 失败");
-                return Vec::new();
-            }
-        }
-    };
+    }
     let now = crate::job_loop::unix_now();
-    let hashes = state
-        .store
-        .load_pending_info_hashes(subscribe_id)
-        .unwrap_or_default();
+    let stall_cutoff = now - stalled_timeout_secs(state);
     let mut kept = Vec::with_capacity(pending.len());
-    for (score, item) in pending {
-        if !active
-            .iter()
-            .any(|(current_score, current)| *current_score == score && same_pending(current, &item))
+    for row in pending {
+        let item = &row.pending;
+        if !state
+            .store
+            .observed_pending_is_current(subscribe_id, &row)
+            .unwrap_or(false)
         {
             continue;
         }
         let list = snapshots
-            .get(&item.downloader_id)
+            .get(&(item.downloader_id, row.endpoint.clone()))
             .and_then(|s| s.as_deref());
-        let hash = hashes.get(&item.torrent.enclosure).map(String::as_str);
-        if is_absent_and_stale_with_hash(&item, hash, list, now) {
-            match state
-                .store
-                .delete_pending(subscribe_id, &item.torrent.enclosure)
-            {
-                Ok(()) => {
+        let hash = row.info_hash.as_deref();
+        if is_absent_and_stale_with_hash(item, hash, list, now) {
+            match state.store.delete_observed_pending(subscribe_id, &row) {
+                Ok(true) => {
                     tracing::info!(%subscribe_id, torrent = %item.torrent.title,
                         "后台对账：种子已不在下载器且超过宽限期，释放 pending");
                     continue;
                 }
+                Ok(false) => continue,
                 Err(error) => tracing::error!(%subscribe_id, %error, "后台对账删除 pending 失败"),
             }
         }
-        if let Some(list) = list
-            && is_stalled(state, subscribe_id, &item, hash, list, now)
+        if let Some(snapshot) = list
+            .into_iter()
+            .flatten()
+            .find(|s| snapshot_matches_pending_with_hash(&item.torrent, hash, s))
+            && snapshot.progress < 1.0
         {
-            continue;
+            match state.store.observe_pending_progress(
+                subscribe_id,
+                &row,
+                snapshot.progress,
+                now,
+                stall_cutoff,
+            ) {
+                Ok(true) => {
+                    tracing::warn!(%subscribe_id, torrent = %item.torrent.title,
+                        "下载长时间无进度：标记 stalled 并释放占位（不删除下载器任务）");
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%subscribe_id, %error, "记录下载进度失败"),
+            }
         }
-        kept.push((score, item));
+        kept.push(row);
     }
     kept
-}
-
-pub(crate) fn same_pending(a: &store::PendingDownload, b: &store::PendingDownload) -> bool {
-    a.torrent == b.torrent
-        && a.release_override == b.release_override
-        && a.downloader_id == b.downloader_id
-        && a.submitted_at == b.submitted_at
 }
 
 /// H3 stalled: default days without progress before a pending is released.
@@ -204,57 +193,17 @@ fn stalled_timeout_secs(state: &ApiState) -> i64 {
     days * 86_400
 }
 
-/// Record the task's progress; mark the row `stalled` (task untouched) when
-/// it has not progressed for longer than the threshold. Returns true if marked.
-fn is_stalled(
-    state: &ApiState,
-    subscribe_id: SubscribeId,
-    item: &store::PendingDownload,
-    hash: Option<&str>,
-    snapshots: &[downloader::TaskSnapshot],
-    now: i64,
-) -> bool {
-    let Some(snapshot) = snapshots
-        .iter()
-        .find(|s| snapshot_matches_pending_with_hash(&item.torrent, hash, s))
-    else {
-        return false;
-    };
-    if snapshot.progress >= 1.0 {
-        return false;
-    }
-    let enclosure = &item.torrent.enclosure;
-    let last =
-        match state
-            .store
-            .touch_pending_progress(subscribe_id, enclosure, snapshot.progress, now)
-        {
-            Ok(Some(last)) => last,
-            Ok(None) => return false,
-            Err(error) => {
-                tracing::warn!(%subscribe_id, %error, "记录下载进度失败");
-                return false;
-            }
-        };
-    if now - last < stalled_timeout_secs(state) {
-        return false;
-    }
-    match state.store.mark_pending_stalled(subscribe_id, enclosure) {
-        Ok(()) => {
-            tracing::warn!(%subscribe_id, torrent = %item.torrent.title, idle_secs = now - last,
-                "下载长时间无进度：标记 stalled 并释放占位（不删除下载器任务）");
-            true
-        }
-        Err(error) => {
-            tracing::error!(%subscribe_id, %error, "标记 stalled 失败");
-            false
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{ABSENT_CLEANUP_GRACE_SECS, is_absent_and_stale};
+    use super::{ABSENT_CLEANUP_GRACE_SECS, is_absent_and_stale_with_hash};
+
+    fn is_absent_and_stale(
+        item: &store::PendingDownload,
+        snapshots: Option<&[downloader::TaskSnapshot]>,
+        now: i64,
+    ) -> bool {
+        is_absent_and_stale_with_hash(item, None, snapshots, now)
+    }
 
     fn pending(enclosure: &str, submitted_at: i64) -> store::PendingDownload {
         store::PendingDownload {
@@ -274,6 +223,8 @@ mod tests {
                 detail_url: None,
                 category: None,
                 poster_url: None,
+                free_2x: false,
+                free_until: None,
             },
             release_override: None,
             downloader_id: None,

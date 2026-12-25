@@ -2,9 +2,7 @@
 //! range plus search/download policy. Depth endpoints map onto subscribe
 //! crate facts (wash-cut states, missing episodes).
 
-use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
-use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -20,13 +18,22 @@ mod library_target;
 mod types;
 pub(crate) use create::create_subscription;
 pub(crate) mod deletion;
-pub(crate) use deletion::{TorrentRemovalTarget, delete_subscription};
+pub(crate) use deletion::delete_subscription;
 mod patch;
 pub(crate) use patch::patch_subscription;
 mod patch_fields;
 mod readiness;
 pub(crate) use readiness::automation_readiness;
 mod removal;
+mod settings;
+pub(crate) use settings::{
+    cleanup_completed_subscriptions, get_subscription_settings, put_subscription_settings,
+};
+mod task_removal;
+pub(crate) use task_removal::{
+    TaskDeletionSnapshot, capture_absent_boost_intents, capture_task_deletion_snapshot,
+    finalize_deleted_task_from_snapshot, remove_torrents_from_client,
+};
 
 pub(crate) mod poster_view;
 mod progress;
@@ -64,253 +71,6 @@ pub(crate) fn user_is_admin(store: &crate::Store, user_id: UserId) -> bool {
         .user_role(user_id)
         .map(|role| role == "admin")
         .unwrap_or(false)
-}
-
-pub(crate) async fn remove_torrents_from_client(
-    state: &ApiState,
-    targets: Vec<deletion::TorrentRemovalTarget>,
-) -> (Vec<domain::Torrent>, usize, Vec<String>) {
-    if targets.is_empty() {
-        return (Vec::new(), 0, Vec::new());
-    }
-    let state_clone = state.clone();
-    match tokio::task::spawn_blocking(move || remove_targets_blocking(&state_clone, targets)).await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            tracing::error!(%error, "下载器清理任务失败");
-            (Vec::new(), 0, vec![format!("下载器清理任务失败: {error}")])
-        }
-    }
-}
-
-/// One physical Downloader task together with every pending row naming it.
-type FrozenClients = HashMap<Option<domain::DownloaderId>, Arc<dyn downloader::Downloader>>;
-
-struct OutstandingTask {
-    subscribe_id: SubscribeId,
-    key: TaskKey,
-    client: Arc<dyn downloader::Downloader>,
-    endpoint: Option<String>,
-    identity: Option<String>,
-    targets: Vec<deletion::TorrentRemovalTarget>,
-}
-
-/// How a pending row was matched to a physical task. Rows that share a proven
-/// hash are the same task; otherwise only an identical enclosure can be the
-/// same submission.
-#[derive(Clone, PartialEq, Eq)]
-enum TaskKey {
-    Proven(String),
-    Enclosure(String),
-}
-
-fn task_key(identity: Option<&String>, enclosure: &str) -> TaskKey {
-    match identity {
-        Some(hash) => TaskKey::Proven(hash.clone()),
-        None => TaskKey::Enclosure(enclosure.to_string()),
-    }
-}
-
-/// Resolve every target's proved identity before deleting anything, group the
-/// rows that name one physical task, then delete each task exactly once. Doing
-/// the resolution first is what lets a second HTTP enclosure of the same task
-/// be cleared after the first deletion removed its live ownership mark.
-fn remove_targets_blocking(
-    state: &ApiState,
-    targets: Vec<deletion::TorrentRemovalTarget>,
-) -> (Vec<domain::Torrent>, usize, Vec<String>) {
-    let mut removed = Vec::new();
-    let mut errors = Vec::new();
-    let mut pending_cleared = 0;
-    let mut deleting_enclosures = HashSet::new();
-    let mut frozen_clients = FrozenClients::new();
-    let mut tasks: Vec<OutstandingTask> = Vec::new();
-    for target in targets {
-        match plan_outstanding_target(state, target, &mut frozen_clients, &mut tasks) {
-            Ok(planned) => {
-                deleting_enclosures.insert(planned);
-            }
-            Err(error) => errors.push(error),
-        }
-    }
-    for task in tasks {
-        remove_one_task(
-            state,
-            &task,
-            &deleting_enclosures,
-            &mut removed,
-            &mut pending_cleared,
-            &mut errors,
-        );
-    }
-    (removed, pending_cleared, errors)
-}
-
-fn plan_outstanding_target(
-    state: &ApiState,
-    target: deletion::TorrentRemovalTarget,
-    frozen_clients: &mut FrozenClients,
-    tasks: &mut Vec<OutstandingTask>,
-) -> Result<(domain::SubscribeId, String), String> {
-    let planned = match plan_frozen_client(state, &target, frozen_clients) {
-        Ok(planned) => planned,
-        Err(error) => {
-            tracing::error!(torrent = %target.torrent.title, %error, "无法规划下载任务清理");
-            return Err(format!(
-                "删除下载任务失败 {}: {error}",
-                target.torrent.title
-            ));
-        }
-    };
-    let enclosure = target.torrent.enclosure.clone();
-    let subscribe_id = target.subscribe_id;
-    let key = task_key(planned.identity.as_ref(), &enclosure);
-    match tasks.iter_mut().find(|task| {
-        task.subscribe_id == subscribe_id && task.endpoint == planned.endpoint && task.key == key
-    }) {
-        Some(task) => task.targets.push(target),
-        None => tasks.push(OutstandingTask {
-            subscribe_id,
-            key,
-            client: planned.client,
-            endpoint: planned.endpoint,
-            identity: planned.identity,
-            targets: vec![target],
-        }),
-    }
-    Ok((subscribe_id, enclosure))
-}
-
-struct FrozenPlan {
-    client: Arc<dyn downloader::Downloader>,
-    endpoint: Option<String>,
-    identity: Option<String>,
-}
-
-fn plan_frozen_client(
-    state: &ApiState,
-    target: &deletion::TorrentRemovalTarget,
-    frozen_clients: &mut FrozenClients,
-) -> Result<FrozenPlan, downloader::DownloaderError> {
-    let client = if let Some(client) = frozen_clients.get(&target.downloader_id) {
-        client.clone()
-    } else {
-        let client = crate::delivery::frozen_client_for_id(state, target.downloader_id)?;
-        frozen_clients.insert(target.downloader_id, client.clone());
-        client
-    };
-    let endpoint = client.endpoint();
-    if endpoint.is_none() {
-        tracing::warn!(downloader_id = ?target.downloader_id, "downloader client cannot report its endpoint");
-    }
-    let identity =
-        removal::proven_task_identity(client.as_ref(), &target.torrent)?.ok_or_else(|| {
-            downloader::unproven("HTTP enclosure could not prove an actual downloader identity")
-        })?;
-    Ok(FrozenPlan {
-        client,
-        endpoint,
-        identity: Some(identity),
-    })
-}
-
-fn remove_one_task(
-    state: &ApiState,
-    task: &OutstandingTask,
-    deleting_enclosures: &HashSet<(domain::SubscribeId, String)>,
-    removed: &mut Vec<domain::Torrent>,
-    pending_cleared: &mut usize,
-    errors: &mut Vec<String>,
-) {
-    let Some(first) = task.targets.first() else {
-        return;
-    };
-    match removal::is_task_protected(
-        state,
-        first,
-        task.client.as_ref(),
-        task.identity.as_deref(),
-        task.endpoint.as_deref(),
-        deleting_enclosures,
-    ) {
-        Ok(true) => {
-            for target in &task.targets {
-                if persist_removed_pending(state, target.subscribe_id, &target.torrent, errors) {
-                    *pending_cleared += 1;
-                }
-            }
-        }
-        Ok(false) => match delete_planned_task(task, first) {
-            Ok(()) => {
-                tracing::info!(
-                    torrent = %first.torrent.title,
-                    hash = ?task.identity,
-                    endpoint = ?task.endpoint,
-                    pending = task.targets.len(),
-                    "已从下载器移除证实归属的任务"
-                );
-                for target in &task.targets {
-                    if persist_removed_pending(state, target.subscribe_id, &target.torrent, errors)
-                    {
-                        removed.push(target.torrent.clone());
-                        *pending_cleared += 1;
-                    }
-                }
-            }
-            Err(error) => {
-                for target in &task.targets {
-                    tracing::error!(torrent = %target.torrent.title, %error, "无法安全移除下载任务");
-                    errors.push(format!(
-                        "删除下载任务失败 {}: {error}",
-                        target.torrent.title
-                    ));
-                }
-            }
-        },
-        Err(error) => {
-            for target in &task.targets {
-                tracing::error!(torrent = %target.torrent.title, %error, "无法确认下载任务所有权");
-                errors.push(format!(
-                    "删除下载任务失败 {}: {error}",
-                    target.torrent.title
-                ));
-            }
-        }
-    }
-}
-
-fn delete_planned_task(
-    task: &OutstandingTask,
-    first: &deletion::TorrentRemovalTarget,
-) -> Result<(), downloader::DownloaderError> {
-    match task.identity.as_deref() {
-        Some(hash) => task.client.delete_task(hash, true),
-        None => task.client.remove_owned(&first.torrent, true),
-    }
-}
-
-fn persist_removed_pending(
-    state: &ApiState,
-    subscribe_id: SubscribeId,
-    torrent: &domain::Torrent,
-    errors: &mut Vec<String>,
-) -> bool {
-    if let Err(error) = state
-        .store
-        .as_ref()
-        .delete_pending(subscribe_id, &torrent.enclosure)
-    {
-        tracing::error!(
-            %error,
-            subscribe_id = %subscribe_id,
-            enclosure = %torrent.enclosure,
-            "无法记录已删除的下载任务归属"
-        );
-        errors.push(format!("记录已删除下载任务失败 {}: {error}", torrent.title));
-        return false;
-    }
-    true
 }
 
 pub(crate) fn resolve_subscribe(
@@ -489,14 +249,109 @@ pub(crate) async fn run_subscription_search(
     axum::Extension(user_id): axum::Extension<UserId>,
     Path(id): Path<String>,
 ) -> Response {
+    // Perform any live catalog completion check OUTSIDE `with_write_admission` so
+    // external TMDB latency never exhausts the 1s write-admission deadline or turns
+    // a committed reactivation into a false 503.
+    let precheck_state = state.clone();
+    let precheck_id = id.clone();
+    let prechecked_completed = match state
+        .http_work
+        .run_to_completion(move || {
+            let (subscribe, _) = resolve_subscribe(&precheck_state, &precheck_id, user_id)?;
+            if subscribe.tracking_state == "paused" {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "subscription.paused",
+                    "订阅已暂停，无法搜索",
+                ));
+            }
+            if subscribe.tracking_state == crate::completion::COMPLETED {
+                return match crate::completion::ManualSearchPrecheck::observe(
+                    &precheck_state,
+                    subscribe,
+                ) {
+                    Ok(precheck) => Ok(Some(precheck)),
+                    Err(crate::completion::ManualSearchPrecheckError::AlreadyComplete) => Err(err(
+                        StatusCode::CONFLICT,
+                        "subscription.completed",
+                        "订阅已完成，无需继续搜索",
+                    )),
+                    Err(crate::completion::ManualSearchPrecheckError::Unavailable) => {
+                        Err(completion_precheck_unavailable())
+                    }
+                };
+            }
+            Ok(None)
+        })
+        .await
+    {
+        Ok(Ok(prechecked)) => prechecked,
+        Ok(Err(response)) => return response,
+        Err(crate::blocking_budget::BlockingError::Busy) => {
+            return super::store_wait::busy_response();
+        }
+        Err(error) => {
+            tracing::error!(%error, "订阅搜索前校验工作失败");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "runtime.worker_failed",
+                &error.to_string(),
+            );
+        }
+    };
+    let reactivated_id = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let reactivated_slot = reactivated_id.clone();
     let blocking = state.clone();
-    guarded_blocking(&blocking, move || {
-        subscription_search_blocking(&state, user_id, &id)
+    let search_state = state.clone();
+    let response = guarded_blocking(&blocking, move || {
+        subscription_search_blocking(
+            &search_state,
+            user_id,
+            &id,
+            prechecked_completed.as_ref(),
+            &reactivated_slot,
+        )
     })
-    .await
+    .await;
+    let reactivated = *reactivated_id.lock();
+    if let Some(sub_id) = reactivated {
+        finish_reactivated_subscribe(&state, sub_id).await;
+    }
+    response
 }
 
-fn subscription_search_blocking(state: &ApiState, user_id: UserId, id: &str) -> Response {
+/// Clear the completion notification sentinel and sync the re-enabled
+/// `SubscribeSearch` JobDef OUTSIDE `with_write_admission` so best-effort
+/// cleanup contention can never poison a committed HTTP response with a false 503.
+pub(crate) async fn finish_reactivated_subscribe(state: &ApiState, sub_id: domain::SubscribeId) {
+    let sync_state = state.clone();
+    let _ = state
+        .http_work
+        .run_to_completion(move || {
+            let _ = sync_state
+                .store
+                .as_ref()
+                .delete_setting(&format!("subscribe.completed:{sub_id}"));
+            crate::subscribe_job_sync::sync_now_best_effort(&sync_state, sub_id);
+        })
+        .await;
+}
+
+fn completion_precheck_unavailable() -> Response {
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "subscription.completion_check_unavailable",
+        "暂时无法校验订阅完结状态，请稍后重试",
+    )
+}
+
+fn subscription_search_blocking(
+    state: &ApiState,
+    user_id: UserId,
+    id: &str,
+    prechecked_completed: Option<&crate::completion::ManualSearchPrecheck>,
+    reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
+) -> Response {
     let state = state.clone();
     let id = id.to_string();
     let (initial, _) = match resolve_subscribe(&state, &id, user_id) {
@@ -512,22 +367,80 @@ fn subscription_search_blocking(state: &ApiState, user_id: UserId, id: &str) -> 
             "订阅正在删除，无法搜索",
         );
     }
-    let (subscribe, media) = match resolve_subscribe(&state, &id, user_id) {
+    let (mut current, media) = match resolve_subscribe(&state, &id, user_id) {
         Ok(pair) => pair,
         Err(response) => return response,
     };
-    if subscribe.tracking_state == "paused" {
+    if current.tracking_state == "paused" {
         return err(
             StatusCode::CONFLICT,
             "subscription.paused",
             "订阅已暂停，无法搜索",
         );
     }
+    let mut reactivated = false;
+    if current.tracking_state == crate::completion::COMPLETED {
+        let Some(proof) = prechecked_completed else {
+            return err(
+                StatusCode::CONFLICT,
+                "subscription.changed",
+                "订阅或完成证据已变更，请重新搜索",
+            );
+        };
+        match proof.is_current(&state, &current) {
+            Ok(true) => {}
+            Ok(false) => {
+                return err(
+                    StatusCode::CONFLICT,
+                    "subscription.changed",
+                    "订阅或完成证据已变更，请重新搜索",
+                );
+            }
+            Err(error) => {
+                tracing::warn!(subscribe_id=%current.id, %error, "复核手动搜索的完成证据失败");
+                return completion_precheck_unavailable();
+            }
+        }
+        let result = if current.wash_cut {
+            let mut active = current.clone();
+            active.tracking_state = "active".into();
+            state.store.as_ref().update_subscribe(&active)
+        } else {
+            state.store.as_ref().reactivate_missing_search(
+                &current,
+                proof.policy_revision(),
+                proof.contradicted(),
+            )
+        };
+        if let Err(error) = result {
+            return match error {
+                store::StoreError::WriteBusy => crate::http::store_wait::busy_response(),
+                store::StoreError::Conflict(_) | store::StoreError::Protected(_) => err(
+                    StatusCode::CONFLICT,
+                    "subscription.changed",
+                    "订阅或完成证据已变更，请重新搜索",
+                ),
+                other => err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store.error",
+                    &other.to_string(),
+                ),
+            };
+        }
+        current.tracking_state = "active".into();
+        *reactivated_slot.lock() = Some(current.id);
+        reactivated = true;
+    }
     let queue = match state.jobs.acquire() {
         Ok(queue) => queue,
         Err(error) => return crate::http::jobs::jobs_acquire_response(error),
     };
-    match crate::jobs_api::seed_subscribe_search(&queue, subscribe.id, Some(&media.title)) {
+    let queued = if reactivated {
+        crate::jobs_api::enable_and_seed_subscribe_search(&queue, &current, Some(&media.title))
+    } else {
+        crate::jobs_api::seed_subscribe_search(&queue, current.id, Some(&media.title))
+    };
+    match queued {
         Ok(_) => ok(json!({ "queued": true })).into_response(),
         Err(error) => err(
             StatusCode::INTERNAL_SERVER_ERROR,

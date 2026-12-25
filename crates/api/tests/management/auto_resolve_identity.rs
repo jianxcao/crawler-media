@@ -54,6 +54,8 @@ async fn http_scan_rebinds_incoming_rows_to_canonical_media_identity() {
         poster_path: None,
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     };
     let catalog = Arc::new(OrbitCatalog(hit));

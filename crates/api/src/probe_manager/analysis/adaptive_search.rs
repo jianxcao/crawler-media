@@ -113,7 +113,7 @@ pub(super) fn request_next(
         };
         let id = &participant.dispatch().ledger_id;
         let mut changed = false;
-        let mut terminal = false;
+        let mut plan_updated = false;
         for decision in decisions.iter_mut().filter(|d| {
             &d.ledger_id == id && !matches!(d.decision, FingerprintDecision::Verified(_))
         }) {
@@ -136,25 +136,50 @@ pub(super) fn request_next(
             else {
                 continue;
             };
-            let next = match next_window(search, decision, evidence, inputs, policy, stable_intro) {
-                NextCapture::Stop => continue,
+            let was_deferred = search.deferred_for_siblings;
+            let next = match next_window(
+                manager,
+                claim,
+                search,
+                decision,
+                evidence,
+                inputs,
+                policy,
+                stable_intro,
+            ) {
+                NextCapture::Stop => {
+                    if was_deferred {
+                        search.deferred_for_siblings = false;
+                        plan_updated = true;
+                    }
+                    continue;
+                }
+                NextCapture::DeferredForSiblings => {
+                    if !was_deferred {
+                        search.deferred_for_siblings = true;
+                        plan_updated = true;
+                    }
+                    continue;
+                }
                 NextCapture::Window(window) => Some(window),
                 NextCapture::Exhausted => None,
             };
+            search.deferred_for_siblings = false;
             if let Some(window) = next {
                 search.pending = Some(window);
+                search.pending_phase = Some("fallback_full_window".into());
                 changed = true;
             } else {
                 let reason = "sampling_limit: finite independent windows exhausted; seam context is not joined".to_string();
                 search.terminal_reason = Some(reason.clone());
                 decision.decision = FingerprintDecision::Uncertain(reason);
-                terminal = true;
+                plan_updated = true;
             }
         }
         if changed {
             request_participant_followup(manager, claim, participant, &plan, claim_unit_exempt)?;
             requested = true;
-        } else if terminal
+        } else if plan_updated
             && !manager.store.put_probe_sampling_plan(
                 &unit.job_id,
                 id,
@@ -187,12 +212,20 @@ fn request_participant_followup(
         ));
     }
     let job_id = &participant.dispatch().job_id;
-    if manager.background_is_paused()
+    if manager.fingerprint_dispatch_paused()
         && !manager.is_job_paused_exempt(job_id)
         && (claim_unit_exempt || manager.job_has_unit_exemption_or_promotion(job_id))
     {
-        manager.mark_unit_paused_exempt(job_id.clone(), id.clone());
-        manager.mark_unit_promoted(job_id.clone(), id.clone());
+        manager.mark_unit_paused_exempt(
+            job_id.clone(),
+            id.clone(),
+            crate::probe_manager::PauseQueueKind::Fingerprint,
+        );
+        manager.mark_unit_promoted(
+            job_id.clone(),
+            id.clone(),
+            crate::probe_manager::PauseQueueKind::Fingerprint,
+        );
         if !manager.should_defer_remote_dispatch(&participant.context().target.file.path) {
             manager.dispatch_promoted_unit(job_id, id, store::ProbeDispatchStage::Fingerprint);
         }
@@ -245,10 +278,13 @@ fn load_plan(
 
 enum NextCapture {
     Stop,
+    DeferredForSiblings,
     Window(marker::SampleWindow),
     Exhausted,
 }
 fn next_window(
+    manager: &ProbeManager,
+    claim: &store::ProbeAnalysisClaim,
     search: &KindSearch,
     decision: &EpisodeFingerprintDecision,
     evidence: &marker::EpisodeEvidence,
@@ -281,9 +317,23 @@ fn next_window(
         if independent < policy.seed_count && !stable_intro {
             return NextCapture::Stop;
         }
+        if !stable_intro
+            && !manager.fingerprint_dispatch_paused()
+            && independent < policy.max_seed_count
+            && let Some(first) = claim.participants.first()
+            && manager
+                .store
+                .has_pending_initial_season_captures(
+                    first.context().media_id,
+                    first.context().season,
+                )
+                .unwrap_or(false)
+        {
+            return NextCapture::DeferredForSiblings;
+        }
         search.next(evidence.duration_ms, policy.max_windows_per_kind)
     } else {
-        outro_fallback(search, evidence, policy)
+        outro_fallback(manager, claim, search, evidence, inputs, policy)
     };
     match next {
         Some(window) => NextCapture::Window(window),
@@ -292,11 +342,18 @@ fn next_window(
 }
 
 fn outro_fallback(
+    manager: &ProbeManager,
+    claim: &store::ProbeAnalysisClaim,
     search: &KindSearch,
     evidence: &marker::EpisodeEvidence,
+    inputs: &Inputs,
     policy: &marker::SamplingPolicy,
 ) -> Option<marker::SampleWindow> {
     let duration = evidence.duration_ms?;
+    let limit = policy.max_windows_per_kind.min(2);
+    if search.distinct_window_count() >= limit {
+        return None;
+    }
     let descriptor = marker::EpisodeDescriptor {
         ledger_id: evidence.ledger_id.clone(),
         episode: evidence.episode,
@@ -314,8 +371,72 @@ fn outro_fallback(
         marker::WindowDecision::Full { window, .. }
         | marker::WindowDecision::Verify { window, .. } => window,
     };
-    (search.windows.len() < policy.max_windows_per_kind && !search.windows.contains(&window))
-        .then_some(window)
+    if !search.windows.contains(&window) && !search.consumed_windows.contains(&window) {
+        return Some(window);
+    }
+    let extended = marker::SampleWindow::new((duration - 300_000).max(0), duration);
+    if extended.start_ms < window.start_ms
+        && !search.windows.contains(&extended)
+        && !search.consumed_windows.contains(&extended)
+    {
+        let (clipped, measurement) = crate::fingerprint_job::measurement::EvidenceMeasurement::new(
+            manager.fingerprint_engine.clone(),
+            policy,
+        )
+        .measure(|engine| has_left_clipped_outro_candidate(engine, evidence, inputs, policy));
+        record_measurement(manager, claim, &measurement);
+        if clipped {
+            return Some(extended);
+        }
+    }
+    None
+}
+
+fn has_left_clipped_outro_candidate(
+    engine: &dyn marker::FingerprintEngine,
+    evidence: &marker::EpisodeEvidence,
+    inputs: &Inputs,
+    policy: &marker::SamplingPolicy,
+) -> bool {
+    let eligible_peers = inputs
+        .evidence
+        .iter()
+        .filter(|e| e.kind == SegmentKind::Outro && intro_search::eligible(e))
+        .collect::<Vec<_>>();
+    let independent = eligible_peers
+        .iter()
+        .map(|e| e.episode)
+        .collect::<HashSet<_>>()
+        .len();
+    if independent < policy.seed_count {
+        return false;
+    }
+    let min_secs = policy.min_match_duration_ms as f32 / 1000.0;
+    let max_secs = policy.max_match_duration_ms as f32 / 1000.0;
+    eligible_peers.into_iter().any(|peer| {
+        if peer.episode == evidence.episode {
+            return false;
+        }
+        let marker::PairFingerprintDecision::Candidates(segments) =
+            engine.compare_evidence(evidence, peer, min_secs, max_secs)
+        else {
+            return false;
+        };
+        segments.iter().any(|seg| {
+            let rel_start_ms = (seg.start1_sec * 1000.0).round() as i64;
+            let rel_end_ms = (seg.end1_sec * 1000.0).round() as i64;
+            marker::boundary::normalize_capture_interval(
+                &evidence.capture,
+                marker::boundary::Interval {
+                    start_ms: rel_start_ms,
+                    end_ms: rel_end_ms,
+                },
+            )
+            .is_ok_and(|interval| {
+                interval.start_ms - evidence.capture.window.start_ms < policy.boundary.min_guard_ms
+            })
+        })
+    })
 }
 
 // Only native strict absence in the actual default tail may replace a narrow
@@ -349,7 +470,7 @@ fn full_tail_no_match(
                             SegmentKind::Outro,
                             policy,
                         )
-                    && marker::boundary::evidence::complete_pcm(&evidence.capture)
+                    && intro_search::complete_or_clean_eof_pcm(&evidence.capture, Some(duration))
             })
     })
 }

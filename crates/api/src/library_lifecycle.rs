@@ -50,6 +50,7 @@ pub fn start_library_removal(
         .library_work
         .freeze(&state.store, library_id)
         .map_err(|e| e.to_string())?;
+    state.plugins.in_flight().cancel_library(library_id);
     launch_library_removal(state, operation, handle)
 }
 
@@ -58,6 +59,10 @@ pub(crate) fn launch_library_removal(
     mut operation: store::LibraryRemoval,
     handle: tokio::runtime::Handle,
 ) -> Result<store::LibraryRemoval, String> {
+    state
+        .plugins
+        .in_flight()
+        .cancel_library(&operation.library_id);
     let mut response = operation.clone();
     if operation.state == "succeeded" {
         let store = state.store.clone();
@@ -176,6 +181,10 @@ pub fn resume_library_removals(state: &ApiState) -> Result<(), String> {
     };
     for operation in operations {
         state.library_work.cancel(&operation.library_id);
+        state
+            .plugins
+            .in_flight()
+            .cancel_library(&operation.library_id);
         if operation.state == "failed" {
             tracing::warn!(operation_id = %operation.operation_id, library_id = %operation.library_id,
                 "Library 删除此前已失败，启动时自动重试");
@@ -267,6 +276,8 @@ pub(crate) enum BoundedLeaseError {
     RegistryBusy,
     #[error("Library Store busy")]
     StoreBusy,
+    #[error("Library Store reader pool closed")]
+    StoreClosed,
     #[error("Library 正在重建索引，暂时拒绝新的工作")]
     Reconfiguring,
     #[error("Library 正在删除或已不存在")]
@@ -277,7 +288,53 @@ pub(crate) enum BoundedLeaseError {
     Store(String),
 }
 
+pub(crate) fn is_transient_store_error(error: &store::StoreError) -> bool {
+    matches!(
+        error,
+        store::StoreError::ReadBusy
+            | store::StoreError::ReadDeadline
+            | store::StoreError::ReadCancelled
+            | store::StoreError::WriteBusy
+    ) || matches!(error, store::StoreError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+        || matches!(
+            error,
+            store::StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+}
+
+fn map_store_lease_error(error: store::StoreError) -> BoundedLeaseError {
+    if matches!(error, store::StoreError::ReadClosed) {
+        BoundedLeaseError::StoreClosed
+    } else if is_transient_store_error(&error) {
+        BoundedLeaseError::StoreBusy
+    } else {
+        BoundedLeaseError::Store(error.to_string())
+    }
+}
+
 impl LibraryWorkRegistry {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.entries.lock().values().all(|e| e.controls.is_empty())
+    }
+
+    pub(crate) fn is_cancelled(&self, library_id: &str) -> bool {
+        self.entries
+            .lock()
+            .get(library_id)
+            .is_some_and(|e| e.cancelled || e.blocked_by.is_some())
+    }
+
+    pub(crate) fn is_permanently_cancelled(&self, library_id: &str) -> bool {
+        self.entries
+            .lock()
+            .get(library_id)
+            .is_some_and(|e| e.cancelled)
+    }
+
     pub fn acquire(
         self: &Arc<Self>,
         store: &store::Store,
@@ -331,17 +388,27 @@ impl LibraryWorkRegistry {
         library_id: &str,
         kind: LibraryWorkKind,
     ) -> Result<LibraryWorkLease, BoundedLeaseError> {
+        let store_wait = if kind == LibraryWorkKind::AutomaticDetection {
+            // Preflight outside the Registry mutex so reader exhaustion does not
+            // stall foreground PATCH/scan/delete callers behind optional work.
+            let accepts = store
+                .with_read_scope(crate::http::store_wait::STORE_READ_WAIT, || {
+                    store.library_accepts_work(library_id)
+                })
+                .map_err(map_store_lease_error)?
+                .map_err(map_store_lease_error)?;
+            if !accepts {
+                return Err(BoundedLeaseError::Unavailable);
+            }
+            std::time::Duration::from_millis(100)
+        } else {
+            crate::http::store_wait::STORE_READ_WAIT
+        };
         store
-            .with_read_scope(crate::http::store_wait::STORE_READ_WAIT, || {
+            .with_read_scope(store_wait, || {
                 self.acquire_bounded_with(store, library_id, kind)
             })
-            .map_err(|error| match error {
-                store::StoreError::ReadBusy
-                | store::StoreError::ReadClosed
-                | store::StoreError::ReadDeadline
-                | store::StoreError::ReadCancelled => BoundedLeaseError::StoreBusy,
-                error => BoundedLeaseError::Store(error.to_string()),
-            })?
+            .map_err(map_store_lease_error)?
     }
 
     fn acquire_bounded_with(
@@ -355,20 +422,24 @@ impl LibraryWorkRegistry {
             .try_lock_for(crate::http::store_wait::STORE_WRITE_WAIT)
             .ok_or(BoundedLeaseError::RegistryBusy)?;
         let entry = entries.entry(library_id.to_string()).or_default();
+        // Removal wins even if a finishing reconfiguration still owns its
+        // registry block. A cancelled background waiter must not retry it.
+        if entry.cancelled {
+            return Err(BoundedLeaseError::Unavailable);
+        }
         if entry.blocked_by.is_some() {
             return Err(BoundedLeaseError::Reconfiguring);
         }
-        if entry.cancelled
-            || !store
-                .library_accepts_work(library_id)
-                .map_err(|e| BoundedLeaseError::Store(e.to_string()))?
+        if !store
+            .library_accepts_work(library_id)
+            .map_err(map_store_lease_error)?
         {
             return Err(BoundedLeaseError::Unavailable);
         }
         if kind == LibraryWorkKind::AutomaticDetection {
             let enabled = store
                 .get_library(library_id)
-                .map_err(|e| BoundedLeaseError::Store(e.to_string()))?
+                .map_err(map_store_lease_error)?
                 .is_some_and(|library| library.detect_intros && library.enable_fingerprint);
             if !enabled {
                 return Err(BoundedLeaseError::OptionalDisabled);
@@ -448,6 +519,7 @@ impl LibraryWorkRegistry {
         // and a publication may acquire or drop a lease (registry) inside it.
         // No new lease can be added any more because `cancelled` is already set.
         let (operation, controls) = controls;
+        self.changed.notify_waiters();
         for control in controls {
             control.cancel();
         }
@@ -525,6 +597,8 @@ impl LibraryWorkRegistry {
             && entry.blocked_by.as_deref() == Some(operation_id)
         {
             entry.blocked_by = None;
+            drop(entries);
+            self.changed.notify_waiters();
         }
     }
 
@@ -562,24 +636,36 @@ impl LibraryWorkRegistry {
         };
         // Same order as `freeze`/`block`: a control may wait on its publication gate,
         // and that publication may take the registry to acquire/drop another lease.
+        self.changed.notify_waiters();
         for control in controls {
             control.cancel();
         }
     }
 
     pub async fn wait_idle(&self, library_id: &str) {
+        self.wait_for_entry(library_id, |entry| entry.controls.is_empty())
+            .await;
+    }
+
+    pub(crate) async fn wait_reconfiguration(&self, library_id: &str) {
+        self.wait_for_entry(library_id, |entry| {
+            entry.cancelled || entry.blocked_by.is_none()
+        })
+        .await;
+    }
+
+    async fn wait_for_entry(&self, library_id: &str, ready: impl Fn(&Entry) -> bool) {
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             // A Registry writer may be waiting for Store in Registry -> Store
             // order. Do not queue an executor thread behind that writer.
-            let idle = self.entries.try_lock().map(|entries| {
-                entries
-                    .get(library_id)
-                    .is_none_or(|entry| entry.controls.is_empty())
-            });
-            match idle {
+            let complete = self
+                .entries
+                .try_lock()
+                .map(|entries| entries.get(library_id).is_none_or(&ready));
+            match complete {
                 Some(true) => return,
                 Some(false) => notified.await,
                 None => tokio::time::sleep(std::time::Duration::from_millis(10)).await,

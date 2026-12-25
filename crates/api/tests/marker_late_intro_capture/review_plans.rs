@@ -231,6 +231,11 @@ async fn invalid_analysis_participant_releases_claim_so_valid_ordinary_jobs_drai
     use api::probe_manager::clock::ProbeClock;
     let (mut s, capture) = scenario(3, -1, 0, None).await;
     s.manager.shutdown_workers().await.unwrap();
+    for row in &s.ledgers {
+        s.store
+            .delete_fingerprint_cache(&row.file.file_id.to_string())
+            .unwrap();
+    }
     let matcher = Arc::new(CorruptAtAnalysis {
         store: s.store.clone(),
         ledger: s.ledgers[0].file.file_id.to_string(),

@@ -247,7 +247,7 @@ impl marker::FingerprintCaptureEngine for BoundedEngine {
             encoded_payload_sha256: "a".repeat(64),
             proof_version: 1,
         });
-        assert!(!marker::boundary::evidence::complete_pcm(&capture));
+        assert!(marker::boundary::evidence::complete_pcm(&capture));
         Ok(capture)
     }
 }

@@ -69,7 +69,7 @@ fn video_fixture() -> (tempfile::TempDir, ApiState, String, std::path::PathBuf) 
     let state = ApiState::new(
         store,
         "test-token".into(),
-        indexer::ProfileSet::load(None).unwrap(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
         Arc::new(NoFetch),
         Arc::new(downloader::MemoryDownloader::new(dir.path().join("stage"))),
     )
@@ -576,14 +576,14 @@ fn file_changed_during_processing_is_not_checkpointed_and_is_reprocessed() {
 fn strm_url_changed_during_processing_is_not_checkpointed_and_is_reprocessed() {
     let (_dir, state, library_id, root) = video_fixture();
     let strm = root.join("clip.strm");
-    std::fs::write(&strm, "https://a/video").unwrap();
+    std::fs::write(&strm, "https://example.invalid/video_a").unwrap();
     let observed = store::Store::scan_seen_stamp(&strm);
 
     let rewrite_target = strm.clone();
     super::hooks::test_metadata_hook::set(
         "toctou-strm",
         Box::new(move || {
-            std::fs::write(&rewrite_target, "https://b/video").unwrap();
+            std::fs::write(&rewrite_target, "https://example.invalid/video_b").unwrap();
             // 同 size 同 mtime：只有内容指纹能证明版本变化。
             set_mtime_ms(&rewrite_target, observed.0);
             None
@@ -601,7 +601,7 @@ fn strm_url_changed_during_processing_is_not_checkpointed_and_is_reprocessed() {
     assert_ne!(changed.2, observed.2, "测试前提：只有内容指纹能证明变化");
     assert_not_confirmed(&state, "toctou-strm", &strm);
 
-    std::fs::write(&strm, "https://a/video").unwrap();
+    std::fs::write(&strm, "https://example.invalid/video_a").unwrap();
     set_mtime_ms(&strm, observed.0);
     let (second_report, second) = walk_with_op(&state, &library_id, &root, "toctou-strm");
     assert_eq!(

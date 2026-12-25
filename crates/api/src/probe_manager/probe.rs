@@ -6,12 +6,10 @@ use domain::MediaKind;
 use super::{ProbeManager, ProbeUnit, single_episode, single_season};
 use crate::scrape_store::ScrapeStoreExt;
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or_default()
-}
+#[path = "probe_full_dual.rs"]
+mod full_dual;
+#[path = "probe_full_single.rs"]
+mod full_single;
 
 pub(super) struct FingerprintWork {
     pub(super) unit: ProbeUnit,
@@ -47,6 +45,7 @@ pub(super) async fn probe_metadata(
         "【媒体信息】高优先级探测开始"
     );
     let outcome = probe_metadata_inner(mgr, unit, control).await;
+    mgr.metadata_completed.notify_waiters();
     tracing::info!(
         job_id = ?job_id,
         media_id = %unit.row.file.media_id,
@@ -106,8 +105,26 @@ async fn probe_metadata_inner(
         );
         return MetadataOutcome::Complete;
     }
+    let should_fingerprint = if unit.force_fingerprint {
+        true
+    } else if let Some(job_id) = unit.job_id.clone() {
+        mgr.store_access()
+            .read_async(move |store| store.get_probe_job(&job_id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .is_some_and(|job| matches!(job.kind.as_str(), "marker_refresh" | "fingerprint_probe"))
+    } else {
+        false
+    };
+    if !should_fingerprint {
+        // Pure metadata jobs (`force_fingerprint: false`, e.g. Playback and manual
+        // media-info refresh) always complete at the metadata stage.
+        return MetadataOutcome::Complete;
+    }
     let library_id = unit.row.file.library_id.to_string();
-    let explicit_refresh = unit.marker_refresh_id.is_some();
+    let explicit_refresh = unit.is_explicit_marker_detection();
     let duration = mgr
         .store_access()
         .read_async(move |store| {
@@ -175,10 +192,29 @@ pub(super) async fn probe_fingerprint_detailed(
     let plan = match super::analysis::prepare_plan(mgr, work) {
         Ok(plan) => plan,
         Err(error @ (store::StoreError::Json(_) | store::StoreError::Invalid(_))) => {
+            let reason = format!("invalid_capture_plan: {error}");
             tracing::error!(%error,job_id=?unit.job_id,"持久采集计划无效，终止单元");
+            if let Some(job_id) = unit.job_id.as_deref() {
+                let ledger_id = unit.row.file.file_id.to_string();
+                let now = mgr.clock.lock().now_ms();
+                if let Err(store_error) = mgr.store.library_write(|db| {
+                    db.fail_probe_stage_for_unit_or_lease(
+                        job_id,
+                        &ledger_id,
+                        "invalid_capture_plan",
+                        &reason,
+                        now,
+                    )
+                }) {
+                    if super::store_access::is_busy(&store_error) {
+                        return super::stages::FingerprintRunOutcome::Retry;
+                    }
+                    tracing::warn!(%store_error, job_id, ledger_id, "终止无效采集计划关联阶段失败");
+                }
+            }
             return super::stages::FingerprintRunOutcome::Failed {
                 error_kind: "invalid_capture_plan".into(),
-                error: format!("invalid_capture_plan: {error}"),
+                error: reason,
             };
         }
         Err(error) => {
@@ -188,7 +224,7 @@ pub(super) async fn probe_fingerprint_detailed(
     };
 
     if plan.sampling_mode == "adaptive" && unit.kind == MediaKind::Tv {
-        return super::analysis::capture_target(mgr, unit, &plan).await;
+        return super::analysis::capture_target(mgr, unit, &plan, control).await;
     }
 
     let path = PathBuf::from(&unit.row.file.path);
@@ -205,7 +241,7 @@ pub(super) async fn probe_fingerprint_detailed(
     )
     .await;
 
-    log_fingerprint_outcome(unit, started_at, &outcome);
+    super::stages::log_fingerprint_outcome(unit, started_at, &outcome);
     outcome
 }
 
@@ -244,127 +280,129 @@ pub(super) async fn probe_fingerprint_and_store_detailed(
 ) -> super::stages::FingerprintRunOutcome {
     let ledger_id = unit.row.file.file_id.to_string();
     let started = Instant::now();
-    let mut cached = match mgr.store.get_fingerprint_cache(&ledger_id) {
-        Ok(cache) => cache,
-        Err(error) if super::store_access::is_busy(&error) => {
-            return super::stages::FingerprintRunOutcome::Retry;
-        }
-        Err(error) => {
-            tracing::error!(%error, ledger_id, "【声纹】读取指纹缓存失败，回退到重新采集");
-            None
-        }
-    };
-    let allow_cache_reuse =
-        capture_job_allows_reuse(&mut cached, allow_cache_reuse, unit.job_id.as_deref());
-    let capture_source = mgr.capture_source(&unit.row.file);
-    let mut outcome = match crate::fingerprint_job::capture_or_reuse_fingerprints_from_source(
-        &fp_path,
-        &source_version,
-        duration_secs,
-        media_duration_ms,
-        cached,
-        allow_cache_reuse,
-        std::sync::Arc::new(
-            crate::fingerprint_job::capture_measurement::CaptureMeasurement {
-                engine: mgr.capture_engine.clone(),
-                timings: mgr.timings.clone(),
-                job_id: unit.job_id.clone(),
-            },
-        ),
-        control,
-        capture_source,
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) if error == marker::media_read::READ_WAIT_STOPPED => {
-            return super::stages::FingerprintRunOutcome::Retry;
-        }
-        Err(error) => {
-            tracing::error!(
-                %error,
-                ledger_id,
-                media_id = %unit.row.file.media_id,
-                season = ?single_season(&unit.row),
-                episode = ?single_episode(&unit.row),
-                path = %fp_path.display(),
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "【声纹】音频指纹采集失败"
-            );
-            return super::stages::FingerprintRunOutcome::Failed {
-                error_kind: super::stages::classify_fingerprint_error(&error).into(),
-                error,
-            };
-        }
-    };
-    if !outcome.intro_cache_hit {
-        outcome.cache.intro.metrics.captured_job_id = unit.job_id.clone();
-    }
-    if !outcome.outro_cache_hit
-        && let Some(tail) = &mut outcome.cache.outro
-    {
-        tail.metrics.captured_job_id = unit.job_id.clone();
-    }
-    if let Err(outcome) = publish_captured_fingerprints(mgr, unit, &ledger_id, &outcome.cache) {
-        return outcome;
-    }
-    if outcome.outro_error.as_deref() == Some(marker::media_read::READ_WAIT_STOPPED) {
-        return super::stages::FingerprintRunOutcome::Retry;
-    }
-    super::stages::log_fingerprint_publication(
+    let ctx = match full_dual::resolve_full_window_context(
+        mgr,
         unit,
         &ledger_id,
-        &fp_path,
+        duration_secs,
+        media_duration_ms,
         &source_version,
-        &outcome,
-        started,
-    );
-    mgr.timings.record_fingerprint(
-        unit.job_id.as_deref(),
-        outcome.intro_cache_hit,
-        outcome.outro_cache_hit,
-        outcome.intro_elapsed_ms,
-        outcome.outro_elapsed_ms,
-    );
-
-    let job_id = unit.job_id.clone().unwrap_or_else(|| "direct".to_string());
-    let now = mgr.clock.lock().now_ms();
-    if let Err(error) = super::stages::record_fingerprint_stages(
-        mgr,
-        &ledger_id,
-        &job_id,
-        &outcome.cache.cache_key,
-        outcome.outro_error.as_deref(),
-        now,
+        allow_cache_reuse,
     ) {
-        tracing::warn!(%error, ledger_id, "声纹阶段状态未保存，保留单元等待重试");
-        return super::stages::FingerprintRunOutcome::Retry;
+        Ok(ctx) => ctx,
+        Err(outcome) => return outcome,
+    };
+    let intro_hit = ctx.hits.intro.is_some();
+    let outro_hit = ctx.outro_expected && ctx.hits.outro.is_some();
+    let missing_stages: Vec<_> =
+        super::policy::required_capture_stages(!intro_hit, ctx.outro_expected && !outro_hit)
+            .collect();
+    if missing_stages.is_empty() {
+        return full_dual::finish_all_cached_full_window(
+            mgr, unit, &ledger_id, &ctx, intro_hit, outro_hit,
+        );
     }
-    super::stages::capture_outcome(unit, outcome.outro_error, require_complete_markers)
+    full_dual::dispatch_full_window_capture(
+        mgr,
+        unit,
+        &fp_path,
+        duration_secs,
+        media_duration_ms,
+        source_version,
+        require_complete_markers,
+        control,
+        started,
+        &ledger_id,
+        ctx,
+        intro_hit,
+        outro_hit,
+        &missing_stages,
+    )
+    .await
 }
 
-fn capture_job_allows_reuse(
-    cached: &mut Option<store::FingerprintCacheEntry>,
-    allow_cache_reuse: bool,
-    job_id: Option<&str>,
-) -> bool {
-    // An explicit recapture bypasses earlier jobs. A retry of this same durable
-    // job may retain its successful head while recovering a missing tail.
-    let same_job_head = job_id.filter(|id| !id.is_empty()).is_some_and(|job_id| {
-        cached
-            .as_ref()
-            .is_some_and(|cache| cache.intro.metrics.captured_job_id.as_deref() == Some(job_id))
-    });
-    if !allow_cache_reuse
-        && same_job_head
-        && let Some(cache) = cached
-    {
-        cache.outro = cache
-            .outro
-            .take()
-            .filter(|tail| tail.metrics.captured_job_id.as_deref() == job_id);
+fn precheck_capture_stages(
+    mgr: &ProbeManager,
+    job_id: &str,
+    ledger_id: &str,
+    stage_key: &str,
+    stages: &[store::ProbeStage],
+) -> Result<Vec<store::ProbeStage>, super::stages::FingerprintRunOutcome> {
+    let precheck_now = mgr.clock.lock().now_ms();
+    let mut intro_gate = None;
+    let mut outro_gate = None;
+    let mut gates = Vec::with_capacity(stages.len());
+    for &stage in stages {
+        let gate = match mgr.store.capture_stage_block(
+            job_id,
+            ledger_id,
+            stage_key,
+            std::slice::from_ref(&stage),
+            precheck_now,
+        ) {
+            Ok(None | Some(store::CaptureStageClaim::Claimed)) => {
+                super::policy::StageGate::Runnable
+            }
+            Ok(Some(store::CaptureStageClaim::Deferred)) => {
+                super::policy::StageGate::Waiting(precheck_now)
+            }
+            Ok(Some(store::CaptureStageClaim::Exhausted)) => super::policy::StageGate::Exhausted,
+            Ok(Some(store::CaptureStageClaim::OwnershipLost)) => {
+                return Err(super::stages::FingerprintRunOutcome::Cancelled {
+                    reason: "capture stage ownership lost".into(),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, ledger_id, "声纹阶段准入预检失败，保留单元等待重试");
+                return Err(super::stages::FingerprintRunOutcome::Retry);
+            }
+        };
+        match stage {
+            store::ProbeStage::Intro => intro_gate = Some(gate),
+            store::ProbeStage::Outro => outro_gate = Some(gate),
+            store::ProbeStage::Metadata => {}
+        }
+        gates.push(gate);
     }
-    allow_cache_reuse || same_job_head
+    match super::policy::reduce_stage_gates(gates) {
+        super::policy::StageGate::Waiting(_) => {
+            Err(super::stages::FingerprintRunOutcome::Cancelled {
+                reason: "capture_stage_deferred: retry backoff active".into(),
+            })
+        }
+        super::policy::StageGate::Exhausted => {
+            Err(super::stages::FingerprintRunOutcome::Cancelled {
+                reason: "capture_stage_exhausted: retry budget exhausted".into(),
+            })
+        }
+        super::policy::StageGate::Runnable => {
+            let runnable = super::policy::runnable_capture_kinds(intro_gate, outro_gate);
+            if runnable.is_empty() {
+                Err(super::stages::FingerprintRunOutcome::Cancelled {
+                    reason: "capture_stage_exhausted: retry budget exhausted".into(),
+                })
+            } else {
+                Ok(runnable)
+            }
+        }
+    }
+}
+
+fn map_stage_store_error(
+    ledger_id: &str,
+    error: store::StoreError,
+    cancel_on_ownership_lost: bool,
+) -> super::stages::FingerprintRunOutcome {
+    let message = error.to_string();
+    if message.contains("capture_stage_deferred")
+        || message.contains("capture_stage_exhausted")
+        || (cancel_on_ownership_lost && message.contains("capture stage ownership lost"))
+    {
+        tracing::info!(%error, ledger_id, "声纹阶段处于退避、已耗尽或归属已变，取消本次单元而不新增失败");
+        return super::stages::FingerprintRunOutcome::Cancelled { reason: message };
+    }
+    tracing::warn!(%error, ledger_id, "声纹阶段状态未保存，保留单元等待重试");
+    super::stages::FingerprintRunOutcome::Retry
 }
 
 fn publish_captured_fingerprints(
@@ -374,10 +412,34 @@ fn publish_captured_fingerprints(
     cache: &store::FingerprintCacheEntry,
 ) -> Result<(), super::stages::FingerprintRunOutcome> {
     let publication = cache.prepare().and_then(|prepared| {
-        super::markers::observe_rows(std::slice::from_ref(&unit.row)).and_then(|()| {
-            mgr.store.library_write(|store| {
-                super::markers::validate_active_unit(store, unit)?;
-                super::markers::validate_publication_rows(store, std::slice::from_ref(&unit.row))
+        crate::fingerprint_job::source::observe_source_distinguishing_unavailable(&unit.row)
+            .map_err(crate::store::StoreError::Missing)
+            .and_then(|()| {
+                let selected = mgr.selected_audio_for_unit(unit);
+                let expected_profile = crate::fingerprint_job::capture_profile_key(
+                    &crate::fingerprint_job::profile_for_source(
+                        cache.intro.metrics.source_facts.as_ref(),
+                    ),
+                );
+                mgr.store.library_write(|store| {
+                    super::markers::validate_active_unit(store, unit)?;
+                    let current_source = crate::fingerprint_job::source_for_connection(
+                        store,
+                        &unit.row.file,
+                        selected,
+                    );
+                    let current_profile = crate::fingerprint_job::capture_profile_key(
+                        &crate::fingerprint_job::profile_for_source(current_source.as_ref()),
+                    );
+                    if current_profile != expected_profile {
+                        return Err(store::StoreError::Protected(
+                            "capture source profile changed before commit".into(),
+                        ));
+                    }
+                    super::markers::validate_publication_rows(
+                        store,
+                        std::slice::from_ref(&unit.row),
+                    )
                     .and_then(|()| {
                         store.put_fingerprint_cache_checked(
                             ledger_id,
@@ -385,16 +447,23 @@ fn publish_captured_fingerprints(
                             &prepared,
                         )
                     })
+                })
             })
-        })
     });
     if let Err(error) = publication {
-        if matches!(&error, crate::store::StoreError::Missing(reason) if crate::fingerprint_job::source::is_file_deleted(reason))
-        {
-            mgr.cancel_unit(unit, "file_deleted");
-            return Err(super::stages::FingerprintRunOutcome::Cancelled {
-                reason: "file_deleted".into(),
-            });
+        if let crate::store::StoreError::Missing(reason) = &error {
+            if crate::fingerprint_job::source::is_source_unavailable(reason) {
+                mgr.cancel_unit_or_rearm_auto(unit, "source_unavailable");
+                return Err(super::stages::FingerprintRunOutcome::Cancelled {
+                    reason: "source_unavailable".into(),
+                });
+            }
+            if crate::fingerprint_job::source::is_file_deleted(reason) {
+                mgr.cancel_unit(unit, "file_deleted");
+                return Err(super::stages::FingerprintRunOutcome::Cancelled {
+                    reason: "file_deleted".into(),
+                });
+            }
         }
         tracing::error!(%error, ledger_id, "【声纹】版本化指纹缓存持久化失败");
         if super::store_access::is_busy(&error) {
@@ -415,6 +484,7 @@ pub(super) fn publish_probe_tracks(
     source_version: &str,
     tracks: &library::Tracks,
     duration_ms: Option<i64>,
+    now_ms: i64,
 ) -> Result<bool, crate::store::StoreError> {
     let expected = unit.row.file.version.clone();
     if expected.source_version != source_version {
@@ -458,58 +528,5 @@ pub(super) fn publish_probe_tracks(
         duration_ms,
         details: Some(&details),
     };
-    store.publish_probe_result(unit.row.file.file_id, &publication, now_ms())
-}
-
-fn log_fingerprint_outcome(
-    unit: &ProbeUnit,
-    started_at: Instant,
-    outcome: &super::stages::FingerprintRunOutcome,
-) {
-    let job_id = unit.job_id.clone();
-    match outcome {
-        super::stages::FingerprintRunOutcome::Complete => {
-            tracing::info!(
-                job_id = ?job_id,
-                media_id = %unit.row.file.media_id,
-                ledger_id = %unit.row.file.file_id,
-                elapsed_ms = started_at.elapsed().as_millis() as u64,
-                "【声纹】低优先级声纹处理完成"
-            );
-        }
-        super::stages::FingerprintRunOutcome::Partial { .. } => {
-            tracing::info!(
-                job_id = ?job_id,
-                media_id = %unit.row.file.media_id,
-                ledger_id = %unit.row.file.file_id,
-                elapsed_ms = started_at.elapsed().as_millis() as u64,
-                "【声纹】低优先级声纹部分处理完成（片头就绪，片尾待重试）"
-            );
-        }
-        super::stages::FingerprintRunOutcome::Failed { error, .. } => {
-            tracing::info!(
-                job_id = ?job_id,
-                media_id = %unit.row.file.media_id,
-                ledger_id = %unit.row.file.file_id,
-                error = %error,
-                elapsed_ms = started_at.elapsed().as_millis() as u64,
-                "【声纹】后台声纹处理失败；已提取的媒体信息仍保留"
-            );
-        }
-        super::stages::FingerprintRunOutcome::Uncertain { reason } => {
-            tracing::info!(reason, file_id = %unit.row.file.file_id, "声纹候选未决，保留当前版本标记，等待新证据或显式刷新");
-        }
-        super::stages::FingerprintRunOutcome::Retry => {
-            tracing::warn!(job_id = ?job_id, "声纹写入繁忙，保留持久单元等待重试");
-        }
-        super::stages::FingerprintRunOutcome::Cancelled { reason } => {
-            tracing::info!(
-                job_id = ?job_id,
-                media_id = %unit.row.file.media_id,
-                ledger_id = %unit.row.file.file_id,
-                reason = %reason,
-                "【声纹】声纹处理已取消"
-            );
-        }
-    }
+    store.publish_probe_result_for_unit(unit.job_id.as_deref(), &unit.row, &publication, now_ms)
 }

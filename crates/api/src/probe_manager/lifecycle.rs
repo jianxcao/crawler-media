@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use super::synthetic_coverage;
 use super::{ProbeManager, ProbeUnit, now_ms, single_episode, timings};
-use domain::MediaId;
 
 impl ProbeManager {
     pub(super) fn reconcile_marker_refresh_after_retirement(
@@ -23,7 +22,7 @@ impl ProbeManager {
         let Some(participants) = self.store.probe_analysis_job_participants(job_id)? else {
             return Ok(());
         };
-        if self.background_is_paused() {
+        if self.fingerprint_dispatch_paused() {
             let job_exempt = self.is_job_paused_exempt(job_id);
             let promoted_survivor = participants
                 .iter()
@@ -36,7 +35,11 @@ impl ProbeManager {
                 let Some(lid) = promoted_survivor else {
                     return Ok(());
                 };
-                self.mark_unit_paused_exempt(job_id.to_string(), lid);
+                self.mark_unit_paused_exempt(
+                    job_id.to_string(),
+                    lid,
+                    super::pause_exemptions::PauseQueueKind::Fingerprint,
+                );
             }
         }
         super::analysis::observe_dirty_participants(self, &participants)?;
@@ -46,13 +49,18 @@ impl ProbeManager {
 
     pub(super) fn purge_cancelled_seen_inner(&self, file_ids: &[String], global_cancel: bool) {
         if global_cancel {
-            self.analysis_schedule.lock().clear_unstarted();
-            self.drain_buffered_dispatch();
+            // Clearing the metadata queue must never clear analysis or drain the
+            // independent fingerprint dispatch channel.
+            self.drain_metadata_dispatch();
         }
         self.prune_exemptions_and_reconcile_promoted_from_store();
         self.reconcile_terminal_active_timings();
         self.evict_inactive_seen_for_files(file_ids);
-        if !self.background_is_paused() || self.has_paused_exempt_work() {
+        self.metadata_completed.notify_waiters();
+        if !self.background_is_paused()
+            || !self.fingerprint_dispatch_paused()
+            || self.has_paused_exempt_work()
+        {
             self.wake.notify_waiters();
         }
     }
@@ -174,9 +182,11 @@ impl ProbeManager {
                 self.remove_seen_if_job(ledger_id, &unit.job_id);
             }
         }
+        self.metadata_completed.notify_waiters();
         for job_id in affected_refresh_jobs {
             self.reconcile_marker_refresh_after_retirement(&job_id)?;
         }
+        self.wake_ready_deferred_seasons();
         Ok(())
     }
 
@@ -195,15 +205,6 @@ impl ProbeManager {
     /// True only while this ledger sits in the in-memory dispatch window.
     pub fn holds_dispatch_id(&self, ledger_id: &str) -> bool {
         self.has_seen(ledger_id)
-    }
-
-    pub(crate) fn marker_refresh_job(
-        &self,
-        media_id: MediaId,
-        season: u32,
-    ) -> Result<Option<crate::store::ProbeJob>, crate::store::StoreError> {
-        self.store
-            .latest_marker_refresh_for_season(&media_id.to_string(), season)
     }
 
     #[cfg(test)]
@@ -228,7 +229,7 @@ impl ProbeManager {
 
     #[cfg(test)]
     pub(crate) fn take_fingerprint_for_test(&self) -> Option<ProbeUnit> {
-        let (id, _work) = self.fingerprint_rx.lock().as_mut()?.try_recv().ok()?;
+        let (id, _work) = self.fingerprint_queue.lock().pop_front()?;
         if let Some((unit, _)) = self.load_dispatch_unit_inner(&id, false) {
             return Some(unit);
         }
@@ -246,11 +247,7 @@ impl ProbeManager {
 
     #[cfg(test)]
     pub(crate) fn has_fingerprint_queued_for_test(&self) -> bool {
-        self.fingerprint_rx
-            .lock()
-            .as_mut()
-            .and_then(|rx| rx.try_recv().ok().map(|(id, _)| id))
-            .is_some()
+        !self.fingerprint_queue.lock().is_empty()
     }
 
     pub(super) fn finish(&self, unit: &ProbeUnit, succeeded: bool) {
@@ -296,6 +293,122 @@ impl ProbeManager {
         if persisted && status == "failed" {
             self.mark_failed(&ledger_id);
         }
+        if persisted {
+            self.maybe_wake_deferred_season_analysis(unit);
+        }
+    }
+
+    pub(super) fn wake_ready_deferred_seasons(&self) {
+        if self.fingerprint_dispatch_paused() {
+            return;
+        }
+        let after = self.deferred_cursor.lock().clone();
+        match self.store.requeue_deferred_season_page(after.as_deref()) {
+            Ok((woken, next)) => {
+                {
+                    let mut cursor = self.deferred_cursor.lock();
+                    if *cursor == after {
+                        *cursor = next;
+                    }
+                }
+                if woken.is_empty() {
+                    return;
+                }
+                let dirty_at = self.clock.lock().now_ms();
+                for (media_id, season) in woken {
+                    if let Err(error) = super::analysis::observe_dirty(
+                        self,
+                        super::season_schedule::SeasonKey { media_id, season },
+                        dirty_at,
+                    ) {
+                        tracing::warn!(%error, %media_id, season, "唤醒延迟同季分析失败");
+                    }
+                }
+                self.wake.notify_waiters();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "扫描延迟同季分析单元失败");
+            }
+        }
+    }
+
+    pub(super) fn maybe_wake_deferred_season_analysis(&self, unit: &ProbeUnit) {
+        if unit.kind != domain::MediaKind::Tv || self.fingerprint_dispatch_paused() {
+            return;
+        }
+        let Ok((season, _)) = super::require_episode_coordinates(&unit.row) else {
+            return;
+        };
+        match self
+            .store
+            .requeue_deferred_season_analysis(unit.row.file.media_id, season)
+        {
+            Ok(requeued) if requeued > 0 => {
+                let dirty_at = self.clock.lock().now_ms();
+                if let Err(error) = super::analysis::observe_dirty(
+                    self,
+                    super::season_schedule::SeasonKey {
+                        media_id: unit.row.file.media_id,
+                        season,
+                    },
+                    dirty_at,
+                ) {
+                    tracing::warn!(
+                        %error,
+                        media_id = %unit.row.file.media_id,
+                        season,
+                        "唤醒已重排的延迟同季分析失败"
+                    );
+                }
+                self.wake.notify_waiters();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    media_id = %unit.row.file.media_id,
+                    season,
+                    "重排因同季采集延迟的分析单元失败"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn cancel_unit_or_rearm_auto(&self, unit: &ProbeUnit, reason: &str) {
+        let ledger_id = unit.row.file.file_id.to_string();
+        let Some(job_id) = unit.job_id.as_deref() else {
+            self.remove_seen_any(&ledger_id);
+            return;
+        };
+        let now = self.clock.lock().now_ms();
+        let retry_at_ms = now.saturating_add(5_000);
+        let result = self.store.library_write(|store| {
+            store.cancel_unit_and_rearm_auto_in_tx(job_id, &unit.row, reason, retry_at_ms, now)
+        });
+        match result {
+            Ok((Some(job), rearmed)) => {
+                self.unmark_unit_paused_exempt(job_id, &ledger_id);
+                self.unmark_unit_promoted(job_id, &ledger_id);
+                self.remove_seen_if_job(&ledger_id, job_id);
+                if !job.is_active() {
+                    self.unmark_job_paused_exempt(job_id);
+                    timings::log_terminal_job(&self.store_access(), &self.timings, &job);
+                }
+                tracing::info!(
+                    job_id,
+                    ledger_id,
+                    reason,
+                    rearmed,
+                    status = %job.status,
+                    "【媒体探测】源文件暂时离线，自动声纹单元已取消"
+                );
+                self.maybe_wake_deferred_season_analysis(unit);
+            }
+            Ok((None, _)) => self.cancel_unit(unit, reason),
+            Err(error) => {
+                tracing::error!(%error, job_id, ledger_id, "源文件离线后取消并重排自动声纹失败");
+            }
+        }
     }
 
     pub(crate) fn cancel_unit(&self, unit: &ProbeUnit, reason: &str) {
@@ -338,6 +451,7 @@ impl ProbeManager {
                 }
                 tracing::info!(job_id, ledger_id, reason, status = %job.status,
                     elapsed_ms = job.elapsed_ms(now_ms()), "【媒体探测】任务已取消");
+                self.maybe_wake_deferred_season_analysis(unit);
             }
             Ok(None) => tracing::error!(job_id, ledger_id, "取消时探测任务不存在"),
             Err(error) => tracing::error!(%error, job_id, ledger_id, "持久化探测任务取消状态失败"),

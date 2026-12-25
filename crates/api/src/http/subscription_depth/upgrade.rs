@@ -7,11 +7,19 @@ pub(crate) async fn run_upgrade(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
+    let reactivated_id = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let reactivated_slot = reactivated_id.clone();
     let blocking = state.clone();
-    crate::http::subscriptions::guarded_blocking(&blocking, move || {
-        upgrade_blocking(state, user_id, id, body)
+    let worker_state = state.clone();
+    let response = crate::http::subscriptions::guarded_blocking(&blocking, move || {
+        upgrade_blocking(worker_state, user_id, id, body, &reactivated_slot)
     })
-    .await
+    .await;
+    let reactivated = *reactivated_id.lock();
+    if let Some(sub_id) = reactivated {
+        crate::http::subscriptions::finish_reactivated_subscribe(&state, sub_id).await;
+    }
+    response
 }
 
 struct Snapshot {
@@ -22,6 +30,7 @@ struct Snapshot {
     history: std::collections::HashMap<(Option<u32>, Option<u32>), crate::store::WantedHistory>,
     target_score: i32,
     target_label: String,
+    reactivated: bool,
 }
 
 fn capture(
@@ -29,6 +38,7 @@ fn capture(
     id: &str,
     user: domain::UserId,
     body: axum::body::Bytes,
+    reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
 ) -> Result<Snapshot, Response> {
     crate::http::store_wait::with_foreground_store(state, |store| {
         state.require_writable()?;
@@ -75,8 +85,17 @@ fn capture(
             subscribe.wash_cut = true;
             dirty = true;
         }
+        let mut reactivated = false;
+        if subscribe.tracking_state == crate::completion::COMPLETED && subscribe.wash_cut {
+            subscribe.tracking_state = "active".into();
+            dirty = true;
+            reactivated = true;
+        }
         if dirty {
             store.update_subscribe(&subscribe).map_err(store_error)?;
+            if reactivated {
+                *reactivated_slot.lock() = Some(subscribe.id);
+            }
         }
         let (target_score, target_label) = wash_target(store, &subscribe);
         Ok(Snapshot {
@@ -91,6 +110,7 @@ fn capture(
             media,
             target_score,
             target_label,
+            reactivated,
         })
     })?
 }
@@ -100,6 +120,7 @@ fn upgrade_blocking(
     user: domain::UserId,
     id: String,
     body: axum::body::Bytes,
+    reactivated_slot: &parking_lot::Mutex<Option<domain::SubscribeId>>,
 ) -> Response {
     let (initial, _) = match resolve_subscribe(&state, &id, user) {
         Ok(pair) => pair,
@@ -116,7 +137,7 @@ fn upgrade_blocking(
             "订阅正在删除，无法修改",
         );
     }
-    let snapshot = match capture(&state, &id, user, body) {
+    let snapshot = match capture(&state, &id, user, body, reactivated_slot) {
         Ok(snapshot) => snapshot,
         Err(response) => return response,
     };
@@ -134,11 +155,20 @@ fn upgrade_blocking(
         {
             return response;
         }
-        if let Err(error) = crate::jobs_api::seed_subscribe_search(
-            &queue,
-            snapshot.subscribe.id,
-            Some(&snapshot.media.title),
-        ) {
+        let seed_res = if snapshot.reactivated {
+            crate::jobs_api::enable_and_seed_subscribe_search(
+                &queue,
+                &snapshot.subscribe,
+                Some(&snapshot.media.title),
+            )
+        } else {
+            crate::jobs_api::seed_subscribe_search(
+                &queue,
+                snapshot.subscribe.id,
+                Some(&snapshot.media.title),
+            )
+        };
+        if let Err(error) = seed_res {
             tracing::error!(%error, subscribe_id=%snapshot.subscribe.id, "Subscribe upgrade queue failed");
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -168,6 +198,7 @@ fn evaluate(snapshot: &Snapshot) -> Evaluation {
         history,
         target_score,
         target_label,
+        reactivated: _,
     } = snapshot;
     let mut units: Vec<Value> = Vec::new();
     let mut counts: std::collections::HashMap<&str, i64> = [

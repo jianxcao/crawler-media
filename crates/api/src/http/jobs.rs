@@ -117,6 +117,11 @@ fn run_job_blocking(state: &ApiState, id: JobDefId) -> Response {
     let Some(def) = defs.into_iter().find(|d| d.id == id) else {
         return err(StatusCode::NOT_FOUND, "job.missing", "任务不存在");
     };
+    // Plugin runs require the binding revision, validated input and a
+    // durable operation key. Never repurpose a scheduled child here.
+    if def.kind == jobs::JobKind::PluginTask {
+        return plugin_task_configuration_conflict();
+    }
     if !def.enabled {
         // 禁用任务不入队：显式 409，而不是 queued:true 却没入队（DB8 4.2）。
         return err(
@@ -212,6 +217,14 @@ pub(crate) async fn toggle_job(
     }
 }
 
+fn plugin_task_configuration_conflict() -> Response {
+    err(
+        StatusCode::CONFLICT,
+        "job.use_plugin_tasks",
+        "请通过插件设置运行该任务或更新启停和周期",
+    )
+}
+
 fn toggle_job_blocking(state: &ApiState, id: JobDefId, enabled: bool) -> Response {
     let queue = match state.jobs.acquire() {
         Ok(queue) => queue,
@@ -230,6 +243,9 @@ fn toggle_job_blocking(state: &ApiState, id: JobDefId, enabled: bool) -> Respons
     let Some(def) = defs.into_iter().find(|d| d.id == id) else {
         return err(StatusCode::NOT_FOUND, "job.missing", "任务不存在");
     };
+    if def.kind == jobs::JobKind::PluginTask {
+        return plugin_task_configuration_conflict();
+    }
     if let Err(error) = queue.set_def_enabled_by_id(def.id, enabled) {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -239,6 +255,19 @@ fn toggle_job_blocking(state: &ApiState, id: JobDefId, enabled: bool) -> Respons
     }
     if !enabled {
         let _ = queue.cancel_def_children(def.id);
+    }
+    let sync_global_catalog =
+        def.kind == jobs::JobKind::CatalogRefresh && def.scope == jobs::JobScope::Global;
+    drop(queue);
+    if sync_global_catalog {
+        use crate::scrape_store::ScrapeStoreExt;
+        let store = state.store.as_ref();
+        if let Ok(mut cfg) = store.get_scrape_config() {
+            cfg.setting.recent_refresh_enabled = Some(enabled);
+            if let Err(error) = store.save_scrape_config(&cfg.setting) {
+                tracing::warn!(%error, enabled, "同步目录元数据刷新开关到刮削设置失败");
+            }
+        }
     }
     ok(json!({ "id": def.id.to_string(), "enabled": enabled })).into_response()
 }
@@ -296,6 +325,9 @@ fn update_job_schedule_blocking(
     let Some(def) = defs.into_iter().find(|d| d.id == id) else {
         return err(StatusCode::NOT_FOUND, "job.missing", "任务不存在");
     };
+    if def.kind == jobs::JobKind::PluginTask {
+        return plugin_task_configuration_conflict();
+    }
 
     let new_schedule = match interval_secs {
         Some(secs) => {
@@ -364,6 +396,21 @@ fn cancel_job_blocking(state: &ApiState, id: JobDefId) -> Response {
         Ok(queue) => queue,
         Err(error) => return jobs_acquire_response(error),
     };
+    // Keep plugin schedules on their revisioned management surface. Cancelling
+    // just the next child leaves the definition enabled and can advance it.
+    match queue.def(id) {
+        Ok(Some(def)) if def.kind == jobs::JobKind::PluginTask => {
+            return plugin_task_configuration_conflict();
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "job.cancel_failed",
+                &error.to_string(),
+            );
+        }
+    }
     match queue.cancel_def_children(id) {
         Ok(count) => ok(json!({ "cancelled": count })).into_response(),
         Err(error) => err(

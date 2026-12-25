@@ -260,6 +260,7 @@ pub fn analysis_job(s: &retry::ProbeScenario, mode: &str, refresh: bool) -> Stri
             analysis_policy_json: serde_json::to_string(&policy).unwrap(),
             capture_context_key: cache_key(row),
             required_kinds: vec![],
+            selected_audio_index: None,
         };
         let prepared = s.store.prepare_probe_analysis(&request).unwrap();
         let prepared = if mode == "adaptive" {

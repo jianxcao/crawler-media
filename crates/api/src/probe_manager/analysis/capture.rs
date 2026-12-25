@@ -8,78 +8,130 @@ pub(in crate::probe_manager) struct CapturePlan {
     pub selected_samples: Vec<String>,
     pub policy: marker::SamplingPolicy,
     pub sampling_mode: String,
+    /// Original `marker_refresh` job ID that owns this capture plan, inherited
+    /// across retry jobs so reference episodes retain their explicit audio track.
+    #[serde(default)]
+    pub refresh_job_id: Option<String>,
 }
 
-pub(in crate::probe_manager) fn prepare_plan(
-    manager: &ProbeManager,
-    work: &super::super::probe::FingerprintWork,
-) -> Result<CapturePlan, store::StoreError> {
-    let unit = &work.unit;
-    if let Some(id) = &unit.job_id
-        && let Some(plan) = manager
-            .store
-            .active_probe_unit_for_ledger(&unit.row.file.file_id.to_string())?
-            .filter(|u| u.job_id == *id)
-            .and_then(|u| u.sampling_plan_json)
-    {
-        return CapturePlan::parse(&plan, work.media_duration_ms);
+enum CaptureAbort {
+    Deferred,
+    Exhausted,
+    OwnershipLost,
+    ReadWaitStopped,
+    StoreFailed {
+        message: String,
+    },
+    Cancelled(String),
+    BudgetExhausted(String),
+    SamplingLimit(String),
+    CaptureFailed {
+        failure: Box<marker::CaptureFailure>,
+        kind: marker::SegmentKind,
+        usable_intro: bool,
+    },
+    Other(String),
+}
+
+impl From<String> for CaptureAbort {
+    fn from(error: String) -> Self {
+        Self::Other(error)
     }
-    let config = manager.store.get_scrape_config()?;
-    let adaptive = config.effective.fingerprint_sampling_mode == "adaptive";
-    let default_policy = marker::SamplingPolicy::default();
-    let plan = CapturePlan {
-        searches: vec![],
-        selected_samples: vec![],
-        policy: marker::SamplingPolicy {
-            full_window_duration_secs: if adaptive {
-                default_policy.full_window_duration_secs
-            } else {
-                work.duration_secs
-            },
-            max_windows_per_kind: if adaptive { 3 } else { 2 },
-            ..default_policy
+}
+
+impl From<&str> for CaptureAbort {
+    fn from(error: &str) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+
+fn from_adaptive_error(
+    error: crate::fingerprint_job::adaptive::capture::AdaptiveCaptureError,
+    kind: marker::SegmentKind,
+) -> CaptureAbort {
+    use crate::fingerprint_job::adaptive::capture::AdaptiveCaptureError as E;
+    match error {
+        E::ReadWaitStopped => CaptureAbort::ReadWaitStopped,
+        E::StoreReadFailed { busy: true, .. } => CaptureAbort::ReadWaitStopped,
+        E::StoreReadFailed {
+            busy: false,
+            message,
+        } => CaptureAbort::StoreFailed { message },
+        E::Cancelled { message } => CaptureAbort::Cancelled(message),
+        E::BudgetExhausted(msg) => CaptureAbort::BudgetExhausted(msg),
+        E::SamplingLimit(msg) => CaptureAbort::SamplingLimit(msg),
+        E::CaptureFailed(failure) => CaptureAbort::CaptureFailed {
+            failure,
+            kind,
+            usable_intro: false,
         },
-        sampling_mode: config.effective.fingerprint_sampling_mode,
-    };
-    plan.validate(work.media_duration_ms)?;
-    if let Some(id) = &unit.job_id {
-        manager
-            .store
-            .pin_probe_job_sampling_plan(id, &serde_json::to_string(&plan)?)?;
+        E::Other(msg) => CaptureAbort::Other(msg),
     }
-    Ok(plan)
 }
 
 pub(in crate::probe_manager) async fn capture_target(
     manager: &ProbeManager,
     unit: &ProbeUnit,
     plan: &CapturePlan,
+    control: &marker::WorkControl,
 ) -> FingerprintRunOutcome {
-    match capture(manager, unit, plan).await {
+    match capture(manager, unit, plan, control).await {
         Ok(()) => FingerprintRunOutcome::Complete,
-        Err(error) if error == marker::media_read::READ_WAIT_STOPPED => {
-            FingerprintRunOutcome::Retry
+        Err(CaptureAbort::Deferred) => FingerprintRunOutcome::Cancelled {
+            reason: "capture_stage_deferred: retry backoff active".into(),
+        },
+        Err(CaptureAbort::Exhausted) => FingerprintRunOutcome::Cancelled {
+            reason: "capture_stage_exhausted: retry budget exhausted".into(),
+        },
+        Err(CaptureAbort::OwnershipLost) => FingerprintRunOutcome::Cancelled {
+            reason: "capture stage ownership lost".into(),
+        },
+        Err(CaptureAbort::ReadWaitStopped) => FingerprintRunOutcome::Retry,
+        Err(CaptureAbort::StoreFailed { message }) => FingerprintRunOutcome::Failed {
+            error_kind: "store_error".into(),
+            error: message,
+        },
+        Err(CaptureAbort::Cancelled(reason)) => FingerprintRunOutcome::Cancelled { reason },
+        Err(CaptureAbort::BudgetExhausted(error) | CaptureAbort::SamplingLimit(error)) => {
+            FingerprintRunOutcome::Partial {
+                error_kind: "sampling_limit".into(),
+                error,
+            }
         }
-        Err(error) if error.contains("file_deleted") => {
-            FingerprintRunOutcome::Cancelled { reason: error }
+        Err(CaptureAbort::CaptureFailed {
+            failure,
+            kind,
+            usable_intro,
+        }) => {
+            let error_kind = adaptive_failure_kind(&failure.kind).into();
+            let error = format!("Capture failed: {failure}");
+            if kind == marker::SegmentKind::Outro && usable_intro {
+                FingerprintRunOutcome::Partial { error_kind, error }
+            } else {
+                FingerprintRunOutcome::Failed { error_kind, error }
+            }
         }
-        Err(error) if error.contains("unit_time_mapping_unsupported") => {
+        Err(CaptureAbort::Other(error)) if error.contains("unit_time_mapping_unsupported") => {
             FingerprintRunOutcome::Failed {
                 error_kind: "unit_time_mapping_unsupported".into(),
                 error,
             }
         }
-        Err(error) => FingerprintRunOutcome::Partial {
-            error_kind: if error.contains("budget exhausted")
-                || error.starts_with("sampling_limit:")
-            {
-                "sampling_limit"
-            } else {
-                "network"
-            }
-            .into(),
+        Err(CaptureAbort::Other(error)) => FingerprintRunOutcome::Partial {
+            error_kind: "network".into(),
             error,
         },
+    }
+}
+
+fn adaptive_failure_kind(kind: &marker::CaptureFailureKind) -> &'static str {
+    match kind {
+        marker::CaptureFailureKind::Io => "network",
+        marker::CaptureFailureKind::Timeout => "timeout",
+        marker::CaptureFailureKind::EmptyAudio => "empty_audio",
+        marker::CaptureFailureKind::InvalidWindow => "invalid_window",
+        marker::CaptureFailureKind::Decode => "decode",
+        marker::CaptureFailureKind::Cancelled => "cancelled",
     }
 }
 
@@ -87,7 +139,8 @@ async fn capture(
     manager: &ProbeManager,
     unit: &ProbeUnit,
     plan: &CapturePlan,
-) -> Result<(), String> {
+    control: &marker::WorkControl,
+) -> Result<(), CaptureAbort> {
     let job_id = unit.job_id.clone().ok_or("capture job missing")?;
     let policy = plan.policy.clone();
     let season = super::super::require_episode_coordinates(&unit.row)
@@ -103,12 +156,19 @@ async fn capture(
         None,
     )
     .map_err(|e| e.to_string())?;
-    let duration = metadata_duration(manager, &unit.row).map_err(|e| e.to_string())?;
-    let source = manager.capture_source(&unit.row.file);
+    let duration = metadata_duration(manager, &unit.row).map_err(store_abort)?;
+    let selected_audio = manager.selected_audio_for_unit(unit);
+    let source = crate::fingerprint_job::try_source_for_file_selected(
+        &manager.store,
+        &unit.row.file,
+        selected_audio,
+    )
+    .map_err(store_abort)?;
     let (gate, _leases) = super::super::progress::MetadataPriorityGate::for_rows(
         manager,
         std::slice::from_ref(unit),
     )?;
+    let gate = gate.with_unit_control(unit.row.file.file_id.to_string(), control.clone());
     let context = AdaptiveCaptureContext {
         store: manager.store_access(),
         matcher: manager.fingerprint_engine.clone(),
@@ -138,16 +198,89 @@ async fn capture(
             CapturePolicy::Recapture
         },
         templates,
-        cost_summary: Default::default(),
+        cost_summary: load_source_cost_summary(manager, unit.row.file.media_id, season),
     };
-    let stage_key = crate::fingerprint_job::key_for_file(
+    let stage_key = crate::fingerprint_job::key_for_file_selected(
         &manager.store,
         &unit.row.file,
         policy.full_window_duration_secs,
         duration,
+        source.as_ref().map(|s| s.audio_stream_index),
     );
-    capture_pending(manager, unit, plan, &context, &request, &stage_key).await
+    capture_pending(
+        manager,
+        unit,
+        plan,
+        &context,
+        &request,
+        &stage_key,
+        selected_audio,
+    )
+    .await
 }
+
+fn load_source_cost_summary(
+    manager: &ProbeManager,
+    media_id: domain::MediaId,
+    season: u32,
+) -> marker::adaptive::SourceCostSummary {
+    let Ok(attempts) = manager
+        .store
+        .list_season_fingerprint_attempts(media_id, season, 48)
+    else {
+        return Default::default();
+    };
+    observations_to_cost_summary(&attempts)
+}
+
+fn observations_to_cost_summary(
+    attempts: &[store::StoredFingerprintAttempt],
+) -> marker::adaptive::SourceCostSummary {
+    let mut observations = Vec::with_capacity(attempts.len());
+    for attempt in attempts {
+        let succeeded = attempt.status == "succeeded";
+        if !succeeded && attempt.status != "failed" {
+            continue;
+        }
+        let window_duration_ms = (attempt.window_end_ms - attempt.window_start_ms).max(0);
+        let parsed = serde_json::from_str::<marker::CaptureMetrics>(&attempt.metrics_json).ok();
+        let fallback_elapsed = attempt
+            .finished_at_ms
+            .map(|fin| fin.saturating_sub(attempt.started_at_ms).max(0) as u64)
+            .unwrap_or(0);
+        let raw_elapsed = parsed
+            .as_ref()
+            .map(|m| m.elapsed_ms)
+            .filter(|&e| e > 0)
+            .unwrap_or(fallback_elapsed);
+        let capture_process_ms = if succeeded {
+            parsed.as_ref().and_then(|m| m.capture_process_ms)
+        } else {
+            None
+        };
+        let time_to_first_pcm_ms = if succeeded {
+            parsed.as_ref().and_then(|m| m.time_to_first_pcm_ms)
+        } else {
+            None
+        };
+        observations.push(marker::adaptive::AttemptCostObservation {
+            phase: attempt.phase.clone(),
+            succeeded,
+            window_duration_ms,
+            elapsed_ms: raw_elapsed,
+            capture_process_ms,
+            time_to_first_pcm_ms,
+            group_key: Some(format!(
+                "{}:{}:{}",
+                attempt.job_id, attempt.ledger_id, attempt.kind
+            )),
+        });
+    }
+    marker::adaptive::SourceCostSummary::from_observations(&observations)
+}
+
+#[path = "capture_pending.rs"]
+mod pending;
 
 async fn capture_pending(
     manager: &ProbeManager,
@@ -156,79 +289,115 @@ async fn capture_pending(
     context: &AdaptiveCaptureContext,
     request: &EpisodeCaptureRequest,
     stage_key: &str,
-) -> Result<(), String> {
-    let job_id = &request.job_id;
-    let policy = &request.policy;
+    selected_audio: Option<u32>,
+) -> Result<(), CaptureAbort> {
+    let ledger_id = unit.row.file.file_id.to_string();
     let mut captured_plan = plan.clone();
     initialize_searches(unit, request, &mut captured_plan)?;
     for index in 0..captured_plan.searches.len() {
-        let Some(window) = captured_plan.searches[index].pending.clone() else {
+        let Some(item) = pending::reserve_pending_window(
+            manager,
+            unit,
+            request,
+            &mut captured_plan,
+            index,
+            &ledger_id,
+        )?
+        else {
             continue;
         };
-        let kind = captured_plan.searches[index].kind;
-        let receipts = manager
-            .store
-            .list_fingerprint_attempts_for_job(&job_id)
-            .map_err(|e| e.to_string())?;
-        let search = &mut captured_plan.searches[index];
-        for receipt in receipts.iter().filter(|a| {
-            a.ledger_id == unit.row.file.file_id.to_string()
-                && a.kind == super::intro_search::name(kind)
-        }) {
-            search.record(marker::SampleWindow::new(
-                receipt.window_start_ms,
-                receipt.window_end_ms,
-            ));
-        }
-        if !search.windows.contains(&window) && search.windows.len() >= policy.max_windows_per_kind
-        {
-            search.pending = None;
-            search.terminal_reason =
-                Some("sampling_limit: distinct window budget exhausted".into());
-            persist(manager, unit, &captured_plan)?;
+        let Some(sample) = pending::execute_reserved_window(
+            manager,
+            unit,
+            context,
+            request,
+            &mut captured_plan,
+            index,
+            &item,
+            stage_key,
+            selected_audio,
+        )
+        .await?
+        else {
             continue;
-        }
-        let reserved = !search.windows.contains(&window);
-        search.record(window.clone());
-        persist(manager, unit, &captured_plan)?;
-        let sample =
-            match capture_kind(manager, &context, &request, kind, &window, &stage_key).await {
-                Ok(sample) => sample,
-                Err(error)
-                    if error.contains("budget exhausted")
-                        && !captured_plan.selected_samples.is_empty() =>
-                {
-                    let search = &mut captured_plan.searches[index];
-                    search.pending = None;
-                    search.terminal_reason = Some(format!("sampling_limit: {error}"));
-                    persist(manager, unit, &captured_plan)?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-        let search = &mut captured_plan.searches[index];
-        // A cache hit has its own actual geometry. A request that did no physical
-        // work does not consume an additional off-book or duplicate window slot.
-        if reserved && sample.capture.window != window {
-            search.windows.retain(|old| old != &window);
-        }
-        if !search.windows.contains(&sample.capture.window)
-            && search.windows.len() >= policy.max_windows_per_kind
-        {
-            search.pending = None;
-            search.terminal_reason =
-                Some("sampling_limit: actual cached geometry exceeds window budget".into());
-            persist(manager, unit, &captured_plan)?;
-            continue;
-        }
-        search.record(sample.capture.window.clone());
-        search.pending = None;
-        if !captured_plan.selected_samples.contains(&sample.sample_id) {
-            captured_plan.selected_samples.push(sample.sample_id);
-        }
-        persist(manager, unit, &captured_plan)?;
+        };
+        pending::commit_captured_sample(manager, unit, &mut captured_plan, index, &item, sample)?;
+    }
+    if captured_plan.selected_samples.is_empty()
+        && captured_plan
+            .searches
+            .iter()
+            .all(|s| s.pending.is_none() && !s.deferred_for_siblings)
+        && let Some(reason) = captured_plan
+            .searches
+            .iter()
+            .filter_map(|s| s.terminal_reason.as_deref())
+            .find(|reason| reason.starts_with("sampling_limit:"))
+    {
+        return Err(CaptureAbort::BudgetExhausted(reason.to_owned()));
     }
     Ok(())
+}
+
+fn has_usable_intro(
+    manager: &ProbeManager,
+    request: &EpisodeCaptureRequest,
+    plan: &CapturePlan,
+) -> bool {
+    let ledger_id = request.row.file.file_id.to_string();
+    let expected_source = crate::fingerprint_job::source_for_file_selected(
+        &manager.store,
+        &request.row.file,
+        request.audio_stream_index,
+    );
+    let Some(expected_source) = expected_source else {
+        return false;
+    };
+    plan.selected_samples.iter().any(|sample_id| {
+        let Ok(Some(sample)) = manager.store.fingerprint_sample_by_id(sample_id) else {
+            return false;
+        };
+        if sample.ledger_id != ledger_id
+            || sample.kind != "intro"
+            || sample.source_version != request.source_version
+            || sample.capture_profile_key != request.capture_profile_key
+        {
+            return false;
+        }
+        let window = marker::SampleWindow::new(sample.window_start_ms, sample.window_end_ms);
+        if !crate::fingerprint_job::adaptive::valid_adaptive_window(
+            &window,
+            marker::SegmentKind::Intro,
+            request.media_duration_ms,
+        ) {
+            return false;
+        }
+        let capture = crate::fingerprint_job::adaptive::stored_sample_to_evidence(
+            &sample,
+            0,
+            marker::SegmentKind::Intro,
+            request.media_duration_ms,
+        )
+        .capture;
+        crate::fingerprint_job::reusable_capture(
+            &capture,
+            &request.capture_profile_key,
+            &window,
+            Some(&expected_source),
+        )
+    })
+}
+
+fn distinct_window_count(
+    raw_attempts: &[marker::SampleWindow],
+    plan_windows: &[marker::SampleWindow],
+) -> usize {
+    raw_attempts
+        .iter()
+        .chain(plan_windows.iter())
+        .map(|w| (w.start_ms, w.end_ms))
+        .collect::<std::collections::HashSet<_>>()
+        .len()
 }
 
 fn initialize_searches(
@@ -240,7 +409,12 @@ fn initialize_searches(
     let policy = &request.policy;
     if plan.searches.is_empty() {
         for kind in [marker::SegmentKind::Intro, marker::SegmentKind::Outro] {
-            if kind == marker::SegmentKind::Outro && duration.is_none() {
+            if kind == marker::SegmentKind::Outro
+                && !crate::fingerprint_job::outro_expected(
+                    duration,
+                    policy.full_window_duration_secs,
+                )
+            {
                 continue;
             }
             let descriptor = marker::adaptive::EpisodeDescriptor {
@@ -258,12 +432,12 @@ fn initialize_searches(
                 &policy,
                 &request.cost_summary,
             );
-            let window = match decision {
-                marker::adaptive::WindowDecision::Full { window, .. }
-                | marker::adaptive::WindowDecision::Verify { window, .. } => window,
+            let (window, phase) = match decision {
+                marker::adaptive::WindowDecision::Full { window, .. } => (window, "full_window"),
+                marker::adaptive::WindowDecision::Verify { window, .. } => (window, "fast_verify"),
             };
             plan.searches
-                .push(super::intro_search::KindSearch::new(kind, window));
+                .push(super::intro_search::KindSearch::new(kind, window, phase));
         }
     }
     Ok(())
@@ -285,15 +459,21 @@ fn persist(manager: &ProbeManager, unit: &ProbeUnit, plan: &CapturePlan) -> Resu
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn capture_kind(
     manager: &ProbeManager,
     context: &AdaptiveCaptureContext,
     request: &EpisodeCaptureRequest,
-    kind: marker::SegmentKind,
+    plan: &CapturePlan,
+    search_index: usize,
     window: &marker::SampleWindow,
+    phase: &str,
     stage_key: &str,
-) -> Result<marker::EpisodeEvidence, String> {
+    selected_audio: Option<u32>,
+) -> Result<marker::EpisodeEvidence, CaptureAbort> {
+    let search = &plan.searches[search_index];
     let job_id = &request.job_id;
+    let kind = search.kind;
     let duration = request.media_duration_ms;
     let descriptor = marker::adaptive::EpisodeDescriptor {
         ledger_id: request.row.file.file_id.to_string(),
@@ -313,55 +493,145 @@ async fn capture_kind(
         },
     };
     let now = manager.clock.lock().now_ms();
-    manager
+    let claim = manager
         .store
         .library_write(|db| {
-            db.adopt_probe_context(&descriptor.ledger_id, &stage_key)?;
-            if !db.claim_admitted_capture_stage(&key, &job_id, now)? {
-                return Err(store::StoreError::Protected(
-                    "capture stage ownership lost".into(),
-                ));
-            }
-            Ok(())
+            db.adopt_probe_context(&descriptor.ledger_id, stage_key)?;
+            db.claim_admitted_capture_stage(&key, job_id, now)
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CaptureAbort::Other(e.to_string()))?;
+    match claim {
+        store::CaptureStageClaim::Claimed => {}
+        store::CaptureStageClaim::Deferred => return Err(CaptureAbort::Deferred),
+        store::CaptureStageClaim::Exhausted => return Err(CaptureAbort::Exhausted),
+        store::CaptureStageClaim::OwnershipLost => return Err(CaptureAbort::OwnershipLost),
+    }
     let mut attempts = manager
         .store
-        .list_fingerprint_attempts_for_job(job_id)
+        .fingerprint_attempt_windows_for_target(
+            job_id,
+            &descriptor.ledger_id,
+            super::intro_search::name(kind),
+        )
         .map_err(|e| e.to_string())?
-        .iter()
-        .filter(|a| {
-            a.ledger_id == descriptor.ledger_id && a.kind == super::intro_search::name(kind)
-        })
-        .count();
+        .len()
+        .saturating_add(search.prior_attempts);
     let result = crate::fingerprint_job::adaptive::capture::capture_bounded_sample(
-        &context,
-        &request,
+        context,
+        request,
         kind,
-        &window,
+        window,
+        phase,
         &mut attempts,
     )
     .await;
-    if matches!(&result, Err(error) if error == marker::media_read::READ_WAIT_STOPPED) {
-        return result;
+    if matches!(
+        &result,
+        Err(crate::fingerprint_job::adaptive::capture::AdaptiveCaptureError::ReadWaitStopped)
+            | Err(
+                crate::fingerprint_job::adaptive::capture::AdaptiveCaptureError::StoreReadFailed {
+                    busy: true,
+                    ..
+                }
+            )
+    ) {
+        return Err(CaptureAbort::ReadWaitStopped);
     }
-    let completion = match &result {
-        Ok(_) => store::ProbeStageCompletion::Succeeded,
-        Err(error) if error.contains("budget exhausted") => {
-            store::ProbeStageCompletion::NotApplicable
-        }
-        Err(error) => store::ProbeStageCompletion::Failed {
-            error_kind: "network".into(),
-            error: error.clone(),
-        },
-    };
+    let (completion, retry_target) = adaptive_completion_and_target(
+        request,
+        plan,
+        window,
+        phase,
+        attempts,
+        selected_audio,
+        &result,
+    )?;
+    let completed_window = result
+        .as_ref()
+        .ok()
+        .map(|sample| (sample.capture.window.start_ms, sample.capture.window.end_ms));
     let now = manager.clock.lock().now_ms();
     let finished = manager
         .store
-        .finish_probe_stage(&key, &job_id, &completion, now)
+        .finish_probe_stage_with_target(
+            &key,
+            job_id,
+            &completion,
+            retry_target.as_ref(),
+            completed_window,
+            now,
+        )
         .map_err(|e| e.to_string())?;
-    if !finished {
-        return Err("capture stage ownership lost".into());
+    if !finished && result.is_ok() {
+        return Err(CaptureAbort::OwnershipLost);
     }
-    result
+    result.map_err(|error| from_adaptive_error(error, kind))
 }
+
+fn adaptive_completion_and_target(
+    request: &EpisodeCaptureRequest,
+    plan: &CapturePlan,
+    window: &marker::SampleWindow,
+    phase: &str,
+    attempts: usize,
+    selected_audio: Option<u32>,
+    result: &Result<
+        marker::EpisodeEvidence,
+        crate::fingerprint_job::adaptive::capture::AdaptiveCaptureError,
+    >,
+) -> Result<(store::ProbeStageCompletion, Option<store::ProbeRetryTarget>), CaptureAbort> {
+    use crate::fingerprint_job::adaptive::capture::AdaptiveCaptureError as E;
+    let completion = match result {
+        Ok(_) => store::ProbeStageCompletion::Succeeded,
+        Err(E::BudgetExhausted(msg)) => store::ProbeStageCompletion::NotApplicable {
+            error_kind: Some("sampling_limit".into()),
+            error: Some(msg.clone()),
+        },
+        Err(E::Cancelled { message }) => store::ProbeStageCompletion::Cancelled {
+            reason: message.clone(),
+        },
+        Err(E::StoreReadFailed { message, .. }) => store::ProbeStageCompletion::Failed {
+            error_kind: "store_error".into(),
+            error: message.clone(),
+        },
+        Err(E::CaptureFailed(failure)) => store::ProbeStageCompletion::Failed {
+            error_kind: adaptive_failure_kind(&failure.kind).into(),
+            error: format!("Capture failed: {failure}"),
+        },
+        Err(error) => store::ProbeStageCompletion::Failed {
+            error_kind: "network".into(),
+            error: error.to_string(),
+        },
+    };
+    let retry_target = if matches!(completion, store::ProbeStageCompletion::Failed { .. }) {
+        let sampling_plan_json = serde_json::to_string(plan).map_err(|e| e.to_string())?;
+        Some(store::ProbeRetryTarget {
+            window_start_ms: window.start_ms,
+            window_end_ms: window.end_ms,
+            source_profile_key: request.capture_profile_key.clone(),
+            sampling_mode: plan.sampling_mode.clone(),
+            phase: phase.to_string(),
+            sampling_plan_json,
+            origin_job_id: Some(request.job_id.clone()),
+            prior_attempts: attempts,
+            selected_audio_index: selected_audio,
+        })
+    } else {
+        None
+    };
+    Ok((completion, retry_target))
+}
+
+fn store_abort(error: store::StoreError) -> CaptureAbort {
+    if super::super::store_access::is_busy(&error) {
+        CaptureAbort::ReadWaitStopped
+    } else {
+        CaptureAbort::StoreFailed {
+            message: error.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "capture_tests.rs"]
+mod tests;

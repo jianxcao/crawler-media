@@ -68,8 +68,10 @@ pub(crate) fn attach_video_artwork(
 
         // 背景图去重：按实际目标路径（fanart.jpg）分别跟踪完成状态
         // （Season* 目录的背景图写到上级目录，不等于视频父目录）；
-        // 首个候选失败且目标仍缺失时，允许后续候选重试。
-        if let Some(target) = crate::poster_fetch::backdrop_target(path) {
+        // 无 TMDB ID 时不重复尝试目录背景图，避免每文件刷出无意义告警。
+        if media.tmdb_id.is_some()
+            && let Some(target) = crate::poster_fetch::backdrop_target(path)
+        {
             if !backdrop_completed_targets.contains(&target) {
                 let outcome = crate::poster_fetch::attach_backdrop_outcome(state, &media, path);
                 match outcome {

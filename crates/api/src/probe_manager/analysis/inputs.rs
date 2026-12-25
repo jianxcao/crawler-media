@@ -16,23 +16,27 @@ pub(super) fn load_inputs(
     for file in files {
         let id = file.participant.dispatch().ledger_id.clone();
         observed.push(file.participant.clone());
-        let selected = if anchor.context().sampling_mode == "adaptive" {
-            adaptive_evidence(manager, &file)?
+        let (selected, guard_ids) = if anchor.context().sampling_mode == "adaptive" {
+            let evidence = adaptive_evidence(&file)?;
+            let ids = evidence
+                .iter()
+                .chain(templates.references.values().filter(|e| e.ledger_id == id))
+                .map(|e| e.sample_id.clone())
+                .collect::<Vec<_>>();
+            (evidence, ids)
         } else {
-            full_evidence(manager, &file)?
+            let preferred_job = (file.participant.dispatch().ledger_id
+                == anchor.dispatch().ledger_id)
+                .then_some(anchor.dispatch().job_id.as_str());
+            full_evidence(&file, preferred_job)?
         };
         if selected.is_empty() {
             continue;
         }
         let reference = if anchor.context().sampling_mode == "adaptive" {
-            let ids = selected
-                .iter()
-                .chain(templates.references.values().filter(|e| e.ledger_id == id))
-                .map(|e| e.sample_id.clone())
-                .collect::<Vec<_>>();
-            file.participant.select_samples(&ids)?
+            file.participant.select_samples(&guard_ids)?
         } else {
-            file.participant
+            file.participant.select_evidence(&guard_ids)?
         };
         evidence.extend(selected);
         references.push(reference);
@@ -89,15 +93,8 @@ fn observed_rows(
     Ok(rows)
 }
 
-fn source(
-    manager: &ProbeManager,
-    file: &store::ProbeAnalysisFile,
-) -> Option<marker::CaptureSourceFacts> {
-    let selected = manager
-        .audio_selections
-        .lock()
-        .get(&file.participant.context().target.file.path)
-        .copied();
+fn source(file: &store::ProbeAnalysisFile) -> Option<marker::CaptureSourceFacts> {
+    let selected = file.participant.context().selected_audio_index;
     library::capture_source(
         &library::Tracks {
             audio: file.audio.clone(),
@@ -109,10 +106,9 @@ fn source(
 }
 
 fn adaptive_evidence(
-    manager: &ProbeManager,
     file: &store::ProbeAnalysisFile,
 ) -> Result<Vec<marker::EpisodeEvidence>, store::StoreError> {
-    let source = source(manager, file);
+    let source = source(file);
     let profile = crate::fingerprint_job::capture_profile_key(
         &crate::fingerprint_job::profile_for_source(source.as_ref()),
     );
@@ -161,45 +157,57 @@ fn adaptive_evidence(
 }
 
 fn full_evidence(
-    manager: &ProbeManager,
     file: &store::ProbeAnalysisFile,
-) -> Result<Vec<marker::EpisodeEvidence>, store::StoreError> {
-    let Some(cache) = &file.cache else {
-        return Ok(vec![]);
-    };
+    preferred_job_id: Option<&str>,
+) -> Result<(Vec<marker::EpisodeEvidence>, Vec<String>), store::StoreError> {
     let row = &file.participant.context().target;
-    let source = source(manager, file);
-    let expected = crate::fingerprint_job::fingerprint_cache_key_with_profile(
-        &row.file.version.source_version,
-        cache.sample_duration_secs,
-        cache.media_duration_ms,
-        &crate::fingerprint_job::profile_for_source(source.as_ref()),
-    );
-    if cache.cache_key != expected {
-        return Ok(vec![]);
-    }
+    let source = source(file);
     let id = row.file.file_id.to_string();
     let episode = crate::probe_manager::require_episode_coordinates(row)?.1;
-    Ok([
-        (marker::SegmentKind::Intro, Some(&cache.intro)),
-        (marker::SegmentKind::Outro, cache.outro.as_ref()),
-    ]
-    .into_iter()
-    .filter_map(|(kind, capture)| {
-        capture
-            .filter(|capture| {
-                source.is_some() && capture.metrics.source_facts.as_ref() == source.as_ref()
-            })
-            .map(|capture| marker::EpisodeEvidence {
-                sample_id: format!("{id}:{kind:?}"),
-                ledger_id: id.clone(),
+    let policy: marker::SamplingPolicy =
+        serde_json::from_str(&file.participant.context().analysis_policy_json)?;
+    let active_guard_allowed = |guard_id: &str| {
+        file.active_context
+            .as_ref()
+            .is_none_or(|context| context.evidence.iter().any(|(eid, _)| eid == guard_id))
+    };
+    let cache = file
+        .cache
+        .as_ref()
+        .filter(|_| active_guard_allowed(&format!("cache:{id}")));
+    let samples = file
+        .samples
+        .iter()
+        .filter(|sample| active_guard_allowed(&format!("sample:{}", sample.sample_id)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let hits = crate::probe_manager::full_window::select_from_records(
+        &id,
+        &row.file.version.source_version,
+        policy.full_window_duration_secs,
+        file.duration_ms,
+        source.as_ref(),
+        cache,
+        &samples,
+        true,
+        preferred_job_id,
+    );
+    let guard_ids = hits.guard_ids();
+    let mut selected = Vec::new();
+    for (kind, hit) in [
+        (marker::SegmentKind::Intro, hits.intro),
+        (marker::SegmentKind::Outro, hits.outro),
+    ] {
+        if let Some(hit) = hit {
+            selected.push(hit.into_evidence(
+                &id,
                 episode,
-                source_version: row.file.version.source_version.clone(),
-                capture_profile_key: cache.cache_key.clone(),
+                &row.file.version.source_version,
                 kind,
-                capture: capture.clone(),
-                duration_ms: file.duration_ms,
-            })
-    })
-    .collect())
+                file.duration_ms,
+            ));
+        }
+    }
+    selected.sort_by(|a, b| a.sample_id.cmp(&b.sample_id));
+    Ok((selected, guard_ids))
 }

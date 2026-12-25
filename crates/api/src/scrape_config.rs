@@ -55,9 +55,21 @@ pub struct ScrapeConfigSetting {
     /// 空 = 跟随默认 180（3 分钟）。STRM 挂载越小越省流量。
     #[serde(default)]
     pub fingerprint_duration_secs: Option<u32>,
-    /// 声纹采样模式："full_window" | "adaptive"。空 = 跟随默认 "full_window"。
+    /// 声纹采样模式："full_window" | "adaptive"。空 = 跟随默认 "adaptive"。
     #[serde(default)]
     pub fingerprint_sampling_mode: Option<String>,
+    /// 是否启用全局定期刷新目录元数据（近期入库、未完结 TV、活跃订阅）。空 = 默认 true。
+    #[serde(default)]
+    pub recent_refresh_enabled: Option<bool>,
+    /// 定期刷新目录元数据间隔（小时，1~168）。空 = 默认 24。
+    #[serde(default)]
+    pub recent_refresh_interval_hours: Option<u32>,
+    /// 近期入库刷新窗口（天，0~365；0 表示不按近期入库天数筛选）。空 = 默认 14。
+    #[serde(default)]
+    pub recent_refresh_days: Option<u32>,
+    /// 定期刷新是否包含未完结 TV Media（带 90 天活跃度护栏）。空 = 默认 true。
+    #[serde(default)]
+    pub recent_refresh_ongoing_tv: Option<bool>,
 }
 
 /// Effective configuration after merging defaults (what consumers read).
@@ -91,6 +103,10 @@ pub struct EffectiveScrapeConfig {
     pub fanart_language: Vec<String>,
     pub fingerprint_duration_secs: u32,
     pub fingerprint_sampling_mode: String,
+    pub recent_refresh_enabled: bool,
+    pub recent_refresh_interval_hours: u32,
+    pub recent_refresh_days: u32,
+    pub recent_refresh_ongoing_tv: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +196,9 @@ pub fn non_empty<'a>(value: &'a str, fallback: &'static str) -> &'a str {
 }
 
 pub const DEFAULT_FANART_API_KEY: &str = "d2d31f9ecabea050fc7d68aa3146015f";
+pub const DEFAULT_RECENT_REFRESH_INTERVAL_HOURS: u32 = 24;
+pub const DEFAULT_RECENT_REFRESH_DAYS: u32 = 14;
+pub const RECENT_REFRESH_ONGOING_ACTIVITY_DAYS: u32 = 90;
 
 /// Merge stored settings with defaults (empty = default).
 pub fn effective_of(setting: &ScrapeConfigSetting) -> EffectiveScrapeConfig {
@@ -255,8 +274,16 @@ pub fn effective_of(setting: &ScrapeConfigSetting) -> EffectiveScrapeConfig {
             .as_deref()
             .map(|s| s.trim())
             .filter(|s| *s == "adaptive" || *s == "full_window")
-            .unwrap_or("full_window")
+            .unwrap_or("adaptive")
             .to_string(),
+        recent_refresh_enabled: setting.recent_refresh_enabled.unwrap_or(true),
+        recent_refresh_interval_hours: setting
+            .recent_refresh_interval_hours
+            .unwrap_or(DEFAULT_RECENT_REFRESH_INTERVAL_HOURS),
+        recent_refresh_days: setting
+            .recent_refresh_days
+            .unwrap_or(DEFAULT_RECENT_REFRESH_DAYS),
+        recent_refresh_ongoing_tv: setting.recent_refresh_ongoing_tv.unwrap_or(true),
     }
 }
 

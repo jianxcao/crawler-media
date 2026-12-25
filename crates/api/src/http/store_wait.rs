@@ -27,18 +27,14 @@ pub(crate) const STORE_READ_WAIT: Duration = Duration::from_secs(5);
 /// 早说「忙，重试」（503 + `Retry-After`），由客户端决定是否重发。
 pub(crate) const STORE_WRITE_WAIT: Duration = Duration::from_secs(1);
 
-/// 内层 `try_lock_for` 比外层 timeout 早放弃的余量。
-///
-/// 两者取同一个时长时，「等锁等满」与「worker 超时」会在同一瞬间竞争，同一次争用
-/// 既可能报 `Busy` 也可能报 `Deadline`。留出一条缝：锁等不到 → 确定地报 `Busy`，
-/// `Deadline` 只留给「拿到锁之后 worker 仍未返回」。
+/// 尽量在请求截止前结束读连接池准入，为调度和返回留出余量。
+/// 争用分类不能依赖两个计时器的唤醒顺序。
 const LOCK_SLACK: Duration = Duration::from_millis(50);
 
 /// Why a bounded `Store` call produced no value.
 #[derive(Debug)]
 pub(crate) enum StoreCallError {
-    /// The lock stayed contended for the whole budget ([`STORE_READ_WAIT`] /
-    /// [`STORE_WRITE_WAIT`]).
+    /// The work could not reach database admission within its wait budget.
     Busy,
     /// The blocking worker did not finish inside the deadline. A write may still
     /// land: the caller must treat this as "outcome unknown", not "not applied".
@@ -287,6 +283,15 @@ where
         .filter(media_server::query_metrics::QueryMetrics::diagnostic);
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _cancel = CancelRead(cancelled.clone());
+    let admitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_admitted = admitted.clone();
+    let deadline_error = || {
+        if admitted.load(std::sync::atomic::Ordering::Acquire) {
+            StoreCallError::Deadline
+        } else {
+            StoreCallError::Busy
+        }
+    };
     let started = std::time::Instant::now();
     let absolute_deadline = started + deadline;
     let reader_deadline = started + wait;
@@ -300,10 +305,16 @@ where
                 store.with_read_snapshot(
                     databases,
                     reader_deadline.saturating_duration_since(std::time::Instant::now()),
-                    || work(store),
+                    || {
+                        // All declared readers are bound before this callback. A scheduling
+                        // delay or an overslept reader wait must not look like running SQL.
+                        worker_admitted.store(true, std::sync::atomic::Ordering::Release);
+                        budget.check()?;
+                        Ok(work(store))
+                    },
                 )
             })
-            .map_err(store::LibraryReadError::Store)
+            .map_err(store::LibraryReadError::Store)?
         })
     });
     match tokio::time::timeout(deadline, task).await {
@@ -319,16 +330,19 @@ where
                 | store::LibraryReadError::Store(store::StoreError::WriteBusy) => {
                     Err(StoreCallError::Busy)
                 }
+                store::LibraryReadError::Deadline
+                | store::LibraryReadError::Store(store::StoreError::ReadDeadline) => {
+                    Err(deadline_error())
+                }
                 store::LibraryReadError::Cancelled
-                | store::LibraryReadError::Deadline
-                | store::LibraryReadError::Store(
-                    store::StoreError::ReadDeadline | store::StoreError::ReadCancelled,
-                ) => Err(StoreCallError::Deadline),
+                | store::LibraryReadError::Store(store::StoreError::ReadCancelled) => {
+                    Err(StoreCallError::Deadline)
+                }
                 error => Err(StoreCallError::Worker(error.to_string())),
             }
         }
         Ok(Err(error)) => Err(StoreCallError::Worker(error.to_string())),
-        Err(_) => Err(StoreCallError::Deadline),
+        Err(_) => Err(deadline_error()),
     }
 }
 

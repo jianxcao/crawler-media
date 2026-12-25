@@ -105,8 +105,12 @@ mod m6_deletion_retry;
 mod m7_abandoned_transfer;
 #[path = "subscription_e2e/n1_probe_before_publish.rs"]
 mod n1_probe_before_publish;
+#[path = "subscription_e2e/round35_coverage.rs"]
+mod round35_coverage;
 #[path = "subscription_e2e/s1_wash_probe_fail.rs"]
 mod s1_wash_probe_fail;
+#[path = "subscription_e2e/subscribe_pending.rs"]
+mod subscribe_pending;
 
 pub(crate) fn is_video(path: &std::path::Path) -> bool {
     matches!(
@@ -120,3 +124,6 @@ pub(crate) fn is_video(path: &std::path::Path) -> bool {
 
 #[path = "subscription_e2e/m6_deletion_source_cas.rs"]
 mod m6_deletion_source_cas;
+
+#[path = "subscription_e2e/round29_downloads.rs"]
+mod round29_downloads;

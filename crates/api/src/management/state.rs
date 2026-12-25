@@ -1,22 +1,34 @@
+mod builders;
+mod download_ops;
 mod image_delivery;
 mod startup;
+mod subscribe_reservation;
+mod weak;
+pub(crate) use download_ops::{DownloaderDeliveryGuard, InFlightDownloadOpGuard};
+pub use startup::ApiStateBootstrapOptions;
+pub use subscribe_reservation::ApiStateError;
+pub(crate) use subscribe_reservation::SubscribeDeletionReservation;
+use subscribe_reservation::{open_jobs, seed_jobs};
+pub(crate) use weak::WeakApiState;
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use downloader::Downloader;
-use indexer::{Fetcher, Indexer, ProfileSet};
+use indexer::{Fetcher, Indexer, RegistrySnapshot};
 use parking_lot::Mutex;
 
 use super::query_phase::{QueryPhaseSnapshot, QueryPhaseTotals};
 use crate::Store;
 use crate::catalog::Catalog;
-use crate::poster_fetch::{HttpPoster, PosterFetch};
+use crate::poster_fetch::PosterFetch;
 use crate::store::StoreError;
-use crate::system_logs::{DEFAULT_CAPACITY, LogBuffer};
+use crate::system_logs::LogBuffer;
 use domain::{SubscribeId, UserId};
 
 /// Production Library reader capacity.
@@ -51,6 +63,8 @@ pub struct ApiState {
     pub(crate) backdrop_enrichment: Arc<crate::backdrop_enrichment::BackdropEnrichment>,
     /// notify 发送 seam（生产为显式超时的 HTTP 实现；测试可注入阻塞实现）。
     pub(crate) notify_transport: Arc<dyn crate::NotifyTransport>,
+    /// 宿主统一通知与消息中枢。
+    pub(crate) notifications: Arc<crate::notifications::NotificationHub>,
     /// 共享 single-flight 字幕交付（生产默认并发 2、受控 ffmpeg runner）。
     pub(crate) subtitle_delivery: Arc<crate::subtitle_delivery::SubtitleDelivery>,
     /// 浏览路径的只读文件访问（NFO / stat）；生产直接读磁盘，测试可注入阻塞实现。
@@ -92,6 +106,8 @@ pub struct ApiState {
     pub(crate) media_refs_retry_at: Arc<Mutex<(u64, Option<std::time::Instant>)>>,
     pub(crate) subscribe_cleanup_cursor: Arc<Mutex<Option<domain::SubscribeId>>>,
     pub(crate) subscribe_jobs_cursor: Arc<Mutex<Option<domain::SubscribeId>>>,
+    pub(crate) subscribe_completion_sweep: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) subscribe_coverage_sweep: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) active_job_attempts: Arc<Mutex<HashMap<domain::JobId, jobs::Job>>>,
     pub(crate) job_attempt_coordinator: Arc<Mutex<()>>,
     /// Serializes a Subscribe pause/update against a worker's final add step.
@@ -104,9 +120,17 @@ pub struct ApiState {
     deleting_subscribes: Arc<Mutex<HashSet<SubscribeId>>>,
     /// In-flight manual admit operations keyed by `(subscribe_id, enclosure)`.
     pub(crate) manual_admit_inflight: Arc<Mutex<HashSet<(SubscribeId, String)>>>,
+    /// Active in-process `DownloadService::submit_sync` operations guarded from
+    /// concurrent `Submitting` crash-recovery ticks.
+    pub(crate) in_flight_download_ops: Arc<Mutex<HashMap<String, usize>>>,
+    /// Per-downloader delivery/delete mutual exclusion registry.
+    pub(crate) downloader_admissions:
+        Arc<Mutex<HashMap<domain::DownloaderId, download_ops::DownloaderAdmissionState>>>,
     pub(crate) jellyfin_server_id: Arc<String>,
     pub(crate) indexer: Arc<Indexer>,
     pub(crate) downloader: Arc<dyn Downloader>,
+    pub(crate) torrent_payload_fetcher:
+        Arc<dyn crate::download_service::fetcher::TorrentPayloadFetcher>,
     pub(crate) catalog: Arc<dyn Catalog>,
     /// Parsed country and language tables for this process.
     pub(crate) configuration_memory: Arc<crate::configuration_memory::ConfigurationMemory>,
@@ -128,6 +152,12 @@ pub struct ApiState {
     pub browser: Arc<indexer::Browser>,
     /// 异步媒体探测队列（streamdetails + 声纹指纹后台采集）。
     pub probe: Arc<crate::probe_manager::ProbeManager>,
+    /// 插件命令/任务/效果协调服务。
+    pub(crate) plugins: Arc<crate::plugins::PluginService>,
+    pub(crate) self_listen: Option<SocketAddr>,
+    pub(crate) indexer_overlay_dir: Option<PathBuf>,
+    pub(crate) plugin_http_policy_override: Option<net_guard::TargetPolicy>,
+    pub(crate) admin_trusted_plugins: HashSet<String>,
     /// 持久章节帧义务的有界派发服务（2 进程 / 64 ID 窗口）。
     pub(crate) chapter_frames: Arc<crate::chapter_frame_service::ChapterFrameService>,
     /// Protocol references selected for Jellyfin pages.
@@ -145,6 +175,15 @@ pub struct ApiState {
     pub(crate) library_read_stage_barrier: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     /// 测试 seam：统计计算在计划收集与 totals 读取之间的屏障（生产为 `None`）。
     pub statistics_phase_barrier: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 测试 seam：声纹设置写完 app.db 后触发的屏障（生产为 `None`）。
+    pub(crate) fingerprint_settings_after_write_barrier:
+        Option<Arc<dyn Fn(usize, bool) + Send + Sync>>,
+    /// 测试 seam：声纹取消事务提交后、中止活动任务前触发的屏障（生产为 `None`）。
+    pub(crate) fingerprint_cancel_after_write_barrier: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 测试 seam：提交发布后、回滚写入 `Unproven` 意图前触发的屏障（生产为 `None`）。
+    pub(crate) rollback_before_stage_barrier: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 测试 seam：admit 重放读取操作后、补建 pending 前触发的屏障（生产为 `None`）。
+    pub(crate) admit_replay_before_pending_barrier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 fn apply_admin_bootstrap(
@@ -208,7 +247,7 @@ impl ApiState {
     pub fn new<F>(
         store: Store,
         token: String,
-        profiles: ProfileSet,
+        snapshot: Arc<RegistrySnapshot>,
         fetcher: Arc<F>,
         downloader: Arc<dyn Downloader>,
     ) -> Result<Self, ApiStateError>
@@ -216,7 +255,7 @@ impl ApiState {
         F: Fetcher + 'static,
     {
         let store = Arc::new(store);
-        Self::new_arc(store, token, profiles, fetcher, downloader)
+        Self::new_arc(store, token, snapshot, fetcher, downloader)
     }
 
     /// Variant that takes the Store already shared through Arc, so
@@ -224,21 +263,21 @@ impl ApiState {
     pub fn new_arc<F>(
         store: Arc<Store>,
         token: String,
-        profiles: ProfileSet,
+        snapshot: Arc<RegistrySnapshot>,
         fetcher: Arc<F>,
         downloader: Arc<dyn Downloader>,
     ) -> Result<Self, ApiStateError>
     where
         F: Fetcher + 'static,
     {
-        Self::new_arc_with_admin_password(store, token, None, profiles, fetcher, downloader)
+        Self::new_arc_with_admin_password(store, token, None, snapshot, fetcher, downloader)
     }
 
     pub fn new_arc_with_admin_password<F>(
         store: Arc<Store>,
         token: String,
         admin_password: Option<String>,
-        profiles: ProfileSet,
+        snapshot: Arc<RegistrySnapshot>,
         fetcher: Arc<F>,
         downloader: Arc<dyn Downloader>,
     ) -> Result<Self, ApiStateError>
@@ -258,12 +297,12 @@ impl ApiState {
         )
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
 
-        Self::new_arc_with_admin_bootstrap(store, profiles, fetcher, downloader, action)
+        Self::new_arc_with_admin_bootstrap(store, snapshot, fetcher, downloader, action)
     }
 
     pub fn new_arc_with_admin_bootstrap_writable<F>(
         store: Arc<Store>,
-        profiles: ProfileSet,
+        snapshot: Arc<RegistrySnapshot>,
         fetcher: Arc<F>,
         downloader: Arc<dyn Downloader>,
         action: crate::bootstrap_credentials::AdminBootstrapAction,
@@ -272,138 +311,42 @@ impl ApiState {
     where
         F: Fetcher + 'static,
     {
-        Self::new_arc_with_admin_bootstrap_inner(
+        Self::new_arc_with_bootstrap_options(
             store,
-            profiles,
+            snapshot,
             fetcher,
             downloader,
             action,
-            initial_writable,
-            false,
+            ApiStateBootstrapOptions {
+                initial_writable,
+                ..Default::default()
+            },
         )
     }
 
-    pub(super) fn new_arc_with_admin_bootstrap_inner<F>(
+    pub fn new_arc_with_bootstrap_options<F>(
         store: Arc<Store>,
-        profiles: ProfileSet,
+        snapshot: Arc<RegistrySnapshot>,
         fetcher: Arc<F>,
         downloader: Arc<dyn Downloader>,
         action: crate::bootstrap_credentials::AdminBootstrapAction,
-        initial_writable: bool,
-        pause_background_probe: bool,
+        opts: ApiStateBootstrapOptions,
     ) -> Result<Self, ApiStateError>
     where
         F: Fetcher + 'static,
     {
-        let deferred_action = if initial_writable {
-            apply_admin_bootstrap(&store.as_ref(), action)?;
+        let deferred_action = if opts.initial_writable {
+            apply_admin_bootstrap(store.as_ref(), action)?;
             None
         } else {
             Some(action)
         };
-        let jellyfin_server_id = startup::jellyfin_server_id(&store.as_ref(), initial_writable)?;
-        let jobs_path = store.as_ref().data_dir().join("jobs.db");
-        let jobs = open_jobs(&jobs_path, initial_writable)?;
-        let jobs_readers = crate::jobs_readers::open(&jobs_path)?;
-        store.configure_reader_pool_size(
-            store::Db::Library,
-            NonZeroUsize::new(STORE_READERS)
-                .ok_or_else(|| StoreError::Invalid("Library reader capacity is zero".into()))?,
-        )?;
-        let library_reads = store.reader_pool(store::Db::Library);
-        let data_dir = store.data_dir().to_path_buf();
-        let writers = store.writers();
-        // 有 Tokio runtime 时启动异步探测 worker；只读从属实例延迟恢复与后台启动。
-        let (library_work, probe, chapter_frames, catalog, media_posters) =
-            startup::init_probe_and_catalog(&store, initial_writable, pause_background_probe)?;
-        let startup_browser = crate::runtime_browser::startup_browser(store.clone());
-        let state = Self {
-            store: store.clone(),
-            library_reads,
-            writers,
-            password_login: Arc::new(crate::password_login::PasswordLogin::new(
-                Arc::new(crate::password_login::Argon2Engine),
-                2,
-            )),
-            http_work: Arc::new(crate::blocking_budget::BlockingBudget::new(8)),
-            chapter_work: Arc::new(crate::blocking_budget::BlockingBudget::new(2)),
-            discover_work: Arc::new(Default::default()),
-            search_work: Arc::new(crate::blocking_budget::BlockingBudget::new(4)),
-            season_enrichment_work: Arc::new(crate::blocking_budget::BlockingBudget::new(2)),
-            fs_work: Arc::new(crate::blocking_budget::BlockingBudget::new(2)),
-            artwork_reads: Arc::new(crate::blocking_budget::BlockingBudget::new(4)),
-            jobs_read_work: Arc::new(crate::blocking_budget::BlockingBudget::new(4)),
-            browser_reconcile: Default::default(),
-            backdrop_enrichment: Arc::new(crate::backdrop_enrichment::BackdropEnrichment::new(2)),
-            notify_transport: Arc::new(crate::http::notify::notify_transport::HttpNotifyTransport),
-            subtitle_delivery: Arc::new(crate::subtitle_delivery::SubtitleDelivery::new(
-                Arc::new(library::ControlledSubtitleRunner),
-                2,
-            )),
-            file_stats: Arc::new(crate::file_stat_read::LocalFileStatRead),
-            library_files: Arc::new(crate::library_presence::SystemLibraryFileRead),
-            theintrodb_negative: Arc::new(Default::default()),
-            theintrodb_factory: Arc::new(crate::theintrodb_lookup::HttpClientFactory),
-            theintrodb_inflight: Arc::new(Default::default()),
-            chapter_probe: Arc::new(crate::marker_resolver::FfprobeChapters),
-            playback_clock: Arc::new(crate::playback_events::SystemPlaybackClock),
-            job_updates: Arc::new(crate::job_updates::JobUpdates::new()),
-            cover_service: Arc::new(crate::library_cover_service::LibraryCoverService::local()),
-            scan_coordinator: Arc::new(crate::scan_operations::ScanCoordinator::new()),
-            library_work,
-            jobs: Arc::new(crate::JobsWriter::new(jobs)),
-            jobs_readers,
-            job_loop_control: Arc::new(crate::job_loop::JobLoopControl::new()),
-            instance_writable: Arc::new(std::sync::atomic::AtomicBool::new(initial_writable)),
-            writable_startup_done: Arc::new(std::sync::atomic::AtomicBool::new(initial_writable)),
-            runtime_workers_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            deferred_bootstrap: Arc::new(Mutex::new(deferred_action)),
-            write_gate: Arc::new(crate::write_gate::WriteGate::new()),
-            maintenance_executor: Arc::new(crate::maintenance::SqliteExecutor),
-            maintenance_lock: Arc::new(Mutex::new(())),
-            media_refs_retry_at: Arc::new(Mutex::new((0, None))),
-            subscribe_cleanup_cursor: Arc::new(Mutex::new(None)),
-            subscribe_jobs_cursor: Arc::new(Mutex::new(None)),
-            active_job_attempts: Arc::new(Mutex::new(HashMap::new())),
-            job_attempt_coordinator: Arc::new(Mutex::new(())),
-            subscribe_guards: Arc::new(Mutex::new(HashMap::new())),
-            active_transfers: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            subscribe_round_finished: Arc::new(tokio::sync::Notify::new()),
-            deleting_subscribes: Arc::new(Mutex::new(HashSet::new())),
-            manual_admit_inflight: Arc::new(Mutex::new(HashSet::new())),
-            jellyfin_server_id: Arc::new(jellyfin_server_id),
-            indexer: Arc::new(Indexer::new(profiles, fetcher)),
-            downloader,
-            catalog: catalog.clone(),
-            configuration_memory: Arc::new(
-                crate::configuration_memory::ConfigurationMemory::default(),
-            ),
-            similar_reads: Arc::default(),
-            scan_catalog: Arc::new(Mutex::new((catalog, media_posters.clone()))),
-            poster_fetch: Arc::new(HttpPoster),
-            fanart_cache: Arc::default(),
-            media_posters,
-            image_delivery: crate::http::image_proxy::new(&data_dir),
-            log_buffer: LogBuffer::new(DEFAULT_CAPACITY),
-            obscura: Arc::new(crate::obscura_manager::ObscuraManager::new(&data_dir)),
-            browser: Arc::new(startup_browser.0),
-            probe,
-            chapter_frames,
-            jellyfin_candidates: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            jellyfin_heavy_items: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            jellyfin_hydrated_rows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            query_phase_totals: Arc::new(QueryPhaseTotals::default()),
-            protocol_selection_barrier: None,
-            library_header_barrier: None,
-            library_read_stage_barrier: None,
-            statistics_phase_barrier: None,
-        };
-        state.finish_initialization(startup_browser.1)
+        startup::assemble_api_state(store, snapshot, fetcher, downloader, deferred_action, opts)
     }
 
     pub fn new_arc_with_admin_bootstrap<F>(
         store: Arc<Store>,
-        profiles: ProfileSet,
+        snapshot: Arc<RegistrySnapshot>,
         fetcher: Arc<F>,
         downloader: Arc<dyn Downloader>,
         action: crate::bootstrap_credentials::AdminBootstrapAction,
@@ -412,7 +355,7 @@ impl ApiState {
         F: Fetcher + 'static,
     {
         Self::new_arc_with_admin_bootstrap_writable(
-            store, profiles, fetcher, downloader, action, true,
+            store, snapshot, fetcher, downloader, action, true,
         )
     }
 
@@ -488,7 +431,20 @@ impl ApiState {
 
     /// 替换 blocking 预算（测试注入小并发以观察准入/超时行为）。
     pub fn with_http_work(mut self, budget: Arc<crate::blocking_budget::BlockingBudget>) -> Self {
-        self.http_work = budget;
+        self.http_work = budget.clone();
+        self.notifications = Arc::new(
+            crate::notifications::NotificationHub::new(
+                self.store.clone(),
+                self.media_posters.clone(),
+                budget,
+                self.self_listen,
+                self.instance_writable.clone(),
+                self.notify_transport.clone(),
+            )
+            .with_write_gate(self.write_gate.clone()),
+        );
+        self.sync_plugin_host_deps();
+        self.refresh_notifications_runtime(true);
         self
     }
 
@@ -520,7 +476,70 @@ impl ApiState {
 
     pub fn with_browser(mut self, browser: Arc<indexer::Browser>) -> Self {
         self.browser = browser;
+        self.sync_plugin_host_deps();
         self
+    }
+
+    pub fn with_self_listen(mut self, addr: SocketAddr) -> Self {
+        self.self_listen = Some(addr);
+        self.notifications.set_self_listen(Some(addr));
+        self.sync_plugin_host_deps();
+        self.refresh_notifications_runtime(false);
+        self
+    }
+
+    pub fn with_indexer_overlay_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.indexer_overlay_dir = Some(dir.into());
+        if self.instance_writable() {
+            crate::plugins::sync_registry_snapshot_on_startup(&self);
+        }
+        self
+    }
+
+    pub fn with_plugin_http_policy_override(mut self, policy: net_guard::TargetPolicy) -> Self {
+        self.plugin_http_policy_override = Some(policy);
+        self.sync_plugin_host_deps();
+        self
+    }
+
+    pub fn with_admin_trusted_plugins<I, S>(mut self, ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.admin_trusted_plugins = ids.into_iter().map(Into::into).collect();
+        self.sync_plugin_host_deps();
+        self
+    }
+
+    pub(crate) fn sync_plugin_host_deps(&self) {
+        self.plugins
+            .ports()
+            .bind_deps(crate::plugins::HostDeps::from_state(self));
+    }
+
+    pub(crate) fn refresh_notifications_runtime(&self, hub_replaced: bool) {
+        if !self
+            .runtime_workers_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let hub = self.notifications.clone();
+        let pairing = hub.pairing().clone();
+        let interactive_router = Arc::new(crate::notifications::InteractiveRouter::new(
+            crate::notifications::interactive::defaults::default_interactive_deps(
+                self.clone(),
+                pairing,
+            ),
+        ));
+        hub.set_interactive_router(interactive_router);
+        if hub_replaced && self.instance_writable() && tokio::runtime::Handle::try_current().is_ok()
+        {
+            tokio::spawn(async move {
+                hub.start_all().await;
+            });
+        }
     }
 
     /// 替换浏览文件访问 seam（测试注入阻塞实现以证明 NFO/stat 不在 Store 锁内）。
@@ -588,9 +607,52 @@ impl ApiState {
         self
     }
 
+    #[doc(hidden)]
+    pub fn with_fingerprint_settings_after_write_barrier(
+        mut self,
+        barrier: Arc<dyn Fn(usize, bool) + Send + Sync>,
+    ) -> Self {
+        self.fingerprint_settings_after_write_barrier = Some(barrier);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_fingerprint_cancel_after_write_barrier(
+        mut self,
+        barrier: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        self.fingerprint_cancel_after_write_barrier = Some(barrier);
+        self
+    }
+
     /// 替换 notify 发送实现（测试注入阻塞实现以验证预算准入）。
     pub fn with_notify_transport(mut self, transport: Arc<dyn crate::NotifyTransport>) -> Self {
-        self.notify_transport = transport;
+        self.notify_transport = transport.clone();
+        self.notifications = Arc::new(
+            crate::notifications::NotificationHub::new(
+                self.store.clone(),
+                self.media_posters.clone(),
+                self.http_work.clone(),
+                self.self_listen,
+                self.instance_writable.clone(),
+                transport,
+            )
+            .with_write_gate(self.write_gate.clone()),
+        );
+        self.sync_plugin_host_deps();
+        self.refresh_notifications_runtime(true);
+        self
+    }
+
+    pub fn notifications(&self) -> &Arc<crate::notifications::NotificationHub> {
+        &self.notifications
+    }
+
+    pub fn with_notifications(mut self, hub: Arc<crate::notifications::NotificationHub>) -> Self {
+        self.notifications = hub;
+        self.notifications.set_write_gate(self.write_gate.clone());
+        self.sync_plugin_host_deps();
+        self.refresh_notifications_runtime(true);
         self
     }
 
@@ -629,6 +691,10 @@ impl ApiState {
 
     pub fn store(&self) -> Arc<Store> {
         self.store.clone()
+    }
+
+    pub fn indexer(&self) -> &Arc<Indexer> {
+        &self.indexer
     }
 
     pub fn jobs_readers(&self) -> Arc<store::ReaderPool> {
@@ -683,20 +749,6 @@ impl ApiState {
         self.job_loop_control.clone()
     }
 
-    /// 替换数据库维护执行器（测试注入阻塞/报 busy/磁盘不足的假实现）。
-    pub fn with_maintenance_executor(
-        mut self,
-        executor: Arc<dyn crate::maintenance::DatabaseExecutor>,
-    ) -> Self {
-        self.maintenance_executor = executor;
-        self
-    }
-
-    pub fn with_job_loop_control(mut self, control: Arc<crate::job_loop::JobLoopControl>) -> Self {
-        self.job_loop_control = control;
-        self
-    }
-
     /// Library 工作注册表：测试用它取得/释放 lease 以观察重型维护避让。
     pub fn library_work(&self) -> Arc<crate::library_lifecycle::LibraryWorkRegistry> {
         self.library_work.clone()
@@ -726,56 +778,12 @@ impl ApiState {
         self.deleting_subscribes.lock().remove(&id);
     }
 
-    pub fn with_poster_fetch(mut self, poster_fetch: Arc<dyn PosterFetch>) -> Self {
-        self.poster_fetch = poster_fetch;
-        self
+    #[doc(hidden)]
+    pub fn library_work_idle_for_test(&self) -> bool {
+        self.library_work.is_idle()
     }
-}
 
-/// Keeps a subscription marked as deleting across async cleanup awaits. Drop
-/// clears the reservation after the caller has either deleted the row or
-/// abandoned cleanup, so a failed/cancelled request does not strand it.
-pub(crate) struct SubscribeDeletionReservation {
-    state: ApiState,
-    id: SubscribeId,
-}
-
-impl SubscribeDeletionReservation {
-    pub(crate) fn new(state: ApiState, id: SubscribeId) -> Self {
-        Self { state, id }
+    pub fn plugins(&self) -> &Arc<crate::plugins::PluginService> {
+        &self.plugins
     }
-}
-
-impl Drop for SubscribeDeletionReservation {
-    fn drop(&mut self) {
-        let guard = self.state.subscribe_guard(self.id);
-        let _guard = guard.lock();
-        self.state.clear_subscribe_deleting(self.id);
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ApiStateError {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    #[error(transparent)]
-    Store(#[from] StoreError),
-}
-
-fn open_jobs(jobs_path: &std::path::Path, seed_defs: bool) -> Result<jobs::Queue, ApiStateError> {
-    let jobs =
-        jobs::Queue::open(jobs_path).map_err(|error| std::io::Error::other(error.to_string()))?;
-    if seed_defs {
-        seed_jobs(&jobs)?;
-    }
-    Ok(jobs)
-}
-
-pub(super) fn seed_jobs(jobs: &jobs::Queue) -> Result<(), ApiStateError> {
-    crate::jobs_api::seed_instance_defs(jobs)
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
-    // 维护任务默认 def：幂等注册，用户改过的开关/频率/payload 原样保留。
-    crate::maintenance::seed_maintenance_defs(jobs)
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
-    Ok(())
 }

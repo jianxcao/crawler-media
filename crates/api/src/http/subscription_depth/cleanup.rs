@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::http::subscriptions::deletion::{
-    coverage_owned_by_subscribe_matching, other_media_subscribes, persisted_pending,
+    TorrentRemovalTarget, capture_removal_targets, coverage_owned_by_subscribe_matching,
+    other_media_subscribes,
 };
 use crate::http::subscriptions::{ensure_subscribe_owner, resolve_subscribe_on};
 
@@ -37,12 +38,14 @@ pub(crate) async fn season_cleanup(
         Ok(snap) => snap,
         Err(response) => return response,
     };
-    let (rows, kept_seasons) = match filter_deletable_coverages(
+    let plan = match filter_deletable_coverages(
         &state,
         &snapshot.subscribe,
         &snapshot.media,
         &snapshot.others,
         snapshot.coverages,
+        &snapshot.saved_facts,
+        snapshot.lib_snapshot,
         &body.seasons,
     )
     .await
@@ -50,22 +53,45 @@ pub(crate) async fn season_cleanup(
         Ok(result) => result,
         Err(response) => return response,
     };
-    let binned = if body.delete_library_files {
-        match cleanup_library_files(&state, sid, rows, &body.seasons, &kept_seasons).await {
-            Ok(binned) => binned,
-            Err(response) => return response,
-        }
+    let cleanup = if body.delete_library_files {
+        cleanup_library_files(
+            &state,
+            sid,
+            snapshot.policy_revision,
+            plan.rows,
+            &snapshot.saved_facts,
+            &plan.confirmed_missing_facts,
+            &body.seasons,
+        )
+        .await
     } else {
-        0
+        LibraryCleanupResult {
+            removed: 0,
+            removed_files: Vec::new(),
+            error: None,
+        }
     };
+    let binned = cleanup.removed;
+    let removed_files = cleanup.removed_files;
+    if let Some(response) = cleanup.error {
+        drop(_reservation);
+        review_removed_files(state.clone(), removed_files).await;
+        return response;
+    }
     let (removed_len, pending_cleared) = if body.delete_torrents {
-        match cleanup_torrents(&state, sid, snapshot.pending, &body.seasons).await {
+        match cleanup_torrents(&state, snapshot.pending, &body.seasons).await {
             Ok(result) => result,
-            Err(response) => return response,
+            Err(response) => {
+                drop(_reservation);
+                review_removed_files(state.clone(), removed_files).await;
+                return response;
+            }
         }
     } else {
         (0, 0)
     };
+    drop(_reservation);
+    review_removed_files(state.clone(), removed_files).await;
     ok(json!({
         "queued": true,
         "binned": binned,
@@ -78,10 +104,18 @@ pub(crate) async fn season_cleanup(
 
 struct CleanupSnapshot {
     subscribe: Subscribe,
+    policy_revision: i64,
     media: domain::Media,
     others: Vec<Subscribe>,
     coverages: Vec<domain::FileCoverage>,
-    pending: Vec<(i32, crate::store::PendingDownload)>,
+    saved_facts: Vec<store::ObservedSubscribeFact>,
+    lib_snapshot: Option<store::SubscribeLibrarySnapshot>,
+    pending: Vec<TorrentRemovalTarget>,
+}
+
+struct CleanupPlan {
+    rows: Vec<domain::FileCoverage>,
+    confirmed_missing_facts: Vec<store::ObservedSubscribeFact>,
 }
 
 async fn precheck_cleanup(
@@ -209,6 +243,10 @@ async fn capture_cleanup_snapshot(
         &[store::Db::Library, store::Db::App, store::Db::Subscribe],
         move |store| {
             let (subscribe, media) = resolve_subscribe_on(store, &raw_id, user_id)?;
+            let policy_revision = store
+                .subscribe_policy_revision(subscribe.id)
+                .map_err(store_error)?
+                .ok_or_else(|| err(StatusCode::NOT_FOUND, "subscription.missing", "订阅不存在"))?;
             let others = if delete_files {
                 other_media_subscribes(store, &subscribe)?
             } else {
@@ -221,16 +259,33 @@ async fn capture_cleanup_snapshot(
             } else {
                 Vec::new()
             };
+            let saved_facts = if delete_files {
+                store
+                    .load_subscribe_fact_rows(subscribe.id)
+                    .map_err(store_error)?
+            } else {
+                Vec::new()
+            };
+            let lib_snapshot = if delete_files && !saved_facts.is_empty() {
+                store
+                    .subscribe_library_snapshot(&subscribe, media.kind)
+                    .ok()
+            } else {
+                None
+            };
             let pending = if delete_torrents {
-                persisted_pending(store, subscribe.id).map_err(store_error)?
+                capture_removal_targets(store, subscribe.id).map_err(store_error)?
             } else {
                 Vec::new()
             };
             Ok(CleanupSnapshot {
                 subscribe,
+                policy_revision,
                 media,
                 others,
                 coverages,
+                saved_facts,
+                lib_snapshot,
                 pending,
             })
         },
@@ -239,28 +294,38 @@ async fn capture_cleanup_snapshot(
     .map_err(|error| error.response())?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn filter_deletable_coverages(
     state: &ApiState,
     subscribe: &Subscribe,
     media: &domain::Media,
     others: &[Subscribe],
     coverages: Vec<domain::FileCoverage>,
+    saved_facts: &[store::ObservedSubscribeFact],
+    lib_snapshot: Option<store::SubscribeLibrarySnapshot>,
     seasons: &[u32],
-) -> Result<(Vec<domain::FileCoverage>, HashSet<u32>), Response> {
-    if coverages.is_empty() {
-        return Ok((Vec::new(), HashSet::new()));
+) -> Result<CleanupPlan, Response> {
+    if coverages.is_empty() && saved_facts.is_empty() {
+        return Ok(CleanupPlan {
+            rows: Vec::new(),
+            confirmed_missing_facts: Vec::new(),
+        });
     }
     let state_clone = state.clone();
     let subscribe = subscribe.clone();
     let media = media.clone();
     let others = others.to_vec();
+    let saved_facts = saved_facts.to_vec();
     let seasons: HashSet<u32> = seasons.iter().copied().collect();
     state
         .http_work
         .run_to_completion(move || {
             let store = state_clone.store.as_ref();
+            let registered_paths: HashSet<String> = coverages
+                .iter()
+                .map(|c| c.file.path.to_string_lossy().into_owned())
+                .collect();
             let mut rows = Vec::new();
-            let mut kept_seasons = HashSet::new();
             for coverage in coverages {
                 let matches_selected = coverage
                     .units
@@ -278,15 +343,19 @@ async fn filter_deletable_coverages(
                     |unit| !unit.is_whole() && seasons.contains(&(unit.season as u32)),
                 ) {
                     rows.push(coverage);
-                } else {
-                    for unit in &coverage.units {
-                        if !unit.is_whole() && seasons.contains(&(unit.season as u32)) {
-                            kept_seasons.insert(unit.season as u32);
-                        }
-                    }
                 }
             }
-            (rows, kept_seasons)
+            let confirmed_missing_facts = classify_saved_facts(
+                &state_clone,
+                &saved_facts,
+                &registered_paths,
+                lib_snapshot.as_ref(),
+                &seasons,
+            );
+            CleanupPlan {
+                rows,
+                confirmed_missing_facts,
+            }
         })
         .await
         .map_err(|error| {
@@ -295,80 +364,181 @@ async fn filter_deletable_coverages(
         })
 }
 
+fn classify_saved_facts(
+    state: &ApiState,
+    saved_facts: &[store::ObservedSubscribeFact],
+    registered_paths: &HashSet<String>,
+    lib_snapshot: Option<&store::SubscribeLibrarySnapshot>,
+    seasons: &HashSet<u32>,
+) -> Vec<store::ObservedSubscribeFact> {
+    let selected: Vec<&store::ObservedSubscribeFact> = saved_facts
+        .iter()
+        .filter(|fact| seasons.contains(&fact.season) && !registered_paths.contains(&fact.path))
+        .collect();
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let Some(snapshot) = lib_snapshot else {
+        return Vec::new();
+    };
+    let presence = |path: &std::path::Path| match state.file_stats.metadata(path) {
+        Ok(meta) if meta.is_file() => store::SubscribePathPresence::Present,
+        Ok(_) => store::SubscribePathPresence::Missing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            store::SubscribePathPresence::Missing
+        }
+        Err(_) => store::SubscribePathPresence::Unknown,
+    };
+    let evaluated = match store::resolve_subscribe_facts(snapshot)
+        .and_then(|resolved| resolved.evaluate_presence(&presence))
+    {
+        Ok(evaluated) => evaluated,
+        Err(error) => {
+            tracing::warn!(%error, "季清理无法解析独立保存事实，保守保留受影响季");
+            return Vec::new();
+        }
+    };
+    let mut confirmed_missing = Vec::new();
+    for fact in selected {
+        let unit = (Some(fact.season), Some(fact.episode));
+        let key = (unit, fact.path.clone());
+        match evaluated.saved_presence.get(&key).copied() {
+            Some(store::SubscribePathPresence::Present)
+            | Some(store::SubscribePathPresence::Unknown) => {}
+            Some(store::SubscribePathPresence::Missing) => {
+                confirmed_missing.push(fact.clone());
+            }
+            None if evaluated.publishing.contains(&unit) => {}
+            None => {
+                confirmed_missing.push(fact.clone());
+            }
+        }
+    }
+    confirmed_missing
+}
+
+struct LibraryCleanupResult {
+    removed: usize,
+    removed_files: Vec<domain::LedgerId>,
+    error: Option<Response>,
+}
+
+async fn review_removed_files(state: ApiState, removed_files: Vec<domain::LedgerId>) {
+    if !removed_files.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::subscribe_coverage_review::for_files(&state, &removed_files);
+        })
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn cleanup_library_files(
     state: &ApiState,
     subscribe_id: domain::SubscribeId,
+    expected_policy_revision: i64,
     rows: Vec<domain::FileCoverage>,
+    saved_facts: &[store::ObservedSubscribeFact],
+    confirmed_missing_facts: &[store::ObservedSubscribeFact],
     seasons: &[u32],
-    kept_seasons: &HashSet<u32>,
-) -> Result<usize, Response> {
+) -> LibraryCleanupResult {
     let report =
-        crate::http::file_delete::delete_coverages(state, rows, "subscription_deleted").await?;
-    let clean_seasons: Vec<u32> = if report.errors.is_empty() {
-        seasons
-            .iter()
-            .copied()
-            .filter(|season| !kept_seasons.contains(season))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let paths = report.paths;
-    if !paths.is_empty() || !clean_seasons.is_empty() {
-        crate::http::store_wait::store_write(state, move |store| {
+        match crate::http::file_delete::delete_coverages(state, rows, "season_cleanup").await {
+            Ok(report) => report,
+            Err(response) => {
+                return LibraryCleanupResult {
+                    removed: 0,
+                    removed_files: Vec::new(),
+                    error: Some(response),
+                };
+            }
+        };
+    let removed = report.removed;
+    let removed_files = report.removed_files;
+    let selected_seasons: HashSet<u32> = seasons.iter().copied().collect();
+    let succeeded_paths: HashSet<&str> = report.paths.iter().map(String::as_str).collect();
+    let mut facts_to_delete: Vec<store::ObservedSubscribeFact> = saved_facts
+        .iter()
+        .filter(|fact| {
+            selected_seasons.contains(&fact.season) && succeeded_paths.contains(fact.path.as_str())
+        })
+        .cloned()
+        .collect();
+    if report.errors.is_empty() {
+        for fact in confirmed_missing_facts {
+            if !facts_to_delete.contains(fact) {
+                facts_to_delete.push(fact.clone());
+            }
+        }
+    }
+    if !facts_to_delete.is_empty() {
+        let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
+        match crate::http::store_wait::store_write(state, move |store| {
             store
-                .delete_subscribe_facts_for_paths(subscribe_id, &paths)
-                .map_err(store_error)?;
-            store
-                .delete_subscribe_facts_for_seasons(subscribe_id, &clean_seasons)
+                .delete_observed_subscribe_facts(
+                    subscribe_id,
+                    expected_policy_revision,
+                    &facts_to_delete,
+                    now_ms,
+                )
                 .map_err(store_error)?;
             Ok::<_, Response>(())
         })
-        .await??;
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(response)) | Err(response) => {
+                return LibraryCleanupResult {
+                    removed,
+                    removed_files,
+                    error: Some(response),
+                };
+            }
+        }
     }
-    if !report.errors.is_empty() {
-        return Err(err(
+    let error = (!report.errors.is_empty()).then(|| {
+        err(
             StatusCode::CONFLICT,
             "subscription.file_cleanup_failed",
             &report.errors.join("；"),
-        ));
+        )
+    });
+    LibraryCleanupResult {
+        removed,
+        removed_files,
+        error,
     }
-    Ok(report.removed)
 }
 
 async fn cleanup_torrents(
     state: &ApiState,
-    subscribe_id: domain::SubscribeId,
-    pending: Vec<(i32, crate::store::PendingDownload)>,
+    pending: Vec<TorrentRemovalTarget>,
     seasons: &[u32],
 ) -> Result<(usize, usize), Response> {
     let selected: Vec<_> = pending
         .into_iter()
-        .filter_map(|(_, pending)| {
+        .filter(|target| {
+            let pending = &target.row.pending;
             let season = pending
                 .release_override
                 .as_ref()
                 .and_then(|release| release.season)
                 .or_else(|| release::parse(&pending.torrent.title).season);
-            season
-                .is_some_and(|season| seasons.contains(&season))
-                .then_some(crate::http::subscriptions::TorrentRemovalTarget {
-                    subscribe_id,
-                    torrent: pending.torrent,
-                    downloader_id: pending.downloader_id,
-                })
+            season.is_some_and(|season| seasons.contains(&season))
         })
         .collect();
-    let (removed, pending_cleared, torrent_errors) =
-        remove_torrents_from_client(state, selected).await;
-    if !torrent_errors.is_empty() {
+    let report = remove_torrents_from_client(state, selected).await;
+    if let Some(response) = report.admission_rejected {
+        return Err(response);
+    }
+    if !report.errors.is_empty() {
         return Err(err(
             StatusCode::BAD_GATEWAY,
             "subscription.downloader_cleanup_failed",
-            &torrent_errors.join("；"),
+            &report.errors.join("；"),
         ));
     }
-    Ok((removed.len(), pending_cleared))
+    Ok((report.removed.len(), report.pending_cleared))
 }
 
 fn store_error(error: crate::store::StoreError) -> Response {

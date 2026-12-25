@@ -293,7 +293,7 @@ async fn changed_strm_url_with_same_size_and_mtime_is_reprocessed_and_reprobed()
     let fix = PresenceFixture::new();
     let rel = "Movie1 (2024).strm";
     let file = fix.root.join(rel);
-    std::fs::write(&file, "https://a/video").unwrap();
+    std::fs::write(&file, "https://example.invalid/video_a").unwrap();
     let (_, row) = fix.insert_media_and_ledger(rel);
     let ledger_id = row.file_id.to_string();
     let sig = fix.scope_signature();
@@ -335,7 +335,7 @@ async fn changed_strm_url_with_same_size_and_mtime_is_reprocessed_and_reprobed()
     };
     // 同长度 URL 替换 + 恢复原 mtime：size/mtime 完全一致。
     let original_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
-    std::fs::write(&file, "https://b/video").unwrap();
+    std::fs::write(&file, "https://example.invalid/video_b").unwrap();
     std::fs::File::options()
         .write(true)
         .open(&file)

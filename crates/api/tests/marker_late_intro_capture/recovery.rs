@@ -89,6 +89,11 @@ async fn corrupt_or_unsupported_persistent_capture_plan_finishes_without_io() {
 async fn committed_current_job_sample_is_selected_after_restart_without_recapture() {
     let (mut s, engine) = scenario(3, 330_000, 410_000, None).await;
     s.manager.shutdown_workers().await.unwrap();
+    for row in &s.ledgers {
+        s.store
+            .delete_fingerprint_cache(&row.file.file_id.to_string())
+            .unwrap();
+    }
     let ids = s
         .ledgers
         .iter()
@@ -204,4 +209,212 @@ async fn committed_current_job_sample_is_selected_after_restart_without_recaptur
             2
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_697_same_job_shrinks() {
+    let (mut s, engine) = scenario(1, -1, 0, Some(150_000)).await;
+    let row = &s.ledgers[0];
+    s.store
+        .delete_fingerprint_cache(&row.file.file_id.to_string())
+        .unwrap();
+    evidence::put_sample(
+        &s,
+        row,
+        "before-cut",
+        marker::SampleWindow::new(0, 180_000),
+        "recovered-capture-job",
+    );
+    let window = marker::SampleWindow::new(0, 180_000);
+    let plan = serde_json::json!({
+        "searches":[{"kind":"intro", "windows":[window], "pending":window, "terminal_reason":null}],
+        "selected_samples":[], "sampling_mode":"adaptive",
+        "policy":marker::SamplingPolicy{max_windows_per_kind:3, ..Default::default()}
+    });
+    let id = recovered_job(&mut s, &engine, &plan.to_string()).await;
+    let job = wait(&s).await;
+    s.manager.shutdown_workers().await.unwrap();
+    let units = s.store.probe_job_units(&id).unwrap();
+    assert_ne!(job.status, "failed", "{units:?}");
+    let persisted: serde_json::Value =
+        serde_json::from_str(units[0].sampling_plan_json.as_deref().unwrap()).unwrap();
+    for search in persisted["searches"].as_array().unwrap() {
+        for w in search["windows"].as_array().unwrap() {
+            assert!(
+                w["end_ms"].as_i64().unwrap() <= 150_000,
+                "invalid historical window re-entered persisted plan: {persisted}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_697_budget_exhausted_before_shrink_restart() {
+    budget_after_restart(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_0d_budget_outcome() {
+    budget_after_restart(true).await;
+}
+
+async fn budget_after_restart(check_error: bool) {
+    let (mut s, engine) = scenario(1, -1, 0, Some(150_000)).await;
+    let row = &s.ledgers[0];
+    let lid = row.file.file_id.to_string();
+    s.store.delete_fingerprint_cache(&lid).unwrap();
+    let job_id = "recovered-capture-job";
+    for (idx, (start, end)) in [(0, 180_000), (120_000, 420_000), (300_000, 600_000)]
+        .into_iter()
+        .enumerate()
+    {
+        let att = store::StoredFingerprintAttempt {
+            attempt_id: format!("hist-att-{idx}"),
+            job_id: job_id.into(),
+            ledger_id: lid.clone(),
+            kind: "intro".into(),
+            window_start_ms: start,
+            window_end_ms: end,
+            phase: "full_window".into(),
+            started_at_ms: idx as i64 + 1,
+            finished_at_ms: Some(idx as i64 + 2),
+            status: "failed".into(),
+            error_kind: Some("network".into()),
+            metrics_json: "{}".into(),
+        };
+        s.store.begin_fingerprint_attempt(&att).unwrap();
+        s.store.complete_fingerprint_attempt(&att, None).unwrap();
+    }
+    let plan = serde_json::json!({
+        "searches":[{"kind":"intro", "windows":[], "pending":{"start_ms":0,"end_ms":150_000}, "terminal_reason":null}],
+        "selected_samples":[], "sampling_mode":"adaptive",
+        "policy":marker::SamplingPolicy{max_windows_per_kind:3, ..Default::default()}
+    });
+    let id = recovered_job(&mut s, &engine, &plan.to_string()).await;
+    let job = wait(&s).await;
+    s.manager.shutdown_workers().await.unwrap();
+    assert!(
+        engine.requests.lock().unwrap().is_empty(),
+        "exhausted distinct-window budget must not issue extra reads: {:?}",
+        engine.requests.lock().unwrap()
+    );
+    let attempts = s.store.list_fingerprint_attempts_for_job(&id).unwrap();
+    assert_eq!(attempts.len(), 3, "historical receipts must remain intact");
+    let units = s.store.probe_job_units(&id).unwrap();
+    let persisted: serde_json::Value =
+        serde_json::from_str(units[0].sampling_plan_json.as_deref().unwrap()).unwrap();
+    let intro = &persisted["searches"][0];
+    if check_error {
+        assert!(
+            units[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("sampling_limit")),
+            "expected unit error to contain sampling_limit, got {units:?}"
+        );
+    }
+    assert!(
+        intro["terminal_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("sampling_limit")),
+        "expected sampling_limit terminal reason, job={job:?}, plan={persisted}"
+    );
+    assert!(
+        intro["windows"].as_array().unwrap().is_empty(),
+        "out-of-bounds historical attempts must not enter plan windows: {persisted}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_38_outro_after_attempt_limit() {
+    let (mut s, engine) = scenario(1, -1, 0, Some(2_400_000)).await;
+    let row = &s.ledgers[0];
+    let lid = row.file.file_id.to_string();
+    s.store.delete_fingerprint_cache(&lid).unwrap();
+    let job_id = "recovered-capture-job";
+    for (idx, (start, end)) in [(0, 180_000); 4].into_iter().enumerate() {
+        let att = store::StoredFingerprintAttempt {
+            attempt_id: format!("hist-att-{idx}"),
+            job_id: job_id.into(),
+            ledger_id: lid.clone(),
+            kind: "intro".into(),
+            window_start_ms: start,
+            window_end_ms: end,
+            phase: "full_window".into(),
+            started_at_ms: idx as i64 + 1,
+            finished_at_ms: Some(idx as i64 + 2),
+            status: "failed".into(),
+            error_kind: Some("network".into()),
+            metrics_json: "{}".into(),
+        };
+        s.store.begin_fingerprint_attempt(&att).unwrap();
+        s.store.complete_fingerprint_attempt(&att, None).unwrap();
+    }
+    let plan = serde_json::json!({
+        "searches":[{"kind":"intro", "windows":[], "pending":{"start_ms":0,"end_ms":180_000}, "terminal_reason":null}],
+        "selected_samples":[], "sampling_mode":"adaptive",
+        "policy":marker::SamplingPolicy{max_windows_per_kind:3, ..Default::default()}
+    });
+    let id = recovered_job(&mut s, &engine, &plan.to_string()).await;
+    let job = wait(&s).await;
+    s.manager.shutdown_workers().await.unwrap();
+    let units = s.store.probe_job_units(&id).unwrap();
+    let requests = engine.requests.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, w)| w.start_ms == 2_220_000 && w.end_ms == 2_400_000),
+        "missing Outro: requests={requests:?}, job={job:?}, units={units:?}"
+    );
+    assert!(!requests.iter().any(|(_, w)| w.start_ms == 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_38_both_attempts_exhausted() {
+    let (mut s, engine) = scenario(1, -1, 0, Some(2_400_000)).await;
+    let row = &s.ledgers[0];
+    let lid = row.file.file_id.to_string();
+    s.store.delete_fingerprint_cache(&lid).unwrap();
+    let job_id = "recovered-capture-job";
+    for (kind, start, end) in [("intro", 0, 180_000), ("outro", 2_220_000, 2_400_000)] {
+        for idx in 0..4 {
+            let att = store::StoredFingerprintAttempt {
+                attempt_id: format!("hist-{kind}-{idx}"),
+                job_id: job_id.into(),
+                ledger_id: lid.clone(),
+                kind: kind.into(),
+                window_start_ms: start,
+                window_end_ms: end,
+                phase: "full_window".into(),
+                started_at_ms: idx as i64 + 1,
+                finished_at_ms: Some(idx as i64 + 2),
+                status: "failed".into(),
+                error_kind: Some("network".into()),
+                metrics_json: "{}".into(),
+            };
+            s.store.begin_fingerprint_attempt(&att).unwrap();
+            s.store.complete_fingerprint_attempt(&att, None).unwrap();
+        }
+    }
+    let plan = serde_json::json!({
+        "searches":[
+            {"kind":"intro", "windows":[], "pending":{"start_ms":0,"end_ms":180_000}, "terminal_reason":null},
+            {"kind":"outro", "windows":[], "pending":{"start_ms":2_220_000,"end_ms":2_400_000}, "terminal_reason":null}
+        ],
+        "selected_samples":[], "sampling_mode":"adaptive",
+        "policy":marker::SamplingPolicy{max_windows_per_kind:3, ..Default::default()}
+    });
+    let id = recovered_job(&mut s, &engine, &plan.to_string()).await;
+    let job = wait(&s).await;
+    s.manager.shutdown_workers().await.unwrap();
+    let requests = engine.requests.lock().unwrap().clone();
+    assert!(requests.is_empty(), "expected no reads, got {requests:?}");
+    assert!(!job.is_active(), "job must terminate: {job:?}");
+    assert_eq!(
+        s.manager
+            .enqueue_auto_fingerprint_for_file(&s.ledgers[0])
+            .unwrap(),
+        api::probe_manager::AutoFingerprintAdmission::Ineligible
+    );
+    let _ = id;
 }

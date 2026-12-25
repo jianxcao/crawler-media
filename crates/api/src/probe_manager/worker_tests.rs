@@ -376,6 +376,10 @@ async fn retry_dispatch_sleeps_100ms_and_aborts_promptly_on_shutdown() {
             Some(2),
         ),
     );
+    store
+        .as_ref()
+        .save_raw_scrape_settings(r#"{"fingerprint_sampling_mode":"full_window"}"#)
+        .unwrap();
     let tracks = Arc::new(AlwaysRetryTracks {
         calls: std::sync::atomic::AtomicUsize::new(0),
     });

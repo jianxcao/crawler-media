@@ -59,6 +59,26 @@ pub fn attach_poster(state: &ApiState, media: &Media, video: &Path) -> Option<Ve
     attach_poster_opts(state, media, video, true)
 }
 
+/// Refresh `poster.jpg` from TMDB for the periodic catalog refresh job.
+///
+/// Honors `mirror_images` and `poster_locked`. When TMDB fails and a poster
+/// file already exists on disk, returns `ArtworkOutcome::Failed` without
+/// overwriting it with an ffmpeg frame grab.
+pub fn refresh_poster_from_catalog(
+    state: &ApiState,
+    media: &Media,
+    video: &Path,
+) -> ArtworkOutcome {
+    attach_poster_with_opts(state, media, video, true, false, |video| {
+        let lease = state.acquire_path_work(video, media.kind)?;
+        let control = lease
+            .as_ref()
+            .map(|lease| lease.control().clone())
+            .unwrap_or_default();
+        frame_poster_controlled(video, &control)
+    })
+}
+
 /// 扫描缺图补齐专用的海报附着：
 /// 当 `target` 已存在时，直接复用现有文件，不重复走网络下载或视频截帧；
 /// 仅当海报文件不存在时才执行下载或截帧补齐。
@@ -209,6 +229,17 @@ fn attach_poster_with(
     force: bool,
     frame: impl Fn(&Path) -> Result<Vec<u8>, String>,
 ) -> ArtworkOutcome {
+    attach_poster_with_opts(state, media, video, force, true, frame)
+}
+
+fn attach_poster_with_opts(
+    state: &ApiState,
+    media: &Media,
+    video: &Path,
+    force: bool,
+    allow_frame_overwrite: bool,
+    frame: impl Fn(&Path) -> Result<Vec<u8>, String>,
+) -> ArtworkOutcome {
     if !crate::scrape_metadata::targets::video_present(video) {
         return ArtworkOutcome::Skipped;
     }
@@ -255,6 +286,14 @@ fn attach_poster_with(
     }
     if !crate::scrape_metadata::targets::video_present(video) {
         return ArtworkOutcome::Skipped;
+    }
+    if !allow_frame_overwrite && target.is_file() {
+        tracing::debug!(
+            media = %media.title,
+            target = %target.display(),
+            "上游海报拉取失败，保留现有海报不以截帧覆盖"
+        );
+        return ArtworkOutcome::Failed;
     }
 
     // Channel 2: local video frame → 2:3 poster (no network needed).

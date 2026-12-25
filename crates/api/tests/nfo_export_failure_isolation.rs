@@ -66,6 +66,8 @@ impl api::catalog::Catalog for ExportCatalog {
             poster_path: None,
             backdrop_path: None,
             rating: None,
+            vote_count: None,
+            popularity: None,
             overview: None,
         }])
     }

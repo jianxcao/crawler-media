@@ -51,14 +51,18 @@ fn patch_blocking(
         Ok(result) => result,
         Err(response) => return response,
     };
-    if let Err(response) = persist_subscription(&state, user_id, &previous, &subscribe) {
+    if let Err(response) = persist_subscription(&state, user_id, &subscribe, auto_next_season) {
         return response;
+    }
+    if previous.tracking_state == crate::completion::COMPLETED
+        && subscribe.tracking_state == "active"
+    {
+        let _ = state
+            .store
+            .delete_setting(&format!("subscribe.completed:{}", subscribe.id));
     }
     if let Some(days) = pack_fallback_after_days {
         crate::pack_fallback::set_after_days(&state, subscribe.id, (days > 0).then_some(days));
-    }
-    if let Some(auto) = auto_next_season {
-        crate::completion::set_auto_next_season(&state, subscribe.id, auto);
     }
     drop(_guard);
     let snapshot = {
@@ -121,34 +125,34 @@ fn load_and_patch(
 fn persist_subscription(
     state: &ApiState,
     user_id: UserId,
-    previous: &Subscribe,
     subscribe: &Subscribe,
+    auto_next_season: Option<bool>,
 ) -> Result<(), Response> {
     let reservation = state
         .jobs
         .reserve()
         .map_err(crate::http::jobs::jobs_acquire_response)?;
-    if let Err(error) = state
+    let edit = state
         .store
         .as_ref()
-        .update_nonoverlapping_subscribe(subscribe)
-    {
-        if let crate::store::StoreError::Conflict(message) = error {
-            return Err(err(StatusCode::CONFLICT, "subscription.conflict", &message));
-        }
-        if let crate::store::StoreError::SubscribeOverlap { subscribe_id } = error {
-            return Err(super::create::overlap_conflict_response(
-                state.store.as_ref(),
-                user_id,
-                &subscribe_id.to_string(),
-            ));
-        }
-        return Err(err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store.error",
-            &error.to_string(),
-        ));
-    }
+        .update_nonoverlapping_subscribe(subscribe, auto_next_season)
+        .map_err(|error| match error {
+            crate::store::StoreError::Conflict(message) => {
+                err(StatusCode::CONFLICT, "subscription.conflict", &message)
+            }
+            crate::store::StoreError::SubscribeOverlap { subscribe_id } => {
+                super::create::overlap_conflict_response(
+                    state.store.as_ref(),
+                    user_id,
+                    &subscribe_id.to_string(),
+                )
+            }
+            error => err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store.error",
+                &error.to_string(),
+            ),
+        })?;
     let intent = state
         .store
         .subscribe_job_sync(subscribe.id)
@@ -159,14 +163,13 @@ fn persist_subscription(
                 &error.to_string(),
             )
         })?;
-    let subscribe_id = subscribe.id.to_string();
     let sync = match intent.as_ref() {
         Some(intent) => crate::subscribe_job_sync::publish(&reservation, intent, ""),
         None => Ok(()),
     };
     if let Err(error) = sync {
-        let compensation = rollback_subscription(state, &reservation, &subscribe_id, previous);
-        tracing::error!(subscribe_id, error = %error, "Subscribe Jobs sync failed; compensation attempted and durable intent retained until convergence");
+        let compensation = rollback_subscription(state, &reservation, subscribe.id, &edit);
+        tracing::error!(subscribe_id = %subscribe.id, error = %error, "Subscribe Jobs sync failed; compensation attempted and durable intent retained until convergence");
         return Err(err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "subscription.job_sync_failed",
@@ -191,16 +194,16 @@ fn persist_subscription(
 fn rollback_subscription(
     state: &ApiState,
     reservation: &crate::JobsReservation<'_>,
-    id: &str,
-    previous: &Subscribe,
+    id: SubscribeId,
+    edit: &store::SubscribeEdit,
 ) -> String {
-    if let Err(error) = state.store.as_ref().update_subscribe(previous) {
-        tracing::error!(subscribe_id = id, %error, "Subscribe compensation failed; durable current-config intent will retry");
+    if let Err(error) = state.store.rollback_subscribe_edit(edit) {
+        tracing::error!(subscribe_id = %id, %error, "Subscribe compensation failed; durable current-config intent will retry");
         // Jobs transaction rolled back, so leave durable current Subscribe state
         // to recovery rather than publishing an uncommitted previous config.
         return format!("Subscribe compensation failed; synchronization pending: {error}");
     }
-    let intent = match state.store.subscribe_job_sync(previous.id) {
+    let intent = match state.store.subscribe_job_sync(id) {
         Ok(Some(intent)) => intent,
         Ok(None) => return "Subscribe restored; no Jobs change pending".into(),
         Err(error) => {
@@ -208,18 +211,17 @@ fn rollback_subscription(
         }
     };
     if let Err(error) = crate::subscribe_job_sync::publish(reservation, &intent, "") {
-        tracing::error!(subscribe_id = id, %error, "Jobs compensation failed; durable intent will retry");
+        tracing::error!(subscribe_id = %id, %error, "Jobs compensation failed; durable intent will retry");
         return format!("Jobs compensation failed; synchronization pending: {error}");
     }
-    match state.store.acknowledge_subscribe_job_sync(
-        previous.id,
-        &intent.generation,
-        intent.revision,
-    ) {
+    match state
+        .store
+        .acknowledge_subscribe_job_sync(id, &intent.generation, intent.revision)
+    {
         Ok(true) => "Subscribe and Jobs restored".into(),
         Ok(false) => "Subscribe compensation changed; synchronization pending".into(),
         Err(error) => {
-            tracing::error!(subscribe_id = id, %error, "Jobs compensation committed; receipt preserves it until acknowledgment retry");
+            tracing::error!(subscribe_id = %id, %error, "Jobs compensation committed; receipt preserves it until acknowledgment retry");
             format!("Jobs compensation committed; acknowledgment pending: {error}")
         }
     }

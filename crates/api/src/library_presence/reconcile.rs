@@ -68,6 +68,7 @@ fn reconcile(
     let id = library_id.parse().map_err(store::StoreError::from)?;
     let mut cursor = None;
     let mut total = LedgerPresenceResult::default();
+    let mut affected_files = Vec::new();
     loop {
         let mut observations = publish_presence(lease, || {
             let store = state.store.as_ref();
@@ -96,11 +97,30 @@ fn reconcile(
         // Durable cancellation/rearming committed with these exact file generations.
         // Never cancel from the observed input: it may have been skipped as stale.
         state.probe.presence_committed(&result.applied);
+        if result.missing > 0 || result.deleted > 0 {
+            affected_files.extend(
+                result
+                    .applied
+                    .iter()
+                    .filter(|applied| {
+                        matches!(
+                            applied.outcome,
+                            store::LedgerPresenceOutcome::Missing
+                                | store::LedgerPresenceOutcome::Deleted
+                        )
+                    })
+                    .map(|applied| applied.file_id),
+            );
+        }
         prune_deleted_sidecars(state, lease, &scope, &observations, &result)?;
         total.missing += result.missing;
         total.restored += result.restored;
         total.deleted += result.deleted;
         total.skipped += result.skipped;
+    }
+    if !affected_files.is_empty() {
+        // Run outside `_pending_claims` and `_claims` mutexes using the durable review queue.
+        crate::subscribe_coverage_review::for_files(state, &affected_files);
     }
     tracing::info!(
         library_id,

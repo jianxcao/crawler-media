@@ -122,6 +122,96 @@ enum ClassOutcome {
     Stop(String),
 }
 
+fn run_retention_class(
+    state: &ApiState,
+    class: RetentionClass,
+    policy: &DataRetentionPolicy,
+    now: i64,
+    started: Instant,
+    check_stop: &dyn Fn() -> MaintenanceStop,
+    report: &mut MaintenanceReport,
+    total_batches: &mut usize,
+    budget_exhausted: &mut bool,
+) -> Result<ClassOutcome, String> {
+    let requested_cutoff = cutoff_ms_for_days(now, policy.days_for(class))?;
+    let (active_cutoff, mut cursor) = load_cursor(state, class, requested_cutoff);
+    let mut class_report = DataRetentionClassReport {
+        class: class.as_str().to_string(),
+        cutoff_ms: active_cutoff,
+        examined: 0,
+        deleted: 0,
+        protected: 0,
+        incomplete: false,
+        resume_after: cursor.clone(),
+    };
+    let class_started = Instant::now();
+    let outcome = loop {
+        if let Some(note) = check_stop().stop_note("批") {
+            class_report.incomplete = true;
+            break ClassOutcome::Stop(note);
+        }
+        if *total_batches >= MAX_BATCHES {
+            *budget_exhausted = true;
+            class_report.incomplete = true;
+            break ClassOutcome::Stop(format!("已达到 {MAX_BATCHES} 批预算，剩余候选留到下一轮"));
+        }
+        // 单条 SQL 不可中断，所以 2 秒预算只在批间判定（先到先停）。
+        if *total_batches > 0 && started.elapsed() >= MAX_BATCH_BUDGET {
+            *budget_exhausted = true;
+            class_report.incomplete = true;
+            break ClassOutcome::Stop(format!(
+                "已达到 {} 秒预算，剩余候选留到下一轮",
+                MAX_BATCH_BUDGET.as_secs()
+            ));
+        }
+        let batch = state
+            .store
+            .as_ref()
+            .prune_data_history(
+                class,
+                active_cutoff,
+                cursor.as_ref(),
+                BATCH_SIZE,
+                policy.dry_run,
+            )
+            .map_err(|error| error.to_string())?;
+        report.examined += batch.examined;
+        report.deleted += batch.deleted;
+        report.protected += batch.protected;
+        report.batches += 1;
+        *total_batches += 1;
+        class_report.examined += batch.examined;
+        class_report.deleted += batch.deleted;
+        class_report.protected += batch.protected;
+        class_report.resume_after = batch.resume_after.clone();
+        if policy.dry_run {
+            // 试运行每类只检视一批；不能循环重复检视同一批来虚报候选数。
+            class_report.incomplete = batch.incomplete;
+            break ClassOutcome::Continue;
+        }
+        cursor = batch.resume_after.clone();
+        persist_cursor(state, class, active_cutoff, cursor.as_ref())?;
+        if !batch.incomplete {
+            class_report.incomplete = false;
+            class_report.resume_after = None;
+            break ClassOutcome::Continue;
+        }
+        class_report.incomplete = true;
+    };
+    tracing::info!(
+        category = class_report.class.as_str(),
+        cutoff_ms = class_report.cutoff_ms,
+        examined = class_report.examined,
+        deleted = class_report.deleted,
+        protected = class_report.protected,
+        incomplete = class_report.incomplete,
+        elapsed_ms = class_started.elapsed().as_millis() as u64,
+        "数据保留类别已完成"
+    );
+    report.classes.push(class_report);
+    Ok(outcome)
+}
+
 pub fn run_data_retention(
     state: &ApiState,
     job: &Job,
@@ -137,91 +227,17 @@ pub fn run_data_retention(
     let mut finished_classes = 0usize;
 
     for (index, class) in DATA_RETENTION_CLASSES.iter().enumerate() {
-        let requested_cutoff = cutoff_ms_for_days(now, policy.days_for(*class))?;
-        let (active_cutoff, mut cursor) = load_cursor(state, *class, requested_cutoff);
-        let mut class_report = DataRetentionClassReport {
-            class: class.as_str().to_string(),
-            cutoff_ms: active_cutoff,
-            examined: 0,
-            deleted: 0,
-            protected: 0,
-            incomplete: false,
-            resume_after: cursor.clone(),
-        };
-
-        let class_started = Instant::now();
-        let outcome = loop {
-            let stop = check_stop();
-            if let Some(note) = stop.stop_note("批") {
-                class_report.incomplete = true;
-                break ClassOutcome::Stop(note);
-            }
-            if total_batches >= MAX_BATCHES {
-                budget_exhausted = true;
-                class_report.incomplete = true;
-                break ClassOutcome::Stop(format!(
-                    "已达到 {MAX_BATCHES} 批预算，剩余候选留到下一轮"
-                ));
-            }
-            // 单条 SQL 不可中断，所以 2 秒预算只在批间判定（先到先停）。
-            if total_batches > 0 && started.elapsed() >= MAX_BATCH_BUDGET {
-                budget_exhausted = true;
-                class_report.incomplete = true;
-                break ClassOutcome::Stop(format!(
-                    "已达到 {} 秒预算，剩余候选留到下一轮",
-                    MAX_BATCH_BUDGET.as_secs()
-                ));
-            }
-
-            let batch = {
-                let store = state.store.as_ref();
-                store.prune_data_history(
-                    *class,
-                    active_cutoff,
-                    cursor.as_ref(),
-                    BATCH_SIZE,
-                    policy.dry_run,
-                )
-            }
-            .map_err(|error| error.to_string())?;
-
-            report.examined += batch.examined;
-            report.deleted += batch.deleted;
-            report.protected += batch.protected;
-            report.batches += 1;
-            total_batches += 1;
-            class_report.examined += batch.examined;
-            class_report.deleted += batch.deleted;
-            class_report.protected += batch.protected;
-            class_report.resume_after = batch.resume_after.clone();
-
-            if policy.dry_run {
-                // 试运行每类只检视一批；不能循环重复检视同一批来虚报候选数。
-                class_report.incomplete = batch.incomplete;
-                break ClassOutcome::Continue;
-            }
-
-            cursor = batch.resume_after.clone();
-            persist_cursor(state, *class, active_cutoff, cursor.as_ref())?;
-            if !batch.incomplete {
-                class_report.incomplete = false;
-                class_report.resume_after = None;
-                break ClassOutcome::Continue;
-            }
-            class_report.incomplete = true;
-        };
-
-        tracing::info!(
-            category = class_report.class.as_str(),
-            cutoff_ms = class_report.cutoff_ms,
-            examined = class_report.examined,
-            deleted = class_report.deleted,
-            protected = class_report.protected,
-            incomplete = class_report.incomplete,
-            elapsed_ms = class_started.elapsed().as_millis() as u64,
-            "数据保留类别已完成"
-        );
-        report.classes.push(class_report);
+        let outcome = run_retention_class(
+            state,
+            *class,
+            policy,
+            now,
+            started,
+            check_stop,
+            report,
+            &mut total_batches,
+            &mut budget_exhausted,
+        )?;
         finished_classes = index + 1;
         if let ClassOutcome::Stop(note) = outcome {
             report.note = Some(note);
@@ -230,6 +246,7 @@ pub fn run_data_retention(
     }
 
     report_unstarted_classes(report, policy, now, finished_classes)?;
+    prune_notification_deliveries(state, job, policy.dry_run, check_stop, report);
 
     report.incomplete = report.classes.iter().any(|entry| entry.incomplete);
     report.remaining = report.incomplete;
@@ -238,6 +255,39 @@ pub fn run_data_retention(
 
     log_retention_remaining(job, report);
     Ok(())
+}
+
+fn prune_notification_deliveries(
+    state: &ApiState,
+    job: &Job,
+    dry_run: bool,
+    check_stop: &dyn Fn() -> MaintenanceStop,
+    report: &mut MaintenanceReport,
+) {
+    if !dry_run
+        && matches!(check_stop(), MaintenanceStop::Active)
+        && state.instance_writable()
+        && !state.write_gate.is_closed()
+    {
+        match state.notifications().prune_delivery_logs_sync() {
+            Ok(pruned) if pruned > 0 => {
+                report.deleted += pruned;
+                tracing::info!(
+                    job_id = %job.id,
+                    deleted = pruned,
+                    "通知投递日志保留清理完成"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    job_id = %job.id,
+                    error = %error,
+                    "通知投递日志保留清理失败"
+                );
+            }
+        }
+    }
 }
 
 fn report_unstarted_classes(

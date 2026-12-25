@@ -5,11 +5,12 @@ use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
 
 use crate::http::{
-    downloaders, file_delete, fs, job_maintenance, jobs, library, library_admin, library_artwork,
-    library_chapters, library_config, library_delete, library_deletion, library_duplicates,
-    library_housekeeping, library_operations, library_organize, library_presence, library_scan,
-    media, media_operations, metadata_language, notify, playback, probe_settings, reidentify,
-    rule_sets, scrape_settings, settings, sites, system_logs, transfer_settings, users,
+    downloaders, file_delete, fingerprint_settings, fs, job_maintenance, jobs, library,
+    library_admin, library_artwork, library_chapters, library_config, library_delete,
+    library_deletion, library_duplicates, library_housekeeping, library_operations,
+    library_organize, library_presence, library_scan, marker_control, media, media_operations,
+    metadata_language, notifications, playback, probe_settings, reidentify, rule_sets,
+    scrape_settings, settings, sites, subscriptions, system_logs, transfer_settings, users,
 };
 use crate::management::ApiState;
 
@@ -33,7 +34,8 @@ pub(super) fn admin_core_routes() -> Router<ApiState> {
         .route("/sites/{id}/verify", post(sites::verify_site))
         .route("/sites/{id}/login", post(sites::site_login))
         .route("/sites/{id}/check-in", post(sites::site_check_in))
-        .route("/sites/{id}/boost", patch(sites::patch_boost))
+        .route("/sites/{id}/plugin-status", get(sites::plugin_status))
+        .route("/sites/{id}/plugin-actions", post(sites::plugin_actions))
         // rule-sets (Filter groups)
         .route("/rule-sets", post(rule_sets::create_rule_set))
         .route(
@@ -41,6 +43,10 @@ pub(super) fn admin_core_routes() -> Router<ApiState> {
             patch(rule_sets::patch_rule_set).delete(rule_sets::delete_rule_set),
         )
         .route("/rule-sets/default", put(rule_sets::put_default_rule_set))
+        .route(
+            "/subscriptions/settings",
+            put(subscriptions::put_subscription_settings),
+        )
         // downloaders
         .route("/downloaders", post(downloaders::create_downloader))
         .route(
@@ -180,6 +186,10 @@ pub(super) fn admin_metadata_routes() -> Router<ApiState> {
             post(library::refresh_library_media_info),
         )
         .route(
+            "/libraries/{id}/markers/refresh",
+            post(library::refresh_library_markers),
+        )
+        .route(
             "/libraries/{id}/metadata/refresh",
             post(library_scan::refresh_metadata),
         )
@@ -208,6 +218,14 @@ pub(super) fn admin_metadata_routes() -> Router<ApiState> {
         .route(
             "/libraries/{id}/items/{item_id}/probe-status",
             get(library_chapters::probe_status),
+        )
+        .route(
+            "/libraries/{id}/items/{item_id}/markers/detect",
+            post(marker_control::detect_markers),
+        )
+        .route(
+            "/libraries/{id}/items/{item_id}/markers",
+            put(marker_control::put_manual_marker).delete(marker_control::delete_manual_marker),
         )
         .route(
             "/libraries/{id}/cover",
@@ -257,6 +275,14 @@ pub(super) fn admin_metadata_routes() -> Router<ApiState> {
 
 pub(super) fn admin_ops_routes() -> Router<ApiState> {
     Router::new()
+        .merge(admin_job_and_media_routes())
+        .merge(admin_probe_routes())
+        .merge(admin_notification_routes())
+        .merge(admin_settings_and_log_routes())
+}
+
+fn admin_job_and_media_routes() -> Router<ApiState> {
+    Router::new()
         // jobs：任务执行与启停
         .route("/jobs/{id}", patch(jobs::toggle_job))
         .route("/jobs/{id}/schedule", put(jobs::update_job_schedule))
@@ -277,8 +303,11 @@ pub(super) fn admin_ops_routes() -> Router<ApiState> {
             get(media_operations::get_operation),
         )
         .route("/playback/policy", put(playback::put_policy))
-        // directory + settings + notify（写入）
         .route("/settings/transfer", patch(transfer_settings::patch))
+}
+
+fn admin_probe_routes() -> Router<ApiState> {
+    Router::new()
         .route(
             "/settings/probe",
             get(probe_settings::get).put(probe_settings::put),
@@ -291,8 +320,88 @@ pub(super) fn admin_ops_routes() -> Router<ApiState> {
         .route("/probe/pause", post(probe_settings::pause))
         .route("/probe/resume", post(probe_settings::resume))
         .route("/probe/cancel", post(probe_settings::cancel))
-        .route("/notify/config", put(notify::put_config))
-        .route("/notify/test", post(notify::test))
+        .route(
+            "/settings/probe/fingerprint",
+            get(fingerprint_settings::get)
+                .put(fingerprint_settings::put)
+                .patch(fingerprint_settings::patch),
+        )
+        .route(
+            "/probe/fingerprint/status",
+            get(fingerprint_settings::status),
+        )
+        .route(
+            "/probe/fingerprint/pause",
+            post(fingerprint_settings::pause),
+        )
+        .route(
+            "/probe/fingerprint/resume",
+            post(fingerprint_settings::resume),
+        )
+        .route(
+            "/probe/fingerprint/cancel",
+            post(fingerprint_settings::cancel),
+        )
+}
+
+fn admin_notification_routes() -> Router<ApiState> {
+    Router::new()
+        .route(
+            "/notifications/settings",
+            get(notifications::get_settings).put(notifications::put_settings),
+        )
+        .route(
+            "/notifications/settings/default-image",
+            post(notifications::upload_default_image).delete(notifications::delete_default_image),
+        )
+        .route(
+            "/notifications/channel-kinds",
+            get(notifications::list_channel_kinds),
+        )
+        .route(
+            "/notifications/channels",
+            get(notifications::list_channels).post(notifications::create_channel),
+        )
+        .route(
+            "/notifications/channels/{id}",
+            patch(notifications::patch_channel).delete(notifications::delete_channel),
+        )
+        .route(
+            "/notifications/channels/{id}/test",
+            post(notifications::test_channel),
+        )
+        .route(
+            "/notifications/channels/{id}/pairing-code",
+            post(notifications::issue_pairing_code),
+        )
+        .route(
+            "/notifications/channels/{id}/bindings",
+            get(notifications::list_bindings),
+        )
+        .route(
+            "/notifications/channels/{id}/bindings/{binding_id}",
+            delete(notifications::delete_binding),
+        )
+        .route(
+            "/notifications/bindings/flows",
+            post(notifications::start_binding_flow),
+        )
+        .route(
+            "/notifications/bindings/flows/{flow_id}",
+            get(notifications::get_binding_flow),
+        )
+        .route(
+            "/notifications/bindings/flows/{flow_id}/input",
+            post(notifications::submit_binding_flow_input),
+        )
+        .route(
+            "/notifications/deliveries",
+            get(notifications::list_deliveries),
+        )
+}
+
+fn admin_settings_and_log_routes() -> Router<ApiState> {
+    Router::new()
         .route(
             "/settings/metadata",
             get(settings::get_metadata).put(settings::put_metadata),
@@ -344,8 +453,10 @@ pub(super) fn admin_ops_routes() -> Router<ApiState> {
 /// Explicit computations that do not persist business changes. Keep these apart
 /// from mutation routes so a new endpoint cannot bypass admission by its name.
 pub(super) fn admin_readonly_post_routes() -> Router<ApiState> {
-    Router::new().route(
-        "/jobs/{id}/maintenance-preview",
-        post(job_maintenance::preview_maintenance),
-    )
+    Router::new()
+        .route(
+            "/jobs/{id}/maintenance-preview",
+            post(job_maintenance::preview_maintenance),
+        )
+        .merge(crate::http::plugins::admin_plugin_readonly_post_routes())
 }

@@ -317,8 +317,18 @@ impl media::CatalogGet for PosterFetchCatalogGet<'_> {
 pub(crate) fn scrape_tv_sidecars(
     state: &crate::management::ApiState,
     media: &Media,
+    show_root: &Path,
+    coverages: &[domain::FileCoverage],
+) {
+    scrape_tv_sidecars_with_options(state, media, show_root, coverages, false);
+}
+
+pub(crate) fn scrape_tv_sidecars_with_options(
+    state: &crate::management::ApiState,
+    media: &Media,
     _show_root: &Path,
     coverages: &[domain::FileCoverage],
+    overwrite_stills: bool,
 ) {
     let Some(tmdb_id) = media.tmdb_id.as_deref() else {
         return;
@@ -371,10 +381,11 @@ pub(crate) fn scrape_tv_sidecars(
             &effective_root,
             &group_rows,
             mirror_nfo,
+            overwrite_stills,
         );
 
         if mirror_thumbs {
-            scrape_tv_stills(state, matched_episodes, &still_size);
+            scrape_tv_stills(state, matched_episodes, &still_size, overwrite_stills);
         }
 
         if mirror_images && let Some(ref api_key) = fanart_api_key {
@@ -398,11 +409,26 @@ fn scrape_tv_episodes_and_nfos(
     show_root: &Path,
     rows: &[domain::FileCoverage],
     mirror_nfo: bool,
+    refresh_mode: bool,
 ) -> Vec<(PathBuf, Option<String>)> {
     let captured = crate::metadata_service::capture_metadata_revision(state, media.id).ok();
-    let tmdb_meta = fetch_tmdb_metadata(state, media.kind, tmdb_id)
-        .ok()
-        .flatten();
+    let tmdb_meta = match fetch_tmdb_metadata(state, media.kind, tmdb_id) {
+        Ok(Some(meta)) => Some(meta),
+        Ok(None) => {
+            if refresh_mode {
+                tracing::warn!(media = %media.title, tmdb_id, "刷新模式未获取到 TV 元数据，保留现有 NFO 与剧照");
+                return Vec::new();
+            }
+            None
+        }
+        Err(error) => {
+            if refresh_mode {
+                tracing::warn!(%error, media = %media.title, tmdb_id, "刷新模式获取 TV 元数据失败，保留现有 NFO 与剧照");
+                return Vec::new();
+            }
+            None
+        }
+    };
     if let Some(meta) = &tmdb_meta {
         adopt_tmdb_metadata(state, media, tmdb_id, EntityScope::Work);
         record_scraped_display(state, media.id, meta);
@@ -413,11 +439,11 @@ fn scrape_tv_episodes_and_nfos(
         .unwrap_or_default();
     let preferred_lang = preferred_language(state);
 
-    let tv_seasons = match state.catalog.tv_seasons(tmdb_id) {
-        Ok(s) => s,
+    let (tv_seasons, seasons_ok) = match state.catalog.tv_seasons(tmdb_id) {
+        Ok(s) => (s, true),
         Err(err) => {
             tracing::warn!(tmdb_id, error = %err, "获取 TV 季列表失败");
-            Vec::new()
+            (Vec::new(), false)
         }
     };
 
@@ -467,7 +493,7 @@ fn scrape_tv_episodes_and_nfos(
             &show_nfo,
             &preferred_lang,
         );
-        if let Ok(lease) = state.acquire_path_work(show_root, media.kind) {
+        if seasons_ok && let Ok(lease) = state.acquire_path_work(show_root, media.kind) {
             let write = || {
                 crate::fanart_artwork::write_season_nfos(show_root, rows, &season_artworks);
                 Ok(())
@@ -504,22 +530,30 @@ fn scrape_tv_stills(
     state: &crate::management::ApiState,
     matched_episodes: Vec<(PathBuf, Option<String>)>,
     still_size: &str,
+    overwrite_stills: bool,
 ) {
-    scrape_tv_stills_with(state, matched_episodes, still_size, |video, at, target| {
-        let lease = state.acquire_path_work(video, domain::MediaKind::Tv)?;
-        let control = lease
-            .as_ref()
-            .map(|lease| lease.control().clone())
-            .unwrap_or_default();
-        library::extract_frame_controlled(video, at, target, &control)
-            .map_err(|error| error.to_string())
-    });
+    scrape_tv_stills_with(
+        state,
+        matched_episodes,
+        still_size,
+        overwrite_stills,
+        |video, at, target| {
+            let lease = state.acquire_path_work(video, domain::MediaKind::Tv)?;
+            let control = lease
+                .as_ref()
+                .map(|lease| lease.control().clone())
+                .unwrap_or_default();
+            library::extract_frame_controlled(video, at, target, &control)
+                .map_err(|error| error.to_string())
+        },
+    );
 }
 
 fn scrape_tv_stills_with(
     state: &crate::management::ApiState,
     matched_episodes: Vec<(PathBuf, Option<String>)>,
     still_size: &str,
+    overwrite_stills: bool,
     extract: impl Fn(&Path, i64, &Path) -> Result<(), String>,
 ) {
     let is_allowed = |path: &Path| -> bool {
@@ -554,11 +588,12 @@ fn scrape_tv_stills_with(
             fetch: state.poster_fetch.as_ref(),
             lease: lease.as_ref(),
         };
-        let ok = crate::fanart_artwork::mirror_episode_still(
+        let ok = crate::fanart_artwork::mirror_episode_still_opts(
             &fetch,
             &ep_path,
             still_path.as_deref(),
             still_size,
+            overwrite_stills,
         );
         if lease
             .as_ref()
@@ -612,7 +647,7 @@ mod still_fallback_tests {
         let state = crate::management::ApiState::new(
             crate::Store::open(tmp.path().join("data")).unwrap(),
             "test-token".into(),
-            indexer::ProfileSet::load(None).unwrap(),
+            indexer::RegistrySnapshot::builtin().unwrap(),
             Arc::new(EmptyFetcher),
             Arc::new(downloader::MemoryDownloader::new(tmp.path().join("stage"))),
         )
@@ -624,6 +659,7 @@ mod still_fallback_tests {
             &state,
             vec![(video.clone(), Some("/ep1.jpg".into()))],
             "w300",
+            false,
             |_, _, _| {
                 called.store(true, Ordering::SeqCst);
                 panic!("ffmpeg must not run after the source disappears");

@@ -228,10 +228,7 @@ async fn reuse_valid_does_not_read_media() {
     assert_eq!(engine.capture_calls.load(Ordering::SeqCst), 2);
 }
 
-#[tokio::test]
-async fn recapture_requires_new_job_evidence() {
-    let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(temp.path()).unwrap());
+fn capture_fixture(store: &Arc<Store>) -> (AdaptiveCaptureContext, EpisodeCaptureRequest) {
     let engine = Arc::new(MockEngine::new(0));
     let ctx = AdaptiveCaptureContext {
         store: api::probe_manager::ProbeStoreAccess::new(store.clone()),
@@ -245,36 +242,57 @@ async fn recapture_requires_new_job_evidence() {
         timings: None,
     };
 
-    let profile = default_profile();
-    let profile_key = capture_profile_key(&profile);
-    let policy = SamplingPolicy::default();
-
     let row = dummy_row(store.as_ref(), "l-1", 1);
-    let req1 = EpisodeCaptureRequest {
+    let req = EpisodeCaptureRequest {
         job_id: "job-1".into(),
+        source_version: row.file.version.source_version.clone(),
         row,
-        source_version: "src-v1".into(),
         media_duration_ms: Some(1_800_000),
-        audio_stream_index: None,
-        capture_profile_key: profile_key.clone(),
-        policy: policy.clone(),
+        audio_stream_index: Some(0),
+        capture_profile_key: capture_profile_key(&default_profile()),
+        policy: SamplingPolicy::default(),
         capture_policy: CapturePolicy::ReuseValid,
         templates: TemplateContext::default(),
         cost_summary: marker::adaptive::SourceCostSummary::default(),
     };
+    (ctx, req)
+}
 
-    capture_episode_adaptive(&ctx, &req1).await.unwrap();
-    assert_eq!(engine.capture_calls.load(Ordering::SeqCst), 2);
-
-    // Now Recapture under job-2: must re-capture despite existing samples
+#[tokio::test]
+async fn recapture_requires_new_job_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(temp.path()).unwrap());
+    let (ctx, req1) = capture_fixture(&store);
+    let old = capture_episode_adaptive(&ctx, &req1).await.unwrap();
     let req2 = EpisodeCaptureRequest {
         job_id: "job-2".into(),
         capture_policy: CapturePolicy::Recapture,
         ..req1
     };
-    capture_episode_adaptive(&ctx, &req2).await.unwrap();
-    assert_eq!(engine.capture_calls.load(Ordering::SeqCst), 4);
+    let new = capture_episode_adaptive(&ctx, &req2).await.unwrap();
+    let resumed = capture_episode_adaptive(&ctx, &req2).await.unwrap();
+    for (before, fresh, retry) in [
+        (
+            old.intro_evidence,
+            new.intro_evidence,
+            resumed.intro_evidence,
+        ),
+        (
+            old.outro_evidence,
+            new.outro_evidence,
+            resumed.outro_evidence,
+        ),
+    ] {
+        let id = fresh.unwrap().sample_id;
+        assert_ne!(id, before.unwrap().sample_id);
+        assert_eq!(id, retry.unwrap().sample_id);
+        let sample = store.fingerprint_sample_by_id(&id).unwrap().unwrap();
+        assert_eq!(sample.captured_job_id, req2.job_id);
+    }
 }
+
+#[path = "adaptive_fingerprint_capture/deferred.rs"]
+mod deferred;
 
 #[tokio::test]
 async fn retries_and_fallback_share_four_attempt_budget() {
@@ -469,7 +487,7 @@ fn build_probe_state(
         api::ApiState::new(
             Store::open(&data_dir).unwrap(),
             "test-secret".into(),
-            indexer::ProfileSet::load(None).unwrap(),
+            indexer::RegistrySnapshot::builtin().unwrap(),
             Arc::new(NoopFetcher),
             Arc::new(downloader::MemoryDownloader::new(stage_dir)),
         )

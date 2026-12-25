@@ -215,6 +215,7 @@ async fn lease_loop(
             RoundEnd::Stop => return,
             RoundEnd::Reacquire => {
                 loop_writable.store(false, std::sync::atomic::Ordering::SeqCst);
+                state.notifications().pause_all_channels().await;
                 loop_control.drain().await;
                 // Review L2: `Drop for InstanceLease` 要拿 `Store` 锁释放租约行。
                 if let Some(lease) = lease.take() {
@@ -238,6 +239,12 @@ async fn recover_startup_work(state: &ApiState) {
             (
                 "Collection deletion",
                 reference_state.store.recover_collection_deletions(),
+            ),
+            (
+                "Downloader deletion",
+                reference_state
+                    .store
+                    .recover_downloader_deletions(unix_now()),
             ),
             ("orphan Media", reference_state.store.recover_orphan_media()),
         ] {
@@ -275,6 +282,14 @@ async fn recover_startup_work(state: &ApiState) {
     {
         tracing::error!(%error, "恢复未完成的用户删除操作失败");
     }
+    let plugin_state = state.clone();
+    if let Some(Err(error)) = off_executor("recover_plugin_work", move || {
+        crate::plugins::recover_startup(&plugin_state)
+    })
+    .await
+    {
+        tracing::error!(%error, "恢复未完成的插件任务与命令投影失败");
+    }
 }
 
 /// 持租约期间的轮次：每 `interval` 推进一次后台工作，直到停机或失锁。
@@ -309,7 +324,7 @@ async fn owner_round(
             }
         }
         // Review L2: 到期阶段派发要读写 probe 表，同样不在执行器上做。
-        if !state.probe.background_is_paused() {
+        {
             let probe = state.probe.clone();
             let now_ms = now.saturating_mul(1000);
             if let Some(Err(error)) =
@@ -318,6 +333,11 @@ async fn owner_round(
                 tracing::error!(%error, now, "【媒体探测】派发到期阶段失败");
             }
         }
+        // Completion can wait on the catalog and coverage review can block on
+        // filesystem stats. Independently tracked sweeps keep Job claims moving.
+        let now_ms = now.saturating_mul(1_000);
+        crate::completion::spawn_recovery(state, now_ms);
+        crate::subscribe_coverage_review::spawn_recovery(state, now_ms);
         // tick 内 runner 会同步执行 worker（订阅搜索 → Indexer 抓 PT 站点，
         // 同步 ureq 阻塞 1-8s）。直接在 async 任务里跑会占满 tokio 工作
         // 线程，导致所有 HTTP 请求（含无锁的 /health）排队超时——
@@ -406,11 +426,22 @@ pub(crate) fn run_pending_jobs_with_clock(
     completion_clock: impl Fn() -> i64,
     source: TickSource,
 ) -> Result<TickRun, JobsMutationError> {
+    if source == TickSource::DevHttp {
+        let now_ms = now.saturating_mul(1_000);
+        if let Err(error) = crate::completion::recover_due(state, now_ms) {
+            tracing::warn!(%error, "订阅完成后续任务延后");
+        }
+        let _ = crate::subscribe_coverage_review::recover_sync(state, now_ms);
+    }
     for (stage, result) in [
         ("Subscribe references", recover_subscribe_references(state)),
         (
             "Collection deletion",
             state.store.recover_collection_deletions(),
+        ),
+        (
+            "Downloader deletion",
+            state.store.recover_downloader_deletions(now),
         ),
         ("orphan Media", state.store.recover_orphan_media()),
     ] {
@@ -419,6 +450,7 @@ pub(crate) fn run_pending_jobs_with_clock(
         }
     }
     crate::subscribe_job_sync::reconcile_pending(state)?;
+    crate::plugins::reconcile_pending_in_loop(state, now)?;
     let (claimed, skipped_maintenance) = claim_pending_jobs(state, now, source)?;
     let runner = StateRunner {
         state: state.clone(),
@@ -488,16 +520,25 @@ fn claim_non_maintenance(
     now: i64,
     limit: usize,
 ) -> Result<Vec<Job>, JobError> {
-    let all = queue.claim(now, limit)?;
     let mut claimed = Vec::new();
-    for job in all {
-        if job.kind.is_maintenance() {
-            // 将其无惩罚放回 queued 状态，不增加 attempt 也不记录错误
-            if let Err(error) = queue.requeue_without_attempt(&job) {
-                tracing::error!(job_id = %job.id, %error, "将维护任务放回队列失败");
+    let mut skipped = Vec::new();
+    while claimed.len() < limit {
+        let batch = queue.claim(now, limit - claimed.len())?;
+        if batch.is_empty() {
+            break;
+        }
+        for job in batch {
+            if job.kind.is_maintenance() {
+                skipped.push(job);
+            } else {
+                claimed.push(job);
             }
-        } else {
-            claimed.push(job);
+        }
+    }
+    for job in skipped {
+        // 将其无惩罚放回 queued 状态，不增加 attempt 也不记录错误
+        if let Err(error) = queue.requeue_without_attempt(&job) {
+            tracing::error!(job_id = %job.id, %error, "将维护任务放回队列失败");
         }
     }
     Ok(claimed)

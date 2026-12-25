@@ -241,18 +241,40 @@ pub(crate) async fn delete_ledger_row(
                 ));
             }
             store
-                .delete_ledger_path(&current.file.path.to_string_lossy())
-                .map_err(|error| {
-                    err(
+                .delete_ledger_file_for_review(
+                    ledger_id,
+                    current.file.library_id,
+                    &current.file.path.to_string_lossy(),
+                    &current.file.version,
+                )
+                .map_err(|error| match error {
+                    store::StoreError::Missing(_) => {
+                        err(StatusCode::NOT_FOUND, "ledger.missing", "整理记录不存在")
+                    }
+                    store::StoreError::Conflict(_) => err(
+                        StatusCode::CONFLICT,
+                        "ledger.changed",
+                        "文件版本或归属已变化",
+                    ),
+                    store::StoreError::Protected(_) => {
+                        err(StatusCode::CONFLICT, "library.deleting", "Library 正在删除")
+                    }
+                    error => err(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "store.error",
                         &error.to_string(),
-                    )
+                    ),
                 })
         })
         .await;
         match result {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                let review_state = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::subscribe_coverage_review::for_files(&review_state, &[ledger_id]);
+                })
+                .await;
+            }
             Ok(Err(response)) | Err(response) => return response,
         }
     }

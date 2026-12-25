@@ -7,50 +7,51 @@ pub(crate) mod finish_search;
 use finish_search::finish_search;
 mod search;
 pub use search::{page_is_full_and_irrelevant, search_keywords_for};
-pub(crate) use search::{report_site_failures, search_torrents_for_subscribe};
+pub(crate) use search::{
+    report_site_failures, search_torrents_for_subscribe,
+    search_torrents_for_subscribe_with_snapshot,
+};
 pub(crate) mod transfer;
 pub use transfer::transfer_one;
 
-type RssBatch = (Vec<domain::Torrent>, bool, Vec<String>);
+pub(crate) type RssBatch = (Vec<domain::Torrent>, bool, Vec<String>);
 
-pub(crate) fn notify_public(state: &ApiState, title: &str, content: &str) {
-    notify(state, title, content);
+fn rss_torrents_for_sites(state: &ApiState, sites: &[domain::Site]) -> RssBatch {
+    let snapshot = state.indexer.snapshot();
+    rss_torrents_for_sites_with_snapshot(state, &snapshot, sites)
 }
 
-pub(crate) fn notify(state: &ApiState, title: &str, content: &str) {
-    // Extract config synchronously (parking_lot guard must not cross await),
-    // then send best-effort on the current runtime.
-    let (url, token): (Option<String>, Option<String>) = {
-        let store = state.store.as_ref();
-        (
-            crate::http::notify::notify_url(&store),
-            crate::http::notify::notify_token(&store),
-        )
-    };
-    if url.as_deref().unwrap_or_default().is_empty()
-        || token.as_deref().unwrap_or_default().is_empty()
-    {
-        return; // not configured
-    }
-    let title = title.to_string();
-    let content = content.to_string();
-    let url = url.clone().unwrap_or_default();
-    let token = token.clone().unwrap_or_default();
-    // Send on a detached thread so it never blocks the job loop nor the
-    // tokio runtime shutdown in tests.
-    std::thread::spawn(move || {
-        let _ = crate::http::notify::send_configured(&url, &token, &title, &content);
-    });
-}
-
-fn rss_torrents_for_sites(
+pub(crate) fn rss_torrents_for_sites_with_snapshot(
     state: &ApiState,
+    snapshot: &indexer::RegistrySnapshot,
     sites: &[domain::Site],
-) -> (Vec<domain::Torrent>, bool, Vec<String>) {
-    let outcome = state.indexer.rss(sites);
+) -> RssBatch {
+    let sb = crate::plugins::hooks_runtime::run_search_before(
+        state,
+        sites.to_vec(),
+        String::new(),
+        1,
+        Vec::new(),
+    );
+    if sb.rejected_reason.is_some() || sb.sites.is_empty() {
+        tracing::info!(
+            rejected_reason = ?sb.rejected_reason,
+            "search.before 过滤跳过订阅 RSS 抓取"
+        );
+        return (Vec::new(), true, Vec::new());
+    }
+    let outcome = state.indexer.rss_with_snapshot(snapshot, &sb.sites);
     let mut failures = Vec::new();
-    let succeeded = report_site_failures(&outcome, sites, "rss", &mut failures);
-    (outcome.torrents, succeeded, failures)
+    let succeeded = report_site_failures(&outcome, &sb.sites, "rss", &mut failures);
+    let torrents = search::apply_subscribe_search_hooks(
+        state,
+        &sb.sites,
+        &sb.keyword,
+        1,
+        &sb.categories,
+        outcome,
+    );
+    (torrents, succeeded, failures)
 }
 
 pub struct StateRunner {
@@ -70,8 +71,7 @@ impl Runner for StateRunner {
             JobKind::Transfer => transfer(&self.state),
             JobKind::WatchIntake => crate::watch_intake::run(&self.state),
             JobKind::Scrape => crate::watch_scrape::run(&self.state),
-            JobKind::CheckIn => crate::check_in::run(&self.state),
-            JobKind::CatalogRefresh => crate::catalog_refresh::run(&self.state, &job.payload),
+            JobKind::CatalogRefresh => crate::catalog_refresh::run(&self.state, job),
             JobKind::DiscoverRefresh => crate::discover_refresh::run(&self.state),
             // 维护任务：策略解析、固定 cutoff、批间取消检查与报告都在
             // `maintenance::run` 里。它只在**不持 Queue 锁**的正式 job_loop 路径执行。
@@ -83,6 +83,9 @@ impl Runner for StateRunner {
                 crate::http::browser_settings::reconcile_obscura(&self.state);
                 Ok(())
             }
+            JobKind::PluginTask => crate::plugins::run_task_job(&self.state, job),
+            JobKind::PluginCommand => crate::plugins::run_command_job(&self.state, job),
+            JobKind::PluginReconcile => crate::plugins::run_reconcile_job(&self.state, job),
         }
     }
 }
@@ -135,6 +138,10 @@ fn search(
         && subscribe.fetch_mode != FetchMode::Rss
         && crate::air_gate::all_wanted_unaired(state, &subscribe, &media)
     {
+        // Even when air-date gate skips site search, check whether an ended show's
+        // open-window subscription is already complete so it converges to `completed`
+        // (and disables its scheduled search job or auto-deletes if enabled).
+        notify_subscription_complete(state, &subscribe, &media, false)?;
         return Ok(());
     }
     let (mut torrents, search_keywords, succeeded, failures) =
@@ -148,12 +155,19 @@ fn search(
             // FetchMode::Both = RSS + 关键词搜索都要：按 enclosure 去重合并，
             // 不能只走关键词搜索（旧行为让「两者」实际只有搜索）。
             (_, FetchMode::Both) => {
+                let snapshot = state.indexer.snapshot();
                 let (mut merged, keywords, search_succeeded, mut failures) =
-                    search_torrents_for_subscribe(&state, &sites, &media, &subscribe.coverage);
+                    search_torrents_for_subscribe_with_snapshot(
+                        state,
+                        &snapshot,
+                        &sites,
+                        &media,
+                        &subscribe.coverage,
+                    );
                 let mut seen: std::collections::HashSet<String> =
                     merged.iter().map(|t| t.enclosure.clone()).collect();
                 let (rss_torrents, rss_succeeded, rss_failures) =
-                    rss_torrents_for_sites(state, &sites);
+                    rss_torrents_for_sites_with_snapshot(state, &snapshot, &sites);
                 failures.extend(rss_failures);
                 for torrent in rss_torrents {
                     if seen.insert(torrent.enclosure.clone()) {
@@ -207,7 +221,7 @@ fn run_rss_for_subscriptions(state: &ApiState, job: &Job) -> Result<(), String> 
     let subscriptions: Vec<_> = subscriptions
         .into_iter()
         .filter(|subscribe| {
-            subscribe.tracking_state != "paused"
+            subscribe.tracking_state == "active"
                 && matches!(subscribe.fetch_mode, FetchMode::Rss | FetchMode::Both)
         })
         .collect();
@@ -248,71 +262,25 @@ fn payload_exclude_enclosure(payload: &str) -> Option<String> {
 pub(crate) fn notify_subscription_complete(
     state: &ApiState,
     subscribe: &domain::Subscribe,
-    media: &domain::Media,
+    _media: &domain::Media,
+    caller_holds_active_transfer: bool,
 ) -> Result<(), String> {
-    let Some(subscribe) = crate::completion::mark_if_complete(state, subscribe) else {
-        return Ok(());
-    };
-    if matches!(
-        subscribe.coverage,
-        domain::Coverage::Tv {
-            episode_to: None,
-            ..
-        }
-    ) {
-        return Ok(());
-    }
-    // L4: observe disk without holding the Subscribe decision guard.
-    let done = crate::completion::units_on_disk(state, &subscribe);
-    {
-        let guard = state.subscribe_guard(subscribe.id);
-        let _guard = guard.lock();
-        if !crate::completion::current_is_unchanged(state, &subscribe)
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(());
-        }
-        let store = state.store.as_ref();
-        let key = format!("subscribe.completed:{}", subscribe.id);
-        if !done {
-            store
-                .delete_setting(&key)
-                .map_err(|error| error.to_string())?;
-            return Ok(());
-        }
-        if store
-            .get_setting(&key)
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            return Ok(());
-        }
-        store
-            .put_setting(&key, "1")
-            .map_err(|error| error.to_string())?;
-    }
-    notify(
-        state,
-        "订阅已完成",
-        &format!("「{}」已全部入库，订阅目标达成", media.title),
-    );
-    Ok(())
+    crate::completion::publish_completion(state, subscribe, caller_holds_active_transfer)
+        .map_err(|error| error.to_string())
 }
 
 /// 一轮搜索后物化工单历史：仍在追踪的单元累加 search_attempts，
-/// chosen 的种子记 grabbed + 种子名，被规则组拒绝的候选记拒绝原因。
+/// 被规则组拒绝的候选记拒绝原因。grabbed 由下载操作确认时在同一事务中记录。
 fn record_wanted_round<D: downloader::Downloader + ?Sized>(
     state: &ApiState,
     subscribe: &domain::Subscribe,
     added: &subscribe::Added<'_, D>,
+    facts: &domain::SubscribeFacts,
     cap: Option<u32>,
     catalog_max: Option<u32>,
 ) -> Result<(), String> {
     let now = crate::job_loop::unix_now();
     let store = state.store.as_ref();
-    let facts = store
-        .load_subscribe_facts(subscribe.id)
-        .map_err(|e| e.to_string())?;
     let pending = store
         .load_pending(subscribe.id)
         .map_err(|e| e.to_string())?;
@@ -331,7 +299,7 @@ fn record_wanted_round<D: downloader::Downloader + ?Sized>(
         crate::open_coverage::units_bounded(
             subscribe,
             added.input.media,
-            &facts,
+            facts,
             &pending,
             &history,
             observed,
@@ -346,13 +314,6 @@ fn record_wanted_round<D: downloader::Downloader + ?Sized>(
         store
             .touch_wanted_searches(subscribe.id, &tracked, now)
             .map_err(|e| e.to_string())?;
-    }
-    for scored in &added.chosen {
-        for (season, episode) in covered_units(&scored.release) {
-            store
-                .record_wanted_grab(subscribe.id, season, episode, &scored.torrent.title, now)
-                .map_err(|e| e.to_string())?;
-        }
     }
     let site_names: std::collections::HashMap<domain::SiteId, String> = store
         .list_enabled_sites()
@@ -379,7 +340,7 @@ fn record_wanted_round<D: downloader::Downloader + ?Sized>(
 }
 
 /// 一个 Release 覆盖到的单元（season 未知时按 movie 单元记）。
-fn covered_units(release: &domain::Release) -> Vec<(Option<u32>, Option<u32>)> {
+pub(crate) fn covered_units(release: &domain::Release) -> Vec<(Option<u32>, Option<u32>)> {
     if release.season.is_none() {
         return vec![(None, None)];
     }
@@ -485,6 +446,8 @@ mod tests {
             downloader_id: None,
             enabled: true,
             maintenance_via: domain::MaintenanceVia::Http,
+            browser_search: false,
+            timezone: "UTC".into(),
         }
     }
 
@@ -492,11 +455,15 @@ mod tests {
     fn all_site_failures_mark_a_search_round_failed_but_partial_failure_does_not() {
         let sites = [site(), site()];
         let outcome = indexer::SearchOutcome {
+            generation: 1,
             torrents: Vec::new(),
             failures: sites
                 .iter()
                 .map(|site| indexer::SiteFailure {
                     site_id: site.id,
+                    provider_id: Some(site.profile_id.clone()),
+                    generation: 1,
+                    kind: indexer::SiteFailureKind::Fetch,
                     error: "offline".into(),
                 })
                 .collect(),
@@ -512,9 +479,13 @@ mod tests {
         assert_eq!(failures[0], "site: offline");
 
         let partial = indexer::SearchOutcome {
+            generation: 1,
             torrents: Vec::new(),
             failures: vec![indexer::SiteFailure {
                 site_id: sites[0].id,
+                provider_id: Some(sites[0].profile_id.clone()),
+                generation: 1,
+                kind: indexer::SiteFailureKind::Fetch,
                 error: "offline".into(),
             }],
         };

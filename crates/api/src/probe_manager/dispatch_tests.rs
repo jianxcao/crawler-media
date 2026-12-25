@@ -396,3 +396,170 @@ fn stale_cancelled_dispatch_does_not_evict_replacement_job_seen_entry() {
         "retiring stale cancelled job-1 must not evict active job-2 from seen"
     );
 }
+
+#[test]
+fn stale_duplicate_dispatch_preserves_seen_when_unit_is_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::Store::open(tmp.path().join("data")).unwrap());
+    let root = tmp.path().join("movies");
+    std::fs::create_dir_all(&root).unwrap();
+    store
+        .create_library(
+            domain::MediaKind::Movie,
+            "Movies",
+            &[root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap();
+    let path = root.join("running.mkv");
+    std::fs::write(&path, b"video").unwrap();
+    let media = domain::Media {
+        id: domain::MediaId::new(),
+        kind: domain::MediaKind::Movie,
+        title: "Running Movie".into(),
+        year: None,
+        original_title: None,
+        aliases: vec![],
+        tmdb_id: None,
+        douban_id: None,
+        tvdb_id: None,
+        bangumi_id: None,
+        anilist_id: None,
+    };
+    store.insert_media(&media).unwrap();
+    let row = super::super::test_support::publish(
+        &store,
+        &super::super::test_support::coverage(media.id, path.to_str().unwrap(), None, None),
+    );
+    let ledger_id = row.file.file_id.to_string();
+
+    store
+        .create_probe_job(
+            "job-running",
+            "media_probe",
+            &media.id.to_string(),
+            None,
+            &format!("ledger:{ledger_id}"),
+            &[store::ProbeJobUnitSpec {
+                ledger_id: &ledger_id,
+                kind: "movie",
+                force_fingerprint: false,
+                reuse_fingerprint_cache: true,
+                overwrite_markers: false,
+                reuse_media_info_cache: true,
+            }],
+        )
+        .unwrap();
+    let manager = ProbeManager::new(store.clone()).unwrap();
+    assert!(
+        store
+            .start_probe_unit("job-running", &ledger_id, ProbeDispatchStage::Metadata)
+            .unwrap()
+    );
+    manager.set_seen(ledger_id.clone(), "job-running".into());
+
+    let duplicate = ProbeDispatchId {
+        job_id: "job-running".into(),
+        ledger_id: ledger_id.clone(),
+        stage: ProbeDispatchStage::Metadata,
+    };
+    assert!(manager.load_dispatch_unit(&duplicate).is_none());
+    assert!(
+        manager.holds_dispatch_id(&ledger_id),
+        "stale duplicate dispatch must preserve seen while the unit is actively running"
+    );
+}
+
+#[test]
+fn drain_metadata_dispatch_preserves_seen_for_running_metadata_unit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::Store::open(tmp.path().join("data")).unwrap());
+    let manager = ProbeManager::new(store).unwrap();
+    let job_id = "job-active-meta";
+    let ledger_id = "ledger-active-meta";
+    manager.set_seen(ledger_id.into(), job_id.into());
+    manager
+        .running_metadata
+        .lock()
+        .insert((job_id.into(), ledger_id.into()));
+    let stale_dup = ProbeDispatchId {
+        job_id: job_id.into(),
+        ledger_id: ledger_id.into(),
+        stage: ProbeDispatchStage::Metadata,
+    };
+    manager
+        .publish_metadata_observed(&manager.metadata_tx, stale_dup, || {})
+        .unwrap();
+    manager.drain_metadata_dispatch();
+    assert!(
+        manager.holds_dispatch_id(ledger_id),
+        "drain_metadata_dispatch must preserve seen for an actively running metadata unit"
+    );
+    assert_eq!(manager.metadata_pending.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn try_start_metadata_unit_returns_none_and_preserves_seen_when_already_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::Store::open(tmp.path().join("data")).unwrap());
+    let root = tmp.path().join("movies");
+    std::fs::create_dir_all(&root).unwrap();
+    store
+        .create_library(
+            domain::MediaKind::Movie,
+            "Movies",
+            &[root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap();
+    let path = root.join("dup-meta.mkv");
+    std::fs::write(&path, b"video").unwrap();
+    let media = domain::Media {
+        id: domain::MediaId::new(),
+        kind: domain::MediaKind::Movie,
+        title: "DupMeta".into(),
+        year: None,
+        original_title: None,
+        aliases: Vec::new(),
+        tmdb_id: None,
+        douban_id: None,
+        tvdb_id: None,
+        bangumi_id: None,
+        anilist_id: None,
+    };
+    store.insert_media(&media).unwrap();
+    let row = super::super::test_support::publish(
+        &store,
+        &super::super::test_support::coverage(media.id, path.to_str().unwrap(), None, None),
+    );
+    let ledger_id = row.file.file_id.to_string();
+    let job_id = "job-dup-meta";
+    let manager = Arc::new(ProbeManager::new(store).unwrap());
+    manager.set_seen(ledger_id.clone(), job_id.into());
+    manager
+        .running_metadata
+        .lock()
+        .insert((job_id.into(), ledger_id.clone()));
+    let unit = super::super::ProbeUnit {
+        row,
+        kind: domain::MediaKind::Movie,
+        force_fingerprint: false,
+        reuse_fingerprint_cache: true,
+        overwrite_markers: false,
+        reuse_media_info_cache: true,
+        marker_refresh_id: None,
+        job_id: Some(job_id.into()),
+    };
+    let id = ProbeDispatchId {
+        job_id: job_id.into(),
+        ledger_id: ledger_id.clone(),
+        stage: ProbeDispatchStage::Metadata,
+    };
+    let res = super::super::worker::try_start_metadata_unit(&manager, manager.clone(), &unit, &id);
+    assert!(matches!(res, Ok(None)));
+    assert!(manager.holds_dispatch_id(&ledger_id));
+}

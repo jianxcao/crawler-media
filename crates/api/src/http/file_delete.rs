@@ -174,27 +174,55 @@ pub(crate) fn close_library_deletions(
 ///
 /// Queue read failures and queue write failures are returned to the caller so a
 /// broken storage layer cannot look like "nothing to delete".
+#[cfg(test)]
 pub(crate) fn retry_queued_deletions(store: &Store) -> Result<(), store::StoreError> {
+    retry_queued_deletions_collecting(store).map(|_| ())
+}
+
+pub(crate) fn retry_queued_deletions_for_state(
+    state: &crate::management::ApiState,
+) -> Result<(), store::StoreError> {
+    let removed_files = retry_queued_deletions_collecting(&state.store)?;
+    if !removed_files.is_empty() {
+        crate::subscribe_coverage_review::for_files(state, &removed_files);
+    }
+    Ok(())
+}
+
+fn retry_queued_deletions_collecting(
+    store: &Store,
+) -> Result<Vec<domain::LedgerId>, store::StoreError> {
     let now = crate::job_loop::unix_now();
     // Review M-3: only rows whose backoff expired. The Store lock is released
     // at the end of this statement, before any filesystem work below.
     let queued = { store.list_due_file_deletions(now)? };
+    let mut removed_files = Vec::new();
     for entry in queued {
-        process_queued_deletion(store, &entry, now)?;
+        if let Some(file_id) = process_queued_deletion(store, &entry, now)? {
+            removed_files.push(file_id);
+        }
     }
-    Ok(())
+    Ok(removed_files)
 }
 
 /// Execute one just-queued deletion intent now (off the Store lock). The
 /// intent stays queued on failure, so the periodic retry and restart recovery
 /// finish it. Returns an error message when the bytes are not yet gone.
 pub(crate) fn retry_queued_deletions_for(store: &Store, path: &str) -> Result<(), String> {
+    retry_queued_deletion_file(store, path).map(|_| ())
+}
+
+fn retry_queued_deletion_file(
+    store: &Store,
+    path: &str,
+) -> Result<Option<domain::LedgerId>, String> {
     let now = crate::job_loop::unix_now();
     let entry = store
         .due_file_deletion(path, now)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("删除意图不存在 {path}"))?;
-    process_queued_deletion(store, &entry, now).map_err(|e| e.to_string())?;
+    let completed_file_id =
+        process_queued_deletion(store, &entry, now).map_err(|e| e.to_string())?;
     let still_queued = store
         .file_deletion_intent_pending(&entry)
         .map_err(|e| e.to_string())?;
@@ -202,44 +230,45 @@ pub(crate) fn retry_queued_deletions_for(store: &Store, path: &str) -> Result<()
     if still_queued {
         return Err(format!("删除文件失败 {path}，已保留删除意图"));
     }
-    Ok(())
+    Ok(completed_file_id)
 }
 
 fn process_queued_deletion(
     store: &Store,
     entry: &store::QueuedFileDeletion,
     now: i64,
-) -> Result<(), store::StoreError> {
+) -> Result<Option<domain::LedgerId>, store::StoreError> {
     let claim = claims::path_claim(&entry.path_key);
     let _guard = claim.lock();
     let path = entry.path.as_str();
     if store.due_file_deletion_intent(entry, now)?.as_ref() != Some(entry) {
-        return Ok(());
+        return Ok(None);
     }
     match queued_path_was_reused(store, entry) {
         Ok(DeletionReuseCheck::Reused) => {
             abandon_queued_deletion(store, entry)?;
-            return Ok(());
+            return Ok(None);
         }
         Ok(DeletionReuseCheck::RequiredTargetVanished) => {
             tracing::warn!(path = %path, "去重附属文件的目标副本已消失，放弃删除并恢复引用");
             store.abandon_file_deletion_restoring_sidecar(entry)?;
-            return Ok(());
+            return Ok(None);
         }
         Ok(DeletionReuseCheck::StillValid) => {}
         Err(error) => {
             tracing::error!(path = %path, %error, "读取待删除文件身份失败，保留删除意图并退避");
             store.record_file_deletion_failure(entry, now, &error.to_string())?;
-            return Ok(());
+            return Ok(None);
         }
     }
     let result = remove_physical_file(path);
     let mut completed = false;
+    let mut completed_file_id = None;
     {
         // A replacement may publish while filesystem work is outside the lock. Never
         // clear its file row after the accepted intent was cancelled or replaced.
         if store.due_file_deletion_intent(entry, now)?.as_ref() != Some(entry) {
-            return Ok(());
+            return Ok(None);
         }
         match &result {
             Ok(()) => {
@@ -250,7 +279,7 @@ fn process_queued_deletion(
                 {
                     store.abandon_file_deletion(entry)?;
                 } else {
-                    store.complete_file_deletion(entry)?;
+                    completed_file_id = store.complete_file_deletion(entry)?;
                     completed = true;
                 }
             }
@@ -263,7 +292,7 @@ fn process_queued_deletion(
     if completed && entry.scope == store::FileDeletionScope::MediaWithLeftovers {
         prune_disk_leftovers(store, std::path::Path::new(path));
     }
-    Ok(())
+    Ok(completed_file_id)
 }
 
 /// Removes the deleted source's sidecars (nfo/artwork/subtitles) and the
@@ -319,6 +348,7 @@ fn observed_identity(path: &str) -> Result<Option<ObservedFileIdentity>, store::
 #[derive(Default)]
 pub(crate) struct FileDeletionReport {
     pub removed: usize,
+    pub removed_files: Vec<domain::LedgerId>,
     pub freed_bytes: u64,
     pub paths: Vec<String>,
     pub errors: Vec<String>,
@@ -448,12 +478,19 @@ fn delete_coverages_blocking(
         .collect::<Result<Vec<_>, _>>()?;
     queue_observed_deletions(state, &observed, reason)?;
     let mut report = FileDeletionReport::default();
+    let mut removed_files = Vec::new();
     for row in observed {
         let path = row.coverage.file.path.to_string_lossy().into_owned();
-        if let Err(error) = retry_queued_deletions_for(&state.store, &path) {
-            tracing::error!(%error, %path, "删除未完成，持久意图保留供重试");
-            report.errors.push(error);
-            continue;
+        let completed_file_id = match retry_queued_deletion_file(&state.store, &path) {
+            Ok(file_id) => file_id,
+            Err(error) => {
+                tracing::error!(%error, %path, "删除未完成，持久意图保留供重试");
+                report.errors.push(error);
+                continue;
+            }
+        };
+        if let Some(file_id) = completed_file_id {
+            removed_files.push(file_id);
         }
         match state.store.file_coverage_by_id(row.coverage.file.file_id) {
             Ok(None) => {
@@ -465,6 +502,18 @@ fn delete_coverages_blocking(
             Err(error) => report.errors.push(error.to_string()),
         }
     }
+    if !matches!(reason, "subscription_deleted" | "season_cleanup") && !removed_files.is_empty() {
+        crate::subscribe_coverage_review::for_files(state, &removed_files);
+        if report.removed > 0 {
+            state
+                .notifications()
+                .publish(crate::notifications::events::library_files_deleted(
+                    report.removed,
+                    &report.paths,
+                ));
+        }
+    }
+    report.removed_files = removed_files;
     Ok(report)
 }
 

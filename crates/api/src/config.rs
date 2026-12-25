@@ -47,6 +47,8 @@ pub const KNOWN_ENV_VARS: &[&str] = &[
     "CRAWLER_MEDIA_LEASE_RETRY_MS",
     "CRAWLER_MEDIA_LEASE_TTL_MS",
     "CRAWLER_MEDIA_OBSCURA_ALLOW_PRIVATE_NETWORK",
+    "CRAWLER_MEDIA_OBSCURA_VERSION",
+    "CRAWLER_MEDIA_OBSCURA_SHA256",
     // Secret-file variants (Docker/K8s secret volumes).
     "CRAWLER_MEDIA_TOKEN_FILE",
     "CRAWLER_MEDIA_ADMIN_PASSWORD_FILE",
@@ -503,6 +505,8 @@ mod tests {
             crate::instance_lease::LEASE_HEARTBEAT_ENV,
             crate::instance_lease::LEASE_TTL_ENV,
             crate::obscura_manager::ALLOW_PRIVATE_NETWORK_ENV,
+            crate::obscura_manager::OBSCURA_VERSION_ENV,
+            crate::obscura_manager::OBSCURA_SHA256_ENV,
         ];
         assert_eq!(
             unknown_env_keys(in_process.iter().map(|key| (*key).to_string())),

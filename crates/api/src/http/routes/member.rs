@@ -5,10 +5,10 @@ use axum::routing::{delete, get, post, put};
 
 use crate::http::{
     auth, collections, discover, downloaders, jobs, jobs_read, library, library_artwork,
-    library_chapters, library_gallery, library_organize, library_scan, media, notify, playback,
-    playback_activity, playback_logs, playback_stats, playback_views, routing_preview, rule_sets,
-    scrape_settings, search, sites, subscription_depth, subscription_missing, subscriptions,
-    title_ref, transfer_settings,
+    library_chapters, library_gallery, library_organize, library_scan, marker_control, media,
+    playback, playback_activity, playback_logs, playback_stats, playback_views, routing_preview,
+    rule_sets, scrape_settings, search, sites, subscription_depth, subscription_missing,
+    subscriptions, title_ref, transfer_settings,
 };
 use crate::management::ApiState;
 
@@ -19,7 +19,6 @@ pub(super) fn member_discovery_routes() -> Router<ApiState> {
         // sites（只读；变更在 admin 层）
         .route("/sites", get(sites::list_sites))
         .route("/sites/{id}", get(sites::get_site))
-        .route("/sites/boost-stats", get(sites::boost_stats))
         .route("/sites/catalog", get(sites::site_catalog))
         // search
         .route("/search/torrents", get(search::search_torrents))
@@ -63,6 +62,14 @@ pub(super) fn member_subscriptions_routes() -> Router<ApiState> {
         .route(
             "/subscriptions",
             get(subscriptions::list_subscriptions).post(subscriptions::create_subscription),
+        )
+        .route(
+            "/subscriptions/settings",
+            get(subscriptions::get_subscription_settings),
+        )
+        .route(
+            "/subscriptions/cleanup-completed",
+            post(subscriptions::cleanup_completed_subscriptions),
         )
         .route(
             "/subscriptions/{id}",
@@ -174,6 +181,10 @@ pub(super) fn member_library_routes() -> Router<ApiState> {
             get(library_chapters::chapters),
         )
         .route(
+            "/libraries/{id}/items/{item_id}/markers",
+            get(marker_control::season_markers),
+        )
+        .route(
             "/libraries/{id}/items/{item_id}/artwork/candidates",
             get(library_artwork::artwork_candidates),
         )
@@ -186,9 +197,8 @@ pub(super) fn member_library_routes() -> Router<ApiState> {
         .route("/jobs", get(jobs_read::list_jobs))
         .route("/jobs/{id}", get(jobs_read::get_job))
         .route("/jobs/stream", get(jobs::job_stream))
-        // directory + settings + notify（读取；写入在 admin 层）
+        // directory + settings（读取；写入在 admin 层）
         .route("/settings/transfer", get(transfer_settings::get))
-        .route("/notify/config", get(notify::get_config))
         .route(
             "/ui/preferences",
             get(playback::get_ui_prefs).put(playback::put_ui_prefs),

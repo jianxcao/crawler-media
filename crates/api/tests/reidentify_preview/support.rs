@@ -26,6 +26,8 @@ pub fn hit(id: &str, kind: MediaKind, year: Option<u16>) -> media::CatalogHit {
         poster_path: None,
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     }
 }

@@ -169,6 +169,9 @@ pub(in crate::probe_manager) fn handoff_cached(
         &file,
         job,
         &cache.cache_key,
+        crate::probe_manager::stages::CaptureDisposition::Captured,
+        crate::probe_manager::stages::CaptureDisposition::Captured,
+        None,
         None,
         0,
     )

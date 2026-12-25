@@ -4,12 +4,33 @@ use std::collections::{BTreeSet, HashSet};
 
 use super::ProbeManager;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PauseQueueKind {
+    Metadata,
+    Fingerprint,
+}
+
 impl ProbeManager {
-    pub(super) fn mark_job_paused_exempt(&self, job_id: String) -> bool {
+    pub(super) fn mark_explicit_if_current(
+        &self,
+        job_id: &str,
+        epoch: u64,
+        queue: PauseQueueKind,
+    ) -> bool {
+        let _guard = self.pause_state_lock.lock();
+        if self.pause_epoch_for(queue) != epoch {
+            return false;
+        }
+        self.mark_job_paused_exempt(job_id.to_owned(), queue);
+        true
+    }
+
+    pub(super) fn mark_job_paused_exempt(&self, job_id: String, queue: PauseQueueKind) -> bool {
         self.paused_exempt_jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(job_id)
+            .insert(job_id, queue)
+            .is_none()
     }
 
     pub(super) fn unmark_job_paused_exempt(&self, job_id: &str) {
@@ -17,31 +38,41 @@ impl ProbeManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(job_id);
-        self.paused_exempt_units.lock().retain(|(j, _)| j != job_id);
-        self.promoted_units.lock().retain(|(j, _)| j != job_id);
+        self.paused_exempt_units
+            .lock()
+            .retain(|(j, _), _| j != job_id);
+        self.promoted_units.lock().retain(|(j, _), _| j != job_id);
     }
 
     pub(super) fn is_job_paused_exempt(&self, job_id: &str) -> bool {
         self.paused_exempt_jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(job_id)
+            .contains_key(job_id)
     }
 
-    pub(super) fn mark_unit_paused_exempt(&self, job_id: String, ledger_id: String) -> bool {
-        self.paused_exempt_units.lock().insert((job_id, ledger_id))
+    pub(super) fn mark_unit_paused_exempt(
+        &self,
+        job_id: String,
+        ledger_id: String,
+        queue: PauseQueueKind,
+    ) -> bool {
+        self.paused_exempt_units
+            .lock()
+            .insert((job_id, ledger_id), queue)
+            .is_none()
     }
 
     pub(super) fn unmark_unit_paused_exempt(&self, job_id: &str, ledger_id: &str) {
         self.paused_exempt_units
             .lock()
-            .retain(|(j, l)| !(j == job_id && l == ledger_id));
+            .retain(|(j, l), _| !(j == job_id && l == ledger_id));
     }
 
     pub(super) fn is_unit_paused_exempt(&self, job_id: &str, ledger_id: &str) -> bool {
         self.paused_exempt_units
             .lock()
-            .iter()
+            .keys()
             .any(|(j, l)| j == job_id && l == ledger_id)
     }
 
@@ -53,9 +84,9 @@ impl ProbeManager {
         let exempt = self
             .paused_exempt_units
             .lock()
-            .iter()
+            .keys()
             .any(|(j, _)| j == job_id);
-        exempt || self.promoted_units.lock().iter().any(|(j, _)| j == job_id)
+        exempt || self.promoted_units.lock().keys().any(|(j, _)| j == job_id)
     }
 
     pub(super) fn has_paused_exempt_jobs(&self) -> bool {
@@ -97,27 +128,29 @@ impl ProbeManager {
         self.paused_exempt_jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .keys()
             .cloned()
             .collect()
     }
 
     pub(super) fn paused_exempt_unit_pairs(&self) -> Vec<(String, String)> {
-        self.paused_exempt_units.lock().iter().cloned().collect()
+        self.paused_exempt_units.lock().keys().cloned().collect()
     }
 
     pub(super) fn paused_exempt_jobs_for_ledgers(&self, ledger_ids: &[String]) -> HashSet<String> {
-        let mut jobs = self
+        let mut jobs: HashSet<String> = self
             .paused_exempt_jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        for (job_id, lid) in self.paused_exempt_units.lock().iter() {
+            .keys()
+            .cloned()
+            .collect();
+        for (job_id, lid) in self.paused_exempt_units.lock().keys() {
             if ledger_ids.iter().any(|target| target == lid) {
                 jobs.insert(job_id.clone());
             }
         }
-        for (job_id, lid) in self.promoted_units.lock().iter() {
+        for (job_id, lid) in self.promoted_units.lock().keys() {
             if ledger_ids.iter().any(|target| target == lid) {
                 jobs.insert(job_id.clone());
             }
@@ -148,7 +181,7 @@ impl ProbeManager {
         {
             let mut guard = self.paused_exempt_units.lock();
             for pair in checked {
-                if !active_set.contains(pair) && guard.remove(pair) {
+                if !active_set.contains(pair) && guard.remove(pair).is_some() {
                     pruned_jobs.insert(pair.0.clone());
                 }
             }
@@ -177,25 +210,33 @@ impl ProbeManager {
         }
     }
 
-    pub(super) fn mark_unit_promoted(&self, job_id: String, ledger_id: String) -> bool {
-        self.promoted_units.lock().insert((job_id, ledger_id))
+    pub(super) fn mark_unit_promoted(
+        &self,
+        job_id: String,
+        ledger_id: String,
+        queue: PauseQueueKind,
+    ) -> bool {
+        self.promoted_units
+            .lock()
+            .insert((job_id, ledger_id), queue)
+            .is_none()
     }
 
     pub(super) fn unmark_unit_promoted(&self, job_id: &str, ledger_id: &str) {
         self.promoted_units
             .lock()
-            .retain(|(j, l)| !(j == job_id && l == ledger_id));
+            .retain(|(j, l), _| !(j == job_id && l == ledger_id));
     }
 
     pub(super) fn was_unit_promoted(&self, job_id: &str, ledger_id: &str) -> bool {
         self.promoted_units
             .lock()
-            .iter()
+            .keys()
             .any(|(j, l)| j == job_id && l == ledger_id)
     }
 
     pub(super) fn promoted_unit_pairs(&self) -> Vec<(String, String)> {
-        self.promoted_units.lock().iter().cloned().collect()
+        self.promoted_units.lock().keys().cloned().collect()
     }
 
     pub(super) fn prune_inactive_promoted_units(
@@ -219,6 +260,17 @@ impl ProbeManager {
             .clear();
         self.paused_exempt_units.lock().clear();
         self.promoted_units.lock().clear();
+    }
+
+    /// Pure in-memory per-queue exemption clearing (safe to call under `pause_state_lock`
+    /// and inside DB writer callbacks without touching SQLite).
+    pub(super) fn clear_queue_exemptions(&self, queue: PauseQueueKind) {
+        self.paused_exempt_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, q| *q != queue);
+        self.paused_exempt_units.lock().retain(|_, q| *q != queue);
+        self.promoted_units.lock().retain(|_, q| *q != queue);
     }
 
     pub(super) fn finish_superseding_cancelled_units(&self, cancelled: &[(String, String)]) {
@@ -264,6 +316,7 @@ impl ProbeManager {
 
 #[cfg(test)]
 mod tests {
+    use super::PauseQueueKind;
     use std::sync::Arc;
 
     use domain::{LedgerId, MediaId};
@@ -296,9 +349,17 @@ mod tests {
                 )
                 .unwrap()
         );
-        manager.mark_job_paused_exempt("orphan-job".into());
-        manager.mark_unit_paused_exempt("orphan-job".into(), missing_ledger.clone());
-        manager.mark_unit_promoted("orphan-job".into(), missing_ledger.clone());
+        manager.mark_job_paused_exempt("orphan-job".into(), PauseQueueKind::Metadata);
+        manager.mark_unit_paused_exempt(
+            "orphan-job".into(),
+            missing_ledger.clone(),
+            PauseQueueKind::Metadata,
+        );
+        manager.mark_unit_promoted(
+            "orphan-job".into(),
+            missing_ledger.clone(),
+            PauseQueueKind::Metadata,
+        );
         assert!(manager.try_insert_seen(missing_ledger.clone(), "orphan-job".into()));
 
         super::super::worker::cancel_deleted_dispatch(
@@ -320,9 +381,17 @@ mod tests {
 
         // Also cleans up when orphan-media purge already deleted the probe_jobs row itself.
         let purged_ledger = LedgerId::new().to_string();
-        manager.mark_job_paused_exempt("purged-job".into());
-        manager.mark_unit_paused_exempt("purged-job".into(), purged_ledger.clone());
-        manager.mark_unit_promoted("purged-job".into(), purged_ledger.clone());
+        manager.mark_job_paused_exempt("purged-job".into(), PauseQueueKind::Metadata);
+        manager.mark_unit_paused_exempt(
+            "purged-job".into(),
+            purged_ledger.clone(),
+            PauseQueueKind::Metadata,
+        );
+        manager.mark_unit_promoted(
+            "purged-job".into(),
+            purged_ledger.clone(),
+            PauseQueueKind::Metadata,
+        );
         assert!(manager.try_insert_seen(purged_ledger.clone(), "purged-job".into()));
 
         super::super::worker::cancel_deleted_dispatch(

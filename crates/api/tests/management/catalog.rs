@@ -103,6 +103,8 @@ pub(super) fn hit(kind: &str, title: &str, tmdb: &str) -> CatalogHit {
         poster_path: Some("/poster.jpg".into()),
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     }
 }
@@ -125,6 +127,8 @@ fn movie() -> CatalogHit {
         poster_path: Some("/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg".into()),
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     }
 }
@@ -147,6 +151,8 @@ fn show() -> CatalogHit {
         poster_path: None,
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     }
 }
@@ -171,6 +177,8 @@ fn douban_movie() -> CatalogHit {
         ),
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     }
 }
@@ -193,6 +201,8 @@ fn tvdb_movie() -> CatalogHit {
         poster_path: Some("https://artworks.thetvdb.com/banners/movies/169/posters/5f8.jpg".into()),
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     }
 }
@@ -215,6 +225,8 @@ fn bangumi_movie() -> CatalogHit {
         poster_path: Some("https://lain.bgm.tv/pic/cover/l/matrix.jpg".into()),
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     }
 }
@@ -239,6 +251,8 @@ fn anilist_movie() -> CatalogHit {
         ),
         backdrop_path: None,
         rating: None,
+        vote_count: None,
+        popularity: None,
         overview: None,
     }
 }

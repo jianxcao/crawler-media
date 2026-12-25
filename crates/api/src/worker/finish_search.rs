@@ -2,7 +2,7 @@ mod decision;
 
 use subscribe::{RunInput, admit_and_add};
 
-use super::{notify, notify_subscription_complete, record_wanted_round};
+use super::{notify_subscription_complete, record_wanted_round};
 use crate::management::ApiState;
 use crate::scrape_store::ScrapeStoreExt;
 
@@ -46,8 +46,6 @@ pub(super) fn finish_search(
     };
 
     let context = load_search_context(state, &subscribe, &media)?;
-    let library_lease = state.acquire_library_work(&context.library_id)?;
-    library_lease.control().check().map_err(|e| e.to_string())?;
 
     tracing::info!(
         subscribe_id = %subscribe.id,
@@ -65,22 +63,25 @@ pub(super) fn finish_search(
     if !rejected.is_empty() {
         torrents.retain(|torrent| !rejected.contains(&torrent.enclosure));
     }
+    filter_active_defers(state, subscribe.id, &mut torrents);
 
-    {
+    let policy_binding = {
         let guard = state.subscribe_guard(subscribe.id);
         let _guard = guard.lock();
         decision::ensure_current(state, &subscribe)?;
-        let store = state.store.as_ref();
-        if !store
-            .library_accepts_work(&context.library_id)
+        ensure_library_active(state, &context.library_id)?;
+        if !state
+            .store
+            .subscribe_snapshot_is_current(&context.snapshot, &Default::default())
             .map_err(|e| e.to_string())?
-            || !store
-                .subscribe_snapshot_is_current(&context.snapshot, &Default::default())
-                .map_err(|e| e.to_string())?
         {
             return Err("Library 配置或订阅事实在观察期间已变更，放弃本轮提交".into());
         }
-    }
+        state
+            .store
+            .subscribe_policy_binding(subscribe.id)
+            .map_err(|e| e.to_string())?
+    };
 
     let add_errors = admit_candidates(
         state,
@@ -88,11 +89,11 @@ pub(super) fn finish_search(
         &media,
         &filter,
         &context,
+        &policy_binding,
         torrents,
         search_keywords,
-        library_lease.control(),
     )?;
-    notify_subscription_complete(state, &subscribe, &media)?;
+    notify_subscription_complete(state, &subscribe, &media, true)?;
     if !add_errors.is_empty() {
         return Err(format!(
             "{} torrent submission failure(s): {}",
@@ -123,6 +124,9 @@ fn load_search_context(
     let obs = crate::subscribe_library_read::observe_subscribe_library_facts(
         state, subscribe, media.kind,
     )?;
+    if obs.uncertain_in_scope(subscribe) {
+        return Err("暂时无法确认订阅现有文件，推迟本轮下载决策".into());
+    }
     let facts = obs.facts;
     let library_id = obs.library_id;
     let snapshot = obs.snapshot;
@@ -191,15 +195,111 @@ fn subscribe_is_active(state: &ApiState, id: domain::SubscribeId) -> Result<bool
         .is_some_and(|subscribe| subscribe.tracking_state != "paused"))
 }
 
+fn ensure_library_active(state: &ApiState, library_id: &str) -> Result<(), String> {
+    let active = !state.library_work().is_cancelled(library_id)
+        && state
+            .store
+            .library_accepts_work(library_id)
+            .map_err(|e| e.to_string())?;
+    if !active {
+        return Err("Library 配置或订阅事实在观察期间已变更，放弃本轮提交".into());
+    }
+    Ok(())
+}
+
+fn record_post_submit_outcomes<D: downloader::Downloader + ?Sized>(
+    state: &ApiState,
+    subscribe: &domain::Subscribe,
+    context: &SearchContext,
+    policy_binding: &Option<store::SubscribePolicyBinding>,
+    orphans: &std::collections::HashMap<String, String>,
+    added: &subscribe::Added<'_, D>,
+) -> Result<(), String> {
+    // An accepted external add remains tracked even if paused while it was
+    // in flight. A late response must never recreate a deleted Subscribe.
+    let guard = state.subscribe_guard(subscribe.id);
+    let _guard = guard.lock();
+    if state.subscribe_is_deleting(subscribe.id)
+        || state
+            .store
+            .get_subscribe(subscribe.id)
+            .map_err(|error| error.to_string())?
+            .is_none()
+    {
+        return Err("Search Subscribe deleted during submission".into());
+    }
+    // Submitting and settlement already own pending/wanted projection.
+    // Only source failures before a slot was claimed need recording here.
+    for scored in &added.broken {
+        state
+            .store
+            .record_rejected_source_if_current(
+                subscribe.id,
+                scored.score,
+                &scored.torrent,
+                orphans.get(&scored.torrent.enclosure),
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    decision::ensure_current(state, subscribe)?;
+    ensure_library_active(state, &context.library_id)?;
+    record_select_defers(
+        state,
+        subscribe.id,
+        policy_binding,
+        added.select_deferred(),
+        crate::job_loop::unix_now(),
+    );
+    Ok(())
+}
+
+fn apply_selective_and_record_wanted<D: downloader::Downloader + ?Sized>(
+    state: &ApiState,
+    subscribe: &domain::Subscribe,
+    media: &domain::Media,
+    context: &SearchContext,
+    added: &subscribe::Added<'_, D>,
+    selective: Option<&domain::SubscribeFacts>,
+    absolute: Option<&subscribe::AbsoluteEpisodes>,
+) -> Result<(), String> {
+    let deferred = selective
+        .map(|before| crate::selective_files::apply(state, subscribe, added, before, absolute))
+        .unwrap_or_default();
+    // Catalog requests are observations, outside the Subscribe decision guard.
+    let catalog_max = crate::air_gate::catalog_aired_max(state, subscribe, media);
+    let cap = if subscribe.follow_future {
+        None
+    } else {
+        catalog_max
+    };
+    let guard = state.subscribe_guard(subscribe.id);
+    let _guard = guard.lock();
+    decision::ensure_current(state, subscribe)?;
+    for plan in &deferred {
+        state
+            .store
+            .set_pending_selective_for_operation(
+                subscribe.id,
+                &plan.enclosure,
+                &plan.operation_id,
+                Some(&plan.missing),
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    ensure_library_active(state, &context.library_id)?;
+    record_wanted_round(state, subscribe, added, &context.facts, cap, catalog_max)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn admit_candidates(
     state: &ApiState,
     subscribe: &domain::Subscribe,
     media: &domain::Media,
     filter: &domain::Filter,
     context: &SearchContext,
+    policy_binding: &Option<store::SubscribePolicyBinding>,
     torrents: Vec<domain::Torrent>,
     search_keywords: Vec<String>,
-    control: &library::WorkControl,
 ) -> Result<Vec<String>, String> {
     let routed =
         crate::delivery::RoutedDownloader::with_pending(state, subscribe, &context.existing);
@@ -209,13 +309,19 @@ fn admit_candidates(
         crate::season_check::absolute_map(state, media, torrents.iter().map(|t| t.title.as_str()));
     let selective = crate::selective_files::enabled(state).then(|| facts.clone());
     let chooser = crate::pack_fallback::effective(state, subscribe);
-    let downloader = decision::AdmittedDownloader {
-        state,
-        expected: subscribe,
-        routed: &routed,
-        control,
-    };
-    let added = admit_and_add(RunInput {
+    let submitter = crate::download_service::LibraryCancelSubmitter::new(
+        state.clone(),
+        context.library_id.clone(),
+        subscribe.id,
+        None,
+    )
+    .with_expected_subscribe(Some(subscribe.clone()));
+    let policy_hooks = crate::plugins::hooks_runtime::ApiSubscribeHooks::new(state.clone());
+    let orphans = state
+        .store
+        .pending_operation_owners(subscribe.id, "orphan")
+        .map_err(|e| e.to_string())?;
+    let mut added = admit_and_add(RunInput {
         subscribe: &chooser,
         media,
         filter,
@@ -223,7 +329,7 @@ fn admit_candidates(
         torrents,
         search_keywords,
         facts,
-        downloader: &downloader,
+        downloader: &routed,
         library_root: &context.library_root,
         library_id: subscribe.library_id,
         root_id: None,
@@ -231,65 +337,32 @@ fn admit_candidates(
         transfer_mode: context.transfer_mode,
         scrape: context.scrape,
         hooks: None,
+        policy_hooks: Some(&policy_hooks),
+        submitter: Some(&submitter),
         naming: Some(&context.naming),
         preserve_removed: false,
         overlap,
         absolute: absolute.as_ref(),
+        renamed_destinations: Default::default(),
     })
     .map_err(|e| {
         tracing::error!(subscribe_id = %subscribe.id, media = %media.title, error = %e, "收录并添加种子失败");
         e.to_string()
     })?;
-    {
-        // An accepted external add remains tracked even if paused while it was
-        // in flight. A late response must never recreate a deleted Subscribe.
-        let guard = state.subscribe_guard(subscribe.id);
-        let _guard = guard.lock();
-        if state.subscribe_is_deleting(subscribe.id)
-            || state
-                .store
-                .get_subscribe(subscribe.id)
-                .map_err(|error| error.to_string())?
-                .is_none()
-        {
-            return Err("Search Subscribe deleted during submission".into());
-        }
-        merge_added_pending(state, subscribe, &added, &routed)?;
-        decision::ensure_current(state, subscribe)?;
-        control.check().map_err(|error| error.to_string())?;
+    for (enc, meta) in &added.submitted_meta {
+        routed.record_submitted_route(enc, meta.downloader_id);
     }
-    let deferred = selective
-        .as_ref()
-        .map(|before| {
-            crate::selective_files::apply(
-                &routed,
-                subscribe,
-                &added.chosen,
-                before,
-                absolute.as_ref(),
-            )
-        })
-        .unwrap_or_default();
-    // Catalog requests are observations, outside the Subscribe decision guard.
-    let catalog_max = crate::air_gate::catalog_aired_max(state, subscribe, media);
-    let cap = if subscribe.follow_future {
-        None
-    } else {
-        catalog_max
-    };
-    {
-        let guard = state.subscribe_guard(subscribe.id);
-        let _guard = guard.lock();
-        decision::ensure_current(state, subscribe)?;
-        for (enclosure, missing) in &deferred {
-            state
-                .store
-                .set_pending_selective(subscribe.id, enclosure, Some(missing))
-                .map_err(|error| error.to_string())?;
-        }
-        control.check().map_err(|error| error.to_string())?;
-        record_wanted_round(state, subscribe, &added, cap, catalog_max)?;
-    }
+    record_post_submit_outcomes(state, subscribe, context, policy_binding, &orphans, &added)?;
+    retain_current_deliveries(&state.store, subscribe.id, &mut added).map_err(|e| e.to_string())?;
+    apply_selective_and_record_wanted(
+        state,
+        subscribe,
+        media,
+        context,
+        &added,
+        selective.as_ref(),
+        absolute.as_ref(),
+    )?;
     notify_search_additions(state, subscribe, media, &added);
 
     Ok(added.add_errors)
@@ -308,15 +381,17 @@ fn notify_search_additions<D: downloader::Downloader + ?Sized>(
             count = added.chosen.len(),
             "已收录新种子并提交下载"
         );
-        notify(
-            state,
-            "订阅命中新资源",
-            &format!(
-                "「{}」新增 {} 个候选已提交下载",
-                media.title,
-                added.chosen.len()
-            ),
+        let mut msg = crate::notifications::events::download_started(
+            &format!("「{}」{} 个新候选", media.title, added.chosen.len()),
+            "",
+            None,
+            None,
+            Some(subscribe.id),
         );
+        msg.owner_user_id = Some(subscribe.user_id);
+        msg.poster = Some(domain::PosterSource::Media(media.id));
+        msg.deep_link = Some(format!("/media/{}", media.id));
+        state.notifications().publish(msg);
     } else {
         tracing::debug!(
             subscribe_id = %subscribe.id,
@@ -326,87 +401,77 @@ fn notify_search_additions<D: downloader::Downloader + ?Sized>(
     }
 }
 
-fn merge_added_pending<D: downloader::Downloader + ?Sized>(
-    state: &ApiState,
-    subscribe: &domain::Subscribe,
-    added: &subscribe::Added<'_, D>,
-    routed: &crate::delivery::RoutedDownloader<'_>,
-) -> Result<(), String> {
-    let pending: Vec<(i32, crate::store::PendingDownload)> = added
-        .chosen
-        .iter()
-        .map(|scored| {
-            (
-                scored.score,
-                crate::store::PendingDownload {
-                    submitted_at: None,
-                    torrent: scored.torrent.clone(),
-                    release_override: None,
-                    downloader_id: routed.used_id(&scored.torrent),
-                },
-            )
-        })
-        .collect();
-    let store = state.store.as_ref();
-    // D-M3: the same torrent reached through another enclosure (other site /
-    // link) is one download: keep a single pending row per info hash.
-    let known = store
-        .load_pending_info_hashes(subscribe.id)
-        .map_err(|error| error.to_string())?;
-    let pending: Vec<_> = pending
-        .into_iter()
-        .filter(|(_, item)| {
-            let Some(hash) = routed.submitted_hash(&item.torrent) else { return true };
-            let duplicate = known
-                .iter()
-                .any(|(enclosure, known)| *enclosure != item.torrent.enclosure && known.eq_ignore_ascii_case(&hash));
-            if duplicate {
-                tracing::info!(torrent = %item.torrent.title, %hash, "同 info hash 的任务已在途，不重复登记 pending");
-            }
-            !duplicate
-        })
-        .collect();
-    store
-        .record_pending_submissions(subscribe.id, &pending)
-        .map_err(|error| error.to_string())?;
-    for (_, item) in &pending {
-        if let Some(hash) = routed.submitted_hash(&item.torrent) {
-            store
-                .set_pending_info_hash(subscribe.id, &item.torrent.enclosure, &hash)
-                .map_err(|error| error.to_string())?;
-        }
-    }
-    // G-M2: a broken existing task is recorded as a rejected source so the
-    // next round never picks it again and switches to another release.
-    if !added.broken.is_empty() {
-        let broken: Vec<(i32, crate::store::PendingDownload)> = added
-            .broken
-            .iter()
-            .map(|scored| {
-                (
-                    scored.score,
-                    crate::store::PendingDownload {
-                        submitted_at: None,
-                        torrent: scored.torrent.clone(),
-                        release_override: None,
-                        downloader_id: routed.used_id(&scored.torrent),
-                    },
-                )
-            })
-            .collect();
-        let enclosures: Vec<String> = added
-            .broken
-            .iter()
-            .map(|s| s.torrent.enclosure.clone())
-            .collect();
-        store
-            .record_pending_submissions(subscribe.id, &broken)
-            .map_err(|error| error.to_string())?;
-        store
-            .mark_pending_rejected(subscribe.id, &enclosures)
-            .map_err(|error| error.to_string())?;
+pub(crate) fn retain_current_deliveries<D: downloader::Downloader + ?Sized>(
+    store: &store::Store,
+    id: domain::SubscribeId,
+    added: &mut subscribe::Added<'_, D>,
+) -> Result<(), store::StoreError> {
+    if !added.chosen.is_empty() {
+        let active = store.pending_operation_owners(id, "active")?;
+        added.chosen.retain(|scored| {
+            let enc = &scored.torrent.enclosure;
+            added
+                .submitted_meta
+                .get(enc)
+                .and_then(|meta| meta.operation_id.as_ref())
+                .is_some_and(|owner| active.get(enc) == Some(owner))
+        });
     }
     Ok(())
+}
+
+pub(crate) fn record_select_defers(
+    state: &ApiState,
+    subscribe_id: domain::SubscribeId,
+    policy_binding: &Option<store::SubscribePolicyBinding>,
+    select_deferred: &[(filter::ScoredTorrent, i64, String)],
+    now_utc: i64,
+) {
+    if select_deferred.is_empty() {
+        return;
+    }
+    let Some(binding) = policy_binding else {
+        return;
+    };
+    let plugin_id = state
+        .plugins
+        .list_subscribe_traces(subscribe_id)
+        .into_iter()
+        .rev()
+        .filter(|t| t.hook_id == "subscribe.select")
+        .flat_map(|t| t.steps.into_iter().rev())
+        .find(|s| {
+            matches!(
+                s.status,
+                hooks::HookStepStatus::Deferred | hooks::HookStepStatus::Error
+            )
+        })
+        .map(|s| s.plugin_id);
+    for (scored, until_unix, reason) in select_deferred {
+        match state
+            .store
+            .record_subscribe_defer(&store::RecordSubscribeDeferInput {
+                defer_id: uuid::Uuid::new_v4().to_string(),
+                subscribe_id,
+                subscribe_generation: binding.jobs_sync_generation.clone(),
+                policy_revision: binding.policy_revision,
+                enclosure: scored.torrent.enclosure.clone(),
+                info_hash: None,
+                plugin_id: plugin_id.clone(),
+                hook_id: "subscribe.select".to_string(),
+                reason: hooks::sanitize_reason(reason),
+                next_retry_at: *until_unix,
+                now_utc,
+            }) {
+            Ok(_)
+            | Err(store::StoreError::Plugin(
+                store::plugins::PluginError::Denied | store::plugins::PluginError::StaleAuthority,
+            )) => {}
+            Err(err) => {
+                tracing::warn!(%err, %subscribe_id, "record_subscribe_defer failed for subscribe.select");
+            }
+        }
+    }
 }
 
 fn facts_with_pending(
@@ -443,4 +508,30 @@ pub(crate) fn overlap_policy(state: &ApiState) -> subscribe::OverlapPolicy {
         .flatten()
         .map(|value| subscribe::OverlapPolicy::parse(&value))
         .unwrap_or_default()
+}
+
+pub(crate) fn filter_active_defers(
+    state: &ApiState,
+    subscribe_id: domain::SubscribeId,
+    torrents: &mut Vec<domain::Torrent>,
+) {
+    let Ok(Some(binding)) = state.store.subscribe_policy_binding(subscribe_id) else {
+        return;
+    };
+    let now = crate::job_loop::unix_now();
+    torrents.retain(|t| {
+        let Ok(Some(defer)) = state.store.get_subscribe_defer(subscribe_id, &t.enclosure) else {
+            return true;
+        };
+        if defer.subscribe_generation != binding.jobs_sync_generation
+            || defer.policy_revision != binding.policy_revision
+        {
+            return true;
+        }
+        match defer.state {
+            store::SubscribeDeferState::Rejected => false,
+            store::SubscribeDeferState::Deferred => defer.next_retry_at <= now,
+            store::SubscribeDeferState::Invalidated | store::SubscribeDeferState::Resolved => true,
+        }
+    });
 }

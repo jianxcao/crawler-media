@@ -112,24 +112,36 @@ pub(crate) fn write_season_nfos(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn mirror_episode_still(
     fetch: &dyn crate::poster_fetch::PosterFetch,
     video: &Path,
     still_file_path: Option<&str>,
     size: &str,
 ) -> bool {
+    mirror_episode_still_opts(fetch, video, still_file_path, size, false)
+}
+
+pub(crate) fn mirror_episode_still_opts(
+    fetch: &dyn crate::poster_fetch::PosterFetch,
+    video: &Path,
+    still_file_path: Option<&str>,
+    size: &str,
+    overwrite: bool,
+) -> bool {
     if !crate::scrape_metadata::targets::video_present(video) {
         return false;
     }
     let still_dest = crate::episode_still::path(video);
-    if crate::episode_still::existing(video).is_some() {
+    let has_existing = crate::episode_still::existing(video).is_some();
+    if !overwrite && has_existing {
         return true;
     }
     let Some(file_path) = still_file_path else {
-        return false;
+        return has_existing;
     };
     if !file_path.starts_with('/') {
-        return false;
+        return has_existing;
     }
 
     let url = format!("https://image.tmdb.org/t/p/{size}{file_path}");
@@ -145,7 +157,7 @@ pub(crate) fn mirror_episode_still(
                 } else {
                     warn!(%error, path = %still_dest.display(), "保存分集剧照失败");
                 }
-                false
+                has_existing
             } else {
                 info!(path = %still_dest.display(), "已下载分集剧照");
                 true
@@ -153,11 +165,11 @@ pub(crate) fn mirror_episode_still(
         }
         Ok(_) => {
             warn!(path = %still_dest.display(), "分集剧照响应为空");
-            false
+            has_existing
         }
         Err(error) => {
             warn!(%error, path = %still_dest.display(), "下载分集剧照失败");
-            false
+            has_existing
         }
     }
 }

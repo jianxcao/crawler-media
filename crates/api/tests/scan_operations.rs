@@ -175,7 +175,7 @@ async fn cross_operation_change_invalidates_derived_facts() {
     let mkv = fix.root.join("Movie1 (2024).mkv");
     let strm = fix.root.join("Movie2 (2024).strm");
     std::fs::write(&mkv, b"v1").unwrap();
-    std::fs::write(&strm, "https://a/video").unwrap();
+    std::fs::write(&strm, "https://example.invalid/video_a").unwrap();
     let strm_len = std::fs::metadata(&strm).unwrap().len();
     let strm_mtime = std::fs::metadata(&strm).unwrap().modified().unwrap();
     let sig = fix.scope_signature();
@@ -208,7 +208,7 @@ async fn cross_operation_change_invalidates_derived_facts() {
 
     // 文件变化：mkv 内容变长；strm 换成同长度 URL 并把 mtime 恢复成原值。
     std::fs::write(&mkv, b"v1-changed-content").unwrap();
-    std::fs::write(&strm, "https://b/video").unwrap();
+    std::fs::write(&strm, "https://example.invalid/video_b").unwrap();
     std::fs::File::options()
         .write(true)
         .open(&strm)
@@ -270,6 +270,83 @@ async fn cross_operation_change_invalidates_derived_facts() {
             });
         assert_eq!(obligation.reason, "scan_changed", "{label}");
     }
+}
+
+#[tokio::test]
+async fn cross_operation_origin_only_strm_change_preserves_derived_facts() {
+    let fix = PresenceFixture::new();
+    let strm = fix.root.join("Movie2 (2024).strm");
+    std::fs::write(&strm, "http://127.0.0.1:8082/api/302?fileid=42&spaceId=115").unwrap();
+    let sig = fix.scope_signature();
+
+    let op_a = fix
+        .state
+        .store()
+        .enqueue_scan(&fix.library_id, &sig, &[], 1000)
+        .unwrap();
+    fix.state.scan_coordinator.trigger_next(&fix.state);
+    let done_a = fix.wait_scan_terminal_op(&op_a.id).await;
+    assert_eq!(done_a.status, store::ScanOperationStatus::Completed);
+
+    let (strm_id, version_before) = {
+        let store = fix.state.store();
+        let guard = store.as_ref();
+        for obligation in guard.scan_probe_obligations(100).unwrap() {
+            assert!(
+                guard
+                    .ack_scan_probe_obligation_if_current(&obligation)
+                    .unwrap()
+            );
+        }
+        let rows = guard.list_file_coverage().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let tracks = library::Tracks {
+            video: Some(library::VideoTrack {
+                codec: Some("hevc".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        guard
+            .put_file_meta_versioned(
+                &row.file.file_id.to_string(),
+                &tracks,
+                Some(&row.file.version.source_version),
+                Some(1_000),
+            )
+            .unwrap();
+        (row.file.file_id, row.file.version.clone())
+    };
+
+    // Only change origin (scheme + host + port + whitespace), altering byte length & mtime.
+    std::fs::write(
+        &strm,
+        "https://proxy.example.com/api/302?fileid=42&spaceId=115\r\n",
+    )
+    .unwrap();
+
+    let op_b = fix
+        .state
+        .store()
+        .enqueue_scan(&fix.library_id, &sig, &[], 2000)
+        .unwrap();
+    fix.state.scan_coordinator.trigger_next(&fix.state);
+    let done_b = fix.wait_scan_terminal_op(&op_b.id).await;
+    assert_eq!(done_b.status, store::ScanOperationStatus::Completed);
+
+    let store = fix.state.store();
+    let guard = store.as_ref();
+    let row = guard.file_coverage_by_id(strm_id).unwrap().unwrap();
+    assert_eq!(row.file.version, version_before, "仅换域名不得推进源版本");
+    assert!(
+        guard.get_file_meta(&strm_id.to_string()).unwrap().is_some(),
+        "仅换域名必须保留已探测的媒体信息"
+    );
+    assert!(
+        guard.scan_probe_obligations(100).unwrap().is_empty(),
+        "仅换域名不得重挂探测义务"
+    );
 }
 
 /// 变化前的基线：了结 `rows` 的全部探测义务、为每行写入派生探测事实，
@@ -650,80 +727,5 @@ async fn ambiguous_legacy_signature_equal_to_current_encoding_is_cancelled() {
 }
 
 /// P2-NEW-1（安全）：旧编码有歧义、且与当前配置重新编码出的旧格式**不同**时，无法证明
-/// 等价，必须取消，绝不能升级成当前配置去扫新 scope。
-///
-/// 场景：旧根 `/old,movies`（签名 `movie:1:/old,movies`），根随后改成 `/new`；
-/// 逗号切分 2 段 ≠ count 1。修复前会被判为「只是格式歧义」并升级成 `/new` 的签名，
-/// 于是照扫新 scope 并把 `/new` 的文件登记进台账。
-#[tokio::test]
-async fn ambiguous_legacy_signature_after_scope_change_is_cancelled() {
-    let fix = PresenceFixture::new();
-    let old_root = fix.dir.path().join("old,movies");
-    let new_root = fix.dir.path().join("new");
-    std::fs::create_dir_all(&old_root).unwrap();
-    std::fs::create_dir_all(&new_root).unwrap();
-    std::fs::write(old_root.join("Old (2024).mkv"), b"old").unwrap();
-    std::fs::write(new_root.join("New (2024).mkv"), b"new").unwrap();
-
-    // 1. 旧配置：唯一根路径里含逗号 → 旧编码 `movie:1:<old_root>` 有歧义。
-    {
-        let store = fix.state.store();
-        let guard = store.as_ref();
-        guard
-            .update_library(
-                &fix.library_id,
-                None,
-                Some(&[old_root.to_str().unwrap()]),
-                None,
-            )
-            .unwrap();
-    }
-    let legacy = fix.legacy_scope_signature();
-    assert!(
-        legacy.contains("old,movies"),
-        "测试前提：旧签名来自含逗号的旧根: {legacy}"
-    );
-    assert_eq!(
-        legacy.split(',').count(),
-        2,
-        "测试前提：旧编码逗号切分 2 段 ≠ count 1: {legacy}"
-    );
-
-    // 2. operation 入队前配置已经改成另一个根。
-    {
-        let store = fix.state.store();
-        let guard = store.as_ref();
-        guard
-            .update_library(
-                &fix.library_id,
-                None,
-                Some(&[new_root.to_str().unwrap()]),
-                None,
-            )
-            .unwrap();
-    }
-
-    // 3. 遗留 operation 仍带着旧签名。
-    let op = {
-        let store = fix.state.store();
-        let guard = store.as_ref();
-        guard
-            .enqueue_scan(&fix.library_id, &legacy, &[], 1000)
-            .unwrap()
-    };
-
-    fix.state.scan_coordinator.trigger_next(&fix.state);
-    let done = fix.wait_scan_terminal_op(&op.id).await;
-    assert_eq!(
-        done.status,
-        store::ScanOperationStatus::Cancelled,
-        "无法证明等价的旧签名必须取消，而不是升级到当前配置: {}",
-        done.report
-    );
-    assert_eq!(done.report["error"], "library.scope_changed");
-    assert_eq!(done.scope_signature, legacy, "取消时不得改写签名");
-    assert!(
-        fix.state.store().list_file_coverage().unwrap().is_empty(),
-        "取消的 operation 不得登记任何文件（尤其不能扫新根）"
-    );
-}
+#[path = "scan_operations/legacy_signatures.rs"]
+mod legacy_signatures;

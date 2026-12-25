@@ -247,7 +247,6 @@ fn coverage_from_input(
 }
 
 fn persist_subscription(state: ApiState, prepared: PreparedSubscription) -> Response {
-    let auto_next_season = prepared.body.auto_next_season;
     let pack_fallback_after_days = prepared.body.pack_fallback_after_days;
     let subscribe = match subscribe_from_prepared(&state, &prepared) {
         Ok(subscribe) => subscribe,
@@ -259,9 +258,6 @@ fn persist_subscription(state: ApiState, prepared: PreparedSubscription) -> Resp
     };
     if let Some(days) = pack_fallback_after_days {
         crate::pack_fallback::set_after_days(&state, subscribe.id, Some(days));
-    }
-    if auto_next_season {
-        crate::completion::set_auto_next_season(&state, subscribe.id, true);
     }
     let snapshot = {
         let store = state.store.as_ref();
@@ -284,8 +280,13 @@ fn create_with_auto_library_fallback(
     prepared: &PreparedSubscription,
     mut subscribe: Subscribe,
 ) -> Result<(Media, Subscribe), Response> {
-    let first =
-        crate::subscribe_create::create(state, prepared.incoming.clone(), subscribe.clone(), None);
+    let first = crate::subscribe_create::create(
+        state,
+        prepared.incoming.clone(),
+        subscribe.clone(),
+        None,
+        prepared.body.auto_next_season,
+    );
     let outcome = match first {
         Err(crate::subscribe_create::CreateError::Store(store::StoreError::Conflict(_)))
             if prepared.explicit_library_id.is_none()
@@ -308,7 +309,13 @@ fn create_with_auto_library_fallback(
                 prepared.incoming.kind,
                 prepared.user_id,
             )?;
-            crate::subscribe_create::create(state, prepared.incoming.clone(), subscribe, None)
+            crate::subscribe_create::create(
+                state,
+                prepared.incoming.clone(),
+                subscribe,
+                None,
+                prepared.body.auto_next_season,
+            )
         }
         other => other,
     };
@@ -689,7 +696,7 @@ fn optional_downloader_id(
     }
 }
 
-fn store_err_response(error: store::StoreError) -> Response {
+pub(super) fn store_err_response(error: store::StoreError) -> Response {
     match error {
         store::StoreError::ReadBusy
         | store::StoreError::ReadClosed
@@ -732,7 +739,7 @@ mod tests {
         let state = ApiState::new_arc(
             store.clone(),
             "management-secret".into(),
-            indexer::ProfileSet::load(None).unwrap(),
+            indexer::RegistrySnapshot::builtin().unwrap(),
             Arc::new(NoFetch),
             Arc::new(downloader::MemoryDownloader::new(tmp.path().join("stage"))),
         )

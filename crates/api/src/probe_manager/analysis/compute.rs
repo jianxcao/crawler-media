@@ -81,7 +81,7 @@ fn collect_eligible_non_refresh(
     let mut after: Option<(String, String)> = None;
     let mut tried_refresh = std::collections::HashSet::new();
     let mut eligible = Vec::new();
-    let paused = manager.background_is_paused();
+    let paused = manager.fingerprint_dispatch_paused();
     loop {
         let page = manager.store.probe_analysis_participants(
             key.media_id,
@@ -134,7 +134,7 @@ pub(super) fn run(
     reconcile(manager, anchor, &inputs)?;
     let mut participants =
         observed_participants(manager, key, anchor.context(), &inputs, &mut job_kinds)?;
-    if manager.background_is_paused() {
+    if manager.fingerprint_dispatch_paused() {
         participants.retain(|p| {
             manager.is_dispatch_paused_exempt(&p.dispatch().job_id, &p.dispatch().ledger_id)
         });
@@ -174,7 +174,7 @@ fn observed_participants(
 ) -> Result<Vec<ProbeAnalysisParticipant>, store::StoreError> {
     let mut participants = Vec::new();
     let mut after: Option<(String, String)> = None;
-    let paused = manager.background_is_paused();
+    let paused = manager.fingerprint_dispatch_paused();
     while participants.len() < 16 {
         let page = manager.store.probe_analysis_participants(
             key.media_id,
@@ -269,12 +269,12 @@ fn refresh(manager: &ProbeManager, job_id: &str) -> Result<bool, store::StoreErr
         return Ok(true);
     }
     let Some(participants) = manager.store.probe_analysis_job_participants(job_id)? else {
-        if manager.background_is_paused() && !manager.is_job_paused_exempt(job_id) {
+        if manager.fingerprint_dispatch_paused() && !manager.is_job_paused_exempt(job_id) {
             clear_queued_analysis_unit_exemptions(manager, job_id)?;
         }
         return Ok(false);
     };
-    if manager.background_is_paused()
+    if manager.fingerprint_dispatch_paused()
         && !manager.is_job_paused_exempt(job_id)
         && !participants.iter().any(|p| {
             let lid = &p.dispatch().ledger_id;
@@ -426,36 +426,28 @@ fn reconcile(
             if candidate.dispatch().ledger_id == trigger.dispatch().ledger_id {
                 continue;
             }
-            let Some(job) = manager
+            let Some(raw) = manager
                 .store
-                .latest_probe_job_for_ledger(&candidate.dispatch().ledger_id)?
+                .current_probe_analysis_outcome(&candidate.context().target.file)?
             else {
                 continue;
             };
-            let units = manager.store.probe_job_units(&job)?;
-            if units
-                .iter()
-                .filter(|unit| unit.ledger_id == candidate.dispatch().ledger_id)
-                .any(|unit| {
-                    unit.detection_outcome_json
-                        .as_deref()
-                        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-                        .is_some_and(|value| {
-                            (value["status"] == "uncertain" || value["status"] == "partial")
-                                || (trigger.context().sampling_mode == "full_window"
-                                    && value["available_reference_key"].as_str()
-                                        != Some(inputs.reference_key.as_str()))
-                                || value["reference_evidence"].as_array().is_some_and(|old| {
-                                    old.iter().any(|reference| {
-                                        !inputs.references.iter().any(|current| {
-                                            reference[0].as_str()
-                                                == Some(current.dispatch().ledger_id.as_str())
-                                                && reference[1].as_str()
-                                                    == Some(current.context().context_key.as_str())
-                                        })
-                                    })
-                                })
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if value["status"] == "uncertain"
+                || value["status"] == "partial"
+                || (trigger.context().sampling_mode == "full_window"
+                    && value["available_reference_key"].as_str()
+                        != Some(inputs.reference_key.as_str()))
+                || value["reference_evidence"].as_array().is_some_and(|old| {
+                    old.iter().any(|reference| {
+                        !inputs.references.iter().any(|current| {
+                            reference[0].as_str() == Some(current.dispatch().ledger_id.as_str())
+                                && reference[1].as_str()
+                                    == Some(current.context().context_key.as_str())
                         })
+                    })
                 })
             {
                 candidates.push(candidate.clone());

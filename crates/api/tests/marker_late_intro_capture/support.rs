@@ -101,6 +101,41 @@ impl marker::FingerprintCaptureEngine for LateEngine {
             ],
         );
         match *self.fault.lock().unwrap() {
+            Some("first_io") if r.window.start_ms == 0 => {
+                return Err(marker::CaptureFailure {
+                    kind: marker::CaptureFailureKind::Io,
+                    message: "first window offline".into(),
+                    metrics: Default::default(),
+                });
+            }
+            Some("second_io") if r.window.start_ms == 120_000 => {
+                return Err(marker::CaptureFailure {
+                    kind: marker::CaptureFailureKind::Io,
+                    message: "second window offline".into(),
+                    metrics: Default::default(),
+                });
+            }
+            Some("third_io") if r.window.start_ms == 300_000 => {
+                return Err(marker::CaptureFailure {
+                    kind: marker::CaptureFailureKind::Io,
+                    message: "third window offline".into(),
+                    metrics: Default::default(),
+                });
+            }
+            Some("outro_io") if r.window.start_ms >= 2_000_000 => {
+                return Err(marker::CaptureFailure {
+                    kind: marker::CaptureFailureKind::Io,
+                    message: "outro window offline".into(),
+                    metrics: Default::default(),
+                });
+            }
+            Some("e01_io") if episode == 1 && r.window.start_ms == 120_000 => {
+                return Err(marker::CaptureFailure {
+                    kind: marker::CaptureFailureKind::Io,
+                    message: "e01 second window offline".into(),
+                    metrics: Default::default(),
+                });
+            }
             Some("unknown") => capture.metrics.pcm_timeline = marker::PcmTimeline::Unknown,
             Some("invalid") => {
                 capture.metrics.pcm_timeline = marker::PcmTimeline::Invalid("gap".into())

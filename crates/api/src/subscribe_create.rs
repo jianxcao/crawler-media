@@ -30,6 +30,7 @@ pub(crate) fn create(
     incoming: Media,
     mut subscribe: Subscribe,
     filter: Option<&Filter>,
+    auto_next_season: bool,
 ) -> Result<(Media, Subscribe), CreateError> {
     let guard = state.subscribe_guard(subscribe.id);
     let _guard = guard.lock();
@@ -37,8 +38,13 @@ pub(crate) fn create(
         .jobs
         .reserve()
         .map_err(crate::jobs_writer::JobsMutationError::Acquire)?;
-    let (media, creation, prev_dismissed) =
-        stage_store_creation(state.store.as_ref(), incoming, &mut subscribe, filter)?;
+    let (media, creation, prev_dismissed) = stage_store_creation(
+        state.store.as_ref(),
+        incoming,
+        &mut subscribe,
+        filter,
+        auto_next_season,
+    )?;
 
     let intent = match state.store.subscribe_job_sync(subscribe.id) {
         Ok(intent) => intent,
@@ -96,11 +102,47 @@ pub(crate) fn create(
     Ok((media, subscribe))
 }
 
+/// The predecessor's decision guard protects the follow-up and its consent.
+/// Persist its Jobs intent now so it can be synchronized outside that guard.
+pub(crate) fn create_followup_with_pending_jobs(
+    store: &crate::Store,
+    subscribe: &Subscribe,
+    event: &store::SubscribeCompletionEvent,
+) -> Result<(), StoreError> {
+    // Follow the existing Media ID without rewriting its catalog identity from
+    // an old Media object. The Store handles references, overlap, and successor
+    // recording atomically at the boundaries of each database.
+    let previous = crate::up_next_dismissed::clear_dismissed_media(
+        store,
+        subscribe.user_id,
+        subscribe.media_id,
+    )?;
+    let creation = match store.begin_subscribe_creation(subscribe) {
+        Ok(creation) => creation,
+        Err(error) => {
+            restore_if_dismissed(store, subscribe.user_id, subscribe.media_id, previous);
+            return Err(error);
+        }
+    };
+    let result = store
+        .retain_subscribe_creation(&creation)
+        .and_then(|()| store.commit_followup_creation(&creation, subscribe, event));
+    if let Err(error) = result {
+        restore_if_dismissed(store, subscribe.user_id, subscribe.media_id, previous);
+        if let Err(cleanup) = store.abort_subscribe_creation(&creation) {
+            tracing::error!(subscribe_id=%subscribe.id, %cleanup, "follow-up Subscribe creation abort remains pending");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn stage_store_creation(
     store: &crate::Store,
     incoming: Media,
     subscribe: &mut Subscribe,
     filter: Option<&Filter>,
+    auto_next_season: bool,
 ) -> Result<(Media, store::SubscribeCreation, Option<i64>), CreateError> {
     let (media, previous) = store.ensure_media_with_previous(incoming)?;
     let prev_dismissed =
@@ -133,7 +175,7 @@ fn stage_store_creation(
             store.insert_filter(filter)?;
         }
         store.retain_subscribe_creation(&creation)?;
-        store.commit_subscribe_creation(&creation, subscribe, true)
+        store.commit_subscribe_creation(&creation, subscribe, true, auto_next_season)
     })();
     if let Err(error) = inserted {
         restore_if_dismissed(store, subscribe.user_id, media.id, prev_dismissed);

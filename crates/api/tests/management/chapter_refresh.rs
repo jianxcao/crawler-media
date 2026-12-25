@@ -59,6 +59,9 @@ async fn force_refresh_item_chapters_keeps_old_result_until_background_replaceme
         .unwrap()["id"]
         .as_str()
         .unwrap();
+    store
+        .set_library_switch_settings(tv_lib_id, None, None, Some(true), None, None)
+        .unwrap();
 
     // 3. GET /libraries/{id}/items/{item_id}/chapters returns old cached marker
     let get_res = app

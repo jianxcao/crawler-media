@@ -251,8 +251,16 @@ fn cached_episode(store: &Arc<Store>, media_id: MediaId, root: &Path, ep: u32) -
 
 impl ProbeScenario {
     pub fn cached_season() -> Self {
+        Self::cached_season_with_episodes(8)
+    }
+
+    pub fn cached_season_with_episodes(episodes: u32) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(tmp.path()).unwrap());
+        store
+            .as_ref()
+            .save_raw_scrape_settings(r#"{"fingerprint_sampling_mode":"full_window"}"#)
+            .unwrap();
         let engine = Arc::new(FakeFingerprintEngine::new());
         let clock = Arc::new(api::probe_manager::clock::FakeClock::new(1_000_000));
         let manager = Arc::new(
@@ -281,6 +289,10 @@ impl ProbeScenario {
             .as_ref()
             .set_library_intro_settings(&library.id, true, true)
             .unwrap();
+        store
+            .as_ref()
+            .set_library_switch_settings(&library.id, None, None, Some(true), None, None)
+            .unwrap();
 
         let media = Media {
             id: media_id,
@@ -297,7 +309,7 @@ impl ProbeScenario {
         };
         store.as_ref().insert_media(&media).unwrap();
 
-        let ledgers = (1..=8)
+        let ledgers = (1..=episodes)
             .map(|ep| cached_episode(&store, media_id, &root, ep))
             .collect();
 

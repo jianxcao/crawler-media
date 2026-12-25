@@ -126,15 +126,51 @@ impl TransferRemovalPin {
     }
 }
 
-pub(crate) struct ObservedTransferRemoval {
+struct ObservedTransferRemoval {
     pin: TransferRemovalPin,
     identity: Option<(u64, Option<u64>)>,
     config_revision: i64,
 }
 
+/// Both scheduled Transfer and the manual Subscribe run settle the same
+/// observed replacement paths. Only confirmed on-disk files authorize unlink.
+pub(crate) struct TransferRemovals {
+    observed: Vec<ObservedTransferRemoval>,
+    absent: Vec<TransferRemovalPin>,
+}
+
+pub(crate) fn observe_round_removals(
+    state: &ApiState,
+    plan: &super::plan::TransferPlan,
+    subscribe: &domain::Subscribe,
+    saved: &domain::SubscribeFacts,
+    outcome: &subscribe::RunOutcome,
+) -> Result<TransferRemovals, String> {
+    Ok(TransferRemovals {
+        observed: observe_transfer_removals(state, plan, &outcome.removed_paths)?,
+        absent: observe_replaced_missing_ledgers(state, plan, subscribe, saved, outcome)?,
+    })
+}
+
+pub(crate) fn commit_round_removals(
+    state: &ApiState,
+    store: &store::LibraryConnection<'_>,
+    library: &str,
+    batch: &TransferRemovals,
+) -> Result<(), String> {
+    queue_transfer_removals(state, store, &batch.observed)?;
+    if !batch.absent.is_empty() {
+        let library = library
+            .parse::<domain::LibraryId>()
+            .map_err(|e| e.to_string())?;
+        retire_replaced_missing_ledgers(store, library, &batch.absent)?;
+    }
+    Ok(())
+}
+
 /// Resolve authority from the original fingerprint or this round's captured
 /// publication; never authorize deletion using whichever row occupies a path now.
-pub(crate) fn observe_transfer_removals(
+fn observe_transfer_removals(
     state: &ApiState,
     plan: &super::plan::TransferPlan,
     paths: &[String],
@@ -185,9 +221,80 @@ pub(crate) fn observe_transfer_removals(
         .collect()
 }
 
+/// Missing prior facts are not usable coverage, but their ledger identity can
+/// still be retired once this wash-cut actually replaces every covered slot.
+fn observe_replaced_missing_ledgers(
+    state: &ApiState,
+    plan: &super::plan::TransferPlan,
+    subscribe: &domain::Subscribe,
+    saved: &domain::SubscribeFacts,
+    outcome: &subscribe::RunOutcome,
+) -> Result<Vec<TransferRemovalPin>, String> {
+    use std::collections::HashSet;
+
+    if !subscribe.wash_cut || subscribe.keep_old_versions || outcome.files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let replaced_units: HashSet<_> = outcome
+        .files
+        .iter()
+        .flat_map(|coverage| coverage.units.iter().copied())
+        .collect();
+    let handled_paths: HashSet<_> = outcome
+        .files
+        .iter()
+        .map(|coverage| coverage.file.path.as_path())
+        .chain(outcome.removed_paths.iter().map(Path::new))
+        .collect();
+    let previously_saved: HashSet<_> = saved
+        .entries()
+        .filter_map(|(_, fact)| fact.path.as_deref())
+        .collect();
+    let mut absent = Vec::new();
+    for file in &plan.fingerprint.files {
+        if file.publication_state != domain::FilePublication::Published.as_str()
+            || file.units.is_empty()
+            || !file.units.iter().all(|unit| replaced_units.contains(unit))
+            || handled_paths.contains(Path::new(&file.path))
+            || !previously_saved.contains(file.path.as_str())
+        {
+            continue;
+        }
+        // A second, non-following lookup proves the old name is absent, not
+        // merely an inaccessible file, broken symlink, or a returning copy.
+        if matches!(observe_removal_identity(state, &file.path), Ok(None)) {
+            absent.push(TransferRemovalPin::original(&plan.fingerprint, file)?);
+        }
+    }
+    Ok(absent)
+}
+
+/// This cleanup changes the ledger only. In particular, do not enqueue an
+/// unlink for a name that was absent and might reappear after the observation.
+fn retire_replaced_missing_ledgers(
+    store: &store::LibraryConnection<'_>,
+    library: domain::LibraryId,
+    pins: &[TransferRemovalPin],
+) -> Result<(), String> {
+    let files: Vec<_> = pins
+        .iter()
+        .filter_map(|pin| match pin.validate(store) {
+            Ok(()) => Some(pin.file_id),
+            Err(error) => {
+                tracing::warn!(file_id=%pin.file_id, %error, "洗版旧台账身份已变化，保留原行");
+                None
+            }
+        })
+        .collect();
+    store
+        .delete_files_with_references(library, &files)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Called while holding the same Store guard as the enqueue. Validate the whole
 /// batch before creating any intent; the pending intents then block source writes.
-pub(crate) fn queue_transfer_removals(
+fn queue_transfer_removals(
     state: &ApiState,
     store: &store::LibraryConnection<'_>,
     removals: &[ObservedTransferRemoval],

@@ -32,6 +32,21 @@ pub(crate) fn reconcile_pending(state: &ApiState) -> Result<(), JobsMutationErro
     Ok(())
 }
 
+/// Best-effort foreground sync for a single Subscribe's Jobs configuration.
+/// Leaves `jobs_sync_pending = 1` intact on contention so background recovery retries.
+pub(crate) fn sync_now_best_effort(state: &ApiState, id: domain::SubscribeId) {
+    let guard = state.subscribe_guard(id);
+    let Some(_guard) = guard.try_lock_for(crate::http::store_wait::STORE_WRITE_WAIT) else {
+        return;
+    };
+    if state.subscribe_is_deleting(id) {
+        return;
+    }
+    if let Err(error) = reconcile_one(state, id) {
+        tracing::warn!(subscribe_id = %id, %error, "同步订阅搜索任务状态暂缓，等待后台重协调");
+    }
+}
+
 fn reconcile_one(state: &ApiState, id: domain::SubscribeId) -> Result<(), JobsMutationError> {
     let Some(intent) = state.store.subscribe_job_sync(id)? else {
         return Ok(());
@@ -88,19 +103,15 @@ pub(crate) fn publish(
             crate::http::subscribe_schedule::sync_search_job(
                 &queue,
                 subscribe.id,
-                subscribe.tracking_state == "paused",
+                subscribe.tracking_state != "active",
             )?;
             crate::http::subscribe_schedule::set_search_interval(
                 &queue,
                 subscribe.id,
                 subscribe.search_interval_secs,
             )?;
-            if intent.create
-                && queue
-                    .def_for_identity(jobs::JobIdentity::catalog_refresh(subscribe.media_id))?
-                    .is_none()
-            {
-                crate::jobs_api::seed_catalog_refresh(&queue, subscribe.media_id, Some(title))?;
+            if intent.create {
+                crate::jobs_api::enqueue_media_catalog_refresh(&queue, subscribe.media_id)?;
             }
             Ok(())
         },

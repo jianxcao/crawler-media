@@ -187,10 +187,10 @@ fn cross_root_and_cross_library_rename_keep_observed_token() {
 fn strm_rename_keeps_token_and_target_change_moves_it() {
     let fx = fixture();
     let path = fx.a.join("M.2000.strm");
-    let file = published(&fx, &path, b"https://a/video");
+    let file = published(&fx, &path, b"https://example.invalid/video_a");
     let after = rename(&fx, &file, &fx.b.join("N.2000.strm"));
     assert_token_kept(&fx, &file, &after);
-    std::fs::write(&after.path, b"https://b/video").unwrap();
+    std::fs::write(&after.path, b"https://example.invalid/video_b").unwrap();
     assert_ne!(
         current_source_version(&after.path),
         after.version.source_version

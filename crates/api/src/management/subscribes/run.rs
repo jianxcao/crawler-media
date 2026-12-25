@@ -1,4 +1,8 @@
 mod admission;
+mod persist;
+
+pub(crate) use admission::ensure_current;
+use persist::persist;
 
 use std::str::FromStr;
 
@@ -22,9 +26,9 @@ struct RunContext {
     sites: Vec<Site>,
 }
 
-struct RunFactsObservation {
-    facts: domain::SubscribeFacts,
-    snapshot: store::SubscribeLibrarySnapshot,
+pub(super) struct RunFactsObservation {
+    pub(super) facts: domain::SubscribeFacts,
+    pub(super) snapshot: store::SubscribeLibrarySnapshot,
 }
 
 pub(crate) async fn run_subscribe(
@@ -46,7 +50,19 @@ pub(crate) async fn run_subscribe(
         .http_work
         .run_to_completion(move || {
             let id = parse_subscribe_id(&id)?;
-            run_subscribe_inner(&state_for_work, id, user_id)
+            let is_admin = state_for_work
+                .store
+                .user_role(user_id)
+                .is_ok_and(|role| role == "admin");
+            run_subscribe_inner(&state_for_work, id, user_id).map_err(|err| {
+                err.map_message(|msg| {
+                    if is_admin {
+                        hooks::sanitize_reason(msg)
+                    } else {
+                        hooks::redact_urls(msg)
+                    }
+                })
+            })
         })
         .await;
     match work {
@@ -86,6 +102,17 @@ fn run_subscribe_inner(
             crate::poster_fetch::attach_poster(state, &admitted.media, path);
             crate::poster_fetch::attach_backdrop(state, &admitted.media, path);
         }
+    }
+    if admitted.media.tmdb_id.is_some()
+        && !admitted.files.is_empty()
+        && !admitted.library_lease.control().is_cancelled()
+    {
+        let published_paths: Vec<std::path::PathBuf> = admitted
+            .files
+            .iter()
+            .map(|coverage| coverage.file.path.clone())
+            .collect();
+        crate::catalog_refresh::refresh_intake_media(state, &admitted.media, &published_paths);
     }
     if !admitted.run_errors.is_empty() {
         return Err(ApiError::with(
@@ -181,7 +208,7 @@ fn reject_if_inactive(
     Ok(())
 }
 
-fn lifecycle_conflict(code: &'static str, message: &str) -> ApiError {
+pub(super) fn lifecycle_conflict(code: &'static str, message: &str) -> ApiError {
     ApiError::with(StatusCode::CONFLICT, code, message.into())
 }
 
@@ -211,7 +238,7 @@ fn admit_after_search(
         )
     };
     let routed = RoutedDownloader::new(state, Some(&context.subscribe));
-    let (outcome, baseline_facts, scrape, library_lease, plan) =
+    let (outcome, baseline, scrape, library_lease, plan) =
         execute(state, id, &context, &routed, torrents, search_keywords)?;
     let completed = outcome.completed;
     let ledger_rows = outcome.files.len();
@@ -225,9 +252,8 @@ fn admit_after_search(
     persist(
         state,
         &context.subscribe,
-        &baseline_facts,
+        &baseline,
         outcome,
-        &routed,
         &library_lease,
         &plan,
     )?;
@@ -281,7 +307,7 @@ fn execute(
 ) -> Result<
     (
         subscribe::RunOutcome,
-        domain::SubscribeFacts,
+        RunFactsObservation,
         bool,
         crate::library_lifecycle::LibraryWorkLease,
         crate::worker::transfer::TransferPlan,
@@ -289,28 +315,146 @@ fn execute(
     ApiError,
 > {
     exclude_pending(state, id, &mut torrents)?;
+    crate::worker::finish_search::filter_active_defers(state, id, &mut torrents);
     let facts = load_run_facts(state, id, context)?;
     let plan =
         crate::worker::transfer::resolve_transfer_plan(state, &context.media, &context.subscribe)
             .map_err(ApiError::internal)?;
-    let library_lease = state
-        .acquire_library_work(&plan.library_id)
-        .map_err(ApiError::internal)?;
     let destinations = routed
         .imported_destinations()
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    let policy_binding = {
+        let guard = state.subscribe_guard(id);
+        let _guard = guard.lock();
+        admission::ensure_current(state, &context.subscribe)?;
+        let store = state.store.as_ref();
+        if !store
+            .library_accepts_work(&plan.library_id)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            return Err(lifecycle_conflict(
+                "library.unavailable",
+                "目标媒体库不可写入",
+            ));
+        }
+        validate_facts_observation(&store, context, &facts)?;
+        store
+            .subscribe_policy_binding(id)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    };
+    let overlap = crate::worker::finish_search::overlap_policy(state);
+    let absolute = crate::season_check::absolute_map(
+        state,
+        &context.media,
+        torrents.iter().map(|t| t.title.as_str()),
+    );
+    let chooser = crate::pack_fallback::effective(state, &context.subscribe);
+    let submitter = crate::download_service::LibraryCancelSubmitter::new(
+        state.clone(),
+        plan.library_id.clone(),
+        id,
+        None,
+    )
+    .with_expected_subscribe(Some(context.subscribe.clone()));
+    let policy_hooks = crate::plugins::hooks_runtime::ApiSubscribeHooks::new(state.clone());
+    let orphans = state.store.pending_operation_owners(id, "orphan")?;
+    let added = subscribe::admit_and_add(RunInput {
+        subscribe: &chooser,
+        media: &context.media,
+        filter: &context.filter,
+        wash_filter: context.wash_filter.as_ref(),
+        torrents,
+        search_keywords,
+        facts: facts.facts.clone(),
+        downloader: routed,
+        library_root: &plan.root,
+        library_id: plan.library_id.parse().ok(),
+        root_id: Some(plan.root_id.clone()),
+        config_revision: Some(plan.config_revision),
+        transfer_mode: plan.mode,
+        scrape: plan.nfo,
+        hooks: None,
+        policy_hooks: Some(&policy_hooks),
+        submitter: Some(&submitter),
+        naming: Some(&plan.naming),
+        preserve_removed: true,
+        overlap,
+        absolute: absolute.as_ref(),
+        renamed_destinations: Default::default(),
+    })?;
+    admission::record_accepted(
+        state,
+        (&context.subscribe, &plan.library_id, &policy_binding),
+        &added.broken,
+        &orphans,
+        added.select_deferred(),
+    )?;
+    let (outcome, library_lease) = collect_and_finalize_accepted(
+        state,
+        id,
+        context,
+        added,
+        &destinations,
+        absolute.as_ref(),
+        &facts,
+        &plan,
+    )?;
+    Ok((outcome, facts, plan.scrape, library_lease, plan))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_and_finalize_accepted<'a>(
+    state: &ApiState,
+    id: SubscribeId,
+    context: &RunContext,
+    mut added: subscribe::Added<'a, RoutedDownloader<'a>>,
+    destinations: &[subscribe::collection_destinations::DestinationMapping],
+    absolute: Option<&subscribe::AbsoluteEpisodes>,
+    facts: &RunFactsObservation,
+    plan: &crate::worker::transfer::TransferPlan,
+) -> Result<
+    (
+        subscribe::RunOutcome,
+        crate::library_lifecycle::LibraryWorkLease,
+    ),
+    ApiError,
+> {
+    // Admission already recorded failed sources. Only rejections from this
+    // collection may be applied below, never a stale enclosure-only failure.
+    added.outcome.rejected_enclosures.clear();
+    let observed = admission::observe_current_deliveries(&state.store, id, &mut added)?;
+    let routed = RoutedDownloader::with_observed_pending(state, &context.subscribe, &observed);
+    let mut added = admission::with_collection_downloader(added, &routed);
+    if let Ok(destination_library) = plan.library_id.parse::<domain::LibraryId>() {
+        added.input.renamed_destinations =
+            crate::plugins::transfer_rename::plan_subscribe_renamed_destinations(
+                state,
+                &context.subscribe,
+                &context.media,
+                destination_library,
+                &plan.root,
+                Some(&plan.naming),
+                plan.mode,
+                absolute,
+                added.input.downloader,
+                &added.chosen,
+                destinations,
+            );
+    }
+    let library_lease = state
+        .acquire_library_work(&plan.library_id)
+        .map_err(ApiError::internal)?;
     {
         let guard = state.subscribe_guard(id);
         let _guard = guard.lock();
         admission::ensure_current(state, &context.subscribe)?;
         let store = state.store.as_ref();
-        validate_facts_observation(&store, context, &facts)?;
         crate::worker::transfer::validate_transfer_plan(
             &store,
             &context.subscribe,
             &library_lease,
             &plan.fingerprint,
-            &plan,
+            plan,
         )
         .map_err(ApiError::internal)?;
     }
@@ -322,57 +466,18 @@ fn execute(
             fingerprint: plan.fingerprint.clone(),
             snapshot: facts.snapshot.clone(),
         },
-        &plan,
-    );
-    let overlap = crate::worker::finish_search::overlap_policy(state);
-    let absolute = crate::season_check::absolute_map(
-        state,
-        &context.media,
-        torrents.iter().map(|t| t.title.as_str()),
-    );
-    let chooser = crate::pack_fallback::effective(state, &context.subscribe);
-    let downloader = admission::AdmittedDownloader {
-        state,
-        expected: &context.subscribe,
-        routed,
-        control: library_lease.control(),
-    };
-    let added = subscribe::admit_and_add(RunInput {
-        subscribe: &chooser,
-        media: &context.media,
-        filter: &context.filter,
-        wash_filter: context.wash_filter.as_ref(),
-        torrents,
-        search_keywords,
-        facts: facts.facts.clone(),
-        downloader: &downloader,
-        library_root: &plan.root,
-        library_id: plan.library_id.parse().ok(),
-        root_id: Some(plan.root_id.clone()),
-        config_revision: Some(plan.config_revision),
-        transfer_mode: plan.mode,
-        scrape: plan.nfo,
-        hooks: None,
-        naming: Some(&plan.naming),
-        preserve_removed: true,
-        overlap,
-        absolute: absolute.as_ref(),
-    })?;
-    admission::record_accepted(state, id, &added.outcome, &added.broken, routed)?;
-    {
-        let guard = state.subscribe_guard(id);
-        let _guard = guard.lock();
-        admission::ensure_current(state, &context.subscribe)?;
-    }
+        plan,
+    )
+    .with_pending_observations(&observed);
     let outcome = subscribe::collect_completed_recorded(
         added,
         &library::Ffprobe::default(),
-        &destinations,
+        destinations,
         library_lease.control(),
         Some(&recorder),
     )?;
-    finish_collection(state, context, outcome, &library_lease, &plan)
-        .map(|outcome| (outcome, facts.facts, plan.scrape, library_lease, plan))
+    let outcome = finish_collection(state, context, outcome, &library_lease, plan)?;
+    Ok((outcome, library_lease))
 }
 
 fn finish_collection(
@@ -417,20 +522,31 @@ fn load_run_facts(
     context: &RunContext,
 ) -> Result<RunFactsObservation, ApiError> {
     let existing = state.store.as_ref().load_pending(id)?;
-    let snapshot = state
-        .store
-        .as_ref()
-        .subscribe_library_snapshot(&context.subscribe, context.media.kind)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let facts = crate::subscribe_library_read::evaluate_subscribe_facts_out_of_lock_with(
-        &snapshot,
-        state.file_stats.as_ref(),
+    let observed = crate::subscribe_library_read::observe_subscribe_library_facts(
+        state,
+        &context.subscribe,
+        context.media.kind,
     )
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(ApiError::internal)?;
+    if observed.read_failed_in_scope(&context.subscribe) {
+        return Err(ApiError::with(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "subscribe.observation_failed",
+            "暂时无法确认订阅现有文件，请稍后重试".into(),
+        ));
+    }
     // H4: same placeholder rule as the scheduled path (shared in subscribe).
     let releases = crate::worker::finish_search::pending_releases(&existing);
-    let facts = subscribe::facts_with_pending(facts, &releases, &context.subscribe, &context.media);
-    Ok(RunFactsObservation { facts, snapshot })
+    let facts = subscribe::facts_with_pending(
+        observed.facts,
+        &releases,
+        &context.subscribe,
+        &context.media,
+    );
+    Ok(RunFactsObservation {
+        facts,
+        snapshot: observed.snapshot,
+    })
 }
 
 fn validate_facts_observation(
@@ -456,12 +572,14 @@ fn fetch_torrents(
     id: SubscribeId,
     context: &RunContext,
 ) -> Result<(Vec<domain::Torrent>, Vec<String>), ApiError> {
+    let snapshot = state.indexer.snapshot();
     let mut failures = Vec::new();
     let (torrents, keywords, succeeded) = match context.subscribe.fetch_mode {
         FetchMode::Search => {
             let (torrents, keywords, succeeded, search_failures) =
-                crate::worker::search_torrents_for_subscribe(
+                crate::worker::search_torrents_for_subscribe_with_snapshot(
                     state,
+                    &snapshot,
                     &context.sites,
                     &context.media,
                     &context.subscribe.coverage,
@@ -470,32 +588,37 @@ fn fetch_torrents(
             (torrents, keywords, succeeded)
         }
         FetchMode::Rss => {
-            let outcome = state.indexer.rss(&context.sites);
-            let succeeded =
-                crate::worker::report_site_failures(&outcome, &context.sites, "rss", &mut failures);
-            (outcome.torrents, Vec::new(), succeeded)
+            let (torrents, succeeded, rss_failures) =
+                crate::worker::rss_torrents_for_sites_with_snapshot(
+                    state,
+                    &snapshot,
+                    &context.sites,
+                );
+            failures.extend(rss_failures);
+            (torrents, Vec::new(), succeeded)
         }
         FetchMode::Both => {
             let (mut merged, keywords, search_succeeded, mut search_failures) =
-                crate::worker::search_torrents_for_subscribe(
+                crate::worker::search_torrents_for_subscribe_with_snapshot(
                     state,
+                    &snapshot,
                     &context.sites,
                     &context.media,
                     &context.subscribe.coverage,
                 );
-            let rss = state.indexer.rss(&context.sites);
-            let rss_succeeded = crate::worker::report_site_failures(
-                &rss,
-                &context.sites,
-                "rss",
-                &mut search_failures,
-            );
+            let (rss_torrents, rss_succeeded, rss_failures) =
+                crate::worker::rss_torrents_for_sites_with_snapshot(
+                    state,
+                    &snapshot,
+                    &context.sites,
+                );
+            search_failures.extend(rss_failures);
             let mut seen: std::collections::HashSet<String> = merged
                 .iter()
                 .map(|torrent| torrent.enclosure.clone())
                 .collect();
             merged.extend(
-                rss.torrents
+                rss_torrents
                     .into_iter()
                     .filter(|torrent| seen.insert(torrent.enclosure.clone())),
             );
@@ -506,12 +629,14 @@ fn fetch_torrents(
     if succeeded {
         return Ok((torrents, keywords));
     }
-    let message = format!("所有索引站点均搜索失败: {}", failures.join("; "));
-    tracing::error!(subscribe_id = %id, error = %message, "订阅搜索失败");
+    let clean_failures: Vec<String> = failures.iter().map(|f| hooks::sanitize_reason(f)).collect();
+    let raw_message = format!("所有索引站点均搜索失败: {}", failures.join("; "));
+    let log_message = format!("所有索引站点均搜索失败: {}", clean_failures.join("; "));
+    tracing::error!(subscribe_id = %id, error = %log_message, "订阅搜索失败");
     Err(ApiError::with(
         StatusCode::INTERNAL_SERVER_ERROR,
         "subscribe.run_failed",
-        message,
+        raw_message,
     ))
 }
 
@@ -531,164 +656,6 @@ fn exclude_pending(
     torrents.retain(|torrent| !enclosures.contains(torrent.enclosure.as_str()));
     if torrents.len() != before {
         tracing::debug!(subscribe_id = %id, skipped = before - torrents.len(), "跳过已在下载中的 Torrent");
-    }
-    Ok(())
-}
-
-fn persist(
-    state: &ApiState,
-    expected: &Subscribe,
-    baseline_facts: &domain::SubscribeFacts,
-    outcome: subscribe::RunOutcome,
-    routed: &RoutedDownloader<'_>,
-    lease: &crate::library_lifecycle::LibraryWorkLease,
-    plan: &crate::worker::transfer::TransferPlan,
-) -> Result<(), ApiError> {
-    let id = expected.id;
-    // Transfer-mode observation is filesystem work: observe it before taking the lock.
-    let default_transfer_mode = {
-        let store = state.store.as_ref();
-        store.transfer_mode().unwrap_or_else(|_| "copy".into())
-    };
-    let observations = crate::worker::transfer::observe_transfer_files(
-        state,
-        &outcome.files,
-        &default_transfer_mode,
-    );
-    // Review N-1: capped wait for a source probe (outside the Store lock).
-    let mut outcome = outcome;
-    let exhausted =
-        crate::probe_wait::exhausted_probe_waits(state, id, &outcome.awaiting_probe_enclosures);
-    outcome.rejected_enclosures.extend(exhausted);
-
-    let removed =
-        crate::worker::transfer::observe_transfer_removals(state, plan, &outcome.removed_paths)
-            .map_err(ApiError::internal)?;
-
-    let published = {
-        let guard = state.subscribe_guard(id);
-        let _guard = guard.lock();
-        admission::ensure_current(state, expected)?;
-        let store = state.store.as_ref();
-        lease
-            .control()
-            .check()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        if !store.library_accepts_work(lease.library_id())? {
-            return Err(lifecycle_conflict(
-                "library.deleting",
-                "目标 Library 正在删除或已不存在",
-            ));
-        }
-        // The transfer above published this round's file rows; the scoped file
-        // fingerprint legitimately moved. Only publication-independent facts remain.
-        crate::worker::transfer::validate_committed_transfer_plan(&store, expected, lease, plan)
-            .map_err(ApiError::internal)?;
-        let published = crate::worker::transfer::with_plan_write(
-            store,
-            lease,
-            None,
-            &Default::default(),
-            plan,
-            |store| {
-                let mut published = Vec::with_capacity(outcome.files.len());
-                for (coverage, observation) in outcome.files.iter().zip(&observations) {
-                    let path = coverage.file.path.to_string_lossy().to_string();
-                    let source_path = crate::worker::transfer::recorded_file_source(
-                        &outcome,
-                        coverage.file.file_id,
-                    )
-                    .map(|source| source.display().to_string());
-                    let existing = store
-                        .file_coverage_by_path(&path)
-                        .map_err(|error| error.to_string())?;
-                    let existing_key = existing.as_ref().map(|existing| {
-                        (
-                            existing.file.file_id,
-                            existing.file.media_id,
-                            existing.file.path.to_string_lossy().into_owned(),
-                        )
-                    });
-                    if existing_key
-                        != Some((coverage.file.file_id, coverage.file.media_id, path.clone()))
-                        || !store
-                            .ledger_source_path_matches(&path, source_path.as_deref())
-                            .map_err(|error| error.to_string())?
-                    {
-                        return Err(format!("Transfer reservation missing or replaced: {path}"));
-                    }
-                    published.push(
-                        crate::worker::transfer::publish_transfer_file(
-                            store,
-                            &plan.library_id,
-                            plan.config_revision,
-                            coverage,
-                            source_path.as_deref().map(std::path::Path::new),
-                            observation,
-                        )
-                        .map_err(|error| error.to_string())?,
-                    );
-                }
-                crate::worker::transfer::queue_transfer_removals(state, store, &removed)?;
-                for coverage in &outcome.files {
-                    let path = coverage.file.path.to_string_lossy().to_string();
-                    store.clear_ledger_missing(&path).map_err(|error| {
-                        tracing::error!(path = %path, %error, "清理 Library 缺失标记失败");
-                        error.to_string()
-                    })?;
-                }
-                Ok(published)
-            },
-        )
-        .map_err(ApiError::internal)?;
-        persist_pending(&store, id, baseline_facts, &outcome, routed)?;
-        published
-    };
-    crate::http::file_delete::retry_queued_deletions(&state.store)?;
-    crate::http::library::enqueue_probes_for_files(state, &published);
-    Ok(())
-}
-
-fn persist_pending(
-    store: &crate::Store,
-    id: SubscribeId,
-    baseline_facts: &domain::SubscribeFacts,
-    outcome: &subscribe::RunOutcome,
-    routed: &RoutedDownloader<'_>,
-) -> Result<(), ApiError> {
-    let now = crate::job_loop::unix_now();
-    let transferred = &outcome.transferred_enclosures;
-    let rejected = &outcome.rejected_enclosures;
-    // G-M2: a broken existing task becomes a rejected source here too.
-    let broken: Vec<_> = routed
-        .broken_torrents()
-        .into_iter()
-        .map(|torrent| {
-            let downloader_id = routed.used_id(&torrent);
-            (
-                0,
-                crate::store::PendingDownload {
-                    torrent,
-                    release_override: None,
-                    downloader_id,
-                    submitted_at: Some(now),
-                },
-            )
-        })
-        .collect();
-    let broken_enclosures: Vec<String> = broken
-        .iter()
-        .map(|(_, p)| p.torrent.enclosure.clone())
-        .collect();
-    store.record_pending_submissions(id, &broken)?;
-    store.mark_pending_imported(id, &transferred)?;
-    store.mark_pending_rejected(id, &rejected)?;
-    store.mark_pending_rejected(id, &broken_enclosures)?;
-    store.save_subscribe_facts_diff(id, baseline_facts, &outcome.facts)?;
-    for coverage in &outcome.files {
-        for (season, episode) in crate::worker::transfer::wanted_slots(&coverage.units) {
-            store.mark_wanted_imported(id, season, episode, now)?;
-        }
     }
     Ok(())
 }

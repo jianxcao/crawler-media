@@ -114,7 +114,7 @@ async fn full_lifecycle_playback_and_scan_correctness_acceptance() {
 }
 
 #[tokio::test]
-async fn failed_scan_probe_preserves_obligation_until_restart_retry_is_accepted() {
+async fn failed_scan_probe_preserves_obligation_across_restart_until_durable_deadline() {
     let mut fix = fixture(true);
     let row = scan_published_movie(&fix).await;
     let store_arc = fix.state.store();
@@ -147,13 +147,50 @@ async fn failed_scan_probe_preserves_obligation_until_restart_retry_is_accepted(
     );
     fix.state.probe.shutdown_workers().await.unwrap();
 
-    // Restart drops the in-memory failure cooldown. The durable obligation
-    // must still arrange a new job, which uses fake successful stream IO.
+    // Restart drops the in-memory cooldown, not the durable retry deadline.
+    let key = store::ProbeStageKey {
+        ledger_id: row.file.file_id.to_string(),
+        context_key: row.file.version.source_version.clone(),
+        stage: store::ProbeStage::Metadata,
+    };
+    let due = store_arc
+        .get_probe_stage(&key)
+        .unwrap()
+        .expect("scan failure must have a persistent Metadata stage")
+        .next_retry_at_ms
+        .expect("scan failure must have a retry deadline");
     fix.state.probe = Arc::new(
         api::probe_manager::ProbeManager::new(store_arc.clone())
             .unwrap()
             .with_tracks_probe(Arc::new(FixtureTracks { fail: false })),
     );
+    let clock = Arc::new(api::probe_manager::clock::FakeClock::new(due - 1));
+    fix.state.probe.set_clock(clock.clone());
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        0,
+        "restart must not shorten the retry deadline"
+    );
+    let pending = store_arc.scan_probe_obligations(10).unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "an early check must not consume the obligation"
+    );
+    assert_eq!(pending[0].ledger_id, row.file.file_id);
+    assert_eq!(
+        store_arc
+            .latest_probe_job_for_scope(&scope)
+            .unwrap()
+            .unwrap()
+            .id,
+        failed.id,
+        "no early job can replace the recorded failure"
+    );
+
+    clock.set(due);
     assert_eq!(
         api::scan_probe_dispatch::dispatch_once(fix.state.clone())
             .await

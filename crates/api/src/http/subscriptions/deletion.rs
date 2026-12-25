@@ -38,14 +38,12 @@ pub(crate) async fn delete_subscription(
         subscribe,
         pending,
         rows,
-        delete_torrents,
         _reservation,
     } = snapshot;
-    let (removed_torrents, binned) =
-        match cleanup_subscription(&state, sid, pending, rows, delete_torrents).await {
-            Ok(result) => result,
-            Err(response) => return response,
-        };
+    let (removed_torrents, binned) = match cleanup_subscription(&state, pending, rows).await {
+        Ok(result) => result,
+        Err(response) => return response,
+    };
     if let Err(response) = finalize_subscription_deletion(&state, sid, subscribe.user_id).await {
         return response;
     }
@@ -75,9 +73,8 @@ fn flag(query: &HashMap<String, String>, name: &str) -> bool {
 
 struct SubscriptionDeleteSnapshot {
     subscribe: Subscribe,
-    pending: Vec<(i32, crate::store::PendingDownload)>,
+    pending: Vec<TorrentRemovalTarget>,
     rows: Vec<domain::FileCoverage>,
-    delete_torrents: bool,
     _reservation: crate::management::SubscribeDeletionReservation,
 }
 
@@ -117,24 +114,21 @@ async fn start_subscription_deletion(
 
 async fn cleanup_subscription(
     state: &ApiState,
-    subscribe_id: SubscribeId,
-    pending: Vec<(i32, crate::store::PendingDownload)>,
+    pending: Vec<TorrentRemovalTarget>,
     rows: Vec<domain::FileCoverage>,
-    delete_torrents: bool,
 ) -> Result<(Vec<domain::Torrent>, usize), Response> {
-    let torrents = if delete_torrents {
-        torrents_to_delete(subscribe_id, pending)
-    } else {
-        Vec::new()
-    };
-    let (removed, _pending_cleared, errors) = remove_torrents_from_client(state, torrents).await;
-    if !errors.is_empty() {
+    let report = remove_torrents_from_client(state, pending).await;
+    if let Some(response) = report.admission_rejected {
+        return Err(response);
+    }
+    if !report.errors.is_empty() {
         return Err(err(
             StatusCode::BAD_GATEWAY,
             "subscription.downloader_cleanup_failed",
-            &errors.join("；"),
+            &report.errors.join("；"),
         ));
     }
+    let removed = report.removed;
     let (binned, errors) = crate::http::file_delete::remove_rows(state, rows).await;
     if !errors.is_empty() {
         return Err(err(
@@ -146,23 +140,43 @@ async fn cleanup_subscription(
     Ok((removed, binned))
 }
 
-#[derive(Clone, Debug)]
 pub(crate) struct TorrentRemovalTarget {
     pub(crate) subscribe_id: SubscribeId,
-    pub(crate) torrent: domain::Torrent,
-    pub(crate) downloader_id: Option<domain::DownloaderId>,
+    pub(crate) row: store::ObservedPending,
+    pub(super) operation: Option<store::DownloadOperationRecord>,
 }
 
-fn torrents_to_delete(
-    subscribe_id: SubscribeId,
-    pending: Vec<(i32, crate::store::PendingDownload)>,
-) -> Vec<TorrentRemovalTarget> {
-    pending
+impl TorrentRemovalTarget {
+    pub(super) fn torrent(&self) -> &domain::Torrent {
+        &self.row.pending.torrent
+    }
+
+    pub(super) fn downloader_id(&self) -> Option<domain::DownloaderId> {
+        self.row.pending.downloader_id
+    }
+}
+
+/// The caller holds the Subscribe read snapshot: never look up the effect
+/// by hash after this point to obtain a different operation's authority.
+pub(crate) fn capture_removal_targets(
+    store: &crate::Store,
+    id: SubscribeId,
+) -> Result<Vec<TorrentRemovalTarget>, crate::store::StoreError> {
+    store
+        .observe_pending_for_removal(id)?
         .into_iter()
-        .map(|(_, pending)| TorrentRemovalTarget {
-            subscribe_id,
-            torrent: pending.torrent,
-            downloader_id: pending.downloader_id,
+        .map(|row| {
+            let operation = row
+                .operation_id
+                .as_deref()
+                .map(|owner| store.get_download_operation(owner))
+                .transpose()?
+                .flatten();
+            Ok(TorrentRemovalTarget {
+                subscribe_id: id,
+                row,
+                operation,
+            })
         })
         .collect()
 }
@@ -179,16 +193,19 @@ pub(crate) fn persisted_pending(
 fn exclusively_owned_pending(
     store: &crate::Store,
     id: SubscribeId,
-) -> Result<Vec<(i32, crate::store::PendingDownload)>, Response> {
-    let result = persisted_pending(store, id);
-    result.map_err(|error| {
+) -> Result<Vec<TorrentRemovalTarget>, Response> {
+    let result = store.with_read_snapshot(
+        &[store::Db::Subscribe],
+        crate::http::store_wait::STORE_READ_WAIT,
+        || capture_removal_targets(store, id),
+    );
+    let report = |error: String| {
         tracing::error!(subscribe_id = %id, %error, "读取下载任务归属失败，拒绝清理");
-        err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store.error",
-            &error.to_string(),
-        )
-    })
+        err(StatusCode::INTERNAL_SERVER_ERROR, "store.error", &error)
+    };
+    result
+        .map_err(|error| report(error.to_string()))?
+        .map_err(|error| report(error.to_string()))
 }
 
 async fn finalize_subscription_deletion(
@@ -223,6 +240,9 @@ fn begin_subscription_deletion(
     delete_torrents: bool,
     delete_library_files: bool,
 ) -> Result<Option<SubscriptionDeleteSnapshot>, Response> {
+    state
+        .require_writable()
+        .and_then(|_| state.require_write_admitted())?;
     let guard = state.subscribe_guard(id);
     let _guard = guard.lock();
     if state.subscribe_is_deleting(id) {
@@ -271,7 +291,6 @@ fn begin_subscription_deletion(
         subscribe,
         pending,
         rows,
-        delete_torrents,
         _reservation: reservation,
     }))
 }
@@ -424,18 +443,20 @@ fn finish_subscription_deletion(
             "订阅不存在",
         ));
     }
-    match store.delete_subscribe(id) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(err(
+    match crate::http::store_wait::with_foreground_store(state, |store| store.delete_subscribe(id))
+    {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(err(
             StatusCode::NOT_FOUND,
             "subscription.missing",
             "订阅不存在",
         )),
-        Err(error) => Err(err(
+        Ok(Err(error)) => Err(err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "store.error",
             &error.to_string(),
         )),
+        Err(response) => Err(response),
     }?;
     match store.subscribe_jobs_cleanup(id) {
         Ok(Some(generation)) => {

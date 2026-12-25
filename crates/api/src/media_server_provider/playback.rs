@@ -1,5 +1,6 @@
 use domain::{Media, UserId};
 use media_server::provider::{PlaybackClientInfo, PlaybackEvent};
+use tokio::time::{Instant, timeout_at};
 
 use crate::store::{SessionRow, Store, UNIT_WHOLE};
 
@@ -102,13 +103,13 @@ pub(super) fn report_event(
         return Ok(());
     };
     let now_ms = provider.state.playback_clock.now_ms();
-    provider.bounded_write_store(|store| {
+    let committed = provider.bounded_write_store(|store| {
     if store
         .is_device_revoked(user_id, &client.device_id)
         .map_err(|error| error.to_string())?
     {
         tracing::warn!(%user_id, device_id = %client.device_id, "Revoked device Jellyfin playback event ignored");
-        return Ok(());
+        return Ok(false);
     }
     let request = ProtocolEvent {
         user_id,
@@ -119,28 +120,210 @@ pub(super) fn report_event(
         now: now_ms / 1000,
     };
     let Some((sid, binding)) = request.bound_session(store)? else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(bound) = request.bound_event(sid, binding, position_ms, paused) else {
-        return Ok(());
+        return Ok(false);
     };
-    match store.commit_playback_event(&bound, now_ms) {
+    let applied = match store.commit_playback_event(&bound, now_ms) {
         Ok(store::playback::EventOutcome::Applied) => {
             tracing::debug!(session_id=%bound.session_id,"Jellyfin Playback event committed");
+            true
         }
         Ok(store::playback::EventOutcome::IgnoredStale) => {
             tracing::warn!(session_id=%bound.session_id,"Stale Jellyfin Playback event ignored");
+            false
         }
         Err(store::StoreError::Protected(error) | store::StoreError::Missing(error)) => {
             tracing::warn!(session_id=%bound.session_id, %error, "Jellyfin Playback event ignored due to protected/missing target");
+            false
         }
         Err(error) => {
             tracing::error!(session_id=%bound.session_id,%error,"Jellyfin Playback event failed");
             return Err(error.to_string());
         }
+    };
+    Ok(applied)
+    })?;
+    if committed && matches!(event, PlaybackEvent::Playing) {
+        enqueue_playback_metadata_probe(&provider.state, &target.file);
     }
     Ok(())
+}
+
+/// Offer only after the protocol route has prepared successful playable bytes.
+pub(super) fn resolved_video_stream(
+    state: crate::management::ApiState,
+    file: domain::LibraryFile,
+    is_strm: bool,
+) -> media_server::provider::ResolvedVideoStream {
+    media_server::provider::ResolvedVideoStream {
+        path: file.path.clone(),
+        is_strm,
+        on_playback: Some(Box::new(move || {
+            let Ok(budget) = state.http_work.try_reserve() else {
+                return;
+            };
+            tokio::spawn(async move {
+                if let Err(error) = budget
+                    .run_to_completion(move || enqueue_playback_metadata_probe(&state, &file))
+                    .await
+                {
+                    tracing::debug!(%error, "Jellyfin 取流的媒体信息触发已跳过");
+                }
+            });
+        })),
+    }
+}
+
+/// Maximum time `PlaybackInfo` waits for an unprobed item's high-priority metadata probe
+/// before returning the original snapshot without blocking playback startup.
+const PLAYBACK_INFO_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+pub(super) async fn await_playback_metadata_if_needed(
+    provider: &ApiServerProvider,
+    user_id: UserId,
+    item_id: &str,
+    snapshot: &media_server::provider::MediaItemSnapshot,
+) -> Result<Option<media_server::provider::MediaItemSnapshot>, String> {
+    if snapshot.is_series
+        || snapshot.metadata.tracks.video.is_some()
+        || !snapshot.metadata.tracks.audio.is_empty()
+    {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + PLAYBACK_INFO_PROBE_WAIT;
+    timeout_at(
+        deadline,
+        refresh_playback_metadata(provider, user_id, item_id, snapshot, deadline),
+    )
+    .await
+    .unwrap_or(Ok(None))
+}
+
+async fn refresh_playback_metadata(
+    provider: &ApiServerProvider,
+    user_id: UserId,
+    item_id: &str,
+    snapshot: &media_server::provider::MediaItemSnapshot,
+    deadline: Instant,
+) -> Result<Option<media_server::provider::MediaItemSnapshot>, String> {
+    let file = snapshot.file.clone();
+    let state = provider.state.clone();
+    let _ = provider
+        .state
+        .http_work
+        .run_to_completion(move || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                let _ = state
+                    .store
+                    .with_read_scope(remaining, || enqueue_playback_metadata_probe(&state, &file));
+            }
+        })
+        .await;
+    let ledger_id = snapshot.file.file_id.to_string();
+    if !provider
+        .state
+        .probe
+        .wait_for_playback_metadata_until(&ledger_id, &snapshot.file.path, deadline)
+        .await
+    {
+        return Ok(None);
+    }
+    resolve_single_item_until(provider, user_id, item_id, snapshot, deadline).await
+}
+
+fn entry_snapshot_until(
+    state: &crate::management::ApiState,
+    user_id: UserId,
+    item_id: &str,
+    deadline: Instant,
+) -> Result<Option<media_server::provider::MediaItemSnapshot>, media_server::provider::QueryError> {
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return Ok(None);
+    }
+    super::sync_operations::with_read_deadline(deadline.into_std(), || {
+        super::query_lookups::entry_snapshot_query(state, user_id, item_id)
     })
+}
+
+async fn resolve_single_item_until(
+    provider: &ApiServerProvider,
+    user_id: UserId,
+    item_id: &str,
+    snapshot: &media_server::provider::MediaItemSnapshot,
+    deadline: Instant,
+) -> Result<Option<media_server::provider::MediaItemSnapshot>, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Ok(None);
+    }
+    let state = provider.state.clone();
+    let id = item_id.to_owned();
+    let refreshed = match provider
+        .state
+        .http_work
+        .run(remaining, move || {
+            entry_snapshot_until(&state, user_id, &id, deadline)
+        })
+        .await
+    {
+        Ok(Ok(Some(item)))
+            if !item.is_series
+                && item.file.file_id == snapshot.file.file_id
+                && item.file.version == snapshot.file.version =>
+        {
+            item
+        }
+        Ok(Ok(_))
+        | Ok(Err(media_server::provider::QueryError::Unavailable))
+        | Err(
+            crate::blocking_budget::BlockingError::Busy
+            | crate::blocking_budget::BlockingError::Timeout,
+        ) => return Ok(None),
+        Ok(Err(error)) => return Err(error.to_string()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return Ok(None);
+    }
+    Ok(Some(provider.enrich_single_item(refreshed).await))
+}
+
+/// Enqueue pure media-info probing on Jellyfin/Emby playback (matching Web playback:
+/// exempt from background metadata queue pause, never triggers intro/outro fingerprinting).
+pub(super) fn enqueue_playback_metadata_probe(
+    state: &crate::management::ApiState,
+    file: &domain::LibraryFile,
+) {
+    if !state.instance_writable() || state.require_write_admitted().is_err() {
+        return;
+    }
+    let Some(coverage) = state.store.file_coverage_by_id(file.file_id).ok().flatten() else {
+        return;
+    };
+    if coverage.file.version != file.version
+        || coverage.file.path != file.path
+        || coverage.file.publication != domain::FilePublication::Published
+        || coverage.file.presence != domain::FilePresence::Present
+        || !state
+            .store
+            .library_accepts_work(&coverage.file.library_id.to_string())
+            .unwrap_or(false)
+    {
+        return;
+    }
+    if let Err(error) = state.probe.request_probe(
+        &coverage,
+        crate::probe_manager::policy::ProbeRequestOrigin::Playback,
+    ) {
+        tracing::warn!(
+            %error,
+            file_id = %file.file_id,
+            "Jellyfin 播放触发媒体信息探测入队失败，保留后续重试"
+        );
+    }
 }
 
 struct ProtocolEvent<'a> {
@@ -330,5 +513,173 @@ fn classify_protocol_event(
             EventDecision::Stop
         }
         _ => EventDecision::Ignore,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use domain::{Media, MediaId, MediaKind, TypedItemId, UnitKey};
+    use downloader::MemoryDownloader;
+    use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
+
+    struct NoFetch;
+    impl Fetcher for NoFetch {
+        fn fetch(&self, _: &FetchRequest) -> Result<String, IndexerError> {
+            Err(IndexerError::Fetch("unused".into()))
+        }
+    }
+
+    fn setup() -> (
+        tempfile::TempDir,
+        ApiServerProvider,
+        Arc<crate::blocking_budget::BlockingBudget>,
+        UserId,
+        String,
+        media_server::provider::MediaItemSnapshot,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Arc::new(crate::blocking_budget::BlockingBudget::new(1));
+        let state = crate::management::ApiState::new(
+            Store::open(dir.path().join("data")).unwrap(),
+            "management-secret".into(),
+            RegistrySnapshot::builtin().unwrap(),
+            Arc::new(NoFetch),
+            Arc::new(MemoryDownloader::new(dir.path().join("stage"))),
+        )
+        .unwrap()
+        .with_http_work(budget.clone());
+        let user = state.store.admin_user_id().unwrap();
+        let media = state
+            .store
+            .ensure_media(Media {
+                id: MediaId::new(),
+                kind: MediaKind::Tv,
+                title: "Deadline".into(),
+                year: None,
+                original_title: None,
+                aliases: vec![],
+                tmdb_id: None,
+                douban_id: None,
+                tvdb_id: None,
+                bangumi_id: None,
+                anilist_id: None,
+            })
+            .unwrap();
+        let path = state
+            .store
+            .library_root(MediaKind::Tv)
+            .unwrap()
+            .join("S01E01.mkv");
+        std::fs::write(&path, b"fixture-bytes").unwrap();
+        let key = UnitKey::new(1, 1);
+        store::test_support::publish_fixture_file_units(
+            &state.store,
+            &store::test_support::FixtureFile {
+                media_id: media.id,
+                path: path.display().to_string(),
+                ..Default::default()
+            },
+            &[key],
+        )
+        .unwrap();
+        let item_id = TypedItemId::Unit {
+            media: media.id,
+            key,
+        }
+        .to_wire_string();
+        let snapshot = super::super::items::entry_snapshot(&state, user, &item_id)
+            .unwrap()
+            .unwrap();
+        (
+            dir,
+            ApiServerProvider::new(state),
+            budget,
+            user,
+            item_id,
+            snapshot,
+        )
+    }
+
+    #[test]
+    fn reread_timeout_falls_back_and_releases_http_work_permit_at_deadline() {
+        let (_dir, provider, budget, user, item_id, snapshot) = setup();
+        let pool = provider.state.store.reader_pool(store::Db::Library);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let held: Vec<_> = std::iter::from_fn(|| pool.try_checkout().ok()).collect();
+            assert!(!held.is_empty());
+            assert_eq!(pool.available(), 0);
+            let started = Instant::now();
+            let result = resolve_single_item_until(
+                &provider,
+                user,
+                &item_id,
+                &snapshot,
+                started + Duration::from_millis(120),
+            )
+            .await;
+            let elapsed = started.elapsed();
+            let permit_released = budget.reserve(Duration::from_millis(250)).await;
+            drop(held);
+            assert!(result.unwrap().is_none());
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "re-read exceeded deadline: {elapsed:?}"
+            );
+            permit_released.expect(
+                "re-read blocking worker must release http_work permit at deadline instead of holding 5s STORE_READ_WAIT",
+            );
+        });
+    }
+
+    #[test]
+    fn reread_skips_sql_when_deadline_already_elapsed() {
+        let (_dir, provider, budget, user, item_id, snapshot) = setup();
+        let pool = provider.state.store.reader_pool(store::Db::Library);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let held: Vec<_> = std::iter::from_fn(|| pool.try_checkout().ok()).collect();
+            let started = Instant::now();
+            let result =
+                resolve_single_item_until(&provider, user, &item_id, &snapshot, started).await;
+            let elapsed = started.elapsed();
+            let permits_after = budget.available_permits();
+            drop(held);
+            assert!(result.unwrap().is_none());
+            assert!(elapsed < Duration::from_millis(200));
+            assert_eq!(permits_after, 1);
+        });
+    }
+
+    #[test]
+    fn reread_returns_refreshed_snapshot_when_version_matches_and_none_on_revision_change() {
+        let (_dir, provider, _budget, user, item_id, snapshot) = setup();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let same = resolve_single_item_until(&provider, user, &item_id, &snapshot, deadline)
+                .await
+                .unwrap();
+            assert!(same.is_some());
+            let mut stale = snapshot.clone();
+            stale.file.version.revision += 1;
+            let mismatch = resolve_single_item_until(&provider, user, &item_id, &stale, deadline)
+                .await
+                .unwrap();
+            assert!(mismatch.is_none());
+        });
     }
 }

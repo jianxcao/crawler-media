@@ -238,17 +238,25 @@ fn attach_missing_posters(state: &ApiState, dir_to_scan: &std::path::Path) {
         .as_ref()
         .file_media_under(dir_to_scan)
         .unwrap_or_default();
+    let mut attempted_no_tmdb_dirs = std::collections::HashSet::new();
     for (media_id, row_path) in targets {
-        if row_path
-            .parent()
-            .is_none_or(|dir| dir.join("poster.jpg").is_file())
-        {
+        let Some(parent) = row_path.parent() else {
+            continue;
+        };
+        if parent.join("poster.jpg").is_file() {
             continue;
         }
         let Some(real) = state.store.as_ref().get_media(media_id).ok().flatten() else {
             continue;
         };
+        if real.tmdb_id.is_none()
+            && !attempted_no_tmdb_dirs.insert((media_id, parent.to_path_buf()))
+        {
+            continue;
+        }
         let _ = crate::poster_fetch::attach_poster(state, &real, &row_path);
-        let _ = crate::poster_fetch::attach_backdrop(state, &real, &row_path);
+        if real.tmdb_id.is_some() {
+            let _ = crate::poster_fetch::attach_backdrop(state, &real, &row_path);
+        }
     }
 }

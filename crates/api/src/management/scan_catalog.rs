@@ -15,6 +15,10 @@ impl ApiState {
             catalog,
         ));
         *self.scan_catalog.lock() = (self.catalog.clone(), self.media_posters.clone());
+        self.notifications
+            .set_media_posters(self.media_posters.clone());
+        self.refresh_notifications_runtime(false);
+        self.sync_plugin_host_deps();
         self
     }
 
@@ -27,6 +31,10 @@ impl ApiState {
     pub fn with_media_posters(mut self, media_posters: Arc<dyn MediaPosterSource>) -> Self {
         self.media_posters = media_posters;
         self.scan_catalog.lock().1 = self.media_posters.clone();
+        self.notifications
+            .set_media_posters(self.media_posters.clone());
+        self.refresh_notifications_runtime(false);
+        self.sync_plugin_host_deps();
         self
     }
 }

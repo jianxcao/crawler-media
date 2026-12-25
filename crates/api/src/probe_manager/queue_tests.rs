@@ -541,6 +541,15 @@ fn failed_probe_is_persisted_and_can_be_retried() {
 
 #[test]
 fn active_season_marker_refresh_rejects_a_duplicate_batch() {
+    check_marker_refresh_admission(false);
+}
+
+#[test]
+fn marker_refresh_admission_reports_durable_units_when_dispatch_is_full() {
+    check_marker_refresh_admission(true);
+}
+
+fn check_marker_refresh_admission(fill_window: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(tmp.path()).unwrap());
     let media_id = MediaId::new();
@@ -576,6 +585,21 @@ fn active_season_marker_refresh_rejects_a_duplicate_batch() {
     let first = ProbeManager::new(store.clone()).unwrap();
     let second = ProbeManager::new(store.clone()).unwrap();
 
+    if fill_window {
+        // No worker runs in this fixture; fill the bounded dispatch window
+        // without letting it drain the durable units being checked below.
+        for i in 0..first.metadata_tx.capacity() {
+            first
+                .metadata_tx
+                .try_send(store::ProbeDispatchId {
+                    job_id: format!("buffered-{i}"),
+                    ledger_id: format!("buffered-file-{i}"),
+                    stage: store::ProbeDispatchStage::Metadata,
+                })
+                .unwrap();
+        }
+        assert_eq!(first.metadata_tx.capacity(), 0);
+    }
     assert_eq!(first.enqueue_marker_refresh(units()), 2);
     let scope = super::super::marker_refresh_scope(media_id, 1);
     let active = store.as_ref()

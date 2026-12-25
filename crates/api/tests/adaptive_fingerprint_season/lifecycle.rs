@@ -62,12 +62,24 @@ pub(super) async fn drain(
         loop {
             clock.set(clock.now_ms() + 2_000);
             manager.wake_dispatch();
-            if rows.iter().all(|row| {
-                store
-                    .active_probe_unit_for_ledger(&row.file.file_id.to_string())
-                    .unwrap()
-                    .is_none()
-            }) {
+            // One analysis commit can finish a new episode and enqueue an
+            // older episode's successor. Separate reads could see the old
+            // episode before the commit and the new one after it.
+            let drained = store
+                .with_read_snapshot(
+                    &[store::Db::Library],
+                    std::time::Duration::from_secs(1),
+                    || {
+                        rows.iter().all(|row| {
+                            store
+                                .active_probe_unit_for_ledger(&row.file.file_id.to_string())
+                                .unwrap()
+                                .is_none()
+                        })
+                    },
+                )
+                .unwrap();
+            if drained {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -116,16 +128,13 @@ async fn unknown_duration_skips_outro_and_short_duration_bounds_both_windows() {
             .unwrap();
         drain(&store, &manager, &clock, std::slice::from_ref(&row)).await;
         let attempts = store.list_fingerprint_attempts_for_job(&job).unwrap();
-        assert_eq!(attempts.len(), if duration.is_some() { 2 } else { 1 });
-        for attempt in attempts {
-            assert_eq!(
-                (attempt.window_start_ms, attempt.window_end_ms),
-                (0, duration.unwrap_or(180_000))
-            );
-            if duration.is_none() {
-                assert_eq!(attempt.kind, "intro");
-            }
-        }
+        assert_eq!(attempts.len(), 1);
+        let attempt = &attempts[0];
+        assert_eq!(
+            (attempt.window_start_ms, attempt.window_end_ms),
+            (0, duration.unwrap_or(180_000))
+        );
+        assert_eq!(attempt.kind, "intro");
         manager.shutdown_workers().await.unwrap();
     }
 }
@@ -414,6 +423,16 @@ async fn unresolved_second_season_preserves_itself_while_first_season_publishes(
                 .unwrap(),
         );
     }
+    store
+        .set_library_switch_settings(
+            &rows[0].file.library_id.to_string(),
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+        )
+        .unwrap();
     let files = rows
         .iter()
         .map(|row| row.file.file_id.to_string())

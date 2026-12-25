@@ -54,6 +54,9 @@ pub(super) fn put_sample(
 async fn old_long_capture_cannot_replace_the_bounded_target_even_with_reuse() {
     let (s, engine) = scenario(3, 330_000, 410_000, None).await;
     for (n, row) in s.ledgers.iter().enumerate() {
+        s.store
+            .delete_fingerprint_cache(&row.file.file_id.to_string())
+            .unwrap();
         put_sample(
             &s,
             row,
@@ -247,6 +250,9 @@ async fn stable_model_predicts_only_the_next_files_late_window() {
         .0
         .into_iter()
         .find(|r| r.units.iter().any(|u| u.episode == 4))
+        .unwrap();
+    s.store
+        .delete_fingerprint_cache(&next.file.file_id.to_string())
         .unwrap();
     s.manager = std::sync::Arc::new(
         api::probe_manager::ProbeManager::with_engines(

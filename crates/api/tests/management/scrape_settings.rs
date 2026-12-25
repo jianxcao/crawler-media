@@ -273,23 +273,23 @@ async fn scrape_settings_reports_effective_fingerprint_sampling_mode() {
     let initial = get_json(&app, "/api/v1/settings/scrape").await;
     assert_eq!(
         initial["data"]["effective"]["fingerprint_sampling_mode"],
-        "full_window"
+        "adaptive"
     );
 
-    let adaptive = put_json(
+    let full = put_json(
         &app,
         "/api/v1/settings/scrape",
-        json!({ "setting": { "fingerprint_sampling_mode": "adaptive" } }),
+        json!({ "setting": { "fingerprint_sampling_mode": "full_window" } }),
     )
     .await;
     assert_eq!(
-        adaptive["data"]["effective"]["fingerprint_sampling_mode"],
-        "adaptive"
+        full["data"]["effective"]["fingerprint_sampling_mode"],
+        "full_window"
     );
     let persisted = get_json(&app, "/api/v1/settings/scrape").await;
     assert_eq!(
         persisted["data"]["effective"]["fingerprint_sampling_mode"],
-        "adaptive"
+        "full_window"
     );
 
     let reset = put_json(
@@ -300,7 +300,7 @@ async fn scrape_settings_reports_effective_fingerprint_sampling_mode() {
     .await;
     assert_eq!(
         reset["data"]["effective"]["fingerprint_sampling_mode"],
-        "full_window"
+        "adaptive"
     );
 
     let rejected = put_json(

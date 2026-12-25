@@ -14,11 +14,27 @@ use api::{
     cli, router,
 };
 use downloader::Downloader;
-use indexer::ProfileSet;
+use indexer::RegistrySnapshot;
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("plugin") {
+        match plugin_cli::run(&args[1..]) {
+            Ok(out) => {
+                print!("{out}");
+                return;
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                let code = match error {
+                    plugin_cli::CliError::Usage(_) => 2,
+                    _ => 1,
+                };
+                std::process::exit(code);
+            }
+        }
+    }
     let command = match cli::Command::parse(&args) {
         Ok(command) => command,
         Err(error) => {
@@ -168,14 +184,18 @@ fn spawn_background_services(
     state: &ApiState,
     address: SocketAddr,
     initial_lease: std::io::Result<Option<Arc<api::instance_lease::InstanceLease>>>,
-) -> api::job_loop::JobLoopHandle {
+) -> (
+    api::job_loop::JobLoopHandle,
+    api::PluginEventDispatcherHandle,
+) {
     tokio::spawn(api::ssdp::run(
         address.port(),
         state.jellyfin_server_id().to_string(),
     ));
     let jobs = api::spawn_job_loop_with_lease(state.clone(), initial_lease);
     api::spawn_fs_watcher(state.clone());
-    jobs
+    let events = api::spawn_plugin_event_dispatcher_with_handle(state.clone());
+    (jobs, events)
 }
 
 /// Review N-2: resolve on SIGTERM (docker stop/restart) or SIGINT (Ctrl-C).
@@ -215,17 +235,26 @@ fn create_api_state(
         DownloaderEnv::from_server_config(config),
         data_dir,
     ));
+    let listen_addr: SocketAddr = config.listen.parse()?;
     let browser = api::runtime_browser::production_browser(store.clone())?;
-    let mut state = ApiState::new_production_with_admin_bootstrap_writable(
+    let mut state = ApiState::new_arc_with_bootstrap_options(
         store.clone(),
-        ProfileSet::load(Some(overlay_dir))?,
-        Arc::new(HttpFetcher),
+        RegistrySnapshot::load_with_overlay(Some(overlay_dir))?,
+        Arc::new(HttpFetcher::with_store_and_self_listen(
+            store.clone(),
+            listen_addr,
+        )),
         downloader,
         action,
-        initial_writable,
-    )?
-    .with_log_buffer(log_buffer)
-    .with_browser(Arc::new(browser));
+        api::ApiStateBootstrapOptions {
+            log_buffer: Some(log_buffer),
+            browser: Some(Arc::new(browser)),
+            self_listen: Some(listen_addr),
+            indexer_overlay_dir: Some(overlay_dir.to_path_buf()),
+            initial_writable,
+            pause_background_probe: true,
+        },
+    )?;
 
     let sources = load_catalog_sources(&state, config.tvdb_key.as_deref());
     if !sources.is_empty() {
@@ -234,32 +263,25 @@ fn create_api_state(
     Ok(state)
 }
 
-async fn serve() -> Result<(), Box<dyn std::error::Error>> {
-    // 先只按 env 定位数据目录并起日志，再解析完整配置：这样 `from_env` 里
-    // 未识别变量的 warning 才经过 tracing，而不是丢在没有 subscriber 的空档里。
-    let data_dir = api::config::data_dir_from_env();
-    let logs_dir = data_dir.join("logs");
-    std::fs::create_dir_all(&logs_dir)?;
+type StartupLease = std::io::Result<Option<Arc<api::instance_lease::InstanceLease>>>;
 
-    let (log_buffer, _guard) = init_logging(&logs_dir);
-    let config = ServerConfig::from_env();
-    tracing::info!("crawler-media 服务启动中...");
+struct StartupStore {
+    store: Arc<Store>,
+    initial_writable: bool,
+    initial_lease: StartupLease,
+    action: api::bootstrap_credentials::AdminBootstrapAction,
+}
 
-    let overlay_dir = data_dir.join("indexers");
-    std::fs::create_dir_all(&overlay_dir)?;
-
-    let token = config.token.clone().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "required environment variable CRAWLER_MEDIA_TOKEN is not set",
-        )
-    })?;
-
-    let store = std::sync::Arc::new(Store::open(&data_dir)?);
+fn prepare_startup_store(
+    config: &ServerConfig,
+    data_dir: &std::path::Path,
+    token: &str,
+) -> Result<StartupStore, Box<dyn std::error::Error>> {
+    let store = std::sync::Arc::new(Store::open(data_dir)?);
     let initial_lease = api::instance_lease::acquire(&store);
     let initial_writable = initial_lease.is_ok();
     if initial_writable {
-        seed_store_settings(&store, &config);
+        seed_store_settings(&store, config);
     } else {
         api::http_agent::sync_from_store(&store);
         api::user_agent::sync_user_agent(&store);
@@ -267,7 +289,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     let action = api::bootstrap_credentials::prepare_admin_credentials(
         store.as_ref(),
-        &token,
+        token,
         config.admin_password.as_deref(),
         api::bootstrap_credentials::BootstrapMode::Production,
     )
@@ -279,23 +301,21 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         )) as Box<dyn std::error::Error>
     })?;
 
-    let state = create_api_state(
-        &config,
-        &data_dir,
-        &overlay_dir,
-        store.clone(),
-        action,
-        log_buffer,
+    Ok(StartupStore {
+        store,
         initial_writable,
-    )?;
+        initial_lease,
+        action,
+    })
+}
 
-    let address: SocketAddr = config.listen.parse()?;
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    println!("crawler-media 已监听 http://{address}");
-
-    let jobs = spawn_background_services(&state, address, initial_lease);
-
-    let app = api::ui::attach_ui(router(state.clone()), config.ui_dir.clone());
+async fn run_http_and_shutdown(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    state: ApiState,
+    jobs: api::job_loop::JobLoopHandle,
+    plugin_events: api::PluginEventDispatcherHandle,
+) -> Result<(), std::io::Error> {
     // Graceful shutdown waits for open connections (SSE streams can stay
     // open); give them 10 s after the signal, then stop anyway.
     let (signalled_tx, signalled_rx) = tokio::sync::watch::channel(false);
@@ -330,12 +350,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         let mut signalled_rx = signalled_rx;
         let _ = signalled_rx.wait_for(|signalled| *signalled).await;
         let stop_workers = async {
-            let (jobs, probe, frames) = tokio::join!(
+            let (jobs, events, probe, frames, ()) = tokio::join!(
                 jobs.shutdown(),
+                plugin_events.shutdown(),
                 state.probe.shutdown_workers(),
                 chapter_frames.shutdown(),
+                state.notifications().shutdown(),
             );
-            for error in [jobs, probe, frames].into_iter().filter_map(Result::err) {
+            for error in [jobs, events, probe, frames]
+                .into_iter()
+                .filter_map(Result::err)
+            {
                 tracing::warn!(%error, "停止后台任务失败");
             }
         };
@@ -347,6 +372,53 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (served, ()) = tokio::join!(http, shutdown);
     state.close_library_reads();
-    served?;
+    served
+}
+
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    // 先只按 env 定位数据目录并起日志，再解析完整配置：这样 `from_env` 里
+    // 未识别变量的 warning 才经过 tracing，而不是丢在没有 subscriber 的空档里。
+    let data_dir = api::config::data_dir_from_env();
+    let logs_dir = data_dir.join("logs");
+    std::fs::create_dir_all(&logs_dir)?;
+
+    let (log_buffer, _guard) = init_logging(&logs_dir);
+    let config = ServerConfig::from_env();
+    tracing::info!("crawler-media 服务启动中...");
+
+    let overlay_dir = data_dir.join("indexers");
+    std::fs::create_dir_all(&overlay_dir)?;
+
+    let token = config.token.clone().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "required environment variable CRAWLER_MEDIA_TOKEN is not set",
+        )
+    })?;
+
+    let StartupStore {
+        store,
+        initial_writable,
+        initial_lease,
+        action,
+    } = prepare_startup_store(&config, &data_dir, &token)?;
+
+    let state = create_api_state(
+        &config,
+        &data_dir,
+        &overlay_dir,
+        store.clone(),
+        action,
+        log_buffer,
+        initial_writable,
+    )?;
+
+    let address: SocketAddr = config.listen.parse()?;
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    println!("crawler-media 已监听 http://{address}");
+
+    let (jobs, plugin_events) = spawn_background_services(&state, address, initial_lease);
+    let app = api::ui::attach_ui(router(state.clone()), config.ui_dir.clone());
+    run_http_and_shutdown(listener, app, state, jobs, plugin_events).await?;
     Ok(())
 }

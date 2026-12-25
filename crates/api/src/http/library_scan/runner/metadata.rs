@@ -55,6 +55,33 @@ pub(super) fn resolve_scan_metadata(
         let path_buf = coverage.file.path.clone();
         let path = path_buf.as_path();
         if crate::auto_resolve::has_local_scan_metadata(state, &media, path) {
+            if scrape
+                && media.kind == domain::MediaKind::Tv
+                && media.tmdb_id.is_some()
+                && !inserted.is_empty()
+            {
+                let inserted_set: std::collections::HashSet<&std::path::Path> =
+                    inserted.iter().map(PathBuf::as_path).collect();
+                let all_for_media = state
+                    .store
+                    .as_ref()
+                    .file_coverage_for_media(media.id)
+                    .unwrap_or_default();
+                let has_preexisting = all_for_media.iter().any(|c| {
+                    c.file.library_id.to_string() == id
+                        && !inserted_set.contains(c.file.path.as_path())
+                });
+                if has_preexisting {
+                    let new_paths: Vec<PathBuf> = all_for_media
+                        .into_iter()
+                        .filter(|c| inserted_set.contains(c.file.path.as_path()))
+                        .map(|c| c.file.path)
+                        .collect();
+                    if !new_paths.is_empty() {
+                        crate::catalog_refresh::refresh_intake_media(state, &media, &new_paths);
+                    }
+                }
+            }
             continue;
         }
         let resolved = crate::auto_resolve::resolve_scanned_media(state, &media, path)
@@ -71,7 +98,9 @@ pub(super) fn resolve_scan_metadata(
         if scrape {
             // 见上：真实失败由 poster_fetch 内部记录，None 不是错误。
             let _ = crate::poster_fetch::attach_poster(state, &resolved, path);
-            let _ = crate::poster_fetch::attach_backdrop(state, &resolved, path);
+            if resolved.tmdb_id.is_some() {
+                let _ = crate::poster_fetch::attach_backdrop(state, &resolved, path);
+            }
             // Reread after alias convergence; stale coverage still carries the provisional ID.
             let (coverage, coverages) = {
                 let store = state.store.as_ref();

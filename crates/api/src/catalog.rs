@@ -54,6 +54,15 @@ pub trait Catalog: Send + Sync {
         vec![self.source_name()]
     }
     fn search_movie(&self, query: &str) -> Result<Vec<CatalogHit>, String>;
+    /// Movie search with an optional release year. Sources that ignore the year
+    /// fall back to the unconstrained search.
+    fn search_movie_year(
+        &self,
+        query: &str,
+        _year: Option<u16>,
+    ) -> Result<Vec<CatalogHit>, String> {
+        self.search_movie(query)
+    }
     fn search_tv(&self, query: &str) -> Result<Vec<CatalogHit>, String>;
     /// TV search with an optional first-air year. Sources that ignore the year
     /// fall back to the unconstrained search.
@@ -186,6 +195,23 @@ pub trait Catalog: Send + Sync {
         &self,
         _tmdb_id: &str,
         _season: u32,
+    ) -> Result<Option<Vec<media::SeasonEpisode>>, String> {
+        Ok(None)
+    }
+    /// Only observations that cannot come from stale origin data may support
+    /// closing an open-ended Subscribe. Sources without this contract decline.
+    fn tv_completion_details(
+        &self,
+        _tmdb_id: &str,
+        _cached_only: bool,
+    ) -> Result<Option<media::TvCompletionDetails>, String> {
+        Ok(None)
+    }
+    fn completion_season_episodes(
+        &self,
+        _tmdb_id: &str,
+        _season: u32,
+        _cached_only: bool,
     ) -> Result<Option<Vec<media::SeasonEpisode>>, String> {
         Ok(None)
     }
@@ -322,8 +348,11 @@ impl<H: media::CatalogGet + Send + Sync> Catalog for TmdbCatalog<H> {
         (name == "tmdb").then_some(self)
     }
     fn search_movie(&self, query: &str) -> Result<Vec<CatalogHit>, String> {
+        self.search_movie_year(query, None)
+    }
+    fn search_movie_year(&self, query: &str, year: Option<u16>) -> Result<Vec<CatalogHit>, String> {
         self.inner
-            .search_movie(query)
+            .search_movie_year(query, year)
             .map_err(|err| err.to_string())
     }
     fn search_tv(&self, query: &str) -> Result<Vec<CatalogHit>, String> {
@@ -568,6 +597,33 @@ impl<H: media::CatalogGet + Send + Sync> Catalog for TmdbCatalog<H> {
         self.inner
             .season_episodes(tmdb_id, season)
             .map_err(|err| err.to_string())
+    }
+    fn tv_completion_details(
+        &self,
+        tmdb_id: &str,
+        cached_only: bool,
+    ) -> Result<Option<media::TvCompletionDetails>, String> {
+        self.inner
+            .tv_completion_details(tmdb_id, cached_only)
+            .map_err(|error| error.to_string())
+    }
+    fn completion_season_episodes(
+        &self,
+        tmdb_id: &str,
+        season: u32,
+        cached_only: bool,
+    ) -> Result<Option<Vec<media::SeasonEpisode>>, String> {
+        match self
+            .inner
+            .completion_season_episodes(tmdb_id, season, cached_only)
+        {
+            Ok(episodes) => Ok(episodes),
+            // A confirmed absent next season is a terminal empty response.
+            // For open-window completion of the target season, it still cannot
+            // satisfy the independently verified nonzero expected count.
+            Err(media::TmdbError::NotFound(_)) => Ok(Some(Vec::new())),
+            Err(error) => Err(error.to_string()),
+        }
     }
     fn tvdb_id(&self, tmdb_id: &str) -> Result<Option<String>, String> {
         self.inner.tvdb_id(tmdb_id).map_err(|err| err.to_string())

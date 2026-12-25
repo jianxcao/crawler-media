@@ -226,13 +226,18 @@ async fn analysis_selection(mode: &str, refresh: bool) {
             "ranged absence is a completed analysis with conservative typed uncertainty"
         );
         for (row, old) in s.ledgers.iter().zip(old_markers) {
-            assert_eq!(
-                s.store
-                    .get_file_marker(row.file.file_id, row.units[0])
-                    .unwrap()
-                    .unwrap(),
-                old
-            );
+            let current_marker = s
+                .store
+                .get_file_marker(row.file.file_id, row.units[0])
+                .unwrap();
+            if corrected || mode == "adaptive" {
+                assert_eq!(current_marker.unwrap(), old);
+            } else {
+                assert!(
+                    current_marker.is_none(),
+                    "complete full_window v=4 NoMatch must clear covered stale marker"
+                );
+            }
         }
         for unit in s.store.probe_job_units(&job).unwrap() {
             let outcome: serde_json::Value =

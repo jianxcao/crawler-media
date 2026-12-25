@@ -20,6 +20,9 @@ fn fixture() -> (tempfile::TempDir, Arc<crate::Store>, ProbeUnit) {
     store
         .set_library_intro_settings(&library.id, true, true)
         .unwrap();
+    store
+        .set_library_switch_settings(&library.id, None, None, Some(true), None, None)
+        .unwrap();
     let media = domain::Media {
         id: domain::MediaId::new(),
         kind: domain::MediaKind::Tv,

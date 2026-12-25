@@ -41,6 +41,16 @@ fn validate(setting: &ScrapeConfigSetting) -> Result<(), String> {
     {
         return Err("声纹采样时长需要在 30~3600 秒之间".into());
     }
+    if let Some(hours) = setting.recent_refresh_interval_hours
+        && !(1..=168).contains(&hours)
+    {
+        return Err("目录元数据刷新间隔需要在 1~168 小时之间".into());
+    }
+    if let Some(days) = setting.recent_refresh_days
+        && days > 365
+    {
+        return Err("近期入库刷新天数需要在 0~365 天之间".into());
+    }
     if let Some(mode) = &setting.fingerprint_sampling_mode {
         let trimmed = mode.trim();
         if !trimmed.is_empty() && trimmed != "full_window" && trimmed != "adaptive" {
@@ -149,18 +159,46 @@ pub(crate) async fn put_scrape_settings(
     if let Err(message) = validate(&setting) {
         return bad("scrape.invalid", &message);
     }
-    super::store_wait::store_write(&state, move |store| {
-        match store.save_scrape_config(&setting) {
-            Ok(config) => ok(scrape_json(&config)).into_response(),
-            Err(error) => err(
+    let saved =
+        super::store_wait::store_write(&state, move |store| store.save_scrape_config(&setting))
+            .await;
+    let config = match saved {
+        Ok(Ok(config)) => config,
+        Ok(Err(error)) => {
+            return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "store.error",
                 &error.to_string(),
-            ),
+            );
         }
-    })
-    .await
-    .unwrap_or_else(|error| error)
+        Err(response) => return response,
+    };
+    let enabled = config.effective.recent_refresh_enabled;
+    let interval_hours = config.effective.recent_refresh_interval_hours;
+    let sync_state = state.clone();
+    let sync_result = state
+        .http_work
+        .run_to_completion(move || {
+            let queue = sync_state.jobs.acquire()?;
+            crate::jobs_api::sync_catalog_refresh_def(
+                &queue,
+                enabled,
+                interval_hours,
+                crate::job_loop::unix_now(),
+            )
+            .map_err(|error| {
+                crate::jobs_writer::JobsMutationError::Acquire(store::StoreError::Invalid(
+                    error.to_string(),
+                ))
+            })
+        })
+        .await;
+    if let Err(error) = sync_result {
+        tracing::warn!(%error, enabled, interval_hours, "同步全局目录元数据刷新任务失败");
+    } else if let Ok(Err(error)) = sync_result {
+        tracing::warn!(%error, enabled, interval_hours, "同步全局目录元数据刷新任务失败");
+    }
+    ok(scrape_json(&config)).into_response()
 }
 
 /// POST /settings/scrape/preview-naming — render both composed patterns with a
@@ -230,6 +268,10 @@ fn scrape_json(config: &crate::scrape_config::ScrapeConfig) -> Value {
             "fanart_configured": e.fanart_api_key.is_some(),
             "fingerprint_duration_secs": e.fingerprint_duration_secs,
             "fingerprint_sampling_mode": e.fingerprint_sampling_mode,
+            "recent_refresh_enabled": e.recent_refresh_enabled,
+            "recent_refresh_interval_hours": e.recent_refresh_interval_hours,
+            "recent_refresh_days": e.recent_refresh_days,
+            "recent_refresh_ongoing_tv": e.recent_refresh_ongoing_tv,
         },
     })
 }

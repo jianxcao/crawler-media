@@ -17,6 +17,26 @@ pub use types::{
     AdaptiveCaptureContext, CaptureGate, CapturePolicy, EpisodeCaptureRequest, EpisodeDetection,
 };
 
+pub(crate) fn within_media(end_ms: i64, duration_ms: Option<i64>) -> bool {
+    duration_ms
+        .filter(|&d| d > 0)
+        .is_none_or(|duration| end_ms <= duration)
+}
+
+pub(crate) fn valid_adaptive_window(
+    window: &SampleWindow,
+    kind: SegmentKind,
+    duration: Option<i64>,
+) -> bool {
+    let duration = duration.filter(|d| *d > 0);
+    window.validate().is_ok()
+        && window.duration_ms() <= 300_000
+        && within_media(window.end_ms, duration)
+        && (kind != SegmentKind::Intro || window.end_ms <= 600_000)
+        && (kind != SegmentKind::Outro
+            || duration.is_some_and(|d| window.start_ms >= (d - 300_000).max(0)))
+}
+
 pub struct NoopGate;
 
 impl CaptureGate for NoopGate {

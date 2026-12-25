@@ -9,11 +9,25 @@ use std::sync::atomic::Ordering;
 use store::{ProbeDispatchId, ProbeDispatchStage};
 use tokio::sync::mpsc;
 
+#[path = "dispatch/pending.rs"]
+mod pending;
+mod playback;
+
+pub(super) use playback::PlaybackDispatch;
+
 use super::{ProbeManager, ProbeUnit, probe};
 use crate::scrape_store::ScrapeStoreExt;
 
 pub(super) const METADATA_WINDOW: usize = 64;
 pub(super) const FINGERPRINT_WINDOW: usize = 16;
+
+#[derive(Default)]
+struct MetadataPauseHandoff {
+    epoch: u64,
+    job_exempt: bool,
+    unit_exempt: bool,
+    promoted: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FingerprintDispatchError {
@@ -25,18 +39,13 @@ pub(super) enum FingerprintDispatchError {
 pub(super) struct DispatchChannels {
     pub(super) metadata_tx: mpsc::Sender<ProbeDispatchId>,
     pub(super) metadata_rx: mpsc::Receiver<ProbeDispatchId>,
-    pub(super) fingerprint_tx: mpsc::Sender<(ProbeDispatchId, probe::FingerprintWork)>,
-    pub(super) fingerprint_rx: mpsc::Receiver<(ProbeDispatchId, probe::FingerprintWork)>,
 }
 
 pub(super) fn channels() -> DispatchChannels {
     let (metadata_tx, metadata_rx) = mpsc::channel(METADATA_WINDOW);
-    let (fingerprint_tx, fingerprint_rx) = mpsc::channel(FINGERPRINT_WINDOW);
     DispatchChannels {
         metadata_tx,
         metadata_rx,
-        fingerprint_tx,
-        fingerprint_rx,
     }
 }
 
@@ -76,9 +85,11 @@ impl ProbeManager {
                 std::mem::take(&mut *workers)
             };
             self.wake.notify_waiters();
+            self.fingerprint_ready.notify_waiters();
             self.metadata_idle.notify_waiters();
+            self.metadata_completed.notify_waiters();
             drop(self.metadata_rx.lock().take());
-            drop(self.fingerprint_rx.lock().take());
+            self.fingerprint_queue_closed.store(true, Ordering::Release);
             let (finished, receiver) = tokio::sync::watch::channel(false);
             *self.shutdown_drain.lock() = Some(receiver);
             let lease = self.store_lease.lock().take();
@@ -120,6 +131,7 @@ impl ProbeManager {
         }
         self.shutdown_drain.lock().take();
         self.seen.lock().clear();
+        *self.playback_dispatch.lock() = PlaybackDispatch::default();
         self.clear_paused_exempt_jobs();
         if self.metadata_pending.swap(0, Ordering::SeqCst) > 0 {
             self.metadata_idle_generation.fetch_add(1, Ordering::AcqRel);
@@ -128,6 +140,8 @@ impl ProbeManager {
         let _workers = self.workers.lock();
         let paused = self.remote_reads_paused.lock();
         self.shutting_down.store(false, Ordering::SeqCst);
+        self.fingerprint_queue_closed
+            .store(false, Ordering::Release);
         self.remote_reads_wait_stopped
             .store(*paused, Ordering::Release);
         Ok(())
@@ -172,7 +186,8 @@ impl ProbeManager {
             ledger_id: ledger_id.clone(),
             stage: ProbeDispatchStage::Fingerprint,
         };
-        if (self.background_is_paused() && !self.is_dispatch_paused_exempt(&job_id, &ledger_id))
+        if (self.fingerprint_dispatch_paused()
+            && !self.is_dispatch_paused_exempt(&job_id, &ledger_id))
             || self.should_defer_remote_dispatch(&work.unit.row.file.path)
         {
             tracing::info!(
@@ -230,24 +245,45 @@ impl ProbeManager {
                 return false;
             }
         };
-        let parent_job_exempt = self.is_job_paused_exempt(current_job_id);
-        let parent_unit_exempt = self.is_unit_paused_exempt(current_job_id, ledger_id);
-        let parent_promoted = self.was_unit_promoted(current_job_id, ledger_id);
         if current_job.kind == "media_probe" {
             let fingerprint_job_id = uuid::Uuid::new_v4().to_string();
-            let transitioned = match store.complete_media_probe_and_enqueue_fingerprint(
-                current_job_id,
-                ledger_id,
-                &fingerprint_job_id,
-            ) {
-                Ok(changed) => changed,
+            let (transitioned, parent) = match store.library_write(|store| {
+                // Read the in-memory hint under the same writer as explicit
+                // renewal, while the old job is still durably active.
+                let parent = {
+                    let _guard = self.pause_state_lock.lock();
+                    MetadataPauseHandoff {
+                        epoch: self
+                            .pause_epoch_for(super::pause_exemptions::PauseQueueKind::Fingerprint),
+                        job_exempt: self.is_job_paused_exempt(current_job_id),
+                        unit_exempt: self.is_unit_paused_exempt(current_job_id, ledger_id),
+                        promoted: self.was_unit_promoted(current_job_id, ledger_id),
+                    }
+                };
+                let changed = store.complete_media_probe_and_enqueue_fingerprint(
+                    current_job_id,
+                    ledger_id,
+                    &fingerprint_job_id,
+                )?;
+                Ok((changed, parent))
+            }) {
+                Ok(result) => result,
                 Err(error) => {
                     tracing::error!(%error, ledger_id, "持久化媒体信息到声纹的交接失败");
-                    false
+                    (false, MetadataPauseHandoff::default())
                 }
             };
             if !transitioned {
-                if (parent_job_exempt || parent_unit_exempt || parent_promoted)
+                if !self
+                    .store
+                    .is_probe_unit_active(current_job_id, ledger_id)
+                    .unwrap_or(true)
+                {
+                    self.unmark_unit_paused_exempt(current_job_id, ledger_id);
+                    self.unmark_unit_promoted(current_job_id, ledger_id);
+                    self.remove_seen_if_job(ledger_id, current_job_id);
+                }
+                if (parent.job_exempt || parent.unit_exempt || parent.promoted)
                     && self
                         .store
                         .get_probe_job(current_job_id)
@@ -257,27 +293,87 @@ impl ProbeManager {
                 {
                     self.unmark_job_paused_exempt(current_job_id);
                 }
+                self.wake_ready_deferred_seasons();
                 return false;
             }
-            self.unmark_unit_paused_exempt(current_job_id, ledger_id);
-            self.unmark_unit_promoted(current_job_id, ledger_id);
-            if parent_job_exempt {
+            if work.unit.is_explicit_marker_detection() {
+                self.inherit_metadata_pause_hints(
+                    current_job_id,
+                    &fingerprint_job_id,
+                    ledger_id,
+                    parent,
+                );
+            } else {
+                self.unmark_unit_paused_exempt(current_job_id, ledger_id);
+                self.unmark_unit_promoted(current_job_id, ledger_id);
                 self.unmark_job_paused_exempt(current_job_id);
-                self.mark_job_paused_exempt(fingerprint_job_id.clone());
-            } else if parent_unit_exempt || parent_promoted {
-                self.mark_unit_paused_exempt(fingerprint_job_id.clone(), ledger_id.to_string());
-                self.mark_unit_promoted(fingerprint_job_id.clone(), ledger_id.to_string());
             }
             work.unit.job_id = Some(fingerprint_job_id);
             work.start_job = true;
             true
         } else if !self.advance_running_unit(current_job_id, ledger_id) {
-            tracing::warn!(ledger_id, job_id = %current_job_id, "声纹阶段未持久化，保持原任务可恢复");
-            self.wake.notify_waiters();
+            if !self
+                .store
+                .is_probe_unit_active(current_job_id, ledger_id)
+                .unwrap_or(true)
+            {
+                self.unmark_unit_paused_exempt(current_job_id, ledger_id);
+                self.unmark_unit_promoted(current_job_id, ledger_id);
+                self.remove_seen_if_job(ledger_id, current_job_id);
+                if self
+                    .store
+                    .get_probe_job(current_job_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|job| !job.is_active())
+                {
+                    self.unmark_job_paused_exempt(current_job_id);
+                }
+            } else {
+                tracing::warn!(ledger_id, job_id = %current_job_id, "声纹阶段未持久化，保持原任务可恢复");
+                self.wake.notify_waiters();
+            }
             false
         } else {
             work.start_job = true;
             true
+        }
+    }
+
+    fn inherit_metadata_pause_hints(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        ledger_id: &str,
+        parent: MetadataPauseHandoff,
+    ) {
+        let _guard = self.pause_state_lock.lock();
+        self.unmark_unit_paused_exempt(old_id, ledger_id);
+        self.unmark_unit_promoted(old_id, ledger_id);
+        if parent.job_exempt {
+            self.unmark_job_paused_exempt(old_id);
+        }
+        if self.pause_epoch_for(super::pause_exemptions::PauseQueueKind::Fingerprint)
+            != parent.epoch
+        {
+            return;
+        }
+        if parent.job_exempt {
+            self.mark_job_paused_exempt(
+                new_id.to_owned(),
+                super::pause_exemptions::PauseQueueKind::Fingerprint,
+            );
+        } else if parent.unit_exempt || parent.promoted {
+            self.mark_unit_paused_exempt(
+                new_id.to_owned(),
+                ledger_id.to_owned(),
+                super::pause_exemptions::PauseQueueKind::Fingerprint,
+            );
+            self.mark_unit_promoted(
+                new_id.to_owned(),
+                ledger_id.to_owned(),
+                super::pause_exemptions::PauseQueueKind::Fingerprint,
+            );
         }
     }
 
@@ -317,14 +413,19 @@ impl ProbeManager {
         if self.fingerprint_overflowed.load(Ordering::Acquire) {
             return Err(FingerprintDispatchError::Overflowed);
         }
-        match self.fingerprint_tx.try_send((id, work)) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.fingerprint_overflowed.store(true, Ordering::Release);
-                Err(FingerprintDispatchError::Full)
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(FingerprintDispatchError::Closed),
+        let mut queue = self.fingerprint_queue.lock();
+        if self.fingerprint_queue_closed.load(Ordering::Acquire) {
+            return Err(FingerprintDispatchError::Closed);
         }
+        if queue.len() >= FINGERPRINT_WINDOW {
+            drop(queue);
+            self.fingerprint_overflowed.store(true, Ordering::Release);
+            return Err(FingerprintDispatchError::Full);
+        }
+        queue.push_back((id, work));
+        drop(queue);
+        self.fingerprint_ready.notify_one();
+        Ok(())
     }
 
     pub(super) fn dispatch_metadata_id(&self, id: ProbeDispatchId) -> Result<(), ()> {
@@ -368,10 +469,10 @@ impl ProbeManager {
         }
     }
 
-    /// Drain unstarted queued items buffered in the in-memory channels without
-    /// touching SQLite or interrupting any active read.
-    pub(super) fn drain_buffered_dispatch(&self) {
-        let metadata_drained = {
+    /// Drain unstarted metadata items buffered in the in-memory channel without
+    /// touching SQLite, active reads, or the independent fingerprint channel.
+    pub(super) fn drain_metadata_dispatch(&self) {
+        let mut metadata_drained = {
             let mut guard = self.metadata_rx.lock();
             let mut ids = Vec::new();
             if let Some(rx) = guard.as_mut() {
@@ -381,39 +482,66 @@ impl ProbeManager {
             }
             ids
         };
-        let fingerprint_drained = {
-            let mut guard = self.fingerprint_rx.lock();
-            let mut ids = Vec::new();
-            if let Some(rx) = guard.as_mut() {
-                while let Ok((id, _)) = rx.try_recv() {
-                    ids.push(id);
-                }
-            }
-            ids
-        };
-        if !metadata_drained.is_empty() || !fingerprint_drained.is_empty() {
+        {
+            let mut priority = self.playback_dispatch.lock();
+            metadata_drained.extend(priority.preferred.drain(..));
+            metadata_drained.extend(priority.ordinary_head.take());
+        }
+        if !metadata_drained.is_empty() {
+            let running = self.running_metadata.lock();
             let mut seen = self.seen.lock();
             for id in &metadata_drained {
-                super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
-            }
-            for id in &fingerprint_drained {
-                super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
+                if !running.contains(&(id.job_id.clone(), id.ledger_id.clone())) {
+                    super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
+                }
             }
         }
         for _ in &metadata_drained {
             self.metadata_stage_finished();
         }
         self.metadata_overflowed.store(false, Ordering::Release);
+    }
+
+    /// Drain unstarted queued items buffered in the in-memory channels without
+    /// touching SQLite or interrupting any active read.
+    pub(super) fn drain_buffered_dispatch(&self) {
+        self.drain_metadata_dispatch();
+        let fingerprint_drained: Vec<_> = {
+            let mut guard = self.fingerprint_queue.lock();
+            guard.drain(..).map(|(id, _)| id).collect()
+        };
+        if !fingerprint_drained.is_empty() {
+            let mut seen = self.seen.lock();
+            for id in &fingerprint_drained {
+                super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
+            }
+        }
         self.fingerprint_overflowed.store(false, Ordering::Release);
     }
 
     /// Fill both windows from durable pending ids. Seen stays at window + active.
     pub(super) fn fill_dispatch_windows(&self) {
-        if self.shutting_down.load(Ordering::SeqCst) || self.background_is_paused() {
+        if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        self.fill_metadata();
-        self.fill_fingerprint();
+        if !self.background_is_paused() || !self.fingerprint_dispatch_paused() {
+            self.fill_metadata();
+        }
+        if !self.fingerprint_dispatch_paused() {
+            self.fill_fingerprint();
+        }
+    }
+
+    pub(super) fn fill_fingerprint_window_now(&self) {
+        if !self.shutting_down.load(Ordering::SeqCst) && !self.fingerprint_dispatch_paused() {
+            self.fill_fingerprint();
+        }
+    }
+
+    pub(super) fn fill_marker_metadata_window_now(&self) {
+        if !self.shutting_down.load(Ordering::SeqCst) && !self.fingerprint_dispatch_paused() {
+            self.fill_metadata();
+        }
     }
 
     /// Top up a window once emptied or at half-drain when durable backlog overflowed.
@@ -422,71 +550,28 @@ impl ProbeManager {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        let paused = self.background_is_paused();
-        if paused && !self.has_paused_exempt_work() {
-            return;
-        }
-        let metadata_free = self.metadata_tx.capacity();
-        if metadata_free == METADATA_WINDOW
-            || (paused && metadata_free > 0)
-            || (self.metadata_overflowed.load(Ordering::Acquire)
-                && metadata_free >= METADATA_WINDOW / 2)
-        {
-            self.fill_metadata();
-        }
-        let fingerprint_free = self.fingerprint_tx.capacity();
-        if fingerprint_free == FINGERPRINT_WINDOW
-            || (paused && fingerprint_free > 0)
-            || (self.fingerprint_overflowed.load(Ordering::Acquire)
-                && fingerprint_free >= FINGERPRINT_WINDOW / 2)
-        {
-            self.fill_fingerprint();
-        }
-    }
-
-    fn pending_stage_ids(
-        &self,
-        stage: ProbeDispatchStage,
-        window: usize,
-    ) -> Option<Vec<ProbeDispatchId>> {
-        let store = self.store.as_ref();
-        let remote_paused = self.remote_reads_are_paused();
-        if self.background_is_paused() {
-            let exempt_jobs = self.paused_exempt_job_ids();
-            let exempt_units = self.paused_exempt_unit_pairs();
-            if exempt_jobs.is_empty() && exempt_units.is_empty() {
-                return None;
-            }
-            match store.library_read_snapshot(|conn| {
-                conn.pending_probe_dispatch_ids_for_exemptions(
-                    stage,
-                    &exempt_jobs,
-                    &exempt_units,
-                    remote_paused,
-                    window + 1,
-                )
-            }) {
-                Ok(Ok((ids, active_jobs, active_units))) => {
-                    self.prune_inactive_exempt_jobs(&exempt_jobs, &active_jobs);
-                    self.prune_inactive_exempt_units(&exempt_units, &active_units);
-                    return Some(ids);
-                }
-                Ok(Err(error)) | Err(error) => {
-                    tracing::error!(%error, ?stage, "读取暂停豁免派发窗口失败");
-                    return None;
-                }
+        let has_exempt = self.has_paused_exempt_work();
+        let meta_paused = self.background_is_paused();
+        let fp_paused = self.fingerprint_dispatch_paused();
+        if !meta_paused || !fp_paused || has_exempt {
+            let metadata_free = self.metadata_tx.capacity();
+            if metadata_free == METADATA_WINDOW
+                || ((meta_paused || fp_paused) && metadata_free > 0)
+                || (self.metadata_overflowed.load(Ordering::Acquire)
+                    && metadata_free >= METADATA_WINDOW / 2)
+            {
+                self.fill_metadata();
             }
         }
-        let result = if remote_paused {
-            store.pending_local_probe_dispatch_ids(stage, window + 1)
-        } else {
-            store.pending_probe_dispatch_ids(stage, window + 1)
-        };
-        match result {
-            Ok(ids) => Some(ids),
-            Err(error) => {
-                tracing::error!(%error, ?stage, "读取派发窗口失败");
-                None
+        if !fp_paused || has_exempt {
+            let fingerprint_free =
+                FINGERPRINT_WINDOW.saturating_sub(self.fingerprint_queue.lock().len());
+            if fingerprint_free == FINGERPRINT_WINDOW
+                || (fp_paused && fingerprint_free > 0)
+                || (self.fingerprint_overflowed.load(Ordering::Acquire)
+                    && fingerprint_free >= FINGERPRINT_WINDOW / 2)
+            {
+                self.fill_fingerprint();
             }
         }
     }
@@ -502,6 +587,7 @@ impl ProbeManager {
             return;
         };
 
+        let query_hit_limit = ids.len() > METADATA_WINDOW;
         let mut remaining_unseen = false;
         let mut seen = self.seen.lock();
         for id in ids {
@@ -524,13 +610,12 @@ impl ProbeManager {
             free -= 1;
         }
         self.metadata_overflowed
-            .store(remaining_unseen, Ordering::Release);
+            .store(remaining_unseen || query_hit_limit, Ordering::Release);
     }
 
     fn fill_fingerprint(&self) {
-        let tx = &self.fingerprint_tx;
-        let free = tx.capacity();
-        if free == 0 {
+        let free = FINGERPRINT_WINDOW.saturating_sub(self.fingerprint_queue.lock().len());
+        if free == 0 || self.fingerprint_queue_closed.load(Ordering::Acquire) {
             return;
         }
         let Some(ids) = self.pending_stage_ids(ProbeDispatchStage::Fingerprint, FINGERPRINT_WINDOW)
@@ -538,6 +623,7 @@ impl ProbeManager {
             return;
         };
 
+        let query_hit_limit = ids.len() > FINGERPRINT_WINDOW;
         let mut ready = Vec::new();
         let mut remaining_unseen = false;
         for id in ids {
@@ -552,20 +638,30 @@ impl ProbeManager {
                 ready.push((id, work));
             }
         }
-        let mut seen = self.seen.lock();
-        for (id, work) in ready {
-            if seen.contains_key(&id.ledger_id) {
-                continue;
-            }
-            seen.insert(id.ledger_id.clone(), id.job_id.clone());
-            if tx.try_send((id.clone(), work)).is_err() {
-                super::remove_seen_entry_if_job(&mut seen, &id.ledger_id, &id.job_id);
-                remaining_unseen = true;
-                break;
+        let mut pushed = false;
+        {
+            let mut seen = self.seen.lock();
+            let mut queue = self.fingerprint_queue.lock();
+            for (id, work) in ready {
+                if seen.contains_key(&id.ledger_id) {
+                    continue;
+                }
+                if self.fingerprint_queue_closed.load(Ordering::Acquire)
+                    || queue.len() >= FINGERPRINT_WINDOW
+                {
+                    remaining_unseen = true;
+                    break;
+                }
+                seen.insert(id.ledger_id.clone(), id.job_id.clone());
+                queue.push_back((id, work));
+                pushed = true;
             }
         }
+        if pushed {
+            self.fingerprint_ready.notify_waiters();
+        }
         self.fingerprint_overflowed
-            .store(remaining_unseen, Ordering::Release);
+            .store(remaining_unseen || query_hit_limit, Ordering::Release);
     }
 
     pub(super) fn load_dispatch_unit(
@@ -600,7 +696,7 @@ impl ProbeManager {
             }
             Err(error) => {
                 tracing::error!(%error, ledger_id = %id.ledger_id, "读取探测派发快照失败");
-                self.remove_seen_if_job(&id.ledger_id, &id.job_id);
+                self.remove_seen_if_job_unless_running(&id.ledger_id, &id.job_id);
                 self.wake.notify_waiters();
                 return None;
             }
@@ -611,7 +707,9 @@ impl ProbeManager {
             snapshot.unit.status == "queued" || snapshot.unit.status == "running"
         };
         if snapshot.unit.stage != id.stage || !acceptable {
-            self.remove_seen_if_job(&id.ledger_id, &id.job_id);
+            if snapshot.unit.status != "running" {
+                self.remove_seen_if_job(&id.ledger_id, &id.job_id);
+            }
             return None;
         }
         let kind = match snapshot.unit.kind.parse::<domain::MediaKind>() {

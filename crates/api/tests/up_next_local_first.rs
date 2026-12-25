@@ -7,7 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use domain::{Confidence, LedgerId, Media, MediaId, MediaKind, QualitySource};
 use downloader::MemoryDownloader;
-use indexer::{FetchRequest, Fetcher, IndexerError, ProfileSet};
+use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
 use media::CatalogHit;
 use parking_lot::{Condvar, Mutex};
 use serde_json::Value;
@@ -100,6 +100,8 @@ impl Catalog for GatedCatalog {
             poster_path: None,
             backdrop_path: None,
             rating: None,
+            vote_count: None,
+            popularity: None,
             overview: None,
         }])
     }
@@ -134,7 +136,7 @@ fn make_state(root: &Path, catalog: Arc<dyn Catalog>) -> ApiState {
     ApiState::new(
         Store::open(root.join("data")).unwrap(),
         "management-secret".into(),
-        ProfileSet::load(None).unwrap(),
+        RegistrySnapshot::builtin().unwrap(),
         Arc::new(NoFetch),
         Arc::new(MemoryDownloader::new(root.join("stage"))),
     )

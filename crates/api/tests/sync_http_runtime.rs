@@ -15,13 +15,12 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use domain::Torrent;
 use downloader::{Downloader, DownloaderError};
-use indexer::{FetchRequest, Fetcher, IndexerError, ProfileSet};
+use indexer::{FetchRequest, Fetcher, IndexerError, RegistrySnapshot};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const TOKEN: &str = "management-secret";
 const LIMITS: &str = "/api/v1/downloaders/limits";
-const NOTIFY_TEST: &str = "/api/v1/notify/test";
 
 struct NoFetch;
 impl Fetcher for NoFetch {
@@ -120,8 +119,16 @@ impl GatedDownloader {
 }
 
 impl Downloader for GatedDownloader {
-    fn add(&self, _torrent: &Torrent) -> Result<(), DownloaderError> {
-        Ok(())
+    fn submit_verified(
+        &self,
+        payload: &downloader::SubmitPayload,
+        _options: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, DownloaderError> {
+        Ok(downloader::ClientSubmitResult::Added {
+            already_owned: false,
+            info_hash: payload.info_hash().to_string(),
+            receipt: None,
+        })
     }
 
     fn completed_files(
@@ -150,8 +157,16 @@ impl Downloader for GatedDownloader {
 struct NoopDownloader;
 
 impl Downloader for NoopDownloader {
-    fn add(&self, _torrent: &Torrent) -> Result<(), DownloaderError> {
-        Ok(())
+    fn submit_verified(
+        &self,
+        payload: &downloader::SubmitPayload,
+        _options: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, DownloaderError> {
+        Ok(downloader::ClientSubmitResult::Added {
+            already_owned: false,
+            info_hash: payload.info_hash().to_string(),
+            receipt: None,
+        })
     }
 
     fn completed_files(
@@ -169,7 +184,11 @@ impl Downloader for NoopDownloader {
 struct UnavailableDownloader;
 
 impl Downloader for UnavailableDownloader {
-    fn add(&self, _torrent: &Torrent) -> Result<(), DownloaderError> {
+    fn submit_verified(
+        &self,
+        _payload: &downloader::SubmitPayload,
+        _options: &downloader::SubmitOptions,
+    ) -> Result<downloader::ClientSubmitResult, DownloaderError> {
         Err(DownloaderError::Message("qBittorrent is offline".into()))
     }
 
@@ -213,7 +232,7 @@ fn make_state(
     ApiState::new(
         Store::open(root.join("data")).unwrap(),
         TOKEN.into(),
-        ProfileSet::load(None).unwrap(),
+        RegistrySnapshot::builtin().unwrap(),
         Arc::new(NoFetch),
         downloader,
     )
@@ -222,15 +241,27 @@ fn make_state(
     .with_http_work(Arc::new(BlockingBudget::new(concurrency)))
 }
 
-fn configure_notify(state: &ApiState) {
-    let store = state.store();
-    let guard = store.as_ref();
-    guard
-        .put_setting("notify_url", "http://127.0.0.1:9/hook/system_alerts")
+fn configure_notify(state: &ApiState) -> domain::NotificationChannelId {
+    let rec = state
+        .store()
+        .create_notification_channel(&api::store::NewNotificationChannel {
+            id: None,
+            kind: "notify".into(),
+            name: "ops".into(),
+            enabled: true,
+            interactive_enabled: false,
+            categories: domain::CategorySubscription::default(),
+            config_json: json!({
+                "url": "http://127.0.0.1:9/hook/system_alerts",
+                "token": "notify-secret-token"
+            })
+            .to_string(),
+            state_json: None,
+            owner_scope: domain::NotificationOwnerScope::Global,
+            owner_user_id: None,
+        })
         .unwrap();
-    guard
-        .put_setting("notify_token", "notify-secret-token")
-        .unwrap();
+    rec.id
 }
 
 fn authed(builder: axum::http::request::Builder) -> axum::http::request::Builder {
@@ -252,11 +283,15 @@ fn put_limits_request() -> Request<Body> {
         .unwrap()
 }
 
-fn notify_request() -> Request<Body> {
-    authed(Request::builder().method("POST").uri(NOTIFY_TEST))
-        .header("content-type", "application/json")
-        .body(Body::from(json!({}).to_string()))
-        .unwrap()
+fn notify_request(channel_id: domain::NotificationChannelId) -> Request<Body> {
+    authed(
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/notifications/channels/{channel_id}/test")),
+    )
+    .header("content-type", "application/json")
+    .body(Body::from(json!({}).to_string()))
+    .unwrap()
 }
 
 fn health_request() -> Request<Body> {
@@ -477,18 +512,18 @@ async fn notify_capacity_exhaustion_returns_503() {
         Arc::new(BlockingNotifyTransport { gate: gate.clone() }),
         1,
     );
-    configure_notify(&state);
+    let ch_id = configure_notify(&state);
     let app = router(state);
     let first = tokio::spawn({
         let app = app.clone();
-        async move { app.oneshot(notify_request()).await.unwrap() }
+        async move { app.oneshot(notify_request(ch_id)).await.unwrap() }
     });
     gate.wait_entered();
     let _release = ReleaseOnDrop(gate.clone());
 
     let second = tokio::time::timeout(
         Duration::from_secs(2),
-        app.clone().oneshot(notify_request()),
+        app.clone().oneshot(notify_request(ch_id)),
     )
     .await
     .expect("notify must use the blocking budget")
@@ -513,10 +548,10 @@ async fn notify_test_success_keeps_diagnostic_envelope() {
         Arc::new(NoopTransport),
         8,
     );
-    configure_notify(&state);
+    let ch_id = configure_notify(&state);
     let app = router(state);
 
-    let response = app.oneshot(notify_request()).await.unwrap();
+    let response = app.oneshot(notify_request(ch_id)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = json_body(response).await;
     assert_eq!(body["ok"], true);
@@ -525,7 +560,7 @@ async fn notify_test_success_keeps_diagnostic_envelope() {
 }
 
 #[tokio::test]
-async fn notify_test_unconfigured_returns_400() {
+async fn notify_test_unconfigured_returns_404() {
     let tmp = tempfile::tempdir().unwrap();
     let state = make_state(
         tmp.path(),
@@ -535,8 +570,11 @@ async fn notify_test_unconfigured_returns_400() {
     );
     let app = router(state);
 
-    let response = app.oneshot(notify_request()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = app
+        .oneshot(notify_request(domain::NotificationChannelId::new()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

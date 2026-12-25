@@ -132,7 +132,7 @@ fn measured() -> marker::CapturedFingerprint {
         .unwrap();
     assert_eq!(capture.metrics.time_mapping_version, 4);
     assert_eq!(capture.metrics.sample_count, Some(2_880_000));
-    assert!(!marker::boundary::evidence::complete_pcm(&capture));
+    assert!(marker::boundary::evidence::complete_pcm(&capture));
     capture
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

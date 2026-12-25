@@ -14,9 +14,18 @@ pub(super) async fn drain(state: &ApiState, id: &str) -> Result<(), String> {
             store.clean_library_removal_batch(&owned)
         })
         .await?;
+        run_detached_reviews(state).await;
         return Ok(());
     }
     let library = operation.library_id;
+    let library_name = window(state, {
+        let lib_id = library.clone();
+        move |store| Ok(store.get_library(&lib_id)?.map(|l| l.name))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| library.clone());
     let owned = id.to_owned();
     window(state, move |store| {
         store.set_removal_state(&owned, "draining", None)
@@ -29,6 +38,7 @@ pub(super) async fn drain(state: &ApiState, id: &str) -> Result<(), String> {
     );
     let work = state.library_work.clone();
     let library_for_cancel = library.clone();
+    state.plugins.in_flight().cancel_library(&library);
     tokio::task::spawn_blocking(move || work.cancel(&library_for_cancel))
         .await
         .map_err(|e| e.to_string())?;
@@ -80,7 +90,27 @@ pub(super) async fn drain(state: &ApiState, id: &str) -> Result<(), String> {
         library_id = library,
         "Library 索引清理完成，删除操作成功"
     );
+    state
+        .notifications()
+        .publish(crate::notifications::events::library_deleted(
+            &library,
+            &library_name,
+        ));
+    run_detached_reviews(state).await;
     Ok(())
+}
+
+async fn run_detached_reviews(state: &ApiState) {
+    let review_state = state.clone();
+    let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(error) =
+            crate::subscribe_coverage_review::recover_detached_reviews(&review_state, now_ms)
+        {
+            tracing::warn!(%error, "已解绑订阅覆盖复查将在后台重试");
+        }
+    })
+    .await;
 }
 
 async fn remove_covers(state: &ApiState, library: &str) -> Result<(), String> {

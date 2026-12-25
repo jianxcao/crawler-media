@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use media_server::provider::{
     AuthenticateError, MediaItemSnapshot, MediaPerson, MediaServerProvider, PlaybackClientInfo,
-    PlaybackEvent, QueryError, ServerItemPage, ServerItemQuery, ServerLibrary, ServerUser,
-    SubtitleDeliveryError, UserMarksError,
+    PlaybackEvent, QueryError, ResolvedVideoStream, ServerItemPage, ServerItemQuery, ServerLibrary,
+    ServerUser, SubtitleDeliveryError, UserMarksError,
 };
 
 use crate::subtitle_delivery::SubtitleServiceError;
@@ -259,8 +259,8 @@ impl MediaServerProvider for ApiServerProvider {
         token: &str,
         deadline: Option<std::time::Instant>,
     ) -> Result<(), media_server::provider::QueryError> {
-        if !self.state.instance_writable() {
-            tracing::warn!(%user_id, "Playback credential observation skipped in read-only instance");
+        if !self.state.instance_writable() || self.state.write_gate().is_closed() {
+            tracing::warn!(%user_id, "Playback credential observation skipped while writes are closed");
             return Ok(());
         }
         let deadline = deadline.unwrap_or_else(|| {
@@ -674,20 +674,37 @@ impl MediaServerProvider for ApiServerProvider {
         play_session_id: Option<&str>,
         device_id: Option<&str>,
     ) -> Result<Option<(PathBuf, bool)>, String> {
+        self.prepare_video_stream(user_id, id, media_source_id, play_session_id, device_id)
+            .await
+            .map(|stream| stream.map(|source| (source.path, source.is_strm)))
+    }
+
+    async fn prepare_video_stream(
+        &self,
+        user_id: UserId,
+        id: &str,
+        media_source_id: Option<&str>,
+        play_session_id: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<Option<ResolvedVideoStream>, String> {
         let id = id.to_owned();
         let media_source_id = media_source_id.map(str::to_owned);
         let play_session_id = play_session_id.map(str::to_owned);
         let device_id = device_id.map(str::to_owned);
-        self.run_sync(move |provider| {
-            provider.resolve_stream_source_bound_sync(
-                user_id,
-                &id,
-                media_source_id.as_deref(),
-                play_session_id.as_deref(),
-                device_id.as_deref(),
-            )
-        })
-        .await?
+        let stream = self
+            .run_sync(move |provider| {
+                provider.resolve_stream_source_bound_sync(
+                    user_id,
+                    &id,
+                    media_source_id.as_deref(),
+                    play_session_id.as_deref(),
+                    device_id.as_deref(),
+                )
+            })
+            .await??;
+        Ok(stream.map(|(file, is_strm)| {
+            playback::resolved_video_stream(self.state.clone(), file, is_strm)
+        }))
     }
 
     async fn is_device_revoked(&self, user_id: UserId, device_id: &str) -> Result<bool, String> {
@@ -715,13 +732,25 @@ impl MediaServerProvider for ApiServerProvider {
             })?
     }
 
+    async fn await_playback_metadata_if_needed(
+        &self,
+        user_id: UserId,
+        item_id: &str,
+        snapshot: &MediaItemSnapshot,
+    ) -> Result<Option<MediaItemSnapshot>, String> {
+        playback::await_playback_metadata_if_needed(self, user_id, item_id, snapshot).await
+    }
+
     async fn issue_play_session(
         &self,
         user_id: UserId,
         device_id: &str,
         snapshot: &MediaItemSnapshot,
     ) -> Result<String, String> {
-        if let Some(unit) = snapshot.unit {
+        if self.state.instance_writable()
+            && !self.state.write_gate().is_closed()
+            && let Some(unit) = snapshot.unit
+        {
             crate::theintrodb_lookup::schedule_file_lookup(
                 self.state.clone(),
                 snapshot.file.clone(),
@@ -763,15 +792,6 @@ impl MediaServerProvider for ApiServerProvider {
     }
 }
 
-fn query_stage_error(error: store::LibraryReadError) -> media_server::provider::QueryError {
-    if crate::library_read_work::error_is_unavailable(&error) {
-        media_server::provider::QueryError::Unavailable
-    } else if matches!(error, store::LibraryReadError::Unauthorized) {
-        media_server::provider::QueryError::Unauthorized
-    } else {
-        tracing::error!(%error, "Jellyfin Library query stage failed");
-        media_server::provider::QueryError::Internal(error.to_string())
-    }
-}
+use sync_operations::query_stage_error;
 #[cfg(test)]
 mod tests;

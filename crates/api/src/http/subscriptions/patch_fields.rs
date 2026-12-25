@@ -15,6 +15,13 @@ pub(super) fn apply_patch_fields(
     user_id: UserId,
     body: PatchSubscriptionInput,
 ) -> Result<(), Response> {
+    let was_completed = subscribe.tracking_state == crate::completion::COMPLETED;
+    let prev_coverage = subscribe.coverage.clone();
+    let prev_library_id = subscribe.library_id;
+    let prev_wash_cut = subscribe.wash_cut;
+    let prev_follow_future = subscribe.follow_future;
+    let explicit_tracking = body.tracking_state.is_some();
+
     apply_mode_and_flags(subscribe, &body)?;
     update_filter(
         store,
@@ -25,6 +32,15 @@ pub(super) fn apply_patch_fields(
     update_tracking_fields(subscribe, &body)?;
     update_library_id(store, subscribe, user_id, body.library_id)?;
     update_coverage(subscribe, body.coverage)?;
+    if was_completed
+        && !explicit_tracking
+        && (subscribe.coverage != prev_coverage
+            || subscribe.library_id != prev_library_id
+            || (subscribe.wash_cut && !prev_wash_cut)
+            || (subscribe.follow_future && !prev_follow_future))
+    {
+        subscribe.tracking_state = "active".into();
+    }
     subscribe
         .coverage
         .validate(subscribe.full_season_pack)

@@ -155,7 +155,7 @@ async fn failed_catalog_seed_removes_search_job_and_restores_existing_media() {
     assert!(before_metadata.is_some());
     let before_jobs = rows(&tmp, "jobs.db", "job_defs");
     let jobs = Connection::open(tmp.path().join("data/jobs.db")).unwrap();
-    jobs.execute_batch("CREATE TRIGGER block_catalog BEFORE INSERT ON job_defs WHEN NEW.kind = 'catalog_refresh' BEGIN SELECT RAISE(FAIL, 'blocked'); END;").unwrap();
+    jobs.execute_batch("CREATE TRIGGER block_catalog BEFORE INSERT ON jobs WHEN NEW.kind = 'catalog_refresh' AND NEW.def_id IS NULL BEGIN SELECT RAISE(FAIL, 'blocked'); END;").unwrap();
     let response = app
         .oneshot(request(
             "POST",

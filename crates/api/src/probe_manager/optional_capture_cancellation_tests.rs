@@ -52,6 +52,28 @@ impl FingerprintCaptureEngine for OptionalCapture {
             metrics: CaptureMetrics::default(),
         })
     }
+
+    fn capture_window_after_metadata_controlled(
+        &self,
+        request: &CaptureRequest,
+        source: Option<&marker::CaptureSourceFacts>,
+        control: &marker::WorkControl,
+        begin: &mut dyn FnMut() -> Result<(), CaptureFailure>,
+    ) -> Result<CapturedFingerprint, CaptureFailure> {
+        begin()?;
+        let mut captured = self.capture_window_controlled(request, control)?;
+        captured.metrics = CaptureMetrics {
+            time_mapping_version: 3,
+            pcm_frame_ms: 20,
+            ffmpeg_exit_code: Some(0),
+            audio_stream_index: source.map(|s| s.audio_stream_index),
+            source_facts: source.cloned(),
+            pcm_timeline: marker::PcmTimeline::Contiguous,
+            contiguous_pcm_start_ms: Some(request.window.start_ms),
+            ..Default::default()
+        };
+        Ok(captured)
+    }
 }
 
 impl marker::FingerprintEngine for OptionalCapture {
@@ -113,7 +135,7 @@ fn optional_capture_state(
     let mut state = crate::ApiState::new_arc(
         harness.store.clone(),
         "management-secret".into(),
-        indexer::ProfileSet::load(None).unwrap(),
+        indexer::RegistrySnapshot::builtin().unwrap(),
         Arc::new(OfflineOptionalFetcher),
         Arc::new(downloader::MemoryDownloader::new(
             harness._tmp.path().join("stage"),
@@ -228,6 +250,153 @@ fn optional_switch_stops_running_capture(field: &str, sampling_mode: &str) {
         );
         assert!(state.acquire_library_work(&harness.library_id).is_ok());
     });
+}
+
+#[test]
+fn paused_fingerprint_recovers_the_same_explicit_episode_job_without_releasing_background_work_on_explicit_retry()
+ {
+    renew_paused_episode_after_reopen(false);
+}
+
+#[test]
+fn pausing_again_revokes_a_renewed_explicit_episode() {
+    renew_paused_episode_after_reopen(true);
+}
+
+fn renew_paused_episode_after_reopen(pause_again: bool) {
+    let harness = RefreshHarness::new();
+    let store = harness.store.as_ref();
+    store
+        .put_setting(
+            crate::settings_keys::PROBE_FINGERPRINT,
+            r#"{"workers":1,"paused":true}"#,
+        )
+        .unwrap();
+    let manual = &harness.rows[0].file;
+    let auto = harness.rows[1].file.file_id.to_string();
+    assert!(
+        store
+            .create_probe_job(
+                "automatic-after-restart",
+                "fingerprint_probe",
+                &harness.media_id.to_string(),
+                Some(1),
+                &format!("ledger:{auto}"),
+                &[store::ProbeJobUnitSpec {
+                    ledger_id: &auto,
+                    kind: "tv",
+                    force_fingerprint: true,
+                    reuse_fingerprint_cache: true,
+                    overwrite_markers: false,
+                    reuse_media_info_cache: true,
+                }],
+            )
+            .unwrap()
+    );
+    let job_id = {
+        let first = ProbeManager::new(harness.store.clone()).unwrap();
+        let result =
+            first.enqueue_episode_marker_batch(vec![harness.make_units().remove(0)], false);
+        let MarkerDetectEnqueue::Queued { job_id, .. } = result else {
+            panic!("the explicit episode should queue before restart");
+        };
+        let job = store.get_probe_job(&job_id).unwrap().unwrap();
+        assert_eq!(job.kind, "media_probe");
+        assert_eq!(job.status, "queued");
+        job_id
+    };
+
+    let reopened = Arc::new(Store::open(harness._tmp.path()).unwrap());
+    reopened
+        .put_file_meta_versioned(
+            &manual.file_id.to_string(),
+            &library::Tracks {
+                video: Some(Default::default()),
+                ..Default::default()
+            },
+            Some(&manual.version.source_version),
+            Some(1_200_000),
+        )
+        .unwrap();
+    let (entered, captured) = tokio::sync::oneshot::channel();
+    let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let capture = Arc::new(OptionalCapture {
+        entered: Mutex::new(Some(entered)),
+        released: released.clone(),
+        stopped: Mutex::new(None),
+    });
+    let restart = Arc::new(
+        ProbeManager::with_engines_paused(reopened.clone(), capture.clone(), capture, true)
+            .unwrap()
+            .with_tracks_probe(Arc::new(PresenceRaceTracks)),
+    );
+    restart.set_library_registry(Arc::new(
+        crate::library_lifecycle::LibraryWorkRegistry::default(),
+    ));
+    assert!(restart.background_is_paused());
+    // Resume unrelated metadata, then explicitly request this episode again.
+    restart.resume_background();
+    assert!(restart.fingerprint_is_paused());
+    assert!(!restart.has_paused_exempt_work());
+    let retry = restart.enqueue_episode_marker_batch(vec![harness.make_units().remove(0)], false);
+    let MarkerDetectEnqueue::AlreadyRunning { job_id: reused } = retry else {
+        panic!("retry should reuse the same queued metadata step");
+    };
+    assert_eq!(reused, job_id);
+    if pause_again {
+        // Pausing the fingerprint queue again revokes the previously renewed fingerprint exemption.
+        restart.publish_fingerprint_settings(crate::probe_settings::FingerprintProbeSettings {
+            workers: 1,
+            paused: false,
+        });
+        restart.publish_fingerprint_settings(crate::probe_settings::FingerprintProbeSettings {
+            workers: 1,
+            paused: true,
+        });
+        assert!(!restart.has_paused_exempt_work());
+    }
+
+    let release = ReleaseOptionalCapture(released);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            assert!(restart.try_start_workers());
+            if pause_again {
+                let captured =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), captured).await;
+                drop(release);
+                restart.shutdown_workers().await.unwrap();
+                assert!(captured.is_err(), "a later pause must revoke the renewed request");
+                assert_eq!(
+                    reopened.get_probe_job(&job_id).unwrap().unwrap().status,
+                    "queued",
+                    "pausing the fingerprint queue again must keep the unstarted marker job queued"
+                );
+            } else {
+                let metadata = wait_for_terminal(&reopened, &job_id).await;
+                let captured =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), captured).await;
+                drop(release);
+                restart.shutdown_workers().await.unwrap();
+                assert_eq!(metadata.status, "succeeded");
+                assert!(
+                    matches!(captured, Ok(Ok(_))),
+                    "the renewed explicit episode still stalled after its metadata-to-fingerprint handoff"
+                );
+            }
+            assert_eq!(
+                reopened
+                    .get_probe_job("automatic-after-restart")
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "queued",
+                "the renewed explicit intent must not resume automatic fingerprint work"
+            );
+        });
 }
 
 #[test]
@@ -368,8 +537,33 @@ fn disabling_detection_cancels_capture_handed_off_to_durable_analysis() {
     let state = optional_capture_state(&harness, capture, "full_window");
     tokio::runtime::Runtime::new().unwrap().block_on(async {
     for row in &harness.rows {
-        harness.store.put_file_meta_versioned(&row.file.file_id.to_string(),&library::Tracks {video:Some(Default::default()),..Default::default()},
-            Some(&row.file.version.source_version),Some(1_100_000)).unwrap();
+        harness
+            .store
+            .put_file_meta_versioned(
+                &row.file.file_id.to_string(),
+                &library::Tracks {
+                    video: Some(Default::default()),
+                    audio: vec![library::AudioTrack {
+                        stream_index: Some(0),
+                        is_default: true,
+                        capture_source: Some(marker::CaptureSourceFacts {
+                            audio_stream_index: 0,
+                            format_start_time_us: Some(0),
+                            stream_start_pts: Some(0),
+                            stream_time_base: Some("1/16000".into()),
+                            codec_name: Some("aac".into()),
+                            native_sample_rate: Some(48_000),
+                            audio_channels: Some(2),
+                            provenance: "fixture".into(),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Some(&row.file.version.source_version),
+                Some(1_100_000),
+            )
+            .unwrap();
     }
     let clock=Arc::new(super::super::clock::FakeClock::new(0));
     state.probe.set_clock(clock.clone());

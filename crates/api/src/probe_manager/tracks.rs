@@ -176,6 +176,7 @@ async fn publish_probed_tracks(
     let tracks_for_write = tracks.clone();
     let version = source_version.to_string();
     let store = mgr.store.clone();
+    let now = mgr.clock.lock().now_ms();
     let published = match tokio::task::spawn_blocking(move || {
         crate::fingerprint_job::source::observe_source(&unit_for_write.row)
             .map_err(|_| TrackProbeError::Failed)?;
@@ -195,14 +196,8 @@ async fn publish_probed_tracks(
                 &version,
                 &tracks_for_write,
                 duration_ms,
+                now,
             )?;
-            if published {
-                let _ = super::stages::clear_metadata_stage(
-                    store,
-                    &unit_for_write.row.file.file_id.to_string(),
-                    &version,
-                );
-            }
             Ok(Some(published))
         });
         Ok(published)
@@ -303,10 +298,10 @@ async fn read_tracks(
     Ok(tracks)
 }
 
-/// marker_refresh_id is reconstructed from the durable marker_refresh job kind.
-/// force_fingerprint also occurs in automatic successors and is not an origin.
+/// Explicit marker detection covers both season-wide `marker_refresh` and
+/// single-episode explicit requests (`force_fingerprint && overwrite_markers`).
 pub(super) fn optional_work_kind(unit: &ProbeUnit) -> crate::library_lifecycle::LibraryWorkKind {
-    if unit.marker_refresh_id.is_some() {
+    if unit.is_explicit_marker_detection() {
         crate::library_lifecycle::LibraryWorkKind::ExplicitDetection
     } else {
         crate::library_lifecycle::LibraryWorkKind::AutomaticDetection

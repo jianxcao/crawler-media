@@ -21,9 +21,37 @@ pub(crate) fn find_reusable_sample_bounded(
     window: &SampleWindow,
     max_window_ms: Option<i64>,
 ) -> Option<EpisodeEvidence> {
+    let source = crate::fingerprint_job::source_for_file_selected(
+        store,
+        &request.row.file,
+        request.audio_stream_index,
+    )?;
+    find_reusable_sample_bounded_with_source(
+        store,
+        request,
+        kind,
+        window,
+        max_window_ms,
+        Some(&source),
+    )
+    .ok()
+    .flatten()
+}
+
+pub(crate) fn find_reusable_sample_bounded_with_source(
+    store: &Store,
+    request: &EpisodeCaptureRequest,
+    kind: SegmentKind,
+    window: &SampleWindow,
+    max_window_ms: Option<i64>,
+    expected_source: Option<&marker::CaptureSourceFacts>,
+) -> Result<Option<EpisodeEvidence>, store::StoreError> {
     if request.capture_policy == CapturePolicy::Recapture && request.job_id.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let Some(source) = expected_source else {
+        return Ok(None);
+    };
     let kind_str = match kind {
         SegmentKind::Intro => "intro",
         SegmentKind::Outro => "outro",
@@ -40,12 +68,7 @@ pub(crate) fn find_reusable_sample_bounded(
             .then(|| request.job_id.clone()),
     };
 
-    let source = crate::fingerprint_job::source_for_file_selected(
-        store,
-        &request.row.file,
-        request.audio_stream_index,
-    )?;
-    let mut samples = store.find_covering_fingerprint_samples(&query).ok()?;
+    let mut samples = store.find_covering_fingerprint_samples(&query)?;
     if max_window_ms.is_some() {
         // A durable receipt from this job wins over unrelated global cache rows,
         // including a newer row with identical geometry after a process restart.
@@ -56,26 +79,128 @@ pub(crate) fn find_reusable_sample_bounded(
             )
         });
     }
-    let matched = samples.into_iter().find(|s| {
+    let Some(matched) = samples.into_iter().find(|s| {
         let capture = stored_sample_to_evidence(s, 0, kind, request.media_duration_ms).capture;
         // Reuse the actual enclosing window, never relabel its PCM as the requested subwindow.
         max_window_ms.is_none_or(|bound| s.window_end_ms - s.window_start_ms <= bound)
+            && super::valid_adaptive_window(&capture.window, kind, request.media_duration_ms)
             && s.window_start_ms <= window.start_ms
             && s.window_end_ms >= window.end_ms
             && crate::fingerprint_job::reusable_capture(
                 &capture,
                 &request.capture_profile_key,
                 &capture.window,
-                Some(&source),
+                Some(source),
             )
-    })?;
+    }) else {
+        return Ok(None);
+    };
 
-    Some(stored_sample_to_evidence(
+    let Some(episode) = episode_number(&request.row).ok() else {
+        return Ok(None);
+    };
+    Ok(Some(stored_sample_to_evidence(
         &matched,
-        episode_number(&request.row).ok()?,
+        episode,
         kind,
         request.media_duration_ms,
-    ))
+    )))
+}
+
+pub(crate) enum ReusableCapture {
+    Sample(EpisodeEvidence),
+    Full {
+        raw: store::FingerprintCacheRead,
+        capture: CapturedFingerprint,
+        captured_at_ms: i64,
+        cache_key: String,
+    },
+}
+
+pub(crate) enum CachedSampleOrigin<'a> {
+    Job(&'a str),
+    Cache { cache_key: &'a str },
+}
+
+impl CachedSampleOrigin<'_> {
+    pub(crate) fn encode(self) -> String {
+        match self {
+            Self::Job(job_id) => job_id.to_owned(),
+            Self::Cache { cache_key } => format!("cache:{cache_key}"),
+        }
+    }
+}
+
+pub(crate) fn select_reusable_capture(
+    store: &Store,
+    request: &EpisodeCaptureRequest,
+    kind: SegmentKind,
+    window: &SampleWindow,
+    max_window_ms: Option<i64>,
+    expected_source: Option<&marker::CaptureSourceFacts>,
+) -> Result<Option<ReusableCapture>, store::StoreError> {
+    if let Some(sample) = find_reusable_sample_bounded_with_source(
+        store,
+        request,
+        kind,
+        window,
+        max_window_ms,
+        expected_source,
+    )? {
+        return Ok(Some(ReusableCapture::Sample(sample)));
+    }
+    if request.capture_policy == CapturePolicy::Recapture {
+        return Ok(None);
+    }
+    let Some(source) = expected_source else {
+        return Ok(None);
+    };
+    let Some(raw) = store.read_fingerprint_cache(&request.row.file.file_id.to_string())? else {
+        return Ok(None);
+    };
+    let entry = raw.decode_ref()?;
+    let profile = crate::fingerprint_job::profile_for_source(Some(source));
+    let expected_key = crate::fingerprint_job::fingerprint_cache_key_with_profile(
+        &request.source_version,
+        request.policy.full_window_duration_secs,
+        request.media_duration_ms,
+        &profile,
+    );
+    if !crate::fingerprint_job::cache_entry_matches(
+        &entry,
+        &expected_key,
+        request.policy.full_window_duration_secs,
+    ) {
+        return Ok(None);
+    }
+    let candidate = match kind {
+        SegmentKind::Intro => &entry.intro,
+        SegmentKind::Outro => match entry.outro.as_ref() {
+            Some(c) => c,
+            None => return Ok(None),
+        },
+    };
+    let actual = &candidate.window;
+    let bound = max_window_ms.unwrap_or(300_000).min(300_000);
+    let covers = super::valid_adaptive_window(actual, kind, request.media_duration_ms)
+        && actual.start_ms <= window.start_ms
+        && actual.end_ms >= window.end_ms
+        && actual.end_ms - actual.start_ms <= bound
+        && crate::fingerprint_job::reusable_capture(
+            candidate,
+            &request.capture_profile_key,
+            actual,
+            Some(source),
+        );
+    if !covers {
+        return Ok(None);
+    }
+    Ok(Some(ReusableCapture::Full {
+        captured_at_ms: raw.captured_at_ms(),
+        cache_key: entry.cache_key,
+        capture: candidate.clone(),
+        raw,
+    }))
 }
 
 pub fn stored_sample_to_evidence(

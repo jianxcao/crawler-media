@@ -23,8 +23,33 @@ pub(super) fn load(
         &[store::Db::Library],
         crate::http::store_wait::STORE_READ_WAIT,
         || {
+            let anchor_plan_json = manager.store.probe_unit_sampling_plan_json(
+                &anchor.dispatch().job_id,
+                &anchor.dispatch().ledger_id,
+            )?;
+            let refresh_job_id = anchor_plan_json.and_then(|raw| {
+                serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v["refresh_job_id"].as_str().map(str::to_owned))
+            });
             let mut files = Vec::new();
             for row in rows {
+                let is_anchor = row.file.file_id == anchor.context().target.file.file_id;
+                let selected_audio_index = if is_anchor {
+                    anchor.context().selected_audio_index
+                } else {
+                    manager.selected_audio(&row.file.path)
+                };
+                let ref_selection = if !is_anchor && selected_audio_index.is_none() {
+                    match refresh_job_id.as_deref() {
+                        Some(job_id) => manager
+                            .store
+                            .probe_reference_audio(job_id, &row.file.file_id.to_string())?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let request = store::ProbeAnalysisRequest {
                     dispatch: store::ProbeDispatchId {
                         job_id: anchor.dispatch().job_id.clone(),
@@ -38,9 +63,10 @@ pub(super) fn load(
                     analysis_policy_json: anchor.context().analysis_policy_json.clone(),
                     capture_context_key: String::new(),
                     required_kinds: vec![],
+                    selected_audio_index,
                 };
                 match manager.store.read_probe_analysis(&request) {
-                    Ok(raw) => files.push(raw),
+                    Ok(raw) => files.push((raw, row.clone(), selected_audio_index, ref_selection)),
                     Err(store::StoreError::Missing(_)) => {}
                     Err(error) => return Err(error),
                 }
@@ -69,14 +95,51 @@ pub(super) fn load(
     // No database lease remains during parsing, validation, identity hashing or serialization.
     let files = raw_files
         .into_iter()
-        .map(|raw| raw.prepare())
+        .map(|(mut raw, row, selected_audio_index, ref_selection)| {
+            if selected_audio_index.is_none()
+                && let Some(saved) = ref_selection.as_ref()
+                && let Ok(audio) = raw.audio_tracks()
+                && let Some(inherited) = inherited_reference_audio(anchor, &row, &audio, saved)
+            {
+                raw.apply_selected_audio(Some(inherited));
+            }
+            raw.prepare()
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    let templates = prepare_models(manager, raw_models, &files)?;
+    let templates = prepare_models(raw_models, &files)?;
     Ok((files, templates))
 }
 
+fn inherited_reference_audio(
+    anchor: &ProbeAnalysisParticipant,
+    row: &domain::FileCoverage,
+    audio: &[library::AudioTrack],
+    saved: &store::ReferenceAudioSelection,
+) -> Option<u32> {
+    if saved.media_id != anchor.context().media_id
+        || saved.season != anchor.context().season
+        || saved.file_id != row.file.file_id.to_string()
+        || saved.file_version != row.file.version
+        || saved.analysis_policy_key != anchor.context().analysis_policy_key
+        || saved.sampling_mode != anchor.context().sampling_mode
+    {
+        return None;
+    }
+    let track_source = library::capture_source(
+        &library::Tracks {
+            audio: audio.to_vec(),
+            ..Default::default()
+        },
+        Some(saved.selected_audio_index),
+    )
+    .ok()?;
+    let track_profile_key = crate::fingerprint_job::capture_profile_key(
+        &crate::fingerprint_job::profile_for_source(Some(&track_source)),
+    );
+    (track_profile_key == saved.source_profile_key).then_some(saved.selected_audio_index)
+}
+
 fn prepare_models(
-    manager: &ProbeManager,
     raw_models: RawModels,
     files: &[store::ProbeAnalysisFile],
 ) -> Result<marker::adaptive::TemplateContext, store::StoreError> {
@@ -101,7 +164,7 @@ fn prepare_models(
                 break;
             };
             let profile = crate::fingerprint_job::capture_profile_key(
-                &crate::fingerprint_job::profile_for_source(source(manager, file).as_ref()),
+                &crate::fingerprint_job::profile_for_source(source(file).as_ref()),
             );
             if sample.source_version
                 != file

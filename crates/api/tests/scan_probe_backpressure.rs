@@ -222,7 +222,7 @@ fn insert_tv_with_failed_outro(
     tv_root: &std::path::Path,
     index: usize,
     failures: i64,
-) {
+) -> FileCoverage {
     let store = fix.state.store();
     let path = tv_root.join(format!("Show.S01E{index:02}.mkv"));
     std::fs::write(&path, b"tv-bytes").unwrap();
@@ -270,7 +270,31 @@ fn insert_tv_with_failed_outro(
     let lid = file_id.to_string();
     let tracks = library::Tracks {
         video: Some(Default::default()),
-        ..Default::default()
+        audio: vec![library::AudioTrack {
+            capture_source: Some(marker::CaptureSourceFacts {
+                audio_stream_index: 0,
+                format_start_time_us: Some(0),
+                stream_start_pts: Some(0),
+                stream_time_base: Some("1/16000".into()),
+                codec_name: Some("aac".into()),
+                native_sample_rate: Some(48_000),
+                audio_channels: Some(2),
+                provenance: "fixture".into(),
+            }),
+            stream_index: Some(0),
+            codec: Some("aac".into()),
+            profile: None,
+            channels: Some(2),
+            channel_layout: None,
+            language: Some("eng".into()),
+            title: None,
+            sample_rate: Some("48000".into()),
+            bit_rate: None,
+            bits_per_sample: None,
+            is_default: true,
+            forced: false,
+        }],
+        subtitles: vec![],
     };
     store
         .put_file_meta_versioned(&lid, &tracks, Some(&source_version), Some(600_000))
@@ -295,7 +319,16 @@ fn insert_tv_with_failed_outro(
                     window: marker::SampleWindow::new(0, 180_000),
                     words: vec![1, 2, 3],
                     pcm_duration_ms: Some(180_000),
-                    metrics: Default::default(),
+                    metrics: marker::CaptureMetrics {
+                        time_mapping_version: 3,
+                        pcm_frame_ms: 20,
+                        ffmpeg_exit_code: Some(0),
+                        audio_stream_index: source.as_ref().map(|s| s.audio_stream_index),
+                        source_facts: source,
+                        pcm_timeline: marker::PcmTimeline::Contiguous,
+                        contiguous_pcm_start_ms: Some(0),
+                        ..Default::default()
+                    },
                 },
                 outro: None,
             },
@@ -330,6 +363,241 @@ fn insert_tv_with_failed_outro(
                 .unwrap()
         );
     }
+    row
+}
+
+struct PlayingTv {
+    fix: PresenceFixture,
+    row: FileCoverage,
+    job_id: String,
+}
+
+fn playing_tv_with_pending_scan() -> PlayingTv {
+    use api::probe_manager::policy::ProbeRequestResult;
+    let fix = fixture_without_workers();
+    let store = fix.state.store();
+    let root = fix.dir.path().join("playing-tv");
+    std::fs::create_dir_all(&root).unwrap();
+    let lib = store
+        .create_library(
+            MediaKind::Tv,
+            "Playing TV",
+            &[root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap();
+    store
+        .set_library_intro_settings(&lib.id, true, true)
+        .unwrap();
+    let row = insert_tv_with_failed_outro(&fix, &root, 0, 0);
+    let id = ledger_id(&row);
+    let source = &row.file.version.source_version;
+    store
+        .put_file_meta_versioned(&id, &library::Tracks::default(), Some(source), None)
+        .unwrap();
+    let ProbeRequestResult::Queued { job_id } = fix
+        .state
+        .probe
+        .request_probe(&row, ProbeRequestOrigin::Playback)
+        .unwrap()
+    else {
+        panic!("the selected file needs media information");
+    };
+    assert!(
+        store
+            .start_probe_unit(&job_id, &id, store::ProbeDispatchStage::Metadata)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_probe_job(&job_id).unwrap().unwrap().kind,
+        "media_probe"
+    );
+    PlayingTv { fix, row, job_id }
+}
+
+#[tokio::test]
+async fn tv_scan_waits_for_fingerprint_after_playback() {
+    let PlayingTv {
+        mut fix,
+        row,
+        job_id,
+    } = playing_tv_with_pending_scan();
+    let store = fix.state.store();
+    let id = ledger_id(&row);
+    let source = &row.file.version.source_version;
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        0,
+        "metadata-only playback cannot cover the scan's fingerprint obligation",
+    );
+    assert_eq!(store.scan_probe_obligations(10).unwrap().len(), 1);
+
+    store
+        .put_file_meta_versioned(
+            &id,
+            &library::Tracks {
+                video: Some(Default::default()),
+                ..Default::default()
+            },
+            Some(source),
+            Some(2_400_000),
+        )
+        .unwrap();
+    store.finish_probe_unit(&job_id, &id, true, None).unwrap();
+    // The replacement dispatcher has no in-memory playback ownership.
+    fix.state.probe = std::sync::Arc::new(ProbeManager::new(store.clone()).unwrap());
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    let unit = store.active_probe_unit_for_ledger(&id).unwrap().unwrap();
+    assert_eq!(
+        store.get_probe_job(&unit.job_id).unwrap().unwrap().kind,
+        "fingerprint_probe"
+    );
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tv_scan_preserves_pending_work_when_metadata_playback_fails() {
+    let PlayingTv {
+        mut fix,
+        row,
+        job_id,
+    } = playing_tv_with_pending_scan();
+    let store = fix.state.store();
+    let id = ledger_id(&row);
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.scan_probe_obligations(10).unwrap().len(), 1);
+    store
+        .finish_probe_unit(&job_id, &id, false, Some("synthetic read failure"))
+        .unwrap();
+    fix.state.probe = std::sync::Arc::new(ProbeManager::new(store.clone()).unwrap());
+
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    let unit = store.active_probe_unit_for_ledger(&id).unwrap().unwrap();
+    assert_ne!(unit.job_id, job_id);
+    assert!(
+        unit.force_fingerprint,
+        "the next task must own metadata and fingerprinting"
+    );
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tv_scan_can_use_playback_metadata_after_automatic_fingerprinting_is_disabled() {
+    let PlayingTv { fix, row, job_id } = playing_tv_with_pending_scan();
+    let store = fix.state.store();
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        0
+    );
+    store
+        .set_library_intro_settings(&row.file.library_id.to_string(), true, false)
+        .unwrap();
+
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+    assert_eq!(
+        store
+            .active_probe_unit_for_ledger(&ledger_id(&row))
+            .unwrap()
+            .unwrap()
+            .job_id,
+        job_id
+    );
+}
+
+#[tokio::test]
+async fn tv_scan_can_use_playback_metadata_with_a_complete_short_file_fingerprint() {
+    let PlayingTv { fix, row, job_id } = playing_tv_with_pending_scan();
+    let store = fix.state.store();
+    let id = ledger_id(&row);
+    // Full-window mode retains its short-file cache contract; adaptive mode
+    // rejects out-of-bounds 0..180s windows on 120s files (see review_697_legacy_window).
+    store
+        .save_raw_scrape_settings(
+            r#"{"fingerprint_sampling_mode":"full_window","fingerprint_duration_secs":180}"#,
+        )
+        .unwrap();
+    // The worker has published current, short media information, but has not
+    // yet ended. Its previously saved intro now proves complete coverage: a
+    // two-minute file does not need a distinct outro sample.
+    store
+        .put_file_meta_versioned(
+            &id,
+            &library::Tracks {
+                video: Some(Default::default()),
+                audio: vec![library::AudioTrack {
+                    capture_source: Some(marker::CaptureSourceFacts {
+                        audio_stream_index: 0,
+                        format_start_time_us: Some(0),
+                        stream_start_pts: Some(0),
+                        stream_time_base: Some("1/16000".into()),
+                        codec_name: Some("aac".into()),
+                        native_sample_rate: Some(48_000),
+                        audio_channels: Some(2),
+                        provenance: "fixture".into(),
+                    }),
+                    stream_index: Some(0),
+                    codec: Some("aac".into()),
+                    profile: None,
+                    channels: Some(2),
+                    channel_layout: None,
+                    language: Some("eng".into()),
+                    title: None,
+                    sample_rate: Some("48000".into()),
+                    bit_rate: None,
+                    bits_per_sample: None,
+                    is_default: true,
+                    forced: false,
+                }],
+                subtitles: vec![],
+            },
+            Some(&row.file.version.source_version),
+            Some(120_000),
+        )
+        .unwrap();
+
+    assert_eq!(
+        api::scan_probe_dispatch::dispatch_once(fix.state.clone())
+            .await
+            .unwrap(),
+        1,
+    );
+    assert!(store.scan_probe_obligations(10).unwrap().is_empty());
+    assert_eq!(
+        store
+            .active_probe_unit_for_ledger(&id)
+            .unwrap()
+            .unwrap()
+            .job_id,
+        job_id
+    );
+    assert_eq!(store.fingerprint_queue_counts().unwrap().total_pending, 0);
 }
 
 #[tokio::test]

@@ -120,6 +120,9 @@ fn tv_episode(
             &[],
         )
         .unwrap();
+    store
+        .set_library_switch_settings(&library.id, None, None, Some(true), None, None)
+        .unwrap();
     let media_id = domain::MediaId::new();
     store
         .insert_media(&domain::Media {

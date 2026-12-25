@@ -8,7 +8,7 @@ autotests = false
 [dependencies]
 time = { workspace = true }
 httpdate.workspace = true
-async-trait = "0.1"
+async-trait.workspace = true
 axum = "0.8"
 domain.workspace = true
 store.workspace = true
@@ -16,7 +16,12 @@ downloader.workspace = true
 filter.workspace = true
 jobs.workspace = true
 hooks.workspace = true
+plugin-api.workspace = true
+plugin-host.workspace = true
+plugin-package.workspace = true
+plugin-cli.workspace = true
 indexer.workspace = true
+net-guard.workspace = true
 library.workspace = true
 marker.workspace = true
 media.workspace = true
@@ -30,31 +35,44 @@ rusqlite.workspace = true
 release.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+semver.workspace = true
 subscribe.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "fs", "io-util", "time", "sync", "signal"] }
 futures-core = "0.3"
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+webpki-roots.workspace = true
 flate2.workspace = true
 tar.workspace = true
 notify.workspace = true
 notify-debouncer-mini.workspace = true
 tokio-stream.workspace = true
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower-http = { version = "0.6", features = ["fs", "cors"] }
 tower = { version = "0.5", features = ["util"] }
-ureq = { version = "3", features = ["socks-proxy"] }
+ureq = { workspace = true, features = ["socks-proxy"] }
 url.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
+regex-automata.workspace = true
 sha2.workspace = true
+sha1.workspace = true
+aes.workspace = true
+cbc.workspace = true
+roxmltree.workspace = true
+encoding_rs.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
 store = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+crc32fast.workspace = true
 
 [[bin]]
 name = "crawler-media"
@@ -547,3 +565,35 @@ path = "tests/watch_stats_regression.rs"
 [[test]]
 name = "write_admission"
 path = "tests/write_admission.rs"
+
+[[test]]
+name = "plugin_boost"
+path = "tests/plugin_boost.rs"
+
+[[test]]
+name = "plugin_slice_e_r4"
+path = "tests/plugin_slice_e_r4.rs"
+
+[[test]]
+name = "plugin_slice_d_r4"
+path = "tests/plugin_slice_d_r4/main.rs"
+
+[[test]]
+name = "plugin_slice_d_r5"
+path = "tests/plugin_slice_d_r5/main.rs"
+
+[[test]]
+name = "plugin_slice_d_r6"
+path = "tests/plugin_slice_d_r6/main.rs"
+
+[[test]]
+name = "plugin_slice_e_r5"
+path = "tests/plugin_slice_e_r5/main.rs"
+
+[[test]]
+name = "plugin_slice_e_r6"
+path = "tests/plugin_slice_e_r6/main.rs"
+
+[[test]]
+name = "plugin_slice_e_r8"
+path = "tests/plugin_slice_e_r8/main.rs"

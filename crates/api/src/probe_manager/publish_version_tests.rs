@@ -59,6 +59,7 @@ fn queued_version_rejects_a_result_probed_after_replacement() {
                 &queued.source_version,
                 &Tracks::default(),
                 Some(1_000),
+                2_000,
             )
         })
         .unwrap();

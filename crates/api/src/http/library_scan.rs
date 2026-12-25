@@ -265,6 +265,34 @@ fn resolve_and_scrape_subdir(
             .check()
             .map_err(|e: library::LibraryError| e.to_string())?;
         if crate::auto_resolve::has_local_scan_metadata(state, &media, &path) {
+            if scrape
+                && media.kind == domain::MediaKind::Tv
+                && media.tmdb_id.is_some()
+                && !inserted.is_empty()
+            {
+                let inserted_set: std::collections::HashSet<&std::path::Path> =
+                    inserted.iter().map(PathBuf::as_path).collect();
+                let all_for_media = state
+                    .store
+                    .as_ref()
+                    .file_coverage_for_media(media.id)
+                    .unwrap_or_default();
+                let target_library_id = lease.library_id();
+                let has_preexisting = all_for_media.iter().any(|c| {
+                    c.file.library_id.to_string() == target_library_id
+                        && !inserted_set.contains(c.file.path.as_path())
+                });
+                if has_preexisting {
+                    let new_paths: Vec<PathBuf> = all_for_media
+                        .into_iter()
+                        .filter(|c| inserted_set.contains(c.file.path.as_path()))
+                        .map(|c| c.file.path)
+                        .collect();
+                    if !new_paths.is_empty() {
+                        crate::catalog_refresh::refresh_intake_media(state, &media, &new_paths);
+                    }
+                }
+            }
             continue;
         }
         let resolved = if media.tmdb_id.is_some() || media.douban_id.is_some() {

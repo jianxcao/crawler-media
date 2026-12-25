@@ -112,7 +112,7 @@ impl DaemonLauncher for FakeLauncher {
                     if let Ok((mut stream, _)) = listener.accept() {
                         let mut buf = [0; 1024];
                         let _ = stream.read(&mut buf);
-                        let body = r#"{"Browser":"Obscura/0.2.3"}"#;
+                        let body = r#"{"Browser":"Obscura/0.2.8"}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -290,7 +290,7 @@ impl DaemonLauncher for RaceLauncher {
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     let mut buf = [0; 1024];
                     let _ = stream.read(&mut buf);
-                    let body = r#"{"Browser":"Obscura/0.2.3"}"#;
+                    let body = r#"{"Browser":"Obscura/0.2.8"}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -334,6 +334,38 @@ fn port_race_retries_with_a_new_port() {
     assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn start_runs_fake_ip_detection_at_most_once_across_spawn_retries() {
+    let tmp = tempdir().unwrap();
+    let installer = Arc::new(FakeInstaller {
+        succeed: true,
+        called: AtomicBool::new(false),
+    });
+    let detect_calls = Arc::new(AtomicUsize::new(0));
+    let detect_calls_c = detect_calls.clone();
+    let launcher = Arc::new(
+        api::obscura_manager::ProcessLauncher::with_fake_ip_detector(Arc::new(move || {
+            detect_calls_c.fetch_add(1, Ordering::SeqCst);
+            false
+        })),
+    );
+
+    let manager = ObscuraManager::new(tmp.path())
+        .with_installer(installer)
+        .with_launcher(launcher)
+        .with_port_picker(pick_test_port)
+        .with_ready_timeout(Duration::from_millis(80));
+
+    // FakeInstaller writes a non-executable stub so all 3 spawn attempts fail.
+    let res = manager.start(InstallPolicy::Download);
+    assert!(res.is_err());
+    assert_eq!(
+        detect_calls.load(Ordering::SeqCst),
+        1,
+        "fake-ip detector must run at most once per ObscuraManager::start() call"
+    );
+}
+
 /// Real managed lifecycle against the pinned release archive (T0).
 /// `OBSCURA_ARCHIVE=/path/obscura-x86_64-linux.tar.gz cargo test -p api --test management real_obscura -- --ignored`
 #[test]
@@ -351,7 +383,7 @@ fn real_obscura_managed_start_survives_spawn_thread_and_stops() {
         .expect("start");
     let status = manager.status();
     assert!(status.running, "{status:?}");
-    assert_eq!(status.reported_version.as_deref(), Some("obscura 0.2.3"));
+    assert_eq!(status.reported_version.as_deref(), Some("obscura 0.2.8"));
     assert!(status.last_error.is_none(), "{status:?}");
     std::thread::sleep(std::time::Duration::from_secs(12));
     assert!(

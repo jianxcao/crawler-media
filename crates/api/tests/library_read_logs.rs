@@ -97,7 +97,7 @@ async fn late_sql_duration_is_pending_then_logged_after_actual_worker_exit() {
     let (release_tx, release_rx) = mpsc::channel();
     let release_rx = Mutex::new(release_rx);
     pool.set_snapshot_observer(Some(Arc::new(move || {
-        entered_tx.send(()).unwrap();
+        entered_tx.send(Instant::now()).unwrap();
         release_rx
             .lock()
             .unwrap()
@@ -113,9 +113,11 @@ async fn late_sql_duration_is_pending_then_logged_after_actual_worker_exit() {
         metrics,
     );
     let reader = tokio::spawn(router(fixture.state.clone()).oneshot(request));
-    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(2)).unwrap())
-        .await
-        .unwrap();
+    let observer_entered = tokio::task::spawn_blocking(move || {
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+    })
+    .await
+    .unwrap();
     let response = tokio::time::timeout(Duration::from_secs(2), reader)
         .await
         .unwrap()
@@ -125,6 +127,10 @@ async fn late_sql_duration_is_pending_then_logged_after_actual_worker_exit() {
     assert_eq!(pool.available(), capacity - 1, "late SQL retains its lease");
     assert_eq!(fixture.state.http_work.available_permits(), 7);
     let completion = record(id, "Library read request completed").unwrap();
+    // Waiting for the HTTP deadline alone does not guarantee 150 ms in SQL:
+    // authentication, preparation and worker admission share the 200 ms budget.
+    // Measure the simulated hold from inside the SQL phase instead.
+    tokio::time::sleep_until((observer_entered + Duration::from_millis(150)).into()).await;
     release_tx.send(()).unwrap();
     let late = stopped(id).await;
     let returned = (0..capacity)

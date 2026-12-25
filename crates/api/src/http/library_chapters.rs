@@ -94,10 +94,9 @@ pub(crate) fn auto_generate_chapters(state: &ApiState, path: &std::path::Path) {
     }
 }
 
-/// 文件持久化归属库（`library_id`）的「生成章节」开关。未入账文件默认开启，
-/// 与入库自动抓帧的历史行为一致。
+/// 文件持久化归属库（`library_id`）的「生成章节」开关，默认关闭。
 pub(crate) fn chapter_images_enabled(store: &crate::Store, path: &std::path::Path) -> bool {
-    owning_library(store, path).is_none_or(|lib| lib.extract_chapter_images)
+    owning_library(store, path).is_some_and(|lib| lib.extract_chapter_images)
 }
 
 /// The library persisted as owning the file at `path` (its row's `library_id`).
@@ -117,6 +116,25 @@ pub(crate) struct ChapterQuery {
     file_id: domain::LedgerId,
     season: Option<u32>,
     episode: Option<u32>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+pub(crate) struct GetChaptersQuery {
+    file_id: domain::LedgerId,
+    season: Option<u32>,
+    episode: Option<u32>,
+    #[serde(default)]
+    stored_only: bool,
+}
+
+impl From<GetChaptersQuery> for ChapterQuery {
+    fn from(query: GetChaptersQuery) -> Self {
+        Self {
+            file_id: query.file_id,
+            season: query.season,
+            episode: query.episode,
+        }
+    }
 }
 
 fn selected_target(
@@ -236,36 +254,87 @@ async fn bounded_library_lease(
     }
 }
 
+async fn load_stored_chapters(
+    state: &ApiState,
+    id: String,
+    media_id: domain::MediaId,
+    user: Option<domain::UserId>,
+    query: ChapterQuery,
+) -> Result<(domain::FileCoverage, Vec<marker::ChapterMarker>), Response> {
+    super::store_wait::store_read(state, &[store::Db::Library, store::Db::App], move |store| {
+        let library = require_visible_library(store, &id, user)?;
+        let media = store
+            .get_media(media_id)
+            .map_err(chapter_store_error)?
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "library.item_missing", "条目不存在"))?;
+        let rows = store
+            .file_coverage_in_library(
+                library
+                    .id
+                    .parse()
+                    .map_err(|error: uuid::Error| chapter_store_error(error.into()))?,
+                Some(media_id),
+                store::FileReadScope::AllRecorded,
+            )
+            .map_err(chapter_store_error)?;
+        let (row, unit) = selected_target(&rows, query, media.kind).ok_or_else(|| {
+            err(
+                StatusCode::NOT_FOUND,
+                "library.item_missing",
+                "条目没有在位文件",
+            )
+        })?;
+        let resolved = store
+            .library_read_snapshot(|db| {
+                crate::marker_resolver::stored_item_chapters(db, &row, unit)
+            })
+            .map_err(chapter_store_error)?
+            .map_err(chapter_store_error)?;
+        Ok((row, resolved))
+    })
+    .await
+    .map_err(|error| error.response())?
+}
+
 /// GET /libraries/{id}/items/{item_id}/chapters — probe chapters, with
 /// `image_url` for the ones that already have a generated scene frame.
 pub(crate) async fn chapters(
     State(state): State<ApiState>,
     axum::Extension(user_id): axum::Extension<Option<domain::UserId>>,
     Path((id, item_id)): Path<(String, String)>,
-    Query(query): Query<ChapterQuery>,
+    Query(query): Query<GetChaptersQuery>,
 ) -> Response {
     let media_id = match domain::MediaId::from_str(&item_id) {
         Ok(id) => id,
         Err(_) => return err(StatusCode::BAD_REQUEST, "library.invalid", "条目 id 无效"),
     };
-    let ChapterTarget {
-        row,
-        unit,
-        media,
-        theintrodb: theintrodb_client,
-        ..
-    } = match capture_target(&state, id, media_id, user_id, query).await {
-        Ok(target) => target,
-        Err(response) => return response,
+    let chapter_query = ChapterQuery::from(query);
+    let (row, resolved) = if query.stored_only {
+        match load_stored_chapters(&state, id, media_id, user_id, chapter_query).await {
+            Ok(pair) => pair,
+            Err(response) => return response,
+        }
+    } else {
+        let ChapterTarget {
+            row,
+            unit,
+            media,
+            theintrodb: theintrodb_client,
+            ..
+        } = match capture_target(&state, id, media_id, user_id, chapter_query).await {
+            Ok(target) => target,
+            Err(response) => return response,
+        };
+        let resolved = crate::marker_resolver::resolve_item_chapters(
+            &state,
+            &row,
+            unit,
+            &media,
+            theintrodb_client,
+        )
+        .await;
+        (row, resolved)
     };
-    let resolved = crate::marker_resolver::resolve_item_chapters(
-        &state,
-        &row,
-        unit,
-        &media,
-        theintrodb_client,
-    )
-    .await;
 
     if resolved.is_empty() {
         return ok_list(Vec::new()).into_response();

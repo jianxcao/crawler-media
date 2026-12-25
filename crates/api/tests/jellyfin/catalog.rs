@@ -73,6 +73,8 @@ mod expansion;
 mod favorite_marks;
 #[path = "catalog/marks_rollup.rs"]
 mod marks_rollup;
+#[path = "catalog/media_sources_fields.rs"]
+mod media_sources_fields;
 #[path = "catalog/resume.rs"]
 mod resume;
 #[path = "catalog/tv_season_filter.rs"]

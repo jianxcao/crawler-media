@@ -414,6 +414,7 @@ fn protocol_mutations_obey_the_same_write_admission() {
                     ("POST", format!("/UserPlayedItems/{item}")),
                     ("DELETE", format!("/UserPlayedItems/{item}")),
                     ("POST", format!("/Items/{item}/PlaybackInfo")),
+                    ("GET", format!("/Items/{item}/PlaybackInfo")),
                     ("POST", "/Sessions/Playing".into()),
                     ("POST", "/Sessions/Playing/Progress".into()),
                     ("POST", "/Sessions/Playing/Stopped".into()),
@@ -441,6 +442,12 @@ fn protocol_mutations_obey_the_same_write_admission() {
                     );
                     if !readonly {
                         assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+                    } else {
+                        assert_eq!(
+                            json_body(response).await["error"]["code"],
+                            "instance.read_only",
+                            "{method} {prefix}{path}"
+                        );
                     }
                 }
                 let ping = app
@@ -476,6 +483,79 @@ fn protocol_mutations_obey_the_same_write_admission() {
                 .unit_rows(user.id, fixture.media_id)
                 .unwrap()
                 .is_empty()
+        );
+        drop(closed);
+    }
+}
+
+#[test]
+fn jellyfin_reads_succeed_without_enqueuing_probes_when_writes_closed() {
+    for readonly in [false, true] {
+        let fixture = Fixture::new();
+        fixture.state.probe.resume_background();
+        assert!(!fixture.state.probe.background_is_paused());
+        let user = fixture
+            .state
+            .store()
+            .list_users()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let session_token = format!("jf-read-token-{readonly}");
+        fixture
+            .state
+            .store()
+            .set_user_token(user.id, &session_token)
+            .unwrap();
+        let gate = fixture.state.write_gate().clone();
+        let closed = (!readonly).then(|| gate.close());
+        let state = fixture.state.clone().with_instance_writable(!readonly);
+        let app = router(state);
+        let item = domain::TypedItemId::Work(fixture.media_id).to_wire_string();
+        let emby_auth = format!(
+            r#"MediaBrowser Client="Test", Device="GateTest", DeviceId="gate-device-ro-{readonly}", Version="1.0", Token="{session_token}""#
+        );
+        runtime().block_on(async {
+            for path in [
+                format!("/Items/{item}"),
+                "/Items?Recursive=true".to_string(),
+            ] {
+                let req = axum::http::Request::builder()
+                    .method("GET")
+                    .uri(&path)
+                    .header("x-emby-authorization", &emby_auth)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(req).await.unwrap();
+                let status = response.status();
+                let body = json_body(response).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "GET {path}, readonly={readonly}: {body}"
+                );
+            }
+        });
+        let db = rusqlite::Connection::open(fixture.tmp.path().join("data/library.db")).unwrap();
+        let probe_jobs: i64 = db
+            .query_row("SELECT count(*) FROM probe_jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            probe_jobs, 0,
+            "readonly={readonly} must not enqueue probe_jobs"
+        );
+        let app_db = rusqlite::Connection::open(fixture.tmp.path().join("data/app.db")).unwrap();
+        let devices: i64 = app_db
+            .query_row(
+                "SELECT count(*) FROM playback_device_credentials",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            devices, 0,
+            "readonly={readonly} must not bind playback credentials"
         );
         drop(closed);
     }

@@ -17,6 +17,7 @@ use super::library::missing_library;
 
 pub(crate) mod create_input;
 mod patch;
+pub(crate) use patch::resume_auto_fingerprint_backfills;
 mod patch_input;
 
 fn parse_member_ids(body: &Value) -> Vec<domain::UserId> {
@@ -309,7 +310,7 @@ fn apply_library_settings(
     store: &store::LibraryConnection<'_>,
     id: &str,
     body: &Value,
-) -> Result<(crate::store::Library, bool), StoreError> {
+) -> Result<(crate::store::Library, bool, bool), StoreError> {
     let name = body["name"].as_str().map(str::to_string);
     let current = store
         .get_library(id)?
@@ -325,8 +326,11 @@ fn apply_library_settings(
         .unwrap_or(current.enable_fingerprint);
     let disabling =
         (current.detect_intros && !detect) || (current.enable_fingerprint && !fingerprint);
+    let enabling_auto_fingerprint = current.kind == MediaKind::Tv
+        && !(current.detect_intros && current.enable_fingerprint)
+        && (detect && fingerprint);
     if body.get("detect_intros").is_some() || body.get("enable_fingerprint").is_some() {
-        store.set_library_intro_settings(id, detect, fingerprint)?;
+        store.set_library_intro_settings_with_backfill(id, detect, fingerprint)?;
     }
     apply_library_toggles(store, id, body)?;
     let access = ["access_mode", "admin_visible", "member_ids"]
@@ -361,7 +365,7 @@ fn apply_library_settings(
         match_rules.as_deref(),
         default_filter_id_update,
     )?;
-    Ok((library, disabling))
+    Ok((library, disabling, enabling_auto_fingerprint))
 }
 
 /// Apply the ordinary switches a PATCH may carry.

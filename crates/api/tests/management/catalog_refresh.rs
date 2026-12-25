@@ -138,8 +138,9 @@ async fn creating_a_subscribe_inserts_catalog_refresh_job_def() {
     let defs = json_data(response).await;
     let defs = defs.as_array().unwrap();
     assert!(
-        defs.iter().any(|row| row["kind"] == "catalog_refresh"),
-        "{defs:?}"
+        defs.iter()
+            .any(|row| row["kind"] == "catalog_refresh" && row["scope_key"] == "global"),
+        "expected global catalog_refresh def in {defs:?}"
     );
 }
 

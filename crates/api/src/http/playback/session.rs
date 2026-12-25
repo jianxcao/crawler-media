@@ -289,24 +289,28 @@ async fn session_chapters(
     let negative = state.theintrodb_negative.clone();
     let now_ms = state.playback_clock.now_ms();
     let media_for_read = media.clone();
-    let (cached_chapters, cloud_lookup_needed) =
+    let (chapters, needs_lookup) =
         match store_read(state, &[store::Db::Library, store::Db::App], move |store| {
             let coverage = store.file_coverage_by_id(file_id).ok().flatten()?;
-            if coverage.file.version != expected || !coverage.units.contains(&unit) {
+            if coverage.file.version != expected
+                || coverage.file.media_id != media_for_read.id
+                || !coverage.units.contains(&unit)
+            {
                 return None;
             }
-            let mut cached = store
+            let cached = store
                 .get_cached_chapters(&file_id.to_string())
                 .ok()
                 .flatten();
-            let marker = crate::marker_resolver::unit_marker(store, &coverage, unit);
-            if let Some(ref mut chapters) = cached {
-                crate::marker_resolver::append_marker_chapters(
-                    chapters,
-                    marker.as_ref(),
-                    coverage.file.duration_ms,
-                );
-            }
+            let marker = crate::marker_resolver::unit_marker(store, &coverage, unit)
+                .ok()
+                .flatten();
+            let has_physical_cache = cached.is_some();
+            let chapters = crate::marker_resolver::project_chapters(
+                cached,
+                marker.as_ref(),
+                coverage.file.duration_ms,
+            );
             let cloud_needed = crate::theintrodb_lookup::session_needs_cloud_lookup(
                 store,
                 factory.as_ref(),
@@ -317,22 +321,21 @@ async fn session_chapters(
                 &media_for_read,
                 marker.is_some(),
             );
-            Some((cached, cloud_needed))
+            Some((chapters, !has_physical_cache || cloud_needed))
         })
         .await
         {
             Ok(Some(captured)) => captured,
-            Ok(None) => (None, false),
+            Ok(None) => (Vec::new(), true),
             Err(error) => {
                 tracing::warn!(
                     ?error,
                     "读取章节缓存失败，本次按待生成返回；章节仍在后台生成"
                 );
-                (None, false)
+                (Vec::new(), true)
             }
         };
-    let pending = cached_chapters.is_none() || cloud_lookup_needed;
-    if pending {
+    if needs_lookup {
         crate::theintrodb_lookup::schedule_file_lookup(
             state.clone(),
             file.clone(),
@@ -340,12 +343,11 @@ async fn session_chapters(
             media.clone(),
         );
     }
-    let chapters = cached_chapters
-        .unwrap_or_default()
+    let chapters = chapters
         .iter()
         .map(|chapter| json!({ "start_ms": chapter.start_ms, "title": chapter.title }))
         .collect();
-    (chapters, pending)
+    (chapters, needs_lookup)
 }
 #[derive(serde::Deserialize)]
 pub(crate) struct SessionStreamQuery {
