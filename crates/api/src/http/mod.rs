@@ -143,6 +143,7 @@ pub fn router_with_slow_after(state: ApiState, slow_after: std::time::Duration) 
     let protected = member
         .merge(admin)
         .merge(plugin_assets)
+        .merge(plugins::authenticated_plugin_endpoint_routes())
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::authenticate,
@@ -211,4 +212,5 @@ fn public_routes() -> Router<ApiState> {
             "/notifications/webhooks/wecom/{channel_id}",
             get(notifications::wecom_webhook_verify).post(notifications::wecom_webhook_receive),
         )
+        .merge(plugins::public_plugin_routes())
 }

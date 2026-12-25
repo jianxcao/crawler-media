@@ -144,6 +144,14 @@ impl PluginService {
                         .as_ref()
                         .map(|v| v.version.clone())
                         .unwrap_or_else(|| "0.0.0".into()),
+                    runtime: manifest
+                        .as_ref()
+                        .map(|m| match m.runtime {
+                            plugin_package::PluginRuntime::Process => "process",
+                            plugin_package::PluginRuntime::Wasm => "wasm",
+                        })
+                        .unwrap_or("wasm")
+                        .to_string(),
                     package_hash: p.package_hash.clone(),
                     source: ver
                         .as_ref()
@@ -198,6 +206,14 @@ impl PluginService {
                     .map(|m| m.name.clone())
                     .unwrap_or_else(|| p.plugin_id.clone()),
                 version: ver.version,
+                runtime: manifest
+                    .as_ref()
+                    .map(|m| match m.runtime {
+                        plugin_package::PluginRuntime::Process => "process",
+                        plugin_package::PluginRuntime::Wasm => "wasm",
+                    })
+                    .unwrap_or("wasm")
+                    .to_string(),
                 package_hash: p.package_hash.clone(),
                 source: ver.package_source,
                 revision: p.revision,
@@ -217,6 +233,11 @@ impl PluginService {
                 credential_bound: ver.credential_bound,
                 task_count: tasks.items.len(),
                 version_count: versions.items.len(),
+                writable_dir_slots: manifest
+                    .as_ref()
+                    .and_then(|m| m.process.as_ref())
+                    .map(|pc| pc.writable_dir_slots.clone())
+                    .unwrap_or_default(),
             })
         })
         .await

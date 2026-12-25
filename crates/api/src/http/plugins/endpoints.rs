@@ -1,5 +1,5 @@
 use axum::Extension;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -21,8 +21,57 @@ pub(super) async fn invoke_plugin_endpoint(
     headers: HeaderMap,
     Path((id, endpoint_path)): Path<(String, String)>,
     RawQuery(raw_query): RawQuery,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    let role = match crate::library_read_work::run_app_read_stage_named(
+        &state,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        "plugin-endpoint-auth",
+        move |reader| reader.user_role(user_id),
+    )
+    .await
+    {
+        Ok(role) => role,
+        Err(error) => {
+            tracing::warn!(%error, "failed reading caller role for plugin endpoint");
+            return crate::http::store_wait::busy_response();
+        }
+    };
+
+    if super::process_proxy::is_process_plugin(&state, &id) {
+        return super::process_proxy::try_proxy_authenticated_process_endpoint(
+            &state,
+            &id,
+            user_id,
+            &role,
+            method,
+            &endpoint_path,
+            raw_query.as_deref(),
+            headers,
+            body,
+        )
+        .await
+        .unwrap_or_else(|| {
+            crate::http::err(StatusCode::NOT_FOUND, "plugin.missing", "plugin not found")
+        });
+    }
+
+    if role != "admin" {
+        return crate::http::err(
+            StatusCode::FORBIDDEN,
+            "auth.forbidden",
+            "只有管理员可以执行该操作",
+        );
+    }
+    let reads = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if !reads {
+        if let Err(resp) = state.require_writable() {
+            return resp;
+        }
+        if let Err(resp) = state.require_write_admitted() {
+            return resp;
+        }
+    }
     if !matches!(
         method,
         Method::GET | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
@@ -33,12 +82,15 @@ pub(super) async fn invoke_plugin_endpoint(
             "unsupported endpoint HTTP method",
         );
     }
-    if body.len() > MAX_ENDPOINT_BODY_BYTES {
-        return service_error_response(PluginServiceError::PayloadTooLarge {
-            code: "plugin.payload_too_large",
-            message: "endpoint request body exceeds 1 MiB limit".into(),
-        });
-    }
+    let body = match axum::body::to_bytes(body, MAX_ENDPOINT_BODY_BYTES + 1).await {
+        Ok(bytes) if bytes.len() <= MAX_ENDPOINT_BODY_BYTES => bytes,
+        _ => {
+            return service_error_response(PluginServiceError::PayloadTooLarge {
+                code: "plugin.payload_too_large",
+                message: "endpoint request body exceeds 1 MiB limit".into(),
+            });
+        }
+    };
     if crate::plugins::has_attribution_headers(&headers)
         && let Err(err) = state
             .plugins()

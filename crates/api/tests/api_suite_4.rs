@@ -95,6 +95,8 @@ mod plugin_slice_e_r9;
 mod plugin_ui_review_remediation;
 #[path = "poster_cache_capacity.rs"]
 mod poster_cache_capacity;
+#[path = "process_plugin_proxy.rs"]
+mod process_plugin_proxy;
 #[path = "process_plugin_supervisor.rs"]
 mod process_plugin_supervisor;
 #[path = "protocol_paging_totals.rs"]

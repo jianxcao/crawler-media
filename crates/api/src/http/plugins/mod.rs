@@ -10,6 +10,8 @@ pub(crate) mod extractors;
 mod lifecycle_and_upgrade;
 mod multipart;
 mod ops_tasks_audit;
+mod process_admin;
+mod process_proxy;
 mod repositories;
 mod trust_and_settings;
 mod ui;
@@ -178,11 +180,45 @@ fn admin_plugin_lifecycle_routes() -> Router<ApiState> {
         .route("/plugins/{id}/ui-trust/grant", post(ui::grant_ui_trust))
         .route("/plugins/{id}/ui-trust/revoke", post(ui::revoke_ui_trust))
         .route(
-            "/plugins/{id}/endpoints/{*endpoint_path}",
-            axum::routing::any(endpoints::invoke_plugin_endpoint).layer(DefaultBodyLimit::max(
-                endpoints::MAX_ENDPOINT_BODY_BYTES + 4096,
-            )),
+            "/plugins/{id}/process-trust/grant",
+            post(process_admin::grant_process_trust),
         )
+        .route(
+            "/plugins/{id}/process-trust/revoke",
+            post(process_admin::revoke_process_trust),
+        )
+        .route(
+            "/plugins/{id}/process/status",
+            get(process_admin::get_process_status),
+        )
+        .route(
+            "/plugins/{id}/process/restart",
+            post(process_admin::restart_process),
+        )
+        .route(
+            "/plugins/{id}/process/logs",
+            get(process_admin::get_process_logs),
+        )
+}
+
+/// Authenticated plugin HTTP proxy routes (mounted under `auth::authenticate`,
+/// outside `auth::require_admin` so `auth = "user"` process endpoints work for
+/// members while `auth = "admin"` and WASM endpoints enforce admin role in-handler).
+pub(crate) fn authenticated_plugin_endpoint_routes() -> Router<ApiState> {
+    Router::new().route(
+        "/plugins/{id}/endpoints/{*endpoint_path}",
+        axum::routing::any(endpoints::invoke_plugin_endpoint).layer(DefaultBodyLimit::disable()),
+    )
+}
+
+/// Unauthenticated public plugin routes (`GET`/`HEAD` only, `auth = "public"`,
+/// requires `endpoints:public` grant).
+pub(crate) fn public_plugin_routes() -> Router<ApiState> {
+    Router::new().route(
+        "/plugins/{id}/public/{*endpoint_path}",
+        axum::routing::get(process_proxy::proxy_public_endpoint)
+            .head(process_proxy::proxy_public_endpoint),
+    )
 }
 
 pub(crate) fn admin_plugin_asset_routes() -> Router<ApiState> {

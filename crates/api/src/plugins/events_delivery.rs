@@ -381,6 +381,12 @@ pub(super) fn deliver_claimed_item(
     let pre_now =
         clamped_now.saturating_add(i64::try_from(batch_started.elapsed().as_millis()).unwrap_or(0));
 
+    if let Some(retry) =
+        try_deliver_process_event(ctx, db, &item, &plugin_id, &claim_nonce, pre_now)
+    {
+        return retry;
+    }
+
     let (plugin, targets) = match resolve_delivery_targets(ctx, &plugin_id, &item.event) {
         Ok(found) => found,
         Err(error) => {
@@ -665,6 +671,57 @@ fn schedule_delivery_retry(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_deliver_process_event(
+    ctx: &EventDispatchContext,
+    db: OutboxDb,
+    item: &ClaimedOutboxDelivery,
+    plugin_id: &str,
+    claim_nonce: &str,
+    now_ms: i64,
+) -> Option<bool> {
+    use super::process::event_delivery::{ProcessEventOutcome, try_deliver_to_process_plugin};
+    let outcome = try_deliver_to_process_plugin(&ctx.store, &ctx.plugins, plugin_id, item)?;
+    match outcome {
+        ProcessEventOutcome::Delivered => {
+            let _ = ctx.store.mark_delivered(
+                db,
+                &MarkDeliveredInput {
+                    event_id: item.event.event_id.clone(),
+                    plugin_id: plugin_id.to_string(),
+                    claim_nonce: claim_nonce.to_string(),
+                    now_ms,
+                },
+            );
+            Some(false)
+        }
+        ProcessEventOutcome::Retry(reason) if item.delivery.attempt_count < MAX_EVENT_ATTEMPTS => {
+            Some(schedule_delivery_retry(
+                &ctx.store,
+                db,
+                item,
+                claim_nonce.to_string(),
+                reason,
+                None,
+                now_ms,
+            ))
+        }
+        ProcessEventOutcome::Retry(reason) | ProcessEventOutcome::Rejected(reason) => {
+            let phase = format!("rejected: {reason}");
+            Some(dead_letter_pre_delivery_error(
+                ctx,
+                db,
+                item,
+                None,
+                claim_nonce.to_string(),
+                PluginOperationState::Rejected,
+                phase,
+                reason,
+                now_ms,
+            ))
+        }
+    }
+}
+
 fn dead_letter_failure(
     ctx: &EventDispatchContext,
     db: OutboxDb,

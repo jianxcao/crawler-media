@@ -147,11 +147,17 @@ pub struct GrantView {
     pub status: PluginGrantStatus,
 }
 
+fn default_wasm_runtime() -> String {
+    "wasm".to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginSummaryView {
     pub id: String,
     pub name: String,
     pub version: String,
+    #[serde(default = "default_wasm_runtime")]
+    pub runtime: String,
     pub package_hash: String,
     pub source: String,
     pub revision: i64,
@@ -171,6 +177,8 @@ pub struct PluginDetailView {
     pub id: String,
     pub name: String,
     pub version: String,
+    #[serde(default = "default_wasm_runtime")]
+    pub runtime: String,
     pub package_hash: String,
     pub source: String,
     pub revision: i64,
@@ -187,6 +195,8 @@ pub struct PluginDetailView {
     pub credential_bound: bool,
     pub task_count: usize,
     pub version_count: usize,
+    #[serde(default)]
+    pub writable_dir_slots: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

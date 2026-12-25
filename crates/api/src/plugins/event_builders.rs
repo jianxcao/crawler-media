@@ -147,11 +147,18 @@ pub(crate) fn build_transfer_completed_event(
     let payload = TransferCompletedEvent {
         media_id: media_str.clone(),
         library_id: lib_str.clone(),
-        relative_path,
+        relative_path: relative_path.clone(),
         file_count: u32::try_from(file_count).unwrap_or(u32::MAX),
         total_bytes,
     };
-    let payload_json = serde_json::to_string(&payload).ok()?;
+    let mut payload_val = serde_json::to_value(&payload).ok()?;
+    if let Some(obj) = payload_val.as_object_mut() {
+        obj.insert(
+            "is_strm".into(),
+            serde_json::Value::Bool(relative_path.to_ascii_lowercase().ends_with(".strm")),
+        );
+    }
+    let payload_json = serde_json::to_string(&payload_val).ok()?;
     let handles_json = serde_json::to_string(&[&media_str]).ok()?;
     let cause = if cause_id.trim().is_empty() {
         format!("transfer:{media_str}")

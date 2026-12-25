@@ -44,10 +44,6 @@ pub(crate) fn parse_manifest(version: &PluginVersionMetadata) -> Result<PluginMa
         .map_err(|e| format!("corrupt manifest_json: {e}"))
 }
 
-pub(crate) fn is_process_manifest(version: &PluginVersionMetadata) -> bool {
-    parse_manifest(version).is_ok_and(|m| m.runtime == PluginRuntime::Process)
-}
-
 pub(crate) fn host_binary_info(
     manifest: &PluginManifest,
 ) -> Result<(&'static str, &str, &str), PluginServiceError> {

@@ -422,6 +422,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if state.instance_writable() {
         api::plugins::process::lifecycle::start_enabled_process_plugins_on_startup(&state).await;
     }
+    let _action_loop = api::plugins::process::action_consumer::spawn_action_loop(state.clone());
     let app = api::ui::attach_ui(router(state.clone()), config.ui_dir.clone());
     run_http_and_shutdown(listener, app, state, jobs, plugin_events).await?;
     Ok(())

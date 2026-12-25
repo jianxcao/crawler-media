@@ -1,6 +1,8 @@
 //! Managed child-process plugin runtime (`runtime = "process"` over Unix Domain Socket).
 
+pub mod action_consumer;
 pub(crate) mod env;
+pub mod event_delivery;
 pub mod lifecycle;
 pub(crate) mod log_pipe;
 pub(crate) mod supervisor;
@@ -12,7 +14,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[allow(unused_imports)]
 pub(crate) use log_pipe::read_recent_logs;
 pub use supervisor::ProcessSupervisor;
 

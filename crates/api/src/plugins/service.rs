@@ -102,6 +102,7 @@ pub struct PluginService {
     ui_handles: super::ui_handles::UiHandleSigner,
     hook_traces: Mutex<super::hooks_runtime::HookTraceBuffers>,
     events_notify: Arc<tokio::sync::Notify>,
+    actions_notify: Arc<tokio::sync::Notify>,
     events_last_pruned_ms: std::sync::atomic::AtomicI64,
     resume_in_flight: Mutex<ResumeInFlightMap>,
     active_staged_ops: Arc<Mutex<std::collections::HashSet<uuid::Uuid>>>,
@@ -136,6 +137,7 @@ impl PluginService {
             ui_handles: super::ui_handles::UiHandleSigner::default(),
             hook_traces: Mutex::new(super::hooks_runtime::HookTraceBuffers::default()),
             events_notify: Arc::new(tokio::sync::Notify::new()),
+            actions_notify: Arc::new(tokio::sync::Notify::new()),
             events_last_pruned_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
             resume_in_flight: Mutex::new(ResumeInFlightMap::new()),
             active_staged_ops: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -219,6 +221,14 @@ impl PluginService {
 
     pub(crate) fn wake_events(&self) {
         self.events_notify.notify_one();
+    }
+
+    pub(crate) fn wake_actions(&self) {
+        self.actions_notify.notify_waiters();
+    }
+
+    pub(crate) fn actions_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.actions_notify
     }
 
     pub(crate) fn list_all_plugins(

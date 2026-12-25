@@ -10,7 +10,7 @@ use std::str::FromStr;
 use domain::SiteId;
 use net_guard::TargetPolicy;
 use plugin_api::HOOK_WORLD;
-use plugin_package::PluginManifest;
+use plugin_package::{PluginManifest, PluginRuntime};
 use store::plugin_events::{
     ClaimDueDeliveriesInput, ClaimedOutboxDelivery, OutboxDb, OutboxEventCursor, OutboxEventRecord,
     SeedSubscriberDeliveriesInput,
@@ -335,6 +335,7 @@ async fn maybe_prune_delivered_outbox(ctx: &EventDispatchContext, now_ms: i64) {
 struct EligibleSubscriber {
     plugin_id: String,
     credential_bound: bool,
+    is_process: bool,
     manifest_has_hook: Vec<String>,
 }
 
@@ -355,6 +356,26 @@ fn load_enabled_plugins_snapshot(store: &Store) -> Result<Vec<EligibleSubscriber
         let Ok(manifest) = serde_json::from_str::<PluginManifest>(&version.manifest_json) else {
             continue;
         };
+        if manifest.runtime == PluginRuntime::Process {
+            for comp in manifest.components {
+                let perms = comp.permissions;
+                let events: Vec<String> = comp
+                    .events
+                    .into_iter()
+                    .map(|e| e.id)
+                    .filter(|id| perms.iter().any(|p| p == &format!("events:{id}")))
+                    .collect();
+                if !events.is_empty() {
+                    out.push(EligibleSubscriber {
+                        plugin_id: plugin.plugin_id.clone(),
+                        credential_bound: false,
+                        is_process: true,
+                        manifest_has_hook: events,
+                    });
+                }
+            }
+            continue;
+        }
         for comp in manifest.components {
             if comp.world != HOOK_WORLD {
                 continue;
@@ -376,6 +397,7 @@ fn load_enabled_plugins_snapshot(store: &Store) -> Result<Vec<EligibleSubscriber
             out.push(EligibleSubscriber {
                 plugin_id: plugin.plugin_id.clone(),
                 credential_bound: version.credential_bound,
+                is_process: false,
                 manifest_has_hook: hooks,
             });
         }
@@ -504,13 +526,27 @@ impl FanoutSnapshot {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(store.get_plugin_grants(pid)?),
             };
-            if grants_cover_event_scope(
-                grants,
-                &event.event_kind,
-                site_id.as_deref(),
-                library_id.as_deref(),
-                subscribe_id.as_deref(),
-            ) {
+            let allowed = if sub.is_process {
+                let event_cap = format!("events:{}", event.event_kind);
+                grants.iter().any(|g| {
+                    g.capability == event_cap
+                        && grant_covers_target_scope(
+                            &g.scope,
+                            site_id.as_deref(),
+                            library_id.as_deref(),
+                            subscribe_id.as_deref(),
+                        )
+                })
+            } else {
+                grants_cover_event_scope(
+                    grants,
+                    &event.event_kind,
+                    site_id.as_deref(),
+                    library_id.as_deref(),
+                    subscribe_id.as_deref(),
+                )
+            };
+            if allowed {
                 plugin_ids.push(pid.clone());
             }
         }
