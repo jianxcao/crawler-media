@@ -230,7 +230,16 @@ fn source_still_current(
     if presence != "present" || publication != "published" {
         return Ok(false);
     }
-    if revision != event.source_id.revision || source_version != event.source_version {
+    let version_ok =
+        if revision == event.source_id.revision && source_version == event.source_version {
+            true
+        } else {
+            // In-place local-file -> `.strm` transition preserves the logical stream and file_id.
+            !event.source_version.starts_with("strm:")
+                && source_version.starts_with("strm:")
+                && revision > event.source_id.revision
+        };
+    if !version_ok {
         return Ok(false);
     }
     let (media_id, unit) = playback_unit(&event.item);
@@ -326,6 +335,23 @@ fn write_unit_facts(
     now_ms: i64,
 ) -> Result<(), StoreError> {
     let tracks_version = store.file_tracks_version(event.source_id.file_id)?;
+    let current_ver: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT file_revision, source_version FROM library_files WHERE file_id = ?1",
+            params![event.source_id.file_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (resume_revision, resume_source_version) = match current_ver {
+        Some((rev, src))
+            if !event.source_version.starts_with("strm:")
+                && src.starts_with("strm:")
+                && rev > event.source_id.revision =>
+        {
+            (rev, src)
+        }
+        _ => (event.source_id.revision, event.source_version.clone()),
+    };
     // One duration decides both the stored package and completion (C06).
     let reached_played = UnitState::playback_completed(position_ms, duration);
 
@@ -380,8 +406,8 @@ fn write_unit_facts(
             position_ms,
             duration,
             event.source_id.file_id.to_string(),
-            event.source_id.revision,
-            event.source_version,
+            resume_revision,
+            resume_source_version,
             tracks_version,
             event.audio_track,
             event.subtitle_track,

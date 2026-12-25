@@ -390,3 +390,208 @@ fn transition_file_to_strm_enqueues_wait_for_playback_deletion_when_local_sessio
     );
     assert_eq!(due[0].file_inode, Some(42));
 }
+
+#[test]
+fn strm_transition_preserves_locked_and_auto_file_markers_and_chapter_tasks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let store = Store::open(&data_dir).unwrap();
+    let root = tmp.path().join("movies");
+    std::fs::create_dir_all(&root).unwrap();
+    let lib = make_library(&store, MediaKind::Movie, "Movies", &[&root]);
+    let lib_id: LibraryId = lib.id.parse().unwrap();
+    let media = make_media(&store, MediaKind::Movie, "Markers Movie");
+    let mkv = root.join("Markers.mkv");
+    let strm = root.join("Markers.strm");
+    let (file_id, version) = insert_local_file(
+        &store,
+        &data_dir,
+        media.id,
+        &mkv,
+        UnitKey::WHOLE,
+        &tmp.path().join("dl/Markers.mkv"),
+    );
+
+    {
+        let conn = Connection::open(data_dir.join("library.db")).unwrap();
+        conn.execute(
+            "INSERT INTO file_markers(file_id, file_revision, source_version, season, episode, intro_start_ms, intro_end_ms, outro_start_ms, outro_end_ms, source, locked, updated_at)
+             VALUES (?1, ?2, ?3, -1, -1, 10000, 95000, 5000000, 5300000, 'manual', 1, 100)",
+            params![file_id.to_string(), version.revision, version.source_version],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chapter_frame_tasks(id, file_id, source_version, targets_json, targets_hash, generation, attempt, status, results_json, created_at_ms)
+             VALUES ('ch-1', ?1, ?2, '[]', 'hash-1', 1, 1, 'completed', '[]', 100)",
+            params![file_id.to_string(), version.source_version],
+        )
+        .unwrap();
+    }
+
+    let lookup = store
+        .resolve_strm_transition_target(lib_id, None, "Markers.mkv")
+        .unwrap();
+    let obs = strm_obs("markers-v1");
+    let res = store
+        .transition_file_to_strm(
+            &WriteScope {
+                library_id: lib_id,
+                config_revision: lookup.config_revision,
+            },
+            file_id,
+            &version,
+            &strm,
+            &obs,
+            None,
+            2000,
+        )
+        .unwrap();
+
+    let marker = store
+        .get_file_marker(file_id, UnitKey::WHOLE)
+        .unwrap()
+        .expect("locked file marker must remain readable after STRM transition");
+    assert_eq!(marker.version, res.version);
+    assert_eq!(marker.intro_start_ms, Some(10_000));
+    assert_eq!(marker.outro_end_ms, Some(5_300_000));
+    assert!(marker.locked);
+
+    let ch = store
+        .current_chapter_frame_task(file_id)
+        .unwrap()
+        .expect("published chapter frame task must remain current after STRM transition");
+    assert_eq!(ch.task.source_version, res.version.source_version);
+}
+
+#[test]
+fn direct_play_and_live_session_survive_strm_transition_and_close_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let store = Store::open(&data_dir).unwrap();
+    let root = tmp.path().join("movies");
+    std::fs::create_dir_all(&root).unwrap();
+    let lib = make_library(&store, MediaKind::Movie, "Movies", &[&root]);
+    let lib_id: LibraryId = lib.id.parse().unwrap();
+    let media = make_media(&store, MediaKind::Movie, "DirectPlay Movie");
+    let mkv = root.join("DirectPlay.mkv");
+    let strm = root.join("DirectPlay.strm");
+    let (file_id, version) = insert_local_file(
+        &store,
+        &data_dir,
+        media.id,
+        &mkv,
+        UnitKey::WHOLE,
+        &tmp.path().join("dl/DirectPlay.mkv"),
+    );
+
+    let user_id = UserId::new();
+    store
+        .insert_user(&domain::User {
+            id: user_id,
+            login: format!("dp-{user_id}"),
+            enabled: true,
+            role: domain::UserRole::Member,
+        })
+        .unwrap();
+
+    let session_id = store
+        .issue_play_session(
+            user_id,
+            "infuse-atv",
+            file_id,
+            media.id,
+            UnitKey::WHOLE,
+            &version,
+            1000,
+        )
+        .unwrap();
+
+    let playing = store::playback::BoundPlaybackEvent {
+        user_id,
+        device_id: "infuse-atv".into(),
+        session_id: session_id.clone(),
+        generation: 1,
+        event_sequence: Some(1),
+        item: domain::TypedItemId::Work(media.id),
+        source_id: domain::PhysicalSourceId {
+            file_id,
+            revision: version.revision,
+        },
+        source_version: version.source_version.clone(),
+        position_ms: Some(120_000),
+        duration_ms: Some(5_400_000),
+        audio_track: None,
+        subtitle_track: None,
+        paused: false,
+        playback_rate: 1.0,
+        rate_bps: 0,
+        client: Some("Infuse".into()),
+        device_name: Some("Living Room".into()),
+        client_version: None,
+        play_method: Some("DirectPlay".into()),
+        event_type: store::playback::PlaybackEventType::Playing,
+    };
+    assert_eq!(
+        store.commit_playback_event(&playing, 1_000_000).unwrap(),
+        store::playback::EventOutcome::Applied
+    );
+    assert!(
+        store.has_active_local_playback_session(file_id).unwrap(),
+        "DirectPlay session on local file must defer unlink"
+    );
+
+    let lookup = store
+        .resolve_strm_transition_target(lib_id, None, "DirectPlay.mkv")
+        .unwrap();
+    let res = store
+        .transition_file_to_strm(
+            &WriteScope {
+                library_id: lib_id,
+                config_revision: lookup.config_revision,
+            },
+            file_id,
+            &version,
+            &strm,
+            &strm_obs("dp-strm"),
+            Some(&DeferredLocalDeletion {
+                path: mkv.clone(),
+                size_bytes: 19,
+                device: 1,
+                inode: 77,
+                mtime_ns: 123,
+            }),
+            1_005_000,
+        )
+        .unwrap();
+    assert!(res.deferred_local_deletion);
+
+    let stopped = store::playback::BoundPlaybackEvent {
+        event_sequence: Some(2),
+        position_ms: Some(300_000),
+        paused: true,
+        event_type: store::playback::PlaybackEventType::Stopped,
+        ..playing
+    };
+    assert_eq!(
+        store.commit_playback_event(&stopped, 1_010_000).unwrap(),
+        store::playback::EventOutcome::Applied,
+        "in-flight DirectPlay Stopped event must survive in-place STRM transition"
+    );
+    assert!(
+        !store.has_active_local_playback_session(file_id).unwrap(),
+        "session must be closed after Stopped event"
+    );
+
+    let conn = Connection::open(data_dir.join("library.db")).unwrap();
+    let (res_rev, res_src, pos): (i64, String, i64) = conn
+        .query_row(
+            "SELECT resume_file_revision, resume_source_version, position_ms
+             FROM playback_units WHERE user_id = ?1 AND media_id = ?2",
+            params![user_id.to_string(), media.id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(res_rev, res.version.revision);
+    assert_eq!(res_src, res.version.source_version);
+    assert_eq!(pos, 300_000);
+}

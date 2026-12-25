@@ -78,10 +78,12 @@ fn active_local_playback_in_tx(
     conn: &rusqlite::Connection,
     file_id: LedgerId,
 ) -> Result<bool, StoreError> {
+    // Any non-STRM live session (Web `local`, Jellyfin/Infuse `DirectPlay`, etc.)
+    // reads the physical local file and must defer unlinking it until stopped.
     let active: bool = conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM playback_sessions
-             WHERE file_id = ?1 AND play_method = 'local' AND admin_ended = 0
+             WHERE file_id = ?1 AND admin_ended = 0 AND source_version NOT LIKE 'strm:%'
          )",
         [file_id.to_string()],
         |r| r.get(0),
@@ -224,112 +226,25 @@ impl LibraryConnection<'_> {
         ensure_config_revision(&tx, scope)?;
 
         let file_id_str = file_id.to_string();
-        let row = load_transition_row(&tx, &file_id_str)?;
-        if row.library_id != lib_str {
-            return Err(StoreError::Invalid(
-                "file library_id does not match write scope".into(),
-            ));
-        }
-        if row.file_revision != expected.revision || row.source_version != expected.source_version {
-            return Err(StoreError::Protected(format!(
-                "StaleVersion for file {file_id_str}: expected r{}v{}, got r{}v{}",
-                expected.revision, expected.source_version, row.file_revision, row.source_version
-            )));
-        }
-        if row.presence_state != "present" || row.publication_state != "published" {
-            return Err(StoreError::Protected(format!(
-                "file {file_id_str} is not present/published"
-            )));
-        }
+        let row = validate_transition_row(&tx, &file_id_str, &lib_str, expected, strm_path)?;
         let media_id: MediaId = row.media_id.parse()?;
-        ensure_media_writable(&tx, media_id)?;
-        ensure_strm_within_root(&tx, &row.root_id, &lib_str, strm_path)?;
-
-        let strm_str = strm_path.to_string_lossy().into_owned();
-        ensure_path_not_pending_deletion(&tx, &row.path_key)?;
-        ensure_path_not_pending_deletion(&tx, &strm_str)?;
-        let occupied: bool = tx.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM library_files
-                 WHERE path_key = norm_path_key(?1) AND file_id <> ?2
-             )",
-            params![strm_str, file_id_str],
-            |r| r.get(0),
-        )?;
-        if occupied {
-            return Err(StoreError::Protected(format!(
-                "destination {strm_str} is already occupied"
-            )));
-        }
 
         let new_revision = row.file_revision + 1;
         let new_source_version = strm_obs.source_version.clone();
-        let updated = tx.execute(
-            "UPDATE library_files
-             SET path_key = norm_path_key(?2),
-                 display_path = ?3,
-                 file_revision = ?4,
-                 source_version = ?5,
-                 source_digest = ?6,
-                 size_bytes = COALESCE(?7, size_bytes),
-                 mtime_ns = COALESCE(?8, mtime_ns),
-                 stat_known = 1
-             WHERE file_id = ?1 AND file_revision = ?9 AND source_version = ?10",
-            params![
-                file_id_str,
-                strm_str,
-                strm_str,
-                new_revision,
-                new_source_version,
-                strm_obs.content_digest,
-                strm_obs.size_bytes.map(|v| v as i64),
-                strm_obs.modified_ns,
-                expected.revision,
-                expected.source_version,
-            ],
-        )?;
-        if updated != 1 {
-            return Err(StoreError::Protected(format!(
-                "file {file_id_str} changed during STRM transition"
-            )));
-        }
-        tx.execute(
-            "UPDATE file_details SET source_revision = ?2, source_version = ?3
-             WHERE file_id = ?1",
-            params![file_id_str, new_revision, new_source_version],
-        )?;
-        tx.execute(
-            "UPDATE playback_units
-             SET resume_file_revision = ?2, resume_source_version = ?3
-             WHERE resume_file_id = ?1
-               AND resume_file_revision = ?4
-               AND resume_source_version = ?5",
-            params![
-                file_id_str,
-                new_revision,
-                new_source_version,
-                expected.revision,
-                expected.source_version,
-            ],
+        let strm_str = strm_path.to_string_lossy().into_owned();
+        apply_strm_transition_updates(
+            &tx,
+            &file_id_str,
+            expected,
+            &strm_str,
+            new_revision,
+            &new_source_version,
+            strm_obs,
         )?;
         reduce_library_media(&tx, scope.library_id, media_id)?;
 
-        let mut deferred_local_deletion = false;
-        if let Some(target) = defer_delete
-            && active_local_playback_in_tx(&tx, file_id)?
-        {
-            enqueue_deferred_strm_local_deletion_in_tx(
-                &tx,
-                &target.path,
-                scope.library_id,
-                file_id,
-                target.size_bytes,
-                target.device,
-                target.inode,
-                target.mtime_ns,
-            )?;
-            deferred_local_deletion = true;
-        }
+        let deferred_local_deletion =
+            maybe_enqueue_deferred_deletion(&tx, scope.library_id, file_id, defer_delete)?;
         tx.commit()?;
         Ok(StrmTransitionResult {
             file_id,
@@ -340,6 +255,156 @@ impl LibraryConnection<'_> {
             deferred_local_deletion,
         })
     }
+}
+
+fn validate_transition_row(
+    tx: &rusqlite::Connection,
+    file_id_str: &str,
+    lib_str: &str,
+    expected: &FileVersion,
+    strm_path: &Path,
+) -> Result<TransitionRow, StoreError> {
+    let row = load_transition_row(tx, file_id_str)?;
+    if row.library_id != lib_str {
+        return Err(StoreError::Invalid(
+            "file library_id does not match write scope".into(),
+        ));
+    }
+    if row.file_revision != expected.revision || row.source_version != expected.source_version {
+        return Err(StoreError::Protected(format!(
+            "StaleVersion for file {file_id_str}: expected r{}v{}, got r{}v{}",
+            expected.revision, expected.source_version, row.file_revision, row.source_version
+        )));
+    }
+    if row.presence_state != "present" || row.publication_state != "published" {
+        return Err(StoreError::Protected(format!(
+            "file {file_id_str} is not present/published"
+        )));
+    }
+    let media_id: MediaId = row.media_id.parse()?;
+    ensure_media_writable(tx, media_id)?;
+    ensure_strm_within_root(tx, &row.root_id, lib_str, strm_path)?;
+
+    let strm_str = strm_path.to_string_lossy().into_owned();
+    ensure_path_not_pending_deletion(tx, &row.path_key)?;
+    ensure_path_not_pending_deletion(tx, &strm_str)?;
+    let occupied: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM library_files
+             WHERE path_key = norm_path_key(?1) AND file_id <> ?2
+         )",
+        params![strm_str, file_id_str],
+        |r| r.get(0),
+    )?;
+    if occupied {
+        return Err(StoreError::Protected(format!(
+            "destination {strm_str} is already occupied"
+        )));
+    }
+    Ok(row)
+}
+
+fn apply_strm_transition_updates(
+    tx: &rusqlite::Connection,
+    file_id_str: &str,
+    expected: &FileVersion,
+    strm_str: &str,
+    new_revision: i64,
+    new_source_version: &str,
+    strm_obs: &SourceObservation,
+) -> Result<(), StoreError> {
+    let updated = tx.execute(
+        "UPDATE library_files
+         SET path_key = norm_path_key(?2),
+             display_path = ?3,
+             file_revision = ?4,
+             source_version = ?5,
+             source_digest = ?6,
+             size_bytes = COALESCE(?7, size_bytes),
+             mtime_ns = COALESCE(?8, mtime_ns),
+             stat_known = 1
+         WHERE file_id = ?1 AND file_revision = ?9 AND source_version = ?10",
+        params![
+            file_id_str,
+            strm_str,
+            strm_str,
+            new_revision,
+            new_source_version,
+            strm_obs.content_digest,
+            strm_obs.size_bytes.map(|v| v as i64),
+            strm_obs.modified_ns,
+            expected.revision,
+            expected.source_version,
+        ],
+    )?;
+    if updated != 1 {
+        return Err(StoreError::Protected(format!(
+            "file {file_id_str} changed during STRM transition"
+        )));
+    }
+    tx.execute(
+        "UPDATE file_details SET source_revision = ?2, source_version = ?3
+         WHERE file_id = ?1",
+        params![file_id_str, new_revision, new_source_version],
+    )?;
+    tx.execute(
+        "UPDATE file_markers
+         SET file_revision = ?2, source_version = ?3
+         WHERE file_id = ?1 AND file_revision = ?4 AND source_version = ?5",
+        params![
+            file_id_str,
+            new_revision,
+            new_source_version,
+            expected.revision,
+            expected.source_version,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE chapter_frame_tasks
+         SET source_version = ?2
+         WHERE file_id = ?1 AND source_version = ?3
+           AND status NOT IN ('superseded','cancelled')",
+        params![file_id_str, new_source_version, expected.source_version],
+    )?;
+    tx.execute(
+        "UPDATE playback_units
+         SET resume_file_revision = ?2, resume_source_version = ?3
+         WHERE resume_file_id = ?1
+           AND resume_file_revision = ?4
+           AND resume_source_version = ?5",
+        params![
+            file_id_str,
+            new_revision,
+            new_source_version,
+            expected.revision,
+            expected.source_version,
+        ],
+    )?;
+    Ok(())
+}
+
+fn maybe_enqueue_deferred_deletion(
+    tx: &rusqlite::Connection,
+    library_id: LibraryId,
+    file_id: LedgerId,
+    defer_delete: Option<&DeferredLocalDeletion>,
+) -> Result<bool, StoreError> {
+    if let Some(target) = defer_delete
+        && active_local_playback_in_tx(tx, file_id)?
+    {
+        enqueue_deferred_strm_local_deletion_in_tx(
+            tx,
+            &target.path,
+            library_id,
+            file_id,
+            target.size_bytes,
+            target.device,
+            target.inode,
+            target.mtime_ns,
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 struct TransitionRow {

@@ -225,46 +225,111 @@ pub async fn replace_with_strm(
         .acquire_library_work(&req.library_id.to_string())
         .map_err(|e| ReplaceWithStrmError::Conflict(e.to_string()))?;
 
-    let lib_id = req.library_id;
-    let root_id = req.root_id.clone();
-    let rel = req.relative_path.clone();
-    let lookup = store_read(state, &[store::Db::Library], move |store| {
-        store.resolve_strm_transition_target(lib_id, root_id.as_deref(), &rel)
-    })
-    .await
-    .map_err(|e| ReplaceWithStrmError::Busy(e.to_string()))?
-    .map_err(map_store_error)?;
-
+    let lookup = load_transition_lookup(state, &req).await?;
     if lookup.is_strm {
-        let existing_path = lookup.file.path.clone();
-        let existing_url =
-            tokio::task::spawn_blocking(move || library::read_strm_url(&existing_path))
-                .await
-                .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?;
-        if existing_url
-            .as_deref()
-            .is_some_and(|u| library::strm_urls_equivalent(u, &req.strm_url))
-        {
-            return Ok(ReplaceWithStrmOutcome::Duplicate {
-                file_id: lookup.file.file_id,
-            });
-        }
-        return Err(ReplaceWithStrmError::Conflict(
-            "target is already a .strm file with a different URL".into(),
-        ));
+        return check_duplicate_strm(&lookup, &req.strm_url).await;
     }
 
     let old_path = lookup.file.path.clone();
     let strm_path = old_path.with_extension("strm");
+    let (local_id, strm_obs) = stage_strm_on_disk(
+        state,
+        &old_path,
+        &strm_path,
+        &req.strm_url,
+        req.expected_size_bytes,
+    )
+    .await?;
+
+    let defer_target = DeferredLocalDeletion {
+        path: old_path.clone(),
+        size_bytes: local_id.size_bytes,
+        device: local_id.device,
+        inode: local_id.inode,
+        mtime_ns: local_id.mtime_ns,
+    };
+    let result = commit_strm_transition(
+        state,
+        &req,
+        &lookup,
+        &strm_path,
+        &strm_obs,
+        req.delete_local.then(|| defer_target.clone()),
+    )
+    .await?;
+
+    rewrite_subscribe_facts_best_effort(state, lookup.file.media_id, &old_path, &strm_path).await;
+    if req.delete_local && !result.deferred_local_deletion {
+        remove_or_defer_local_file(
+            state,
+            req.library_id,
+            result.file_id,
+            &old_path,
+            &local_id,
+            defer_target,
+        )
+        .await;
+    }
+
+    Ok(ReplaceWithStrmOutcome::Applied {
+        file_id: result.file_id,
+        version: result.version,
+        strm_path,
+        deferred_local_deletion: result.deferred_local_deletion,
+    })
+}
+
+async fn load_transition_lookup(
+    state: &ApiState,
+    req: &ReplaceWithStrmRequest,
+) -> Result<store::library_write::StrmTransitionLookup, ReplaceWithStrmError> {
+    let lib_id = req.library_id;
+    let root_id = req.root_id.clone();
+    let rel = req.relative_path.clone();
+    store_read(state, &[store::Db::Library], move |store| {
+        store.resolve_strm_transition_target(lib_id, root_id.as_deref(), &rel)
+    })
+    .await
+    .map_err(|e| ReplaceWithStrmError::Busy(e.to_string()))?
+    .map_err(map_store_error)
+}
+
+async fn check_duplicate_strm(
+    lookup: &store::library_write::StrmTransitionLookup,
+    strm_url: &str,
+) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
+    let existing_path = lookup.file.path.clone();
+    let existing_url = tokio::task::spawn_blocking(move || library::read_strm_url(&existing_path))
+        .await
+        .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?;
+    if existing_url
+        .as_deref()
+        .is_some_and(|u| library::strm_urls_equivalent(u, strm_url))
+    {
+        return Ok(ReplaceWithStrmOutcome::Duplicate {
+            file_id: lookup.file.file_id,
+        });
+    }
+    Err(ReplaceWithStrmError::Conflict(
+        "target is already a .strm file with a different URL".into(),
+    ))
+}
+
+async fn stage_strm_on_disk(
+    state: &ApiState,
+    old_path: &Path,
+    strm_path: &Path,
+    strm_url: &str,
+    expected_size: Option<u64>,
+) -> Result<(LocalFileIdentity, library::SourceObservation), ReplaceWithStrmError> {
     let claim_keys = vec![
         state.store.recorded_path_key(&old_path.to_string_lossy()),
         state.store.recorded_path_key(&strm_path.to_string_lossy()),
     ];
-    let old_for_prep = old_path.clone();
-    let strm_for_prep = strm_path.clone();
-    let url_for_prep = req.strm_url.clone();
-    let expected_size = req.expected_size_bytes;
-    let (local_id, strm_obs) = tokio::task::spawn_blocking(move || {
+    let old_for_prep = old_path.to_path_buf();
+    let strm_for_prep = strm_path.to_path_buf();
+    let url_for_prep = strm_url.to_string();
+    tokio::task::spawn_blocking(move || {
         prepare_disk_strm(
             &old_for_prep,
             &strm_for_prep,
@@ -274,27 +339,27 @@ pub async fn replace_with_strm(
         )
     })
     .await
-    .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))??;
+    .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?
+}
 
+async fn commit_strm_transition(
+    state: &ApiState,
+    req: &ReplaceWithStrmRequest,
+    lookup: &store::library_write::StrmTransitionLookup,
+    strm_path: &Path,
+    strm_obs: &library::SourceObservation,
+    defer_for_db: Option<DeferredLocalDeletion>,
+) -> Result<store::library_write::StrmTransitionResult, ReplaceWithStrmError> {
     let scope = WriteScope {
         library_id: req.library_id,
         config_revision: lookup.config_revision,
     };
     let expected_ver = lookup.file.version.clone();
     let file_id = lookup.file.file_id;
-    let defer_target = DeferredLocalDeletion {
-        path: old_path.clone(),
-        size_bytes: local_id.size_bytes,
-        device: local_id.device,
-        inode: local_id.inode,
-        mtime_ns: local_id.mtime_ns,
-    };
-    let strm_for_db = strm_path.clone();
+    let strm_for_db = strm_path.to_path_buf();
     let obs_for_db = strm_obs.clone();
-    let delete_local = req.delete_local;
-    let defer_for_db = delete_local.then(|| defer_target.clone());
     let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
-    let db_res = store_write(state, move |store| {
+    match store_write(state, move |store| {
         store.transition_file_to_strm(
             &scope,
             file_id,
@@ -305,49 +370,70 @@ pub async fn replace_with_strm(
             now_ms,
         )
     })
-    .await;
-
-    let result = match db_res {
-        Ok(Ok(res)) => res,
+    .await
+    {
+        Ok(Ok(res)) => Ok(res),
         Ok(Err(err)) => {
-            let rm_path = strm_path.clone();
+            let rm_path = strm_path.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(rm_path)).await;
-            return Err(map_store_error(err));
+            Err(map_store_error(err))
         }
         Err(err) => {
-            let rm_path = strm_path.clone();
+            let rm_path = strm_path.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(rm_path)).await;
-            return Err(ReplaceWithStrmError::Busy(format!(
+            Err(ReplaceWithStrmError::Busy(format!(
                 "store write unavailable ({})",
                 err.status()
-            )));
-        }
-    };
-
-    if delete_local && !result.deferred_local_deletion {
-        let old_for_rm = old_path.clone();
-        let id_for_rm = local_id.clone();
-        let rm_res =
-            tokio::task::spawn_blocking(move || remove_verified_local(&old_for_rm, &id_for_rm))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
-        if let Err(error) = rm_res {
-            tracing::warn!(path = %old_path.display(), %error, "STRM 转换后删除本地文件失败，转入延迟清理队列");
-            let fallback_target = defer_target;
-            let _ = store_write(state, move |store| {
-                store.enqueue_deferred_strm_local_deletion(lib_id, file_id, &fallback_target)
-            })
-            .await;
+            )))
         }
     }
+}
 
-    Ok(ReplaceWithStrmOutcome::Applied {
-        file_id: result.file_id,
-        version: result.version,
-        strm_path,
-        deferred_local_deletion: result.deferred_local_deletion,
+async fn rewrite_subscribe_facts_best_effort(
+    state: &ApiState,
+    media_id: domain::MediaId,
+    old_path: &Path,
+    strm_path: &Path,
+) {
+    let from = old_path.to_string_lossy().into_owned();
+    let to = strm_path.to_string_lossy().into_owned();
+    let res = store_write(state, move |store| {
+        store.rewrite_fact_paths(media_id, &from, &to)
     })
+    .await;
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(%media_id, error = %err, "STRM 转换后更新 subscribe_facts 路径失败");
+        }
+        Err(err) => {
+            tracing::warn!(%media_id, status = %err.status(), "STRM 转换后 subscribe_facts 写入繁忙");
+        }
+    }
+}
+
+async fn remove_or_defer_local_file(
+    state: &ApiState,
+    lib_id: LibraryId,
+    file_id: LedgerId,
+    old_path: &Path,
+    local_id: &LocalFileIdentity,
+    fallback_target: DeferredLocalDeletion,
+) {
+    let old_for_rm = old_path.to_path_buf();
+    let id_for_rm = local_id.clone();
+    let rm_res =
+        tokio::task::spawn_blocking(move || remove_verified_local(&old_for_rm, &id_for_rm))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+    if let Err(error) = rm_res {
+        tracing::warn!(path = %old_path.display(), %error, "STRM 转换后删除本地文件失败，转入延迟清理队列");
+        let _ = store_write(state, move |store| {
+            store.enqueue_deferred_strm_local_deletion(lib_id, file_id, &fallback_target)
+        })
+        .await;
+    }
 }
 
 /// Test seam to drain queued deletions through the exact production path.
