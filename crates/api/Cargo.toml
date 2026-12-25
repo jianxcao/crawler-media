@@ -10,6 +10,9 @@ time = { workspace = true }
 httpdate.workspace = true
 async-trait.workspace = true
 axum = "0.8"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.11.1", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.20", features = ["tokio"] }
 domain.workspace = true
 store.workspace = true
 downloader.workspace = true
@@ -38,7 +41,7 @@ serde_json.workspace = true
 semver.workspace = true
 subscribe.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "fs", "io-util", "time", "sync", "signal"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "fs", "io-util", "time", "sync", "signal"] }
 futures-core = "0.3"
 futures-util.workspace = true
 tokio-tungstenite.workspace = true

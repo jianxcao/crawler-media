@@ -29,6 +29,7 @@ mod lifecycle_ops;
 pub(crate) mod op_settlement;
 mod policy_ops;
 pub(crate) mod ports;
+pub mod process;
 pub(crate) mod read_scope;
 mod reauth;
 mod reconcile;

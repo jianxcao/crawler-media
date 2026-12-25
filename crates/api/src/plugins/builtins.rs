@@ -37,6 +37,8 @@ fn nexusphp_manifest_json() -> String {
         description: "Built-in NexusPHP session verification and check-in provider".into(),
         config_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#.into(),
         state_schema: 1,
+        runtime: plugin_package::PluginRuntime::Wasm,
+        process: None,
         credential_binding: Some("invocation-site".into()),
         http: Vec::new(),
         sites: Vec::new(),
@@ -56,6 +58,7 @@ fn nexusphp_manifest_json() -> String {
                 "command:site.verify-session".into(),
             ],
             hooks: Vec::new(),
+            events: Vec::new(),
             tasks: Vec::new(),
             indexers: Vec::new(),
             maintenance: vec![MaintenanceManifest {

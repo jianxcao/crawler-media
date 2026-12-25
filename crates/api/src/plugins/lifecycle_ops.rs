@@ -333,6 +333,22 @@ impl PluginService {
             return Ok(replayed);
         }
 
+        let pid_check = plugin_id.to_string();
+        run_app_read(state, move |store| {
+            if let Some(plugin) = store.get_plugin(&pid_check)?
+                && let Some(version) =
+                    store.get_plugin_version(&plugin.plugin_id, &plugin.package_hash)?
+            {
+                super::process::lifecycle::check_process_trust_for_enable(
+                    store,
+                    &plugin.plugin_id,
+                    &version,
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+
         let pid = plugin_id.to_string();
         let expected_rev = input.expected_revision;
         let actor = input.actor_user_id;
@@ -375,7 +391,7 @@ impl PluginService {
             .map_err(|e| PluginServiceError::invalid("plugin.invalid_component", e.to_string()))?
             .clone();
         let op_id = claim.operation_id();
-        run_blocking(move || {
+        let (view, activated) = run_blocking(move || {
             let _guard = _op_guard;
             let (snapshot, res) = validate_enabling_snapshot_sync(
                 &service_state,
@@ -418,9 +434,20 @@ impl PluginService {
                     .in_flight()
                     .close_dispatch(&pid, enabling_gen.saturating_add(1));
             }
-            load_operation_admin_view(&service_state.store, op_id)
+            Ok::<_, PluginServiceError>((
+                load_operation_admin_view(&service_state.store, op_id)?,
+                activated,
+            ))
         })
-        .await
+        .await?;
+        if activated
+            && state.instance_writable()
+            && let Err(err) =
+                super::process::lifecycle::ensure_process_plugin_started(state, plugin_id).await
+        {
+            tracing::warn!(plugin_id, error = %err, "failed to start process plugin after enable");
+        }
+        Ok(view)
     }
 
     pub async fn disable_plugin(
@@ -482,6 +509,22 @@ impl PluginService {
             });
         }
 
+        let pid_check = plugin_id.to_string();
+        run_app_read(state, move |store| {
+            if let Some(plugin) = store.get_plugin(&pid_check)?
+                && let Some(version) =
+                    store.get_plugin_version(&plugin.plugin_id, &plugin.package_hash)?
+            {
+                super::process::lifecycle::check_process_trust_for_enable(
+                    store,
+                    &plugin.plugin_id,
+                    &version,
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+
         let pid = plugin_id.to_string();
         let expected_rev = input.expected_revision;
         let actor = input.actor_user_id;
@@ -528,6 +571,7 @@ impl PluginService {
             self.in_flight()
                 .close_dispatch(plugin_id, draining.generation);
         }
+        let _ = self.process_supervisor().stop_plugin(plugin_id).await;
 
         let s = state.clone();
         let reason = input.reason.clone();
@@ -600,7 +644,7 @@ impl PluginService {
         let s = state.clone();
         let pid = plugin_id.to_string();
         let remove_private = input.remove_private_data;
-        run_blocking(move || {
+        let res = run_blocking(move || {
             let _guard = _active_op_guard;
             let res = execute_staged_uninstall(&s, &claim, &pid, drain_rev, remove_private);
             if res
@@ -616,7 +660,15 @@ impl PluginService {
             }
             res
         })
-        .await
+        .await;
+        if res.is_ok()
+            && remove_private
+            && let Err(err) =
+                super::process::lifecycle::purge_process_plugin_data_dir(state, plugin_id).await
+        {
+            tracing::warn!(plugin_id, error = %err, "failed to purge process plugin data dir");
+        }
+        res
     }
 }
 
@@ -659,6 +711,7 @@ async fn ensure_drained_for_uninstall(
                 .in_flight()
                 .close_dispatch(plugin_id, draining.generation);
         }
+        let _ = service.process_supervisor().stop_plugin(plugin_id).await;
         let s = state.clone();
         let drained = run_blocking(move || {
             let _guard = _op_guard;

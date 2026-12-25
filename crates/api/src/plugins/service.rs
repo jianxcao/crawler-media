@@ -105,6 +105,7 @@ pub struct PluginService {
     events_last_pruned_ms: std::sync::atomic::AtomicI64,
     resume_in_flight: Mutex<ResumeInFlightMap>,
     active_staged_ops: Arc<Mutex<std::collections::HashSet<uuid::Uuid>>>,
+    process_supervisor: Arc<super::process::ProcessSupervisor>,
 }
 
 impl Default for PluginService {
@@ -138,6 +139,7 @@ impl PluginService {
             events_last_pruned_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
             resume_in_flight: Mutex::new(ResumeInFlightMap::new()),
             active_staged_ops: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            process_supervisor: Arc::new(super::process::ProcessSupervisor::new()),
         }
     }
 
@@ -346,6 +348,10 @@ impl PluginService {
 
     pub(crate) fn in_flight(&self) -> &Arc<InFlightRegistry> {
         &self.in_flight
+    }
+
+    pub fn process_supervisor(&self) -> &Arc<super::process::ProcessSupervisor> {
+        &self.process_supervisor
     }
 
     #[doc(hidden)]

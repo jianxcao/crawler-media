@@ -350,12 +350,13 @@ async fn run_http_and_shutdown(
         let mut signalled_rx = signalled_rx;
         let _ = signalled_rx.wait_for(|signalled| *signalled).await;
         let stop_workers = async {
-            let (jobs, events, probe, frames, ()) = tokio::join!(
+            let (jobs, events, probe, frames, (), ()) = tokio::join!(
                 jobs.shutdown(),
                 plugin_events.shutdown(),
                 state.probe.shutdown_workers(),
                 chapter_frames.shutdown(),
                 state.notifications().shutdown(),
+                state.plugins().process_supervisor().stop_all(),
             );
             for error in [jobs, events, probe, frames]
                 .into_iter()
@@ -418,6 +419,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     println!("crawler-media 已监听 http://{address}");
 
     let (jobs, plugin_events) = spawn_background_services(&state, address, initial_lease);
+    if state.instance_writable() {
+        api::plugins::process::lifecycle::start_enabled_process_plugins_on_startup(&state).await;
+    }
     let app = api::ui::attach_ui(router(state.clone()), config.ui_dir.clone());
     run_http_and_shutdown(listener, app, state, jobs, plugin_events).await?;
     Ok(())

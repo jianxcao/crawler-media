@@ -154,8 +154,11 @@ impl PluginService {
             return Err(err);
         }
 
-        execute_state_reset_write(self, state, plugin_id, input, state_revision, scopes_digest)
-            .await
+        let view =
+            execute_state_reset_write(self, state, plugin_id, input, state_revision, scopes_digest)
+                .await?;
+        let _ = super::process::lifecycle::purge_process_plugin_data_dir(state, plugin_id).await;
+        Ok(view)
     }
 }
 

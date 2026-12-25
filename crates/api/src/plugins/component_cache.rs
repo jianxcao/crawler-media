@@ -285,6 +285,9 @@ pub(crate) fn compile_validated_package_components(
     host: &PluginHost,
     pkg: &ValidatedPackage,
 ) -> Result<(), Failure> {
+    if pkg.manifest.runtime == plugin_package::PluginRuntime::Process {
+        return Ok(());
+    }
     for comp in &pkg.manifest.components {
         let bytes = pkg.component_bytes.get(&comp.entry).ok_or_else(|| {
             Failure::InvalidComponent(format!("missing component `{}`", comp.entry))
@@ -338,6 +341,23 @@ pub(crate) fn validate_installed_components(
     let data_dir = state.store.data_dir();
     let manifest: PluginManifest = serde_json::from_str(&version.manifest_json)
         .map_err(|e| Failure::InvalidComponent(format!("corrupt manifest_json: {e}")))?;
+    if manifest.runtime == plugin_package::PluginRuntime::Process {
+        let platform = super::process::current_host_platform()
+            .ok_or_else(|| Failure::InvalidComponent("unsupported host platform".into()))?;
+        let proc_cfg = manifest
+            .process
+            .as_ref()
+            .ok_or_else(|| Failure::InvalidComponent("missing [process] config".into()))?;
+        let bin = proc_cfg.binaries.get(platform).ok_or_else(|| {
+            Failure::InvalidComponent(format!("missing process binary for platform `{platform}`"))
+        })?;
+        let base = resolve_artifact_path(data_dir, &version.artifact_path);
+        let full = safe_rel_path(&base, &bin.path)
+            .map_err(|e| Failure::InvalidComponent(e.to_string()))?;
+        super::process::supervisor::verify_and_prepare_binary(&full, &bin.sha256)
+            .map_err(|e| Failure::InvalidComponent(e.to_string()))?;
+        return Ok(());
+    }
     let state_schema = version
         .state_schema
         .parse::<u32>()

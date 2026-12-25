@@ -582,6 +582,17 @@ impl PluginService {
                 super::service::run_blocking(move || super::tasks::sync_task_binding(&s, &binding))
                     .await;
         }
+        let cfg_json = serde_json::to_string(&view.values).unwrap_or_else(|_| "{}".into());
+        if self
+            .process_supervisor()
+            .socket_path_if_ready(plugin_id)
+            .is_some()
+        {
+            let _ = self
+                .process_supervisor()
+                .push_config(plugin_id, &cfg_json)
+                .await;
+        }
         Ok(view)
     }
 }

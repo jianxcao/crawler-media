@@ -367,6 +367,7 @@ pub(crate) fn materialize_immutable_package_sync(
     let write_res = (|| -> Result<(), PluginServiceError> {
         let task_schemas = collect_task_schema_entries(validated);
         write_entries(&tmp_dir, &validated.component_bytes)?;
+        write_process_binaries(&tmp_dir, validated)?;
         write_entries(&tmp_dir, &validated.site_yaml_bytes)?;
         write_entries(&tmp_dir, &validated.ui_asset_bytes)?;
         if let Some(ui_bundle) = &validated.ui {
@@ -463,6 +464,37 @@ fn write_entries(
             fs::create_dir_all(parent).map_err(|e| PluginServiceError::Io(e.to_string()))?;
         }
         fs::write(&dest, bytes).map_err(|e| PluginServiceError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn write_process_binaries(
+    root: &Path,
+    validated: &ValidatedPackage,
+) -> Result<(), PluginServiceError> {
+    let Some(proc_cfg) = &validated.manifest.process else {
+        return Ok(());
+    };
+    for (platform, bin) in &proc_cfg.binaries {
+        let Some(bytes) = validated.process_binaries.get(platform) else {
+            return Err(PluginServiceError::invalid(
+                "plugin.invalid_package",
+                format!("missing validated process binary bytes for platform `{platform}`"),
+            ));
+        };
+        let dest = safe_rel_path(root, &bin.path)?;
+        ensure_no_symlink_components(root, &dest)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| PluginServiceError::Io(e.to_string()))?;
+        }
+        fs::write(&dest, bytes).map_err(|e| PluginServiceError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Strip setuid/setgid and restrict executable to the host UID/GID.
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))
+                .map_err(|e| PluginServiceError::Io(e.to_string()))?;
+        }
     }
     Ok(())
 }
