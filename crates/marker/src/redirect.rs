@@ -26,6 +26,12 @@ struct ResolvedTarget {
     ttl: Option<Duration>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolveError {
+    Cancelled,
+    Timeout,
+}
+
 pub struct RedirectCache {
     ttl: Duration,
     entries: Mutex<HashMap<String, (String, Instant)>>,
@@ -62,31 +68,7 @@ impl RedirectCache {
             return target;
         }
         match self.fetch_location(url) {
-            Some(ResolvedTarget { target, ttl }) => {
-                let mut cached = false;
-                if let Some(ttl) = ttl.filter(|d| !d.is_zero())
-                    && let Some(expires) = Instant::now().checked_add(ttl)
-                {
-                    let mut entries = self.lock();
-                    if entries.len() >= MAX_ENTRIES {
-                        let now = Instant::now();
-                        entries.retain(|_, (_, expires)| *expires > now);
-                        if entries.len() >= MAX_ENTRIES {
-                            entries.clear();
-                        }
-                    }
-                    entries.insert(url.to_string(), (target.clone(), expires));
-                    cached = true;
-                }
-                tracing::debug!(
-                    cache_hit = false,
-                    redirected = target != url,
-                    cached,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "STRM target resolution completed"
-                );
-                target
-            }
+            Some(resolved) => self.store_and_return(url, resolved, started),
             None => {
                 tracing::debug!(
                     elapsed_ms = started.elapsed().as_millis(),
@@ -95,6 +77,95 @@ impl RedirectCache {
                 url.to_string()
             }
         }
+    }
+
+    /// Resolve a redirect target while honoring a shared capture deadline and cancellation signal.
+    pub(crate) fn resolve_controlled(
+        &self,
+        url: &str,
+        deadline_at: Instant,
+        control: &crate::WorkControl,
+    ) -> Result<String, ResolveError> {
+        if control.is_cancelled() {
+            return Err(ResolveError::Cancelled);
+        }
+        if Instant::now() >= deadline_at {
+            return Err(ResolveError::Timeout);
+        }
+        let started = Instant::now();
+        if let Some(target) = self.fresh(url) {
+            tracing::debug!(
+                cache_hit = true,
+                redirected = target != url,
+                elapsed_ms = started.elapsed().as_millis(),
+                "STRM target resolution completed"
+            );
+            return Ok(target);
+        }
+        let resolve_cap = Instant::now() + RESOLVE_TIMEOUT;
+        let effective_deadline = deadline_at.min(resolve_cap);
+        let agent = crate::cancellable_http::build_cancellable_agent(
+            effective_deadline,
+            control.clone(),
+            0,
+        );
+        let response = match agent
+            .get(url)
+            .header("User-Agent", crate::active_probe_ua())
+            .header("Range", "bytes=0-0")
+            .call()
+        {
+            Ok(resp) => resp,
+            Err(error) => {
+                if control.is_cancelled() {
+                    return Err(ResolveError::Cancelled);
+                }
+                if Instant::now() >= deadline_at
+                    || (deadline_at <= resolve_cap && matches!(error, ureq::Error::Timeout(_)))
+                {
+                    return Err(ResolveError::Timeout);
+                }
+                tracing::warn!(
+                    error_kind = ?std::mem::discriminant(&error),
+                    "STRM target resolution failed; using original input"
+                );
+                return Ok(url.to_string());
+            }
+        };
+        if control.is_cancelled() {
+            return Err(ResolveError::Cancelled);
+        }
+        match self.parse_response(url, response) {
+            Some(resolved) => Ok(self.store_and_return(url, resolved, started)),
+            None => Ok(url.to_string()),
+        }
+    }
+
+    fn store_and_return(&self, url: &str, resolved: ResolvedTarget, started: Instant) -> String {
+        let ResolvedTarget { target, ttl } = resolved;
+        let mut cached = false;
+        if let Some(ttl) = ttl.filter(|d| !d.is_zero())
+            && let Some(expires) = Instant::now().checked_add(ttl)
+        {
+            let mut entries = self.lock();
+            if entries.len() >= MAX_ENTRIES {
+                let now = Instant::now();
+                entries.retain(|_, (_, expires)| *expires > now);
+                if entries.len() >= MAX_ENTRIES {
+                    entries.clear();
+                }
+            }
+            entries.insert(url.to_string(), (target.clone(), expires));
+            cached = true;
+        }
+        tracing::debug!(
+            cache_hit = false,
+            redirected = target != url,
+            cached,
+            elapsed_ms = started.elapsed().as_millis(),
+            "STRM target resolution completed"
+        );
+        target
     }
 
     /// Drop a cached target (e.g. after the target URL failed).
@@ -123,6 +194,14 @@ impl RedirectCache {
                 return None;
             }
         };
+        self.parse_response(url, response)
+    }
+
+    fn parse_response(
+        &self,
+        url: &str,
+        response: ureq::http::Response<ureq::Body>,
+    ) -> Option<ResolvedTarget> {
         let headers = response.headers();
         let cache_control = header_str(headers, "cache-control");
         let expires = header_str(headers, "expires");
@@ -369,6 +448,15 @@ fn parse_amz_date(raw: &str) -> Option<SystemTime> {
 /// Process-wide resolution used for every remote ffprobe/ffmpeg input.
 pub fn resolve_remote(url: &str) -> String {
     REDIRECTS.resolve(url)
+}
+
+/// Process-wide resolution bounded by a capture deadline and cancellation signal.
+pub(crate) fn resolve_remote_controlled(
+    url: &str,
+    deadline_at: Instant,
+    control: &crate::WorkControl,
+) -> Result<String, ResolveError> {
+    REDIRECTS.resolve_controlled(url, deadline_at, control)
 }
 
 /// Drop a process-wide cached target (e.g. after remote media read fails).

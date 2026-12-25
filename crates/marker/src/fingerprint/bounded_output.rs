@@ -23,6 +23,16 @@ pub(crate) fn output_with_input(
     output_with_limits(command, deadline_ms, control, input, limit, 16_384)
 }
 
+pub(crate) fn output_with_input_until(
+    command: &mut Command,
+    deadline_at: Instant,
+    control: &crate::WorkControl,
+    input: Option<Vec<u8>>,
+    limit: usize,
+) -> Result<Output, String> {
+    output_with_limits_until(command, deadline_at, control, input, limit, 16_384)
+}
+
 pub(crate) fn output_with_limits(
     command: &mut Command,
     deadline_ms: u64,
@@ -31,6 +41,24 @@ pub(crate) fn output_with_limits(
     limit: usize,
     stderr_limit: usize,
 ) -> Result<Output, String> {
+    let deadline_at = Instant::now() + Duration::from_millis(deadline_ms);
+    output_with_limits_until(command, deadline_at, control, input, limit, stderr_limit)
+}
+
+pub(crate) fn output_with_limits_until(
+    command: &mut Command,
+    deadline_at: Instant,
+    control: &crate::WorkControl,
+    input: Option<Vec<u8>>,
+    limit: usize,
+    stderr_limit: usize,
+) -> Result<Output, String> {
+    if control.is_cancelled() {
+        return Err("capture cancelled".into());
+    }
+    if Instant::now() >= deadline_at {
+        return Err("capture deadline exceeded".into());
+    }
     let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -51,17 +79,24 @@ pub(crate) fn output_with_limits(
     });
     let out = thread::spawn(move || drain(stdout, limit));
     let err = thread::spawn(move || drain(stderr, stderr_limit));
-    let started = Instant::now();
-    let mut interrupted = false;
+    let mut interrupt_reason: Option<&'static str> = None;
     let status = loop {
-        if control.is_cancelled() || started.elapsed() >= Duration::from_millis(deadline_ms) {
-            interrupted = true;
+        if control.is_cancelled() {
+            interrupt_reason = Some("capture cancelled");
+            let _ = child.kill();
+            break child.wait();
+        }
+        if Instant::now() >= deadline_at {
+            interrupt_reason = Some("capture deadline exceeded");
             let _ = child.kill();
             break child.wait();
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let rem = deadline_at.saturating_duration_since(Instant::now());
+                thread::sleep(rem.min(Duration::from_millis(10)));
+            }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -69,21 +104,19 @@ pub(crate) fn output_with_limits(
             }
         }
     };
-    let stdout = out
-        .join()
-        .map_err(|_| "metadata stdout reader panicked")??;
-    let stderr = err
-        .join()
-        .map_err(|_| "metadata stderr reader panicked")??;
+    let stdout_res = out.join().map_err(|_| "metadata stdout reader panicked")?;
+    let stderr_res = err.join().map_err(|_| "metadata stderr reader panicked")?;
     if let Some(writer) = input_writer {
         let written = writer.join().map_err(|_| "capture input writer panicked")?;
-        if !interrupted && status.as_ref().is_ok_and(|status| status.success()) {
+        if interrupt_reason.is_none() && status.as_ref().is_ok_and(|status| status.success()) {
             written?;
         }
     }
-    if interrupted {
-        return Err("metadata capture cancelled or deadline exceeded".into());
+    if let Some(reason) = interrupt_reason {
+        return Err(reason.into());
     }
+    let stdout = stdout_res?;
+    let stderr = stderr_res?;
     Ok(Output {
         status: status.map_err(|e| e.to_string())?,
         stdout,

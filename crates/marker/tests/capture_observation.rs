@@ -121,8 +121,8 @@ fn observed_invalidity_survives_later_unusable_diagnostics() {
     let capture = observed(&format!(
         "{}{}{}",
         frame(0, 0, 80_000),
-        frame(1, 80_256, 80_000),
-        frame(2, 160_256, 1).replace("pts:160256", "pts:NOPTS")
+        frame(1, 81_600, 80_000),
+        frame(2, 161_600, 1).replace("pts:161600", "pts:NOPTS")
     ));
     assert!(matches!(
         capture.metrics.pcm_timeline,

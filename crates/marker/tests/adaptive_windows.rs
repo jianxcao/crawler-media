@@ -1,3 +1,4 @@
+use marker::adaptive::AttemptCostObservation;
 use marker::{
     EpisodeDescriptor, SamplingPolicy, SegmentKind, SourceCostSummary, TemplateContext,
     TemplateModel, TemplateReference, WindowDecision, plan_episode_window,
@@ -371,4 +372,104 @@ fn own_reference_prediction_keeps_duration_and_capture_bounds() {
         ),
         WindowDecision::Full { .. }
     ));
+}
+
+#[test]
+fn streaming_rate_uses_same_origin_process_time_and_isolates_pre_admission_wait() {
+    let make_obs = |wait_ms: u64| {
+        vec![
+            AttemptCostObservation {
+                phase: "full_window".into(),
+                succeeded: true,
+                window_duration_ms: 180_000,
+                elapsed_ms: wait_ms + 610,
+                capture_process_ms: Some(610),
+                time_to_first_pcm_ms: Some(10),
+                ..Default::default()
+            };
+            3
+        ]
+    };
+    let no_wait = SourceCostSummary::from_observations(&make_obs(0));
+    let long_wait = SourceCostSummary::from_observations(&make_obs(10_000));
+
+    assert_eq!(no_wait.measured_samples, 3);
+    assert_eq!(long_wait.measured_samples, 3);
+    let r0 = no_wait.sample_ms_per_wall_ms.expect("no-wait rate");
+    let r1 = long_wait.sample_ms_per_wall_ms.expect("long-wait rate");
+    assert!((299.9..=300.1).contains(&r0), "expected 300.0, got {r0}");
+    assert!((299.9..=300.1).contains(&r1), "expected 300.0, got {r1}");
+    assert_eq!(no_wait.median_first_pcm_ms, Some(10));
+    assert_eq!(long_wait.median_first_pcm_ms, Some(10));
+    assert_eq!(no_wait.median_fixed_overhead_ms, Some(10));
+    assert_eq!(long_wait.median_fixed_overhead_ms, Some(10_010));
+
+    // Candidate 150s verify window ([0, 150s]) vs 180s full window, p = 0:
+    // - 10s wait -> c_full = 10.61s, c_adaptive = 10.51s (> 0.90 * 10.61s) -> Full.
+    // - 0ms wait -> c_full = 0.61s, c_adaptive = 0.51s (<= 0.90 * 0.61s) -> Verify.
+    let templates = TemplateContext {
+        models: vec![TemplateModel {
+            model_id: "intro-130".into(),
+            version: 1,
+            kind: SegmentKind::Intro,
+            references: (1..=3)
+                .map(|ep| TemplateReference {
+                    sample_id: format!("s{ep}"),
+                    ledger_id: format!("l{ep}"),
+                    episode: ep,
+                    source_version: "v1".into(),
+                    match_interval_ms: (10_000, 140_000),
+                    match_from_end_ms: None,
+                })
+                .collect(),
+            expected_duration_ms: 130_000,
+            is_stable: true,
+        }],
+        ..Default::default()
+    };
+    let target = EpisodeDescriptor {
+        ledger_id: "ep-next".into(),
+        episode: 4,
+        source_version: "v1".into(),
+        duration_ms: 1_800_000,
+    };
+    let policy = SamplingPolicy::default();
+
+    let d_wait = plan_episode_window(&target, SegmentKind::Intro, &templates, &policy, &long_wait);
+    assert!(
+        matches!(d_wait, WindowDecision::Full { ref reason, .. } if reason == "cost_saving_below_threshold"),
+        "10s queue wait must choose full window, got {d_wait:?}"
+    );
+    let d_fast = plan_episode_window(&target, SegmentKind::Intro, &templates, &policy, &no_wait);
+    assert!(
+        matches!(d_fast, WindowDecision::Verify { ref window, .. } if window.duration_ms() == 150_000),
+        "0ms wait must choose 150s verify window, got {d_fast:?}"
+    );
+
+    // Entries missing capture_process_ms or with zero process-first_pcm diff are skipped for rate,
+    // while still contributing to fast_verify fallback counts.
+    let incomplete = SourceCostSummary::from_observations(&[
+        AttemptCostObservation {
+            phase: "fast_verify".into(),
+            succeeded: true,
+            window_duration_ms: 100_000,
+            elapsed_ms: 600,
+            capture_process_ms: None,
+            time_to_first_pcm_ms: Some(10),
+            group_key: Some("j1:f1:intro".into()),
+        },
+        AttemptCostObservation {
+            phase: "fallback_full_window".into(),
+            succeeded: true,
+            window_duration_ms: 180_000,
+            elapsed_ms: 610,
+            capture_process_ms: Some(10),
+            time_to_first_pcm_ms: Some(10),
+            group_key: Some("j1:f1:intro".into()),
+        },
+    ]);
+    assert_eq!(incomplete.measured_samples, 0);
+    assert!(incomplete.sample_ms_per_wall_ms.is_none());
+    assert_eq!(incomplete.recent_fast_attempts, 1);
+    assert_eq!(incomplete.recent_fallbacks, 1);
 }

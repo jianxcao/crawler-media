@@ -5,6 +5,46 @@ use super::types::{
 use crate::fingerprint::FingerprintEngine;
 use crate::types::CommonSegment;
 
+/// Maximum template start offset (5s) that qualifies as a head-anchored intro
+/// (e.g., platform bumper + OP song starting near 0s).
+const MAX_HEAD_BUMPER_TEMPLATE_START_MS: i64 = 5_000;
+/// Maximum leading platform-bumper duration (45s) that a cold open may split from the OP.
+const MAX_SPLIT_BUMPER_PREFIX_MS: i64 = 45_000;
+/// Minimum matched OP body duration (60s) required to accept a bumper-split intro suffix.
+const MIN_SPLIT_INTRO_DURATION_MS: i64 = 60_000;
+/// Minimum template coverage ratio (0.60) required to accept a bumper-split intro suffix.
+const MIN_SPLIT_INTRO_COVERAGE: f64 = 0.60;
+
+struct ReferenceMatch {
+    sample_id: String,
+    episode: u32,
+    segment: CommonSegment,
+    bumper_split: bool,
+}
+
+fn is_bumper_split_reference_suffix(
+    kind: super::types::SegmentKind,
+    tpl_start: i64,
+    tpl_end: i64,
+    reference_interval: crate::boundary::Interval,
+    tolerance: u64,
+) -> bool {
+    if kind != super::types::SegmentKind::Intro
+        || tpl_start > MAX_HEAD_BUMPER_TEMPLATE_START_MS
+        || tpl_end <= tpl_start
+        || reference_interval.end_ms.abs_diff(tpl_end) > tolerance
+        || reference_interval.start_ms <= tpl_start
+    {
+        return false;
+    }
+    let prefix = reference_interval.start_ms - tpl_start;
+    let matched_len = reference_interval.end_ms - reference_interval.start_ms;
+    let coverage = matched_len as f64 / (tpl_end - tpl_start) as f64;
+    prefix <= MAX_SPLIT_BUMPER_PREFIX_MS
+        && matched_len >= MIN_SPLIT_INTRO_DURATION_MS
+        && coverage >= MIN_SPLIT_INTRO_COVERAGE
+}
+
 /// Whether one template's failure is a *completed* comparison that found no candidate at all.
 ///
 /// Only an empty engine result counts as a confirmed no-match. Comparisons that found segments
@@ -113,7 +153,8 @@ pub fn verify_template_window_with_chapters(
             .map(|dur| dur > 0 && target.capture.window.duration_ms() >= dur)
             .unwrap_or(false);
 
-    let is_complete_pcm = crate::boundary::evidence::complete_pcm(&target.capture);
+    let is_complete_pcm =
+        crate::boundary::evidence::complete_eof_pcm(&target.capture, target.duration_ms);
 
     // "Successfully no match" may only be concluded when every applicable template completed
     // its comparison without candidates on a complete PCM full window.
@@ -248,8 +289,17 @@ fn verify_against_model(
 
     // Check coverage against model expected duration
     let coverage = matched_duration as f64 / model.expected_duration_ms as f64;
+    let bumper_split = best_cluster.iter().any(|c| c.bumper_split);
 
-    validate_interval_evidence(target, model, policy, target_start, target_end, coverage)?;
+    validate_interval_evidence(
+        target,
+        model,
+        policy,
+        target_start,
+        target_end,
+        coverage,
+        bumper_split,
+    )?;
 
     Ok(VerifiedInterval {
         start_ms: target_start,
@@ -260,10 +310,10 @@ fn verify_against_model(
     })
 }
 
-fn count_unique_episodes(ref_matches: &[(String, u32, CommonSegment)]) -> usize {
+fn count_unique_episodes(ref_matches: &[ReferenceMatch]) -> usize {
     ref_matches
         .iter()
-        .map(|(_, ep, _)| *ep)
+        .map(|m| m.episode)
         .collect::<std::collections::HashSet<_>>()
         .len()
 }
@@ -276,6 +326,13 @@ fn count_cluster_episodes(cluster: &[&MatchedCandidate]) -> usize {
         .len()
 }
 
+fn is_usable_reference(target: &EpisodeEvidence, ref_ev: &EpisodeEvidence) -> bool {
+    ref_ev.kind == target.kind
+        && ref_ev.episode != target.episode
+        && crate::boundary::evidence::candidate_pcm_coverage(&ref_ev.capture).is_some()
+        && !super::model::is_constant_or_silent(&ref_ev.capture.words)
+}
+
 /// Compare the target against every reference of one model and keep only the segments whose
 /// coordinates in the reference episode align with this model's template interval.
 fn collect_reference_matches(
@@ -284,8 +341,8 @@ fn collect_reference_matches(
     model: &TemplateModel,
     templates: &TemplateContext,
     policy: &SamplingPolicy,
-) -> (usize, bool, Vec<(String, u32, CommonSegment)>) {
-    let mut ref_matches: Vec<(String, u32, CommonSegment)> = Vec::new();
+) -> (usize, bool, Vec<ReferenceMatch>) {
+    let mut ref_matches: Vec<ReferenceMatch> = Vec::new();
     let mut raw_segments_found = 0;
     let mut unusable_reference = false;
     let mut completed_episodes = std::collections::HashSet::new();
@@ -298,11 +355,7 @@ fn collect_reference_matches(
             unusable_reference = true;
             continue;
         };
-        if ref_ev.kind != target.kind
-            || ref_ev.episode == target.episode
-            || crate::boundary::evidence::candidate_pcm_coverage(&ref_ev.capture).is_none()
-            || super::model::is_constant_or_silent(&ref_ev.capture.words)
-        {
+        if !is_usable_reference(target, ref_ev) {
             unusable_reference = true;
             tracing::debug!(sample_id = r.sample_id, "拒绝静音或常量参考指纹");
             continue;
@@ -327,7 +380,9 @@ fn collect_reference_matches(
         };
         // Bounded reference context may support a candidate, but cannot establish
         // definitive absence in a whole window with missing PCM.
-        if segs.is_empty() && !crate::boundary::evidence::complete_pcm(&ref_ev.capture) {
+        if segs.is_empty()
+            && !crate::boundary::evidence::complete_eof_pcm(&ref_ev.capture, ref_ev.duration_ms)
+        {
             unusable_reference = true;
             continue;
         }
@@ -364,16 +419,30 @@ fn collect_reference_matches(
             let start_delta = reference_interval.start_ms.abs_diff(tpl_start);
             let end_delta = reference_interval.end_ms.abs_diff(tpl_end);
 
-            // Match must align with the template's reference interval within boundary tolerance
-            // and cover both start and end edge anchors
+            // Match must align with the template's reference interval within boundary tolerance,
+            // or align cleanly with the OP suffix of a head-anchored bumper+OP intro template.
             let Ok(tolerance) = u64::try_from(policy.max_reference_boundary_delta_ms) else {
                 continue;
             };
-            if start_delta > tolerance || end_delta > tolerance {
+            let exact_alignment = start_delta <= tolerance && end_delta <= tolerance;
+            let bumper_split = !exact_alignment
+                && is_bumper_split_reference_suffix(
+                    target.kind,
+                    tpl_start,
+                    tpl_end,
+                    reference_interval,
+                    tolerance,
+                );
+            if !exact_alignment && !bumper_split {
                 continue;
             }
 
-            ref_matches.push((r.sample_id.clone(), r.episode, s));
+            ref_matches.push(ReferenceMatch {
+                sample_id: r.sample_id.clone(),
+                episode: r.episode,
+                segment: s,
+                bumper_split,
+            });
         }
     }
 
@@ -390,33 +459,35 @@ struct MatchedCandidate {
     target_start: i64,
     target_end: i64,
     score: f64,
+    bumper_split: bool,
 }
 
 fn build_candidates(
     target: &EpisodeEvidence,
-    ref_matches: Vec<(String, u32, CommonSegment)>,
+    ref_matches: Vec<ReferenceMatch>,
 ) -> Vec<MatchedCandidate> {
     // Repeated file versions cannot affect cluster enumeration or its size cutoff.
     let mut seen = std::collections::BTreeSet::new();
     ref_matches
         .into_iter()
-        .filter_map(|(sid, ep, s)| {
+        .filter_map(|m| {
             let interval = crate::boundary::normalize_capture_interval(
                 &target.capture,
                 crate::boundary::Interval {
-                    start_ms: (s.start1_sec * 1000.0).round() as i64,
-                    end_ms: (s.end1_sec * 1000.0).round() as i64,
+                    start_ms: (m.segment.start1_sec * 1000.0).round() as i64,
+                    end_ms: (m.segment.end1_sec * 1000.0).round() as i64,
                 },
             )
             .ok()?;
             let (s_start, s_end) = (interval.start_ms, interval.end_ms);
-            seen.insert((ep, s_start, s_end, s.score.to_bits()))
+            seen.insert((m.episode, s_start, s_end, m.segment.score.to_bits()))
                 .then_some(MatchedCandidate {
-                    sample_id: sid,
-                    episode: ep,
+                    sample_id: m.sample_id,
+                    episode: m.episode,
                     target_start: s_start,
                     target_end: s_end,
-                    score: s.score,
+                    score: m.segment.score,
+                    bumper_split: m.bumper_split,
                 })
         })
         .collect()
@@ -435,10 +506,14 @@ fn build_clusters<'a>(
                 .filter(|k| (mask & (1 << k)) != 0)
                 .map(|k| &candidates[k])
                 .collect();
-            let min_start = subset.iter().map(|c| c.target_start).min().unwrap();
-            let max_start = subset.iter().map(|c| c.target_start).max().unwrap();
-            let min_end = subset.iter().map(|c| c.target_end).min().unwrap();
-            let max_end = subset.iter().map(|c| c.target_end).max().unwrap();
+            let (Some(min_start), Some(max_start), Some(min_end), Some(max_end)) = (
+                subset.iter().map(|c| c.target_start).min(),
+                subset.iter().map(|c| c.target_start).max(),
+                subset.iter().map(|c| c.target_end).min(),
+                subset.iter().map(|c| c.target_end).max(),
+            ) else {
+                continue;
+            };
             if max_start - min_start <= policy.max_reference_boundary_delta_ms
                 && max_end - min_end <= policy.max_reference_boundary_delta_ms
             {
@@ -503,10 +578,14 @@ fn ensure_cluster_consensus_is_unambiguous(
         if (best_avg - average_score(other)).abs() > 1e-6 {
             continue;
         }
-        let start1 = best_cluster.iter().map(|c| c.target_start).min().unwrap();
-        let end1 = best_cluster.iter().map(|c| c.target_end).max().unwrap();
-        let start2 = other.iter().map(|c| c.target_start).min().unwrap();
-        let end2 = other.iter().map(|c| c.target_end).max().unwrap();
+        let (Some(start1), Some(end1), Some(start2), Some(end2)) = (
+            best_cluster.iter().map(|c| c.target_start).min(),
+            best_cluster.iter().map(|c| c.target_end).max(),
+            other.iter().map(|c| c.target_start).min(),
+            other.iter().map(|c| c.target_end).max(),
+        ) else {
+            continue;
+        };
         if (start1 - start2).abs() > policy.max_reference_boundary_delta_ms
             || (end1 - end2).abs() > policy.max_reference_boundary_delta_ms
         {
@@ -539,15 +618,22 @@ fn validate_interval_evidence(
     target_start: i64,
     target_end: i64,
     coverage: f64,
+    bumper_split: bool,
 ) -> Result<(), String> {
-    if coverage < policy.min_reference_coverage {
+    let matched_duration = target_end - target_start;
+    let min_coverage = if bumper_split
+        && target.kind == super::types::SegmentKind::Intro
+        && matched_duration >= MIN_SPLIT_INTRO_DURATION_MS
+    {
+        MIN_SPLIT_INTRO_COVERAGE.min(policy.min_reference_coverage)
+    } else {
+        policy.min_reference_coverage
+    };
+    if coverage < min_coverage {
         return Err(format!(
-            "coverage_below_threshold: {coverage:.2} < {:.2}",
-            policy.min_reference_coverage
+            "coverage_below_threshold: {coverage:.2} < {min_coverage:.2}"
         ));
     }
-
-    let matched_duration = target_end - target_start;
 
     // Check template edge anchors
     let anchor_ms = policy

@@ -4,6 +4,8 @@
 
 pub mod adaptive;
 pub mod boundary;
+mod cancellable_dns;
+mod cancellable_http;
 mod candidate_quality;
 pub mod capture_profile;
 pub mod chapter;
@@ -43,3 +45,15 @@ pub use target::{
     DEFAULT_PROBE_UA, ProbeTarget, active_probe_ua, read_strm_url, set_custom_probe_ua,
 };
 pub use types::{Chapter, ChapterMarker, CommonSegment, DetectedIntro, DetectedOutro, MarkerType};
+
+#[doc(hidden)]
+pub mod http_test_hooks {
+    pub use crate::cancellable_dns::{
+        DnsLookupHook, DnsPoolStats, dns_pool_stats_for_test, set_dns_lookup_hook_for_test,
+    };
+    #[cfg(unix)]
+    pub use crate::cancellable_http::{
+        PendingTcpHandshake, PendingTcpHandshakeRelease, TcpConnectHook,
+        set_tcp_connect_hook_for_test,
+    };
+}

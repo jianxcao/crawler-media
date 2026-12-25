@@ -1,7 +1,7 @@
 //! Production decisions retain abstention independently of candidate extraction.
 use std::collections::{HashMap, HashSet};
 
-use crate::boundary::evidence::{complete_pcm, review_candidate};
+use crate::boundary::evidence::{complete_eof_pcm, review_candidate};
 use crate::boundary::{BoundaryDecision, Interval, normalize_capture_interval};
 use crate::{EpisodeEvidence, FingerprintEngine, SamplingPolicy, SegmentKind};
 
@@ -144,7 +144,7 @@ fn decide_target(
 }
 
 fn complete_full_window(e: &EpisodeEvidence, policy: &SamplingPolicy) -> bool {
-    if !complete_pcm(&e.capture) {
+    if !complete_eof_pcm(&e.capture, e.duration_ms) {
         return false;
     }
     let full_ms = i64::from(policy.full_window_duration_secs) * 1000;
