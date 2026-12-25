@@ -209,6 +209,11 @@ export function PluginMarketTab({
                       <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-micro text-[var(--text-muted)]">
                         v{entry.version}
                       </span>
+                      {entry.runtime === "process" && (
+                        <span className="rounded-full border border-sky-400/30 bg-sky-400/15 px-2 py-0.5 text-micro font-medium text-sky-200">
+                          独立进程
+                        </span>
+                      )}
                     </div>
                     {installedVer ? (
                       entry.update_available ? (
@@ -236,7 +241,11 @@ export function PluginMarketTab({
                       打开
                     </Link>
                   )}
-                  {!installedVer ? (
+                  {entry.platform_supported === false ? (
+                    <button type="button" disabled className="btn-glass px-3.5 py-1.5 text-caption font-medium opacity-60">
+                      当前平台暂不支持
+                    </button>
+                  ) : !installedVer ? (
                     <button
                       type="button"
                       disabled={busyPluginId !== null}

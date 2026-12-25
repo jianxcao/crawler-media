@@ -253,6 +253,11 @@ export function PluginManagerView() {
                         <span className="rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-micro text-[var(--text-muted)]">
                           v{plugin.version}
                         </span>
+                        {plugin.runtime === "process" && (
+                          <span className="rounded-full border border-sky-400/30 bg-sky-400/15 px-2 py-0.5 text-micro font-medium text-sky-200">
+                            独立进程
+                          </span>
+                        )}
                         <span className={`rounded-full border px-2 py-0.5 text-micro font-medium ${status.cls}`}>
                           {status.text}
                         </span>

@@ -186,6 +186,7 @@ export interface PluginSummaryView {
   id: string;
   name: string;
   version: string;
+  runtime?: "wasm" | "process";
   package_hash: string;
   source: string;
   revision: number;
@@ -205,6 +206,7 @@ export interface PluginDetailView extends PluginSummaryView {
   credential_bound: boolean;
   task_count: number;
   version_count: number;
+  writable_dir_slots?: string[];
   manifest?: Record<string, unknown>;
 }
 
@@ -355,9 +357,9 @@ export interface PluginRepositoryInput { id: string; name: string; index_url: st
 export interface PluginRepositoriesResponse { repositories: PluginRepositoryView[] }
 
 export interface PluginCatalogEntryView {
-  id: string; name: string; version: string; description: string;
+  id: string; name: string; version: string; runtime?: "wasm" | "process"; description: string;
   authors: string[]; license: string; package_url: string;
-  sha256: string; capabilities: string[]; homepage: string | null;
+  sha256: string; platform_supported?: boolean; capabilities: string[]; homepage: string | null;
   installed_version: string | null; lifecycle: string | null; update_available: boolean;
 }
 export interface PluginRepositoryCatalogView { repo_id: string; repo_name: string; plugins: PluginCatalogEntryView[] }
@@ -714,6 +716,57 @@ export {
   PLUGINS_CHANGED_EVENT,
   savePluginConfigLive,
 } from "./plugin-workflows";
+
+export interface ProcessPluginStatusView {
+  plugin_id: string;
+  state: "stopped" | "starting" | "ready" | "backoff" | "degraded";
+  pid: number | null;
+  platform: string | null;
+  socket_path: string | null;
+  restart_count: number;
+  last_exit_code: number | null;
+  last_error: string | null;
+  active_jobs: number;
+  started_at: number | null;
+}
+
+export interface ProcessPluginTrustInfo {
+  platform: string;
+  binary_path: string;
+  binary_sha256: string;
+  package_sha256: string;
+  trusted: boolean;
+  trust_revision: number;
+}
+
+export interface ProcessPluginStatusResponse {
+  status: ProcessPluginStatusView;
+  trust: ProcessPluginTrustInfo | null;
+}
+
+export function getProcessPluginStatus(pluginId: string): Promise<ProcessPluginStatusResponse> {
+  return unwrap(request<ApiEnvelope<ProcessPluginStatusResponse>>(`/plugins/${encodeURIComponent(pluginId)}/process/status`));
+}
+
+export function grantProcessPluginTrust(pluginId: string, expectedRevision: number): Promise<{ revision: number }> {
+  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/process-trust/grant`, {
+    expected_revision: expectedRevision,
+  });
+}
+
+export function revokeProcessPluginTrust(pluginId: string, expectedRevision: number): Promise<{ revision: number }> {
+  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/process-trust/revoke`, {
+    expected_revision: expectedRevision,
+  });
+}
+
+export function restartProcessPlugin(pluginId: string): Promise<{ restarted: boolean }> {
+  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/process/restart`, {});
+}
+
+export function getProcessPluginLogs(pluginId: string, tail = 200): Promise<{ lines: string[] }> {
+  return unwrap(request<ApiEnvelope<{ lines: string[] }>>(`/plugins/${encodeURIComponent(pluginId)}/process/logs?tail=${tail}`));
+}
 
 export async function waitOperationTerminal(
   operationOrId: string | OperationAdminView,

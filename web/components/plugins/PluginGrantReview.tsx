@@ -155,6 +155,13 @@ function ReviewForm(props: ReviewProps & { rows: ReturnType<typeof grantCandidat
   const missing = prep.grant_diff.required.filter((cap) => !selected.has(cap));
   const blocked = busy || missing.length > 0 || (prep.impact.requires_reauth && !reauthPassword);
   const action = upgrade ? (props.local ? "升级" : "更新") : "安装";
+  const highRiskProcessCaps = new Set([
+    "endpoints:public",
+    "endpoints:external-redirect",
+    "command:library.replace-with-strm",
+    "library:read",
+  ]);
+  const hasHighRiskProcessCap = rows.some((r) => highRiskProcessCaps.has(r.grant.capability));
 
   return (
     <form className="space-y-4" onSubmit={(e) => {
@@ -162,6 +169,11 @@ function ReviewForm(props: ReviewProps & { rows: ReturnType<typeof grantCandidat
       if (!blocked) onConfirm(keys, reauthPassword);
     }}>
       <PackageDetails {...props} />
+      {hasHighRiskProcessCap && (
+        <div role="note" className="rounded-xl border border-amber-400/35 bg-amber-400/10 p-3 text-caption text-amber-100">
+          该插件申请了公开路由、外部 302 跳转、媒体库只读或原地转 STRM 等高权限能力；如为独立进程插件，安装后还需在详情页单独授予进程执行信任才会启动。
+        </div>
+      )}
       <fieldset disabled={busy} className="min-w-0 space-y-2 text-caption">
         <legend className="mb-1 font-medium">权限及对象范围</legend>
         {!rows.length && <p>未声明额外权限。</p>}

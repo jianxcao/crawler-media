@@ -13,6 +13,7 @@ import {
   TrustGrantModal,
 } from "@/components/plugins/PluginDetailTabs";
 import { PluginMainPanel } from "@/components/plugins/PluginMainPanel";
+import { PluginProcessPanel } from "@/components/plugins/PluginProcessPanel";
 import { useRepositoryReview } from "@/components/plugins/useRepositoryReview";
 import { usePluginDetailActions } from "@/components/plugins/usePluginDetailActions";
 import {
@@ -102,6 +103,11 @@ function PluginPageHeader({
           <span className="rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-0.5 text-micro text-[var(--text-muted)]">
             v{detail.version}
           </span>
+          {detail.runtime === "process" && (
+            <span className="rounded-full border border-sky-400/30 bg-sky-400/15 px-2.5 py-0.5 text-micro font-medium text-sky-200">
+              独立进程
+            </span>
+          )}
           <span className={`rounded-full border px-2.5 py-0.5 text-micro font-medium ${status.cls}`}>
             {status.text}
           </span>
@@ -448,6 +454,13 @@ function PluginDetailPane({ pluginId, preferredSurfaceId }: PluginDetailProps) {
               重新登录
             </Link>
           </div>
+        )}
+
+        {state.detail.runtime === "process" && (
+          <PluginProcessPanel
+            pluginId={pluginId}
+            writableDirSlots={state.detail.writable_dir_slots}
+          />
         )}
 
         {(hasMainSurface || isDirectAdvancedTab) && (
