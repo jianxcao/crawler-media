@@ -8,6 +8,7 @@
 - [React 插件 UI 与宿主 SDK（`frontend.md`）](frontend.md)：独立前端构建、Module Federation 加载、四类挂载面（Config / Page / AppPage / Dashboard）、`mc_session` 静态资产鉴权、按包 UI 信任与 Host SDK。
 - [管理界面与 HTTP API（`ui-and-api.md`）](ui-and-api.md)：页面路由、生命周期交互、CAS/幂等异步操作合同与 `/api/v1/plugin-*`、`/api/v1/plugins/*` 接口明细。
 - [架构决策（ADR-0013）](../adr/0013-wasm-plugin-runtime.md) 与 [通知与消息中枢设计](../design/notification-and-messaging.md)：WASM 运行时边界及插件经 `notify:send` 调用宿主通知渠道的职责划分。
+- [托管子进程插件规范（`process-plugins.md`，提议）](process-plugins.md)：`runtime = "process"`、Unix Socket 协议、流式 HTTP 反向代理与通用 `replace_with_strm` 原地切换（支撑 `pan-302` / 115 网盘插件化）；见 [ADR-0014](../adr/0014-process-plugin-runtime.md) 与 [详细实现计划](../superpowers/plans/2026-12-25-process-plugin-and-115-implementation.md)。
 
 ---
 
