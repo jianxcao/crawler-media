@@ -89,6 +89,9 @@ pub struct QueuedFileDeletion {
     pub file_mtime_ns: Option<i64>,
     pub require_target: Option<RequiredDeletionTarget>,
     pub companion_file_id: Option<String>,
+    /// When set, the physical deletion waits until no active local
+    /// `playback_sessions` row references this file id (without bumping `attempts`).
+    pub wait_for_playback_file_id: Option<String>,
 }
 
 #[cfg(unix)]
@@ -216,6 +219,19 @@ impl Store {
         self.with_library_write(|db| db.record_file_deletion_failure(entry, now, error))
     }
 
+    /// Postpone a deferred deletion waiting for an active local playback session
+    /// to finish, without incrementing `attempts` or setting `last_error`.
+    pub fn defer_file_deletion_for_playback(
+        &self,
+        entry: &QueuedFileDeletion,
+        now: i64,
+        retry_after_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.with_library_write(|db| {
+            db.defer_file_deletion_for_playback(entry, now, retry_after_secs)
+        })
+    }
+
     /// Complete only this generation, atomically removing its file facts and intent.
     /// Returns the deleted `LedgerId` only when the matching file row was removed.
     /// The persisted key keeps recovery independent of the current root registry.
@@ -229,4 +245,4 @@ impl Store {
 
 #[path = "pending_file_deletions/connection.rs"]
 mod connection;
-pub(crate) use connection::EnqueueFileDeletion;
+pub(crate) use connection::{EnqueueFileDeletion, enqueue_deferred_strm_local_deletion_in_tx};

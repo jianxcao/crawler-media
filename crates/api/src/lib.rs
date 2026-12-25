@@ -91,6 +91,7 @@ mod similar_reads;
 pub mod site_maintenance;
 pub mod storage_operations;
 pub mod store;
+pub mod strm_transition;
 pub mod theintrodb;
 pub mod theintrodb_lookup;
 pub mod ui;

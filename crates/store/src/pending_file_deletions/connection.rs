@@ -1,7 +1,7 @@
 //! SQL on one explicitly borrowed database connection.
 use super::*;
 
-const QUEUED_DELETION_COLS: &str = "path, file_id, library_id, file_size, file_inode, path_key, deletion_id, scope, file_device, file_mtime_ns, require_target_path, require_target_size, require_target_device, require_target_inode, require_target_mtime_ns, companion_file_id";
+const QUEUED_DELETION_COLS: &str = "path, file_id, library_id, file_size, file_inode, path_key, deletion_id, scope, file_device, file_mtime_ns, require_target_path, require_target_size, require_target_device, require_target_inode, require_target_mtime_ns, companion_file_id, wait_for_playback_file_id";
 
 fn read_queued_deletion(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedFileDeletion> {
     let scope_raw: String = row.get(7)?;
@@ -36,6 +36,7 @@ fn read_queued_deletion(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedFileD
         file_mtime_ns: row.get(9)?,
         require_target,
         companion_file_id: row.get(15)?,
+        wait_for_playback_file_id: row.get(16)?,
     })
 }
 
@@ -53,6 +54,47 @@ pub(crate) struct EnqueueFileDeletion<'a> {
         &'a crate::library_write::SidecarSourceIdentity,
     )>,
     pub companion_file_id: Option<&'a str>,
+    pub wait_for_playback_file_id: Option<&'a str>,
+}
+
+/// Enqueue an exact-path deletion inside an existing Library write transaction
+/// for a local file whose ledger row has just transitioned to `.strm` while a
+/// local playback session is still active. `file_id` stays `NULL` because the
+/// row now points at `.strm`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
+    tx: &rusqlite::Connection,
+    path: &std::path::Path,
+    library_id: domain::LibraryId,
+    wait_for_playback_file_id: domain::LedgerId,
+    size_bytes: u64,
+    device: u64,
+    inode: u64,
+    mtime_ns: i64,
+) -> Result<(), StoreError> {
+    let path_str = path.to_string_lossy();
+    tx.execute(
+        "INSERT INTO pending_file_deletions (
+            path, path_key, deletion_id, reason, scope,
+            file_id, library_id,
+            file_size, file_device, file_inode, file_mtime_ns,
+            wait_for_playback_file_id
+         )
+         VALUES (?1, norm_path_key(?1), ?2, 'strm_transition_local_copy', 'exact_path',
+                 NULL, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT DO NOTHING",
+        params![
+            path_str,
+            uuid::Uuid::new_v4().to_string(),
+            library_id.to_string(),
+            size_bytes as i64,
+            device as i64,
+            inode as i64,
+            mtime_ns,
+            wait_for_playback_file_id.to_string(),
+        ],
+    )?;
+    Ok(())
 }
 
 impl crate::LibraryConnection<'_> {
@@ -137,6 +179,7 @@ impl crate::LibraryConnection<'_> {
             owner: None,
             require_target: None,
             companion_file_id: None,
+            wait_for_playback_file_id: None,
         })
     }
 
@@ -218,9 +261,9 @@ impl crate::LibraryConnection<'_> {
                 file_size, file_device, file_inode, file_mtime_ns,
                 require_target_path, require_target_size, require_target_device,
                 require_target_inode, require_target_mtime_ns, companion_file_id,
-                deletion_id
+                wait_for_playback_file_id, deletion_id
              )
-             VALUES (?1, norm_path_key(?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             VALUES (?1, norm_path_key(?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT DO NOTHING",
             params![
                 req.path,
@@ -238,6 +281,7 @@ impl crate::LibraryConnection<'_> {
                 req_ino,
                 req_mtime,
                 req.companion_file_id,
+                req.wait_for_playback_file_id,
                 uuid::Uuid::new_v4().to_string(),
             ],
         )?;
@@ -408,6 +452,25 @@ impl crate::LibraryConnection<'_> {
                  last_error = ?4
              WHERE path_key = ?1 AND deletion_id = ?2",
             params![entry.path_key, entry.deletion_id, now, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn defer_file_deletion_for_playback(
+        &self,
+        entry: &QueuedFileDeletion,
+        now: i64,
+        retry_after_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.library.execute(
+            "UPDATE pending_file_deletions
+             SET next_retry_at = ?3
+             WHERE path_key = ?1 AND deletion_id = ?2",
+            params![
+                entry.path_key,
+                entry.deletion_id,
+                now.saturating_add(retry_after_secs.max(1)),
+            ],
         )?;
         Ok(())
     }

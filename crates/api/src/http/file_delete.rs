@@ -244,6 +244,14 @@ fn process_queued_deletion(
     if store.due_file_deletion_intent(entry, now)?.as_ref() != Some(entry) {
         return Ok(None);
     }
+    if let Some(wait_fid) = entry.wait_for_playback_file_id.as_deref() {
+        let fid = wait_fid.parse::<domain::LedgerId>()?;
+        if store.has_active_local_playback_session(fid)? {
+            tracing::debug!(path = %path, file_id = %fid, "活跃本地播放仍在使用旧文件，延后清理");
+            store.defer_file_deletion_for_playback(entry, now, 30)?;
+            return Ok(None);
+        }
+    }
     match queued_path_was_reused(store, entry) {
         Ok(DeletionReuseCheck::Reused) => {
             abandon_queued_deletion(store, entry)?;

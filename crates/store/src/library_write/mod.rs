@@ -24,9 +24,11 @@ mod rename_record;
 pub mod rename_sidecars;
 mod root_ownership;
 pub mod source;
+pub mod strm_transition;
 pub mod transfer;
 
 pub use artwork::*;
+pub use strm_transition::{DeferredLocalDeletion, StrmTransitionLookup, StrmTransitionResult};
 
 #[cfg(feature = "test-support")]
 pub use publish::PublishStats;

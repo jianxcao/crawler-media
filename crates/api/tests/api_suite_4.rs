@@ -115,6 +115,8 @@ mod site_maintenance_eof_challenge;
 mod source_observation_liveness;
 #[path = "storage_subscription_runtime.rs"]
 mod storage_subscription_runtime;
+#[path = "strm_transition.rs"]
+mod strm_transition;
 #[path = "studio_brands_contract.rs"]
 mod studio_brands_contract;
 #[path = "subscribe_search_keywords.rs"]

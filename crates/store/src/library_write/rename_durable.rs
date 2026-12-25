@@ -298,6 +298,7 @@ impl Store {
                     owner: Some(request.from_library_id),
                     require_target: Some((&leftover.target_path, &leftover.target_identity)),
                     companion_file_id: Some(&file_id),
+                    wait_for_playback_file_id: None,
                 })
             }) {
                 tracing::error!(rename_id, path = %path.display(), %error,

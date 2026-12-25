@@ -503,7 +503,8 @@ CREATE TABLE pending_file_deletions (
  require_target_device INTEGER,
  require_target_inode INTEGER,
  require_target_mtime_ns INTEGER,
- companion_file_id TEXT
+ companion_file_id TEXT,
+ wait_for_playback_file_id TEXT
 );
 CREATE UNIQUE INDEX pending_deletions_path_key ON pending_file_deletions(path_key);
 CREATE INDEX pending_deletions_library ON pending_file_deletions(library_id,path_key);

@@ -107,6 +107,8 @@ mod schema_redundant_indexes;
 mod source_probe_obligation;
 #[path = "storage_unused_fields.rs"]
 mod storage_unused_fields;
+#[path = "strm_transition.rs"]
+mod strm_transition;
 #[path = "subscribe_compensation.rs"]
 mod subscribe_compensation;
 #[path = "subscribe_timestamps.rs"]
