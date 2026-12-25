@@ -9,8 +9,9 @@
 - [AGENTS.md](<../../AGENTS.md>) —— 工作范围、测试 seam、Rust 体积限制
 - 存储架构：[ADR-0008](../adr/0008-sqlite-system-of-record.md)、[存储性能设计](../design/storage-performance.md)、[数据库字典](../database/README.md)。
 - 探测、身份与标记：[远程媒体探测](../design/remote-media-probing.md)、[元数据身份复核](../design/metadata-identity-review.md)、[片头片尾与章节图像设计](../design/marker-optimization.md)。
+- 插件与通知中枢：[ADR-0013](../adr/0013-wasm-plugin-runtime.md)、[插件方案总览](../plugins/README.md)、[通知与消息中枢设计](../design/notification-and-messaging.md)。
 - 协议与 API 契约：[自有 API](../api-contracts/self.md)、[Jellyfin API](../api-contracts/jellyfin.md)、[探测设置](../api-contracts/probe-settings.md)。
-- 验证方法：[存储性能测试](../testing/storage-performance.md)、[系统回归](../testing/system-regression-cases.md)。
+- 验证方法：[E2E 操作手册](../testing/e2e-runbook.md)、[存储性能测试](../testing/storage-performance.md)、[系统回归](../testing/system-regression-cases.md)。
 
 若这些文件中有任何不存在，**静默继续**。不要标记其缺失；不要主动建议创建它们。`/domain-modeling` skill（经 `/grill-with-docs` 与 `/improve-codebase-architecture` 触达）在术语或决策实际被解析时才惰性创建它们。
 
@@ -26,8 +27,11 @@
 ├── docs/api-contracts/
 ├── docs/database/
 ├── docs/design/
+├── docs/plugins/
 ├── docs/testing/
 ├── crates/
+├── sdk/
+├── tools/plugin/
 └── web/
 ```
 

@@ -16,14 +16,16 @@ crawler-media：自托管媒体抓取/订阅/入库/播放服务。Rust workspac
 | `downloader` | qBittorrent 等下载器适配 |
 | `library` | Library 账本、扫描、文件 → Media 识别（ADR-0001） |
 | `subscribe` / `filter` / `release` | 订阅轮次、过滤原子、Release 解析 |
-| `hooks` | 进程内 Hook 总线与编译期第一方插件（ADR-0002，非插件运行时） |
+| `hooks` | 进程内 Hook 总线、策略预算与错误脱敏（ADR-0002 / ADR-0013） |
+| `net-guard` | 插件与种子拉取的 SSRF / IP 绑定 / 重定向凭据剥离网络守卫 |
+| `plugin-api` / `plugin-package` / `plugin-host` | WIT 插件 ABI、`.cmplugin` 包完整性校验、Wasmtime Component 沙箱运行时（ADR-0013；开发者 CLI 在独立包 `tools/plugin`） |
 | `jobs` | 任务队列（ADR-0009） |
 | `marker` | 媒体信息/标记读取；`marker::media_read` 远程读闸门 |
 | `playback` / `media-server` | 播放会话；Jellyfin/Emby 兼容协议层（ADR-0005） |
 | `cover-generator` | 库封面生成 |
 | `api` | axum HTTP 服务，组装以上所有 crate |
 
-依赖方向以各 crate 的 `Cargo.toml` 为准；禁止其他 crate 依赖 `api`。`domain` 是无 IO 的基础类型层；`store` 使用 `domain`、`downloader`、`library`、`marker`、`media`，`library` 使用 `domain`、`release`、`marker`，`subscribe` 组装 `domain`、`downloader`、`filter`、`hooks`、`library`、`release`；不能把现有依赖图简化为只依赖 `domain`/`store`。
+依赖方向以各 crate 的 `Cargo.toml` 为准；禁止其他 crate 依赖 `api`。`domain` 是无 IO 的基础类型层；`store` 使用 `domain`、`downloader`、`library`、`marker`、`media`，`library` 使用 `domain`、`release`、`marker`，`subscribe` 组装 `domain`、`downloader`、`filter`、`hooks`、`library`、`plugin-api`、`release`；不能把现有依赖图简化为只依赖 `domain`/`store`。
 
 ### 前端（`web/`）
 Vite + React + TS，pnpm。`web/src/main.tsx` 入口，`web/app/` 路由页面，`web/components/` 组件，`web/lib/` 逻辑，`web/lib/api/*` API 客户端，`web/test/` 测试（`node --test`）。dev server :3334，`vite.config.ts` 把 `/api`（及兼容保留的 `/posters`）代理到后端 :18765，并启用 Host 校验（局域网域名经 `CM_DEV_ALLOWED_HOSTS` 放行）—— 前端始终同源调用 `/api/v1`（含公开图片路径），不要写死后端地址。
@@ -51,6 +53,7 @@ Vite + React + TS，pnpm。`web/src/main.tsx` 入口，`web/app/` 路由页面�
 6. **Git**：只在当前分支提交；绝不 push `main`，绝不 force push，未经询问不开 PR。不要提交 `docs/test-reports/`、`.e2e/`，不要夹带无关改动。
 7. **静态图片端点不鉴权**：`/api/v1` 下的 `/posters/*`、`/fanart/*`、`/stills/*`、`/chapters/*`、`/libraries/{id}/cover`、`/media/{id}/poster`、`/images/proxy` 必须留在 `public_routes`（`<img>` 不带 `Authorization`）。由于 `public_routes` 不挂载 `auth::authenticate` 中间件，需要可选用户上下文时需同时结合 `Option<axum::Extension<Option<domain::UserId>>>` 与 `HeaderMap` Bearer 解析（见 `http/library_artwork/images.rs`）。Jellyfin 视频流按 Jellyfin 协议鉴权。
 8. **Issue**：除非用户明确要求，不创建/评论/关闭 GitHub issue。只做用户当前请求，不扩散。
+9. **插件不使用密钥**（[ADR-0013](docs/adr/0013-wasm-plugin-runtime.md#插件不使用密钥)）：删除插件包和仓库的签名、验签、公私钥及信任库，删除插件配置 secrets 和端点委托密钥。残留实现、接口、存储、CLI、界面、示例和测试都要清理，不做兼容，不把缺少密钥功能列为缺陷。保留包与资产 SHA-256 校验、管理员鉴权、按包授权 UI、权限检查及宿主管理的 Site 凭据隔离。
 
 ## 资源规则（Mac mini，磁盘/CPU 紧张）
 
@@ -97,8 +100,8 @@ python3 scripts/with-build-lock.py pnpm --dir web build
 
 ## Rust 规范
 
-- 文件/函数尺寸硬限制：`.rs` 软 200 / 硬 800 行；生产函数软 60 / 硬 120；测试函数软 80 / 硬 120；`lib.rs` 只放模块树与 re-export。按职责拆，不为凑行数拆。检查：
-  `{ git ls-files 'crates/**/*.rs'; git ls-files --others --exclude-standard 'crates/**/*.rs'; } | sort -u | xargs wc -l | awk '$1>800 && $2!="total"'`
+- 文件/函数尺寸硬限制：生产 `.rs` 软 200 / 硬 800 行，生产函数软 60 / 硬 120；测试 `.rs`（`crates/*/tests/**/*.rs`、`*_tests.rs`、`*/tests.rs`、`*/tests/**/*.rs`）硬 3000 行，测试函数不强卡行数（建议抽取公共 fixture helper）；`lib.rs` 只放模块树与 re-export。按职责拆，不为凑行数拆。检查：
+  `{ git ls-files 'crates/**/*.rs'; git ls-files --others --exclude-standard 'crates/**/*.rs'; } | sort -u | xargs wc -l | awk '$2=="total"{next} $2~/(\/tests\/|_tests\.rs$|\/tests\.rs$)/{if($1>3000) print "TEST>3000:",$0; next} $1>800{print "PROD>800:",$0}'`
 - 一个模块一个变更理由；public API 最小化，parse/SQL/HTTP 映射保持私有。
 - 错误用 `thiserror`；IO/parse 路径禁止 `unwrap`/`expect`（测试除外）；`unsafe` 必须附注释。
 - 版本继承 `workspace.package` / `workspace.dependencies`。

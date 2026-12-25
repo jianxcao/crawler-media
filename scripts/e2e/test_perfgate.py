@@ -581,7 +581,7 @@ class ColdConnectionTests(unittest.TestCase):
         def login(base, username, password, jellyfin=False):
             return Client(base, token='fixture', jellyfin=jellyfin), 'user'
 
-        with tempfile.TemporaryDirectory(dir='/tmp/crawler-storage-fixes') as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = {'libraries': {'movie': 'movie', 'tv': 'tv'},
                         'movies': [{'media_item_id': 'movie'}] * 501,

@@ -74,7 +74,7 @@ class OracleCliTests(unittest.TestCase):
         with sqlite3.connect(data / 'app.db') as db:
             db.executescript(ddl(layout, 'app'))
             db.execute('PRAGMA application_id=1129139248')
-            db.execute('PRAGMA user_version=1')
+            db.execute('PRAGMA user_version=' + ('1' if layout == 'old' else '2'))
             db.executemany('INSERT INTO users(id,login,enabled,role) VALUES(?,?,1,?)',
                            [(ids['alice'], 'alice', 'member'), (ids['bob'], 'bob', 'member'),
                             (ids['admin'], 'admin', 'admin')])
@@ -82,12 +82,12 @@ class OracleCliTests(unittest.TestCase):
         with sqlite3.connect(data / 'library.db') as db:
             db.executescript(ddl(layout, 'library'))
             db.execute('PRAGMA application_id=1129139249')
-            db.execute('PRAGMA user_version=' + ('1' if layout == 'old' else '2'))
+            db.execute('PRAGMA user_version=' + ('1' if layout == 'old' else '8'))
             for name, kind, access, members in (
                     ('m1', 'movie', 'everyone', []), ('m2', 'movie', 'selected', [ids['alice']]),
                     ('tv', 'tv', 'everyone', []), ('video', 'video', 'selected', [ids['alice']])):
-                db.execute('INSERT INTO libraries(library_id,kind,name,access_mode,member_ids_json) VALUES(?,?,?,?,?)',
-                           (ids[name], kind, name, access, json.dumps(members)))
+                db.execute('INSERT INTO libraries(library_id,kind,name,access_mode,member_ids_json,display_locale) VALUES(?,?,?,?,?,?)',
+                           (ids[name], kind, name, access, json.dumps(members), 'zh-CN'))
                 db.execute('INSERT INTO library_roots(root_id,library_id,path_key,display_path) VALUES(?,?,?,?)',
                            ('root-' + name, ids[name], '/' + name, '/' + name))
             for name, kind in (('movie', 'movie'), ('series', 'tv'), ('clip', 'video'), ('pending', 'movie')):
@@ -607,7 +607,7 @@ class OracleCliTests(unittest.TestCase):
         self.reseal(stage, baseline, path, manifest)
         self.rejected(self.invoke(baseline, path, stage / 'schema.json'))
         with sqlite3.connect(baseline / 'data' / 'library.db') as db:
-            db.execute('PRAGMA user_version=2')
+            db.execute('PRAGMA user_version=8')
             db.execute("UPDATE libraries SET lifecycle_state='frozen' WHERE library_id=?", (ids['tv'],))
         self.reseal(stage, baseline, path, manifest)
         out = stage / 'frozen.json'

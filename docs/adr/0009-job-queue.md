@@ -10,21 +10,22 @@ MoviePilot 拆分：APScheduler 进程内任务（`subscribe_search`、`transfer
 
 Store 四文件之外的队列文件：`{data}/jobs.db`。它不是可随意清空的 cache：清空会丢用户修改的 def 策略／开关／周期、queued/running 工作、重试和历史。当前 Media/别名、Library 文件与 Playback 在 `library.db`，Metadata source HTTP 响应在 `cache.db`，Subscribe 在 `subscribe.db`，实例配置在 `app.db`（`crates/store/src/open.rs`、`schema/v1/*.sql`；[ADR-0008](<0008-sqlite-system-of-record.md>)）。终态历史可按明确的 latest/tie 保护规则分批删；不得据“不丢 Media 身份”推断整个 `jobs.db` 可丢。
 
-两张核心表（下面是字段摘要，不是完整 DDL；另有 `retention_cursors`、`job_change_state`、`subscribe_config_receipts`、`subscribe_lifecycle_fences` 与变更 triggers，见 `crates/jobs/src/schema.sql`、`store.rs`、`retention_cursor.rs`、`change_state.rs`）：
+两张核心表（下面是字段摘要，不是完整 DDL；另有 `retention_cursors`、`job_change_state`、`subscribe_config_receipts`、`subscribe_lifecycle_fences`、`plugin_operation_receipts`、`plugin_task_fences` 与变更 triggers，见 `crates/jobs/src/schema.sql`、`store.rs`、`retention_cursor.rs`、`change_state.rs`、`plugin_operations.rs`、`plugin_tasks.rs`）：
 
 ```
 job_defs (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,            -- subscribe_search | subscribe_rss | transfer
-                                 -- | scrape | check_in | catalog_refresh | watch_intake
-                                 -- | discover_refresh | browser_reconcile | 维护类
+                                 -- | scrape | catalog_refresh | watch_intake
+                                 -- | discover_refresh | browser_reconcile
+                                 -- | plugin_task | plugin_command | plugin_reconcile | 维护类
   scope_key TEXT NOT NULL,       -- 与 kind 构成唯一结构化身份
   name TEXT NOT NULL,
   enabled INTEGER NOT NULL,
   schedule TEXT,                 -- null = 仅按需；现行仅 interval:<secs>，未实现 cron
-  payload TEXT NOT NULL,         -- JSON: subscribe_id, media_id, 维护策略等
+  payload TEXT NOT NULL,         -- JSON: subscribe_id, media_id, 插件任务绑定或维护策略等
   timeout_secs INTEGER,
-  concurrency_key TEXT           -- 可选互斥，如 subscribe:<id>、catalog:<id>、check_in
+  concurrency_key TEXT           -- 可选互斥，如 subscribe:<id>、catalog_refresh、plugin:<id>:<task>
 )
 
 jobs (
@@ -66,10 +67,12 @@ WAL。进程内通过Queue mutex串行访问 writer 连接，**不是专用单�
 | `transfer` | `{}`（runner 不读 payload） | 轮询已完成文件、**Naming template**、ledger |
 | `scrape` | `{}`（runner 不读 payload） | `watch_scrape::run(&state)` |
 | `watch_intake` | `{}`（runner 不读 payload） | `watch_intake::run(&state)` |
-| `check_in` | `{}`（Global） | 遍历启用 **Site** 执行 Check-in **Plugin** 与 boost 检查 |
-| `catalog_refresh` | `media_id`（`Media` 作用域） | TMDB（等）经 `cache.db` 的来源表缓存，更新 Media/采用元数据 |
+| `catalog_refresh` | `{}`（Global）或 `media_id`（一次性 `Media` 作用域） | 全局定时强刷近期入库、活跃未完结 TV 与活跃订阅（覆盖元数据/分集/未锁定海报/NFO，失败即放弃）；创建订阅时另入队一条无 def 一次性单条目刷新 |
 | `discover_refresh` | `{}`（Global） | `discover_refresh::run(&state)` 每日预热发现页榜单 |
 | `browser_reconcile` | `{}`（Global 按需） | 受管 Obscura 安装与进程对账（ADR-0007） |
+| `plugin_task` | 插件任务绑定参数 | 执行插件声明的周期或手动任务（如签到 `cm.checkin`、刷流 `cm.boost`；ADR-0013） |
+| `plugin_command` | `operation_id` 等命令参数 | 执行插件提交的宿主异步业务命令（ADR-0013） |
+| `plugin_reconcile` | 对账目标参数 | 插件不确定副作用与生命周期跨库对账恢复（ADR-0013） |
 
 `subscribe_search` 将 Torrent 加入 Downloader 后结束；独立的 `transfer` Job 读取已完成文件并发布 Library 文件事实。两个阶段各自持久化状态与结果。
 
@@ -82,8 +85,9 @@ WAL。进程内通过Queue mutex串行访问 writer 连接，**不是专用单�
 - 每个 active **Subscribe** 一个 `subscribe_search`，默认间隔 30 分钟（search **Fetch mode** 或 both，最小 5 分钟）。
 - 实例级 `subscribe_rss`（10 分钟）、`scrape`（10 分钟）。
 - 实例级 `transfer`（30 秒）、`watch_intake`（30 秒）。
-- 实例级 `check_in`（24 小时，`concurrency_key=check_in`）、`discover_refresh`（24 小时，`concurrency_key=discover_refresh`）。
-- 每个被 **Subscribe** 指向的 **Media** 一个 `catalog_refresh`，间隔 24 小时（`concurrency_key=catalog:<id>`）。
+- 实例级 `discover_refresh`（24 小时，`concurrency_key=discover_refresh`）。
+- 实例级 `catalog_refresh`（默认 24 小时，由 `metadata.scrape` 的 `recent_refresh_*` 开关/间隔/天数配置同步，`concurrency_key=catalog_refresh`）；创建 **Subscribe** 时另入队一条无 def 的一次性 `media:<id>` 刷新任务（启动时自动清理遗留的条目级 `catalog_refresh` 定义）。
+- 已启用插件的定时任务由 `app.db.plugin_task_bindings` 按单调代次投影为 `plugin_task` 定义（经 `jobs.db.plugin_task_fences` 防乱序复活），不再使用全局硬编码 `check_in` 定义。
 
 Subscribe 创建及影响搜索策略的更新在 subscribe.db 保存 generation、lifecycle epoch、revision 和待同步意图；jobs.db 在自身事务应用配置及 receipt，再按 generation/revision 确认。已应用 revision 的重放不覆盖后续手动 Jobs 编辑。删除在 Subscribe 事务记录清理意图，按 incarnation 关闭 lifecycle fence，删除该身份定义及子任务，包括 defless 历史；恢复按窗口重试。旧 epoch 或已关闭 incarnation 的迟到投递不能覆盖新 incarnation。新 incarnation 投递前可短暂看到旧配置；runner 重读当前 Subscribe，Library 引用安全不依赖 Jobs 投影。孤儿 definition-backed Search 禁用定义并允许正在运行的 Job 完成。跨库提交不是原子事务。
 
@@ -98,4 +102,4 @@ runner 在批/库边界检查禁用、取消、停机；配置 CAS 同事务保�
 - APScheduler / cron 守护进程 / 额外进程。
 - 每文件 transfer 子任务（MoviePilot 的 `task` vs `job`）。一个 `transfer` Job 处理 Downloader 自上次运行以来完成的任何内容；ledger 行是每文件记录。
 - 把 Indexer 或 Downloader *作为* Job kind 内嵌。它们保持模块。Job 只做编排。
-- Job kind 的插件市场。只有第一方 kind，与 **Plugins** 相同（ADR-0002）。
+- 任意第三方自定义 `JobKind`。固定使用宿主内置类型（插件任务与异步命令统一投影到 `plugin_task` / `plugin_command` / `plugin_reconcile`，见 [ADR-0013](0013-wasm-plugin-runtime.md)）。

@@ -6,7 +6,7 @@
 
 唯一生产 DDL 的文件身份为 `application_id=1129139249`、`user_version=8`。本库保存权威事实，不可按缓存清空。
 
-结构为 **66张业务表（含1张FTS5虚拟表）、686字段、125个显式命名索引、45组FK、137个CHECK、0生产触发器**，不计SQLite自动索引、FTS5的4张内部影子表及虚拟表隐藏列；686字段按 `PRAGMA table_info` 统计（另含 `library_files.parent_dir_key` 1个 `VIRTUAL` 生成列，非隐藏声明列共687）。影子表另有10字段，物理表总数为70、物理 `table_info` 字段696（含虚拟生成列为697）。字段以[生产DDL](../../crates/store/src/schema/v1/library.sql)为准，复核方法见[数据库总览](README.md#结构复核方法)。
+结构为 **78张业务表（含1张FTS5虚拟表）、781字段、143个显式命名索引、50组FK、190个CHECK、0生产触发器**，不计SQLite自动索引、FTS5的4张内部影子表及虚拟表隐藏列；781字段按 `PRAGMA table_info` 统计（另含 `library_files.parent_dir_key` 1个 `VIRTUAL` 生成列，非隐藏声明列共782）。影子表另有10字段，物理表总数为82、物理 `table_info` 字段791（含虚拟生成列为792）。字段以[生产DDL](../../crates/store/src/schema/v1/library.sql)为准，复核方法见[数据库总览](README.md#结构复核方法)。
 
 Subscribe retention 是孤儿 Media 保留权威；创建、释放、补偿和合并通过 generation fence 及持久阶段跨库恢复，Collection 删除及 orphan 候选按窗口处理。关闭的 fence 和终态记录可能累积。`collections.created_at` 和 `collection_items.added_at` 为 INTEGER 毫秒；集合 cursor 按 `(sort_order, added_at, media_id)` 排序并严格使用数值时间。`items_roster_stats` / `files_roster_stats` 覆盖索引减少回表，精确聚合仍随目标库大小线性增长。
 
@@ -46,7 +46,10 @@ Subscribe retention 是孤儿 Media 保留权威；创建、释放、补偿和�
 - [collections](#collections) — 7 字段；公共系列或用户私有 Collection 定义；可见性与 owner 组合有 CHECK，deleting 控制删除阶段。
 - [subscribe_retention](#subscribe_retention)、[subscribe_retention_fences](#subscribe_retention_fences)、[subscribe_compensation_receipts](#subscribe_compensation_receipts)、[pending_orphan_media](#pending_orphan_media)、[reference_recovery_cursors](#reference_recovery_cursors) — Subscribe 引用、补偿与孤儿恢复。
 - [file_details](#file_details) — 11 字段；同源版本的冷探测详情；随文件级联删除，不等于可随意清空的浏览缓存。
-- [file_probe_obligations](#file_probe_obligations) — 3 字段；随文件登记的持久探测义务；文件删除级联移除。
+- [file_probe_obligations](#file_probe_obligations) — 4 字段；随文件登记的持久探测义务与声纹取消标记；文件删除级联移除。
+- [auto_fingerprint_obligations](#auto_fingerprint_obligations) — 5 字段；自动声纹入队义务与重试计划。
+- [auto_fingerprint_backfills](#auto_fingerprint_backfills) — 4 字段；按 Library 推进自动声纹补齐的持久游标。
+- [auto_fingerprint_backfill_exclusions](#auto_fingerprint_backfill_exclusions) — 2 字段；自动声纹补齐已显式排除的文件集合。
 - [fingerprint_attempts](#fingerprint_attempts) — 12 字段；采样尝试、阶段、错误与工作指标；按作业/文件查询。
 - [fingerprint_cache](#fingerprint_cache) — 8 字段；每物理文件当前指纹缓存及算法/时长参数。
 - [fingerprint_model_members](#fingerprint_model_members) — 4 字段；模型到样本/物理文件源版本的成员；仅 model_id 声明 FK。
@@ -78,10 +81,10 @@ Subscribe retention 是孤儿 Media 保留权威；创建、释放、补偿和�
 - [playback_session_ids](#playback_session_ids) — 17 字段；签发会话的逻辑目标、物理源、生命周期、generation 与已提交事件序号。`Store::commit_playback_event` 写入前校验 `(user, device, session)` 的 generation/目标单元/文件版本/source_version 与库 `lifecycle_state`+`config_revision`+ACL，不匹配或序号不递增一律 `IgnoredStale` 不落事实；`pending` 会话的首个 progress 视为 Start 原子激活；`Stop` 只关闭上报会话并归档一条 play log，重复 Stop 因会话已 `closed` 而幂等。
 - [playback_sessions](#playback_sessions) — 31 字段；每用户/设备活动会话及源绑定、事件顺序、传输/观看统计。
 - [playback_units](#playback_units) — 20字段；用户逻辑观看/收藏事实及源绑定恢复包，不FK到物理文件。未完成 Progress 保留既有 played 断言；达到已知源时长90%阈值写 true 及毫秒断言时钟，人工 mark/unmark 写显式 true/false。目标按最新时钟、同时间 episode>season>whole 决议；effective assertion 与协议 SQL 使用同一规则。分集按请求单元/必要祖先分窗读取，在同一快照内归约。清历史在同一 `library.db` 事务内清恢复与断言、播放日志和 QoE 指标（favorite 保留），并在 `app.db` 同步继续观看隐藏状态（`library.db` 写入失败时补偿回滚）。
-- [probe_job_units](#probe_job_units) — 15 字段；Probe 文件单元、阶段与输出；活动单元/派发索引控制工作窗口。
-- [probe_jobs](#probe_jobs) — 17 字段；专用 Probe 作业与单元计数、阶段策略和历史；不同于 jobs.db 的通用 Job。
+- [probe_job_units](#probe_job_units) — 18 字段；Probe 文件单元、源版本围栏、参考音轨与阶段输出；活动单元/派发索引控制工作窗口。
+- [probe_jobs](#probe_jobs) — 19 字段；专用 Probe 作业与单元计数、阶段策略、显式重试标记和历史；不同于 jobs.db 的通用 Job。
 - [probe_season_comparison_history](#probe_season_comparison_history) — 4 字段；每 Media/季最近比较摘要与发布时间，不是完整历史集合。
-- [probe_stage_state](#probe_stage_state) — 11 字段；每文件/上下文/阶段的退避、错误与活动作业状态。
+- [probe_stage_state](#probe_stage_state) — 14 字段；每文件/上下文/阶段的退避、认领令牌、声纹独立重试目标与活动作业状态。
 - [scan_operations](#scan_operations) — 11 字段；扫描作用域、generation、全量/定向意图与恢复报告。
 - [scan_seen](#scan_seen) — 6 字段；当前扫描 operation 已确认处理的路径版本；与源观察、物理 FileVersion 不是同一语义。
 - [scrape_sidecars](#scrape_sidecars) — 4 字段；文件的 NFO/图片 sidecar 路径与规范键；登记不等于导出 provenance 合同已完成。
@@ -99,6 +102,18 @@ Subscribe retention 是孤儿 Media 保留权威；创建、释放、补偿和�
 - [protocol_entity_overlap_rebuild](#protocol_entity_overlap_rebuild) — 5 字段；协议实体投影/重建状态。
 
 - [user_library_continue_units](#user_library_continue_units) — 7 字段；协议实体投影/重建状态。
+
+- [plugin_event_entity_sequences](#plugin_event_entity_sequences) — 3 字段；实体单调事件序列号表。
+
+- [plugin_event_outbox](#plugin_event_outbox) — 18 字段；Library 域事件事务性 outbox（如 `transfer.completed`）。
+
+- [plugin_event_deliveries](#plugin_event_deliveries) — 18 字段；每插件投递状态、租约、重试与 dead-letter 回执。
+- [pending_subscribe_coverage_reviews](#pending_subscribe_coverage_reviews) — 11 个字段；文件变更触发的跨库订阅覆盖复核队列。
+- [pending_default_library_reviews](#pending_default_library_reviews) — 5 个字段；默认 Library 切换后的订阅归属复核游标。
+- [default_library_review_retries](#default_library_review_retries) — 4 个字段；默认 Library 复核单订阅重试队列。
+- [pending_root_ownership_reviews](#pending_root_ownership_reviews) — 6 个字段；Library 根归属变更后的跨库复核游标。
+- [root_ownership_review_retries](#root_ownership_review_retries) — 5 个字段；根归属复核单订阅重试队列。
+- [pending_path_registration_reviews](#pending_path_registration_reviews) — 5 个字段；路径登记变更后的跨库覆盖复核记录。
 
 ## chapter_frame_tasks
 
@@ -239,14 +254,15 @@ CREATE TABLE file_details (
 
 | 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
 |---|---|---:|---|---|---|
-| `file_id` | `TEXT` | 1 | 是 | 无 | 见本表生产定义。 |
-| `created_at_ms` | `INTEGER` | — | 是 | 无 | 见本表生产定义。 |
-| `reason` | `TEXT` | — | 是 | 无 | 见本表生产定义。 |
+| `file_id` | `TEXT` | 1 | 是 | 无 | 外键引用 `library_files(file_id) ON DELETE CASCADE`。 |
+| `created_at_ms` | `INTEGER` | — | 是 | 无 | 义务登记时间（Unix 毫秒）。 |
+| `reason` | `TEXT` | — | 是 | 无 | 触发原因标签。 |
+| `fingerprint_cancelled` | `INTEGER` | — | 是 | `0` | CHECK `0/1`；是否已按作用域取消该文件的后续自动声纹派发。 |
 
 **生产表定义**
 
 ```sql
-CREATE TABLE file_probe_obligations (file_id TEXT PRIMARY KEY NOT NULL REFERENCES library_files(file_id) ON DELETE CASCADE,created_at_ms INTEGER NOT NULL,reason TEXT NOT NULL);
+CREATE TABLE file_probe_obligations (file_id TEXT PRIMARY KEY NOT NULL REFERENCES library_files(file_id) ON DELETE CASCADE,created_at_ms INTEGER NOT NULL,reason TEXT NOT NULL,fingerprint_cancelled INTEGER NOT NULL DEFAULT 0 CHECK(fingerprint_cancelled IN (0,1)));
 ```
 
 **显式命名索引**
@@ -1697,9 +1713,12 @@ Probe 文件单元、阶段与输出；活动单元/派发索引控制工作窗�
 | `error` | `TEXT` | — | 否 | 无 | 见本表生产定义。 |
 | `reuse_media_info_cache` | `INTEGER` | — | 是 | `0` | 见本表生产定义。 |
 | `stage` | `TEXT` | — | 是 | `'metadata'` | 见本表生产定义。 |
+| `file_revision` | `INTEGER` | — | 否 | 无 | 派发绑定的 `library_files.file_revision`。 |
+| `source_version` | `TEXT` | — | 否 | 无 | 派发绑定的 `library_files.source_version`。 |
 | `sampling_plan_json` | `TEXT` | — | 否 | 无 | 见本表生产定义。 |
 | `detection_outcome_json` | `TEXT` | — | 否 | 无 | 见本表生产定义。 |
 | `analysis_context_json` | `TEXT` | — | 否 | 无 | 固定政策、源、覆盖及语义证据身份。 |
+| `reference_audio_json` | `TEXT` | — | 否 | 无 | 参考音轨身份与参数快照（`json_valid`）。 |
 | `analysis_claim_token` | `TEXT` | — | 否 | 无 | 当前 Analysis 领取令牌。 |
 | `analysis_refresh_json` | `TEXT` | — | 否 | 无 | wanted-reference 与未完 keyset 游标。 |
 
@@ -1710,8 +1729,10 @@ CREATE TABLE probe_job_units (
  job_id TEXT NOT NULL REFERENCES probe_jobs(id) ON DELETE CASCADE,file_id TEXT NOT NULL,kind TEXT NOT NULL,
  force_fingerprint INTEGER NOT NULL DEFAULT 0,reuse_fingerprint_cache INTEGER NOT NULL DEFAULT 0,overwrite_markers INTEGER NOT NULL DEFAULT 0,
  status TEXT NOT NULL,error TEXT,reuse_media_info_cache INTEGER NOT NULL DEFAULT 0,stage TEXT NOT NULL DEFAULT 'metadata',
+ file_revision INTEGER,source_version TEXT,
  sampling_plan_json TEXT,detection_outcome_json TEXT,
  analysis_context_json TEXT CHECK(analysis_context_json IS NULL OR json_valid(analysis_context_json)),
+ reference_audio_json TEXT CHECK(reference_audio_json IS NULL OR json_valid(reference_audio_json)),
  analysis_claim_token TEXT,analysis_refresh_json TEXT,
  PRIMARY KEY(job_id,file_id)
 );
@@ -1753,6 +1774,8 @@ CREATE INDEX probe_analysis_season ON probe_job_units(
 | `finished_at_ms` | `INTEGER` | — | 否 | 无 | 见本表生产定义。 |
 | `analysis_policy_key` | `TEXT` | — | 否 | 无 | 见本表生产定义。 |
 | `sampling_mode` | `TEXT` | — | 否 | 无 | 见本表生产定义。 |
+| `explicit_metadata_retry` | `INTEGER` | — | 是 | `0` | 是否为管理员显式触发的媒体信息重试作业。 |
+| `explicit_fingerprint_retry` | `INTEGER` | — | 是 | `0` | 是否为管理员显式触发的声纹重试作业。 |
 
 **生产表定义**
 
@@ -1760,7 +1783,7 @@ CREATE INDEX probe_analysis_season ON probe_job_units(
 CREATE TABLE probe_jobs (
  id TEXT PRIMARY KEY NOT NULL,kind TEXT NOT NULL,media_id TEXT NOT NULL,season INTEGER,scope_key TEXT NOT NULL,status TEXT NOT NULL,
  total INTEGER NOT NULL,completed INTEGER NOT NULL DEFAULT 0,succeeded INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,partial INTEGER NOT NULL DEFAULT 0,error TEXT,
- created_at_ms INTEGER NOT NULL,started_at_ms INTEGER,finished_at_ms INTEGER,analysis_policy_key TEXT,sampling_mode TEXT
+ created_at_ms INTEGER NOT NULL,started_at_ms INTEGER,finished_at_ms INTEGER,analysis_policy_key TEXT,sampling_mode TEXT,explicit_metadata_retry INTEGER NOT NULL DEFAULT 0,explicit_fingerprint_retry INTEGER NOT NULL DEFAULT 0
 );
 ```
 
@@ -1808,12 +1831,15 @@ CREATE TABLE probe_season_comparison_history (media_id TEXT NOT NULL,season INTE
 | `error` | `TEXT` | — | 否 | 无 | 见本表生产定义。 |
 | `active_job_id` | `TEXT` | — | 否 | 无 | 见本表生产定义。 |
 | `dispatched_until_ms` | `INTEGER` | — | 否 | 无 | 见本表生产定义。 |
+| `dispatch_claim_token` | `TEXT` | — | 否 | 无 | 派发认领 CAS 令牌。 |
 | `updated_at_ms` | `INTEGER` | — | 是 | 无 | 见本表生产定义。 |
+| `retry_fingerprint` | `INTEGER` | — | 是 | `0` | CHECK `0/1`；重试时是否附带声纹阶段。 |
+| `retry_target_json` | `TEXT` | — | 否 | 无 | 独立阶段重试目标快照（`json_valid`）。 |
 
 **生产表定义**
 
 ```sql
-CREATE TABLE probe_stage_state (file_id TEXT NOT NULL,context_key TEXT NOT NULL,stage TEXT NOT NULL,status TEXT NOT NULL,failure_count INTEGER NOT NULL DEFAULT 0,next_retry_at_ms INTEGER,error_kind TEXT,error TEXT,active_job_id TEXT,dispatched_until_ms INTEGER,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(file_id,context_key,stage));
+CREATE TABLE probe_stage_state (file_id TEXT NOT NULL,context_key TEXT NOT NULL,stage TEXT NOT NULL,status TEXT NOT NULL,failure_count INTEGER NOT NULL DEFAULT 0,next_retry_at_ms INTEGER,error_kind TEXT,error TEXT,active_job_id TEXT,dispatched_until_ms INTEGER,dispatch_claim_token TEXT,updated_at_ms INTEGER NOT NULL,retry_fingerprint INTEGER NOT NULL DEFAULT 0 CHECK(retry_fingerprint IN (0,1)),retry_target_json TEXT CHECK(retry_target_json IS NULL OR json_valid(retry_target_json)),PRIMARY KEY(file_id,context_key,stage));
 ```
 
 **显式命名索引**
@@ -2410,4 +2436,375 @@ CREATE INDEX subscribe_retention_media ON subscribe_retention(media_id,subscribe
 
 ```sql
 CREATE TABLE subscribe_retention_fences(subscribe_id TEXT NOT NULL,generation TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('open','closed')),PRIMARY KEY(subscribe_id,generation));
+```
+
+## plugin_event_entity_sequences
+
+按 `(entity_type, entity_id)` 持久化单调递增序列号（`WITHOUT ROWID`），确保即使已投递的 `plugin_event_outbox` 记录被清理，后续事件序列号也不会回退。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `entity_type` | `TEXT` | 1 | 是 | 无 | 实体类型，CHECK 非空。 |
+| `entity_id` | `TEXT` | 2 | 是 | 无 | 实体标识，CHECK 非空。 |
+| `last_sequence` | `INTEGER` | — | 是 | 无 | 最新已分配单调序列号，CHECK `> 0`。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE plugin_event_entity_sequences(
+  entity_type TEXT NOT NULL CHECK(length(entity_type)>0),
+  entity_id TEXT NOT NULL CHECK(length(entity_id)>0),
+  last_sequence INTEGER NOT NULL CHECK(last_sequence>0),
+  PRIMARY KEY(entity_type,entity_id)
+) WITHOUT ROWID;
+```
+
+## plugin_event_outbox
+
+`library.db` 事务性插件事件 outbox；与所属域事实（如 `transfer.completed`、`library.*`）在同一写事务内写入，所有时间字段统一为 Unix **毫秒**（`>= 0`）。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `event_id` | `TEXT` | 1 | 是 | 无 | 稳定事件 ID（用于插件幂等去重），CHECK 非空。 |
+| `schema_version` | `INTEGER` | — | 是 | `1` | 事件结构版本号，CHECK `> 0`。 |
+| `event_domain` | `TEXT` | — | 是 | 无 | 事件域（如 `transfer`、`library`），CHECK 非空。 |
+| `event_kind` | `TEXT` | — | 是 | 无 | 事件类型（如 `transfer.completed`），CHECK 非空。 |
+| `entity_type` | `TEXT` | — | 是 | 无 | 顺序作用域实体类型，CHECK 非空。 |
+| `entity_id` | `TEXT` | — | 是 | 无 | 顺序作用域实体 ID，CHECK 非空。 |
+| `entity_sequence` | `INTEGER` | — | 是 | 无 | 实体内单调序列号，CHECK `> 0`，与 `(entity_type, entity_id)` 联合唯一。 |
+| `entity_revision` | `INTEGER` | — | 是 | `1` | 实体修订号，CHECK `>= 0`。 |
+| `cause_id` | `TEXT` | — | 是 | 无 | 因果链追踪 ID，CHECK 非空。 |
+| `subject` | `TEXT` | — | 是 | `'system'` | 触发主体标识，CHECK 非空。 |
+| `site_id` | `TEXT` | — | 否 | 无 | 关联 Site ID（逻辑引用），非空串 CHECK。 |
+| `subscribe_id` | `TEXT` | — | 否 | 无 | 关联 Subscribe ID（逻辑引用），非空串 CHECK。 |
+| `library_id` | `TEXT` | — | 否 | 无 | 关联 Library ID（逻辑引用），非空串 CHECK。 |
+| `handles_json` | `TEXT` | — | 是 | `'[]'` | JSON 数组字符串，CHECK `json_valid` 且为 `'array'`。 |
+| `payload_json` | `TEXT` | — | 是 | 无 | JSON 对象字符串，CHECK `json_valid` 且为 `'object'`。 |
+| `occurred_at` | `INTEGER` | — | 是 | 无 | 事件发生时间，Unix 毫秒（`>= 0`）。 |
+| `fanout_state` | `TEXT` | — | 是 | `'pending'` | 扇出状态，CHECK `pending` / `seeded`。 |
+| `created_at` | `INTEGER` | — | 是 | 无 | 入队时间，Unix 毫秒（`>= 0`）。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE plugin_event_outbox(
+  event_id TEXT PRIMARY KEY NOT NULL CHECK(length(event_id)>0),
+  schema_version INTEGER NOT NULL DEFAULT 1 CHECK(schema_version>0),
+  event_domain TEXT NOT NULL CHECK(length(event_domain)>0),
+  event_kind TEXT NOT NULL CHECK(length(event_kind)>0),
+  entity_type TEXT NOT NULL CHECK(length(entity_type)>0),
+  entity_id TEXT NOT NULL CHECK(length(entity_id)>0),
+  entity_sequence INTEGER NOT NULL CHECK(entity_sequence>0),
+  entity_revision INTEGER NOT NULL DEFAULT 1 CHECK(entity_revision>=0),
+  cause_id TEXT NOT NULL CHECK(length(cause_id)>0),
+  subject TEXT NOT NULL DEFAULT 'system' CHECK(length(subject)>0),
+  site_id TEXT CHECK(site_id IS NULL OR length(site_id)>0),
+  subscribe_id TEXT CHECK(subscribe_id IS NULL OR length(subscribe_id)>0),
+  library_id TEXT CHECK(library_id IS NULL OR length(library_id)>0),
+  handles_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(handles_json) AND json_type(handles_json)='array'),
+  payload_json TEXT NOT NULL CHECK(json_valid(payload_json) AND json_type(payload_json)='object'),
+  occurred_at INTEGER NOT NULL CHECK(occurred_at>=0),
+  fanout_state TEXT NOT NULL DEFAULT 'pending' CHECK(fanout_state IN ('pending','seeded')),
+  created_at INTEGER NOT NULL CHECK(created_at>=0),
+  UNIQUE(entity_type,entity_id,entity_sequence)
+);
+```
+
+**显式命名索引**
+
+```sql
+CREATE INDEX plugin_event_outbox_pending_fanout_idx ON plugin_event_outbox(created_at,event_id) WHERE fanout_state='pending';
+CREATE INDEX plugin_event_outbox_created_idx ON plugin_event_outbox(created_at,event_id);
+CREATE INDEX plugin_event_outbox_domain_created_idx ON plugin_event_outbox(event_domain,event_kind,created_at,event_id);
+CREATE INDEX plugin_event_outbox_entity_created_idx ON plugin_event_outbox(entity_type,entity_id,created_at,event_id);
+```
+
+## plugin_event_deliveries
+
+每插件投递状态、租约、重试与 dead-letter 回执表。主键 `(event_id, plugin_id)` 兼作外键 `event_id -> plugin_event_outbox(event_id) ON DELETE CASCADE` 的前缀索引（满足 `cleanup_index_work` 外键前缀索引检查）；对 `app.db.plugins` 不设跨库外键。时间字段统一为 Unix **毫秒**（`>= 0`）。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `event_id` | `TEXT` | 1 | 是 | 无 | 外键引用 `plugin_event_outbox(event_id) ON DELETE CASCADE`。 |
+| `plugin_id` | `TEXT` | 2 | 是 | 无 | 目标订阅插件 ID，CHECK 非空。 |
+| `entity_type` | `TEXT` | — | 是 | 无 | 冗余实体类型（用于实体内保序索引），CHECK 非空。 |
+| `entity_id` | `TEXT` | — | 是 | 无 | 冗余实体 ID（用于实体内保序索引），CHECK 非空。 |
+| `entity_sequence` | `INTEGER` | — | 是 | 无 | 冗余单调序列号，CHECK `> 0`。 |
+| `status` | `TEXT` | — | 是 | `'pending'` | CHECK：`pending` / `delivering` / `delivered` / `dead_letter`。 |
+| `attempt_count` | `INTEGER` | — | 是 | `0` | 已认领尝试次数（认领进入 `delivering` 时 `+1`），CHECK `>= 0`。 |
+| `next_attempt_at` | `INTEGER` | — | 是 | 无 | 下次可投递时间，Unix 毫秒（`>= 0`）。 |
+| `claimed_at` | `INTEGER` | — | 否 | 无 | 租约认领时间（Unix 毫秒），仅 `delivering` 非空。 |
+| `lease_until` | `INTEGER` | — | 否 | 无 | 租约过期时间（Unix 毫秒，`>= claimed_at`），仅 `delivering` 非空。 |
+| `claim_nonce` | `TEXT` | — | 否 | 无 | 本次认领 CAS nonce，仅 `delivering` 非空。 |
+| `last_error` | `TEXT` | — | 否 | 无 | 脱敏失败摘要（`<= 256` 字符），`dead_letter` 必非空。 |
+| `component_state_json` | `TEXT` | — | 是 | `'{}'` | 组件级投递检查点 JSON 对象，CHECK `json_valid` 且为 `'object'`。 |
+| `delivered_at` | `INTEGER` | — | 否 | 无 | 投递完成时间（Unix 毫秒），仅 `delivered` 非空。 |
+| `dead_lettered_at` | `INTEGER` | — | 否 | 无 | 进入死信时间（Unix 毫秒），仅 `dead_letter` 非空。 |
+| `revision` | `INTEGER` | — | 是 | `1` | CAS 修订号，CHECK `> 0`。 |
+| `created_at` | `INTEGER` | — | 是 | 无 | 播种创建时间，Unix 毫秒（`>= 0`）。 |
+| `updated_at` | `INTEGER` | — | 是 | 无 | 最近状态更新时间，Unix 毫秒（`>= 0`）。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE plugin_event_deliveries(
+  event_id TEXT NOT NULL REFERENCES plugin_event_outbox(event_id) ON DELETE CASCADE,
+  plugin_id TEXT NOT NULL CHECK(length(plugin_id)>0),
+  entity_type TEXT NOT NULL CHECK(length(entity_type)>0),
+  entity_id TEXT NOT NULL CHECK(length(entity_id)>0),
+  entity_sequence INTEGER NOT NULL CHECK(entity_sequence>0),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivering','delivered','dead_letter')),
+  attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count>=0),
+  next_attempt_at INTEGER NOT NULL CHECK(next_attempt_at>=0),
+  claimed_at INTEGER CHECK(claimed_at IS NULL OR claimed_at>=0),
+  lease_until INTEGER CHECK(lease_until IS NULL OR lease_until>=0),
+  claim_nonce TEXT CHECK(claim_nonce IS NULL OR length(claim_nonce)>0),
+  last_error TEXT,
+  component_state_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(component_state_json) AND json_type(component_state_json)='object'),
+  delivered_at INTEGER CHECK(delivered_at IS NULL OR delivered_at>=0),
+  dead_lettered_at INTEGER CHECK(dead_lettered_at IS NULL OR dead_lettered_at>=0),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+  created_at INTEGER NOT NULL CHECK(created_at>=0),
+  updated_at INTEGER NOT NULL CHECK(updated_at>=0),
+  PRIMARY KEY(event_id,plugin_id),
+  CHECK((status='delivering')=(claimed_at IS NOT NULL)),
+  CHECK((status='delivering')=(lease_until IS NOT NULL)),
+  CHECK((status='delivering')=(claim_nonce IS NOT NULL)),
+  CHECK(status!='delivering' OR (attempt_count>0 AND lease_until>=claimed_at)),
+  CHECK((status='delivered')=(delivered_at IS NOT NULL)),
+  CHECK((status='dead_letter')=(dead_lettered_at IS NOT NULL)),
+  CHECK(status!='dead_letter' OR (last_error IS NOT NULL AND length(last_error)>0))
+);
+```
+
+**显式命名索引**
+
+```sql
+CREATE INDEX plugin_event_deliveries_due_idx ON plugin_event_deliveries(next_attempt_at,event_id,plugin_id) WHERE status='pending';
+CREATE INDEX plugin_event_deliveries_lease_idx ON plugin_event_deliveries(lease_until,event_id,plugin_id) WHERE status='delivering';
+CREATE INDEX plugin_event_deliveries_entity_order_idx ON plugin_event_deliveries(plugin_id,entity_type,entity_id,entity_sequence) WHERE status IN ('pending','delivering');
+CREATE INDEX plugin_event_deliveries_dead_letter_idx ON plugin_event_deliveries(dead_lettered_at DESC,event_id,plugin_id) WHERE status='dead_letter';
+CREATE INDEX plugin_event_deliveries_plugin_status_idx ON plugin_event_deliveries(plugin_id,status,updated_at DESC,event_id);
+```
+
+## auto_fingerprint_obligations
+
+媒体信息探测完成后转交声纹队列的持久自动声纹义务表，与 `ffprobe` 元数据队列解耦。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `file_id` | `TEXT` | 1 | 是 | 无 | 外键引用 `library_files(file_id) ON DELETE CASCADE`。 |
+| `token` | `TEXT` | — | 是 | 无 | 认领与版本核验令牌。 |
+| `file_revision` | `INTEGER` | — | 是 | 无 | 绑定时的 `file_revision`。 |
+| `source_version` | `TEXT` | — | 是 | 无 | 绑定时的 `source_version`。 |
+| `next_retry_at_ms` | `INTEGER` | — | 是 | 无 | 最早可派发时间戳（Unix 毫秒）。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE auto_fingerprint_obligations (
+    file_id TEXT PRIMARY KEY NOT NULL REFERENCES library_files(file_id) ON DELETE CASCADE,
+    token TEXT NOT NULL,
+    file_revision INTEGER NOT NULL,
+    source_version TEXT NOT NULL,
+    next_retry_at_ms INTEGER NOT NULL
+);
+CREATE INDEX auto_fingerprint_obligation_due ON auto_fingerprint_obligations(next_retry_at_ms,file_id);
+```
+
+## auto_fingerprint_backfills
+
+Library 开启片头片尾自动检测或重配置后，按 `after_file_id` keyset 分页补齐历史文件自动声纹义务的持久游标。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `library_id` | `TEXT` | 1 | 是 | 无 | 外键引用 `libraries(library_id) ON DELETE CASCADE`。 |
+| `generation` | `TEXT` | — | 是 | 无 | 本轮补齐代次标识。 |
+| `config_revision` | `INTEGER` | — | 否 | 无 | 触发补齐时的 Library `config_revision`。 |
+| `after_file_id` | `TEXT` | — | 否 | 无 | keyset 分页游标。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE auto_fingerprint_backfills (
+    library_id TEXT PRIMARY KEY NOT NULL REFERENCES libraries(library_id) ON DELETE CASCADE,
+    generation TEXT NOT NULL,
+    config_revision INTEGER,
+    after_file_id TEXT
+);
+```
+
+## auto_fingerprint_backfill_exclusions
+
+在当前 Library 自动声纹补齐周期内已被管理员显式取消、不得再次被 backfill 重新入队的文件记录。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `library_id` | `TEXT` | 1 | 是 | 无 | 外键引用 `auto_fingerprint_backfills(library_id) ON DELETE CASCADE`。 |
+| `file_id` | `TEXT` | 2 | 是 | 无 | 外键引用 `library_files(file_id) ON DELETE CASCADE`。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE auto_fingerprint_backfill_exclusions (
+    library_id TEXT NOT NULL REFERENCES auto_fingerprint_backfills(library_id) ON DELETE CASCADE,
+    file_id TEXT NOT NULL REFERENCES library_files(file_id) ON DELETE CASCADE,
+    PRIMARY KEY (library_id,file_id)
+);
+CREATE INDEX auto_fingerprint_backfill_exclusion_file ON auto_fingerprint_backfill_exclusions(file_id);
+```
+
+## pending_subscribe_coverage_reviews
+
+Library 文件删除、换源或改挂后触发 `subscribe.db` 覆盖事实核对与自动回退重搜的持久复核队列。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `review_id` | `INTEGER` | 1 | 否 | 无 | 自增主键。 |
+| `file_id` | `TEXT` | — | 是 | 无 | 关联文件 ID。 |
+| `file_revision` | `INTEGER` | — | 是 | 无 | 文件修订号。 |
+| `media_id` | `TEXT` | — | 是 | 无 | 关联 Media ID。 |
+| `library_id` | `TEXT` | — | 是 | 无 | 关联 Library ID。 |
+| `path` | `TEXT` | — | 是 | 无 | 原文件路径。 |
+| `season` | `INTEGER` | — | 是 | 无 | 单元季号（整片为 `-1`）。 |
+| `episode` | `INTEGER` | — | 是 | 无 | 单元集号（整片为 `-1`）。 |
+| `exclude_saved_path` | `INTEGER` | — | 是 | `1` | CHECK `0/1`；复核时是否排除原已保存路径。 |
+| `generation` | `INTEGER` | — | 是 | `1` | 复核代次。 |
+| `ready_at_ms` | `INTEGER` | — | 是 | `0` | 最早可执行时间戳（Unix 毫秒）。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE pending_subscribe_coverage_reviews (
+ review_id INTEGER PRIMARY KEY AUTOINCREMENT,
+ file_id TEXT NOT NULL, file_revision INTEGER NOT NULL,
+ media_id TEXT NOT NULL, library_id TEXT NOT NULL,
+ path TEXT NOT NULL, season INTEGER NOT NULL, episode INTEGER NOT NULL,
+ exclude_saved_path INTEGER NOT NULL DEFAULT 1 CHECK(exclude_saved_path IN (0,1)),
+ generation INTEGER NOT NULL DEFAULT 1,
+ ready_at_ms INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(file_id,file_revision,media_id,library_id,path,season,episode),
+ CHECK((season=-1 AND episode=-1) OR (season>=0 AND episode>=0))
+);
+CREATE INDEX subscribe_coverage_review_ready ON pending_subscribe_coverage_reviews(ready_at_ms,review_id);
+CREATE INDEX subscribe_coverage_review_scope ON pending_subscribe_coverage_reviews(media_id,library_id,path,season,episode);
+```
+
+## pending_default_library_reviews
+
+默认 Movie/TV Library 切换后，分页扫描未显式绑定 `library_id` 的订阅并重算覆盖状态的持久游标。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `kind` | `TEXT` | 1 | 否 | 无 | 媒体类别键（如 `movie`/`tv`）。 |
+| `generation` | `TEXT` | — | 是 | 无 | 本次默认库切换代次。 |
+| `target_library_id` | `TEXT` | — | 是 | 无 | 新默认 Library ID。 |
+| `after_id` | `TEXT` | — | 否 | 无 | Subscribe keyset 游标。 |
+| `scan_finished` | `INTEGER` | — | 是 | `0` | CHECK `0/1`；主扫描是否已跑完。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE pending_default_library_reviews (
+ kind TEXT PRIMARY KEY, generation TEXT NOT NULL,
+ target_library_id TEXT NOT NULL, after_id TEXT,
+ scan_finished INTEGER NOT NULL DEFAULT 0 CHECK(scan_finished IN (0,1))
+);
+```
+
+## default_library_review_retries
+
+默认 Library 复核过程中遇写忙或冲突的单个 `subscribe_id` 延迟重试记录。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `kind` | `TEXT` | 1 | 是 | 无 | 媒体类别键。 |
+| `generation` | `TEXT` | 2 | 是 | 无 | 对应切换代次。 |
+| `subscribe_id` | `TEXT` | 3 | 是 | 无 | 待重试的 Subscribe ID。 |
+| `retry_at_ms` | `INTEGER` | — | 是 | 无 | 下次重试时间戳（Unix 毫秒）。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE default_library_review_retries (
+ kind TEXT NOT NULL, generation TEXT NOT NULL,
+ subscribe_id TEXT NOT NULL, retry_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(kind,generation,subscribe_id)
+);
+CREATE INDEX default_library_review_retries_due ON default_library_review_retries(kind,generation,retry_at_ms,subscribe_id);
+```
+
+## pending_root_ownership_reviews
+
+Library 根路径迁移或重绑后，跨库复核关联订阅文件覆盖的持久游标。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `kind` | `TEXT` | 1 | 是 | 无 | 媒体类别键。 |
+| `root_key` | `TEXT` | 2 | 是 | 无 | 规范化根路径键。 |
+| `root_path` | `TEXT` | — | 是 | 无 | 原始根路径。 |
+| `generation` | `TEXT` | — | 是 | 无 | 复核代次。 |
+| `after_id` | `TEXT` | — | 否 | 无 | Subscribe keyset 游标。 |
+| `scan_finished` | `INTEGER` | — | 是 | `0` | CHECK `0/1`；主扫描是否完成。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE pending_root_ownership_reviews (
+ kind TEXT NOT NULL, root_key TEXT NOT NULL, root_path TEXT NOT NULL,
+ generation TEXT NOT NULL, after_id TEXT,
+ scan_finished INTEGER NOT NULL DEFAULT 0 CHECK(scan_finished IN (0,1)),
+ PRIMARY KEY(kind,root_key)
+);
+```
+
+## root_ownership_review_retries
+
+根路径归属复核中遇竞争或写忙的单订阅延迟重试队列。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `kind` | `TEXT` | 1 | 是 | 无 | 媒体类别键。 |
+| `root_key` | `TEXT` | 2 | 是 | 无 | 规范化根路径键。 |
+| `generation` | `TEXT` | 3 | 是 | 无 | 复核代次。 |
+| `subscribe_id` | `TEXT` | 4 | 是 | 无 | 待重试的 Subscribe ID。 |
+| `retry_at_ms` | `INTEGER` | — | 是 | 无 | 下次重试时间戳（Unix 毫秒）。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE root_ownership_review_retries (
+ kind TEXT NOT NULL, root_key TEXT NOT NULL, generation TEXT NOT NULL,
+ subscribe_id TEXT NOT NULL, retry_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(kind,root_key,generation,subscribe_id)
+);
+CREATE INDEX root_ownership_review_retries_due ON root_ownership_review_retries(kind,root_key,generation,retry_at_ms,subscribe_id);
+```
+
+## pending_path_registration_reviews
+
+物理路径新发布或覆盖替换后，用于同步核验订阅覆盖槽位事实的持久路径复核表。
+
+| 字段 | SQLite 类型 | 主键顺位 | 显式 NOT NULL | DEFAULT | 含义 |
+|---|---|---:|---|---|---|
+| `path_key` | `TEXT` | 1 | 是 | 无 | 规范化文件路径键。 |
+| `path` | `TEXT` | — | 是 | 无 | 显示路径。 |
+| `generation` | `INTEGER` | — | 是 | `1` | 路径复核代次。 |
+| `ready_at_ms` | `INTEGER` | — | 是 | `0` | 最早可执行时间戳（Unix 毫秒）。 |
+| `published_coverage_json` | `TEXT` | — | 否 | 无 | 已发布覆盖快照 JSON（`json_valid`）。 |
+
+**生产表定义**
+
+```sql
+CREATE TABLE pending_path_registration_reviews (
+ path_key TEXT PRIMARY KEY NOT NULL,
+ path TEXT NOT NULL,
+ generation INTEGER NOT NULL DEFAULT 1,
+ ready_at_ms INTEGER NOT NULL DEFAULT 0,
+ published_coverage_json TEXT CHECK(published_coverage_json IS NULL OR json_valid(published_coverage_json))
+);
+CREATE INDEX path_registration_review_media
+ ON pending_path_registration_reviews(json_extract(published_coverage_json,'$.media_id'),path_key)
+ WHERE published_coverage_json IS NOT NULL;
+CREATE INDEX path_registration_review_ready ON pending_path_registration_reviews(ready_at_ms,path_key);
 ```

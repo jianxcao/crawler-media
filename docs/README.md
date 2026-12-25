@@ -11,10 +11,12 @@
 | [片头片尾与章节图像优化](design/marker-optimization.md) | 音频指纹、TheIntroDB 候选/冷却、远程读取预算、章节图像任务 |
 | [远程媒体信息与跳转解析](design/remote-media-probing.md) | 远程 ffprobe 预算、STRM 302 预解析缓存与耗时边界 |
 | [元数据身份复核](design/metadata-identity-review.md) | 同名同年份条目只读预览与手动重识别 CAS |
+| [通知与消息中枢设计](design/notification-and-messaging.md) | 宿主多渠道通知与交互中枢（Notify / TG / 企业微信 / 个人微信）、7 大分类开关与插件调用通知边界 |
 | [数据库字典](database/README.md)、[SQLite 补丁说明](../vendor/README.md) | 表、字段、索引、连接策略与内置 SQLite 初始化屏障补丁 |
 | [部署](deploy.md) | 运行环境、数据目录、环境变量与服务启动 |
 | [自有 API](api-contracts/self.md)、[Jellyfin API](api-contracts/jellyfin.md)、[探测设置](api-contracts/probe-settings.md) | 鉴权、用户数据、播放协议与后台探测速率控制 |
 | [领域导航](agents/domain.md) | 各领域实现与测试入口 |
+| [插件方案](plugins/README.md) | WASM Component 宿主运行时、插件编写/WIT、受控 CDP 搜索与签到、BrushFlow 刷流、[React 模块联邦 UI/SDK](plugins/frontend.md) 与[管理 API](plugins/ui-and-api.md) |
 
 完整路由见 [HTTP router](../crates/api/src/http/mod.rs)、[路由表](../crates/api/src/http/routes/mod.rs) 和 `web/lib/api/*`。
 
@@ -50,3 +52,4 @@
 | [0010 Password](adr/0010-password-hashing.md) | Argon2id 密码存储与登录验证 |
 | [0011 Probe retry](adr/0011-probe-stage-retry.md) | 持久阶段/退避，不以NFO代替Probe成功 |
 | [0012 Library removal](adr/0012-library-removal.md) | 删库即取消该库工作；清除无其他库引用的孤儿 Media；磁盘字节保留 |
+| [0013 Plugin runtime](adr/0013-wasm-plugin-runtime.md) | WASM Component 沙箱、无插件密钥契约、全流程 Hook、受控 CDP、签到/刷流插件与联邦 UI（见 `docs/plugins/README.md`） |

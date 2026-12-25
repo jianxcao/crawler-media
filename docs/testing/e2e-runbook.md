@@ -1,6 +1,6 @@
 # E2E 测试手册
 
-测试脚本位于 `scripts/e2e/`。单元/集成、页面交互、真实客户端、性能与容量是不同验证层，结果分别记录。优化与规模验证见 [存储性能测试](storage-performance.md)，延迟预算见 [性能闸门](performance-slo.md)，交互清单见 [系统回归](system-regression-cases.md)。
+测试脚本位于 `scripts/e2e/`（插件系统黑盒端到端测试套件说明见 [scripts/e2e/plugin_suite/README.md](../../scripts/e2e/plugin_suite/README.md)）。单元/集成、页面交互、真实客户端、性能与容量是不同验证层，结果分别记录。优化与规模验证见 [存储性能测试](storage-performance.md)，延迟预算见 [性能闸门](performance-slo.md)，交互清单见 [系统回归](system-regression-cases.md)。
 
 ## 隔离与数据恢复
 

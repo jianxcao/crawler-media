@@ -20,8 +20,8 @@ TOOL_FILES = ('perfgate.py', 'perf_business.py', 'perf_business_oracle.py', 'per
 DDL_HASHES = {
     ('old', 'app'): '2c2f1b12c06e804da679d188e9be6db8f9b66a2ed86f68c4b8f5bce15e268615',
     ('old', 'library'): '94df4d238f3f40134c08cdd5ec03cf002d7a12863c54f0c8f9ff7df6c8efb5df',
-    ('new', 'app'): 'ca3ec70c1ff2e83ae0e5c8c4b81edbd7c7a40ce8ab916e3be5af2f5b433008b8',
-    ('new', 'library'): '71dcdad8c0502398fb1868f239abadfa07bfc4b638bdc8f6f5c65a683a065e13',
+    ('new', 'app'): 'febab36483d0617b8c92e79927c72a79ee61a1dae9f4486990b7ef31f851dcb0',
+    ('new', 'library'): '25081a62eaf6b651fc49a185e9a306a965b55fc46e8120c55fe546afd60771d6',
 }
 
 
@@ -279,9 +279,15 @@ def run(args):
         raise ValueError('product or source provenance mismatch')
     canonical_manifest = dict(manifest)
     canonical_manifest.pop('business_expectations', None)
-    with closing(connect(data / 'app.db', 1129139248, (1,))) as app, closing(connect(data / 'library.db', 1129139249, (1, 2))) as db:
+    with closing(connect(data / 'app.db', 1129139248, (1, 2))) as app, closing(connect(data / 'library.db', 1129139249, (1, 8))) as db:
+        app_version = app.execute('PRAGMA user_version').fetchone()[0]
         version = db.execute('PRAGMA user_version').fetchone()[0]
-        layout = 'old' if version == 1 else 'new'
+        if (app_version, version) == (1, 1):
+            layout = 'old'
+        elif (app_version, version) == (2, 8):
+            layout = 'new'
+        else:
+            raise ValueError('unsupported database layout')
         verify_schema(app, layout, 'app')
         verify_schema(db, layout, 'library')
         lease = app.execute('SELECT heartbeat_at FROM instance_lock WHERE id=1').fetchone()

@@ -31,7 +31,7 @@ CRAWLER_MEDIA_UI="$PWD/web/dist" cargo run -p api --bin crawler-media -- serve
 
 默认监听：后端 `127.0.0.1:18765`，前端 `127.0.0.1:3334`。首次创建管理员时须独立设置 `CRAWLER_MEDIA_ADMIN_PASSWORD`；已有管理员使用当前保存的口令，不能把该启动变量当作每次重启都会覆盖口令。CLI token 与网页登录口令独立。
 
-构建要求：rustc ≥ 1.88（`idna`/`icu` 依赖要求；`Dockerfile` 使用 `rust:bookworm`，自建镜像需确认版本）。
+构建服务端需要 rustc ≥ 1.97.0（当前锁定的 Wasmtime 和 Cranelift 的最低版本要求）。`Dockerfile` 使用 `rust:bookworm`，自建镜像或使用旧缓存时请先检查 `rustc --version`。
 
 ## Docker Compose
 
@@ -49,6 +49,8 @@ docker compose up --build
 
 **数据库启动边界**：Store 初始化空文件并重开匹配五文件生产定义的数据库。启动在写入前只读核对文件身份与生产 DDL 的表/索引/视图定义（含约束），不自动修复不同定义。`library.db` 为 `application_id=1129139249`、`user_version=8`，其余身份见[数据库字典](database/README.md)。v7 及更早目录不匹配当前定义；保留原目录及一致备份，使用独立空目录验收，不自动迁移。首次评估使用独立空数据目录；已有目录不被启动过程重置。新 Site 默认 `maintenance_via = http`，CDP 默认关闭；Profile `render` 不控制搜索。依据：`crates/store/src/open.rs`、`schema/layout.rs`、`schema/definitions.rs`。
 
+从插件系统引入前的构建切换时，即使 `user_version` 一致，旧数据目录也可能因 `app.db`、`library.db`、`subscribe.db` 或 `jobs.db` 的表、索引或触发器定义不同而被拒绝。不要直接替换原实例的可执行文件验证。保留原程序及完整、一致的数据备份，先用独立空目录验收；空目录启动成功不代表原数据已迁移。
+
 验证环境使用独立数据目录。在仓库根目录指定一个尚未用于实例的路径启动，例如：
 
 ```bash
@@ -65,8 +67,8 @@ CRAWLER_MEDIA_DATA=/absolute/path/to/new-data cargo run -p api --bin crawler-med
 
 **安装策略**（持久设置项 `obscura.install`，默认 `preinstalled`）：
 
-- `preinstalled`（默认）：不联网。推荐把 v0.2.3 对应平台原始发布归档（如 `obscura-x86_64-linux.tar.gz`）放为 `<data>/bin/obscura.tar.gz`，应用按代码固定 SHA-256 与大小校验后解包。实现也接受 `obscura`、`obscura-worker` 加同目录部署者提供的 `obscura.sha256sums`；该方式只能校验与部署者清单一致，不能提供代码固定归档哈希的信任保证，须保证整个目录来源可信。
-- `download`：首次需要时从 GitHub Releases 下载对应平台归档，按写死的 SHA-256 与大小校验，上限 200 MiB，通过后原子落盘。
+- `preinstalled`（默认）：不联网。推荐把默认版本 `v0.2.8`（或通过 `CRAWLER_MEDIA_OBSCURA_VERSION` 指定版本 + `CRAWLER_MEDIA_OBSCURA_SHA256` / `obscura.sha256sums` 校验）对应平台原始发布归档（如 `obscura-x86_64-linux.tar.gz`）放为 `<data>/bin/obscura.tar.gz`，应用校验 SHA-256 后解包。实现也接受 `obscura`、`obscura-worker` 加同目录部署者提供的 `obscura.sha256sums`；该方式只能校验与部署者清单一致，不能提供代码固定归档哈希的信任保证，须保证整个目录来源可信。
+- `download`：首次需要或版本切换时从 GitHub Releases 下载对应平台归档（默认 `v0.2.8` 使用内置固定 SHA-256 与大小；若通过 `CRAWLER_MEDIA_OBSCURA_VERSION` 指定其他版本，会优先校验 `CRAWLER_MEDIA_OBSCURA_SHA256`，未提供时自动拉取同标签的 `SHA256SUMS` 校验），上限 200 MiB，通过后原子落盘。
 
 归档安装的信任根是代码中写死的哈希与大小；部署者清单方式的信任根则是部署者提供的目录，二者不能混称同一供应链保证。实现见 `crates/api/src/obscura_install.rs`，决策与验证方法见 [ADR-0007](adr/0007-cdp-browser-opt-in.md)。
 

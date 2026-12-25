@@ -669,11 +669,12 @@
       "cache_read": true
     },
     {
-      "id": "self-notify-config",
+      "id": "self-notifications-channels",
       "surface": "self",
-      "route": "/notify/config",
+      "route": "/notifications/channels",
       "class": "A",
-      "url": "/api/v1/notify/config"
+      "url": "/api/v1/notifications/channels",
+      "admin": true
     },
     {
       "id": "self-playback-activity",
@@ -923,13 +924,6 @@
       "route": "/sites",
       "class": "A",
       "url": "/api/v1/sites"
-    },
-    {
-      "id": "self-sites-boost-stats",
-      "surface": "self",
-      "route": "/sites/boost-stats",
-      "class": "A",
-      "url": "/api/v1/sites/boost-stats"
     },
     {
       "id": "self-sites-catalog",
@@ -1353,6 +1347,216 @@
       "surface": "self",
       "route": "/system/logs/stream",
       "reason": "SSE is an unbounded response"
+    },
+    {
+      "surface": "jellyfin",
+      "route": "/Items/{id}/PlaybackInfo",
+      "reason": "Mutating play-session endpoint; may wait on bounded metadata probe"
+    },
+    {
+      "surface": "jellyfin",
+      "route": "/System/Endpoint",
+      "reason": "Lightweight system endpoint metadata added after baseline fixture"
+    },
+    {
+      "surface": "jellyfin",
+      "route": "/System/Info",
+      "reason": "Authenticated system info metadata added after baseline fixture"
+    },
+    {
+      "surface": "jellyfin",
+      "route": "/Videos/{id}/{media_source_id}/Subtitles/{index}/Stream.{codec}",
+      "reason": "Streaming subtitle response"
+    },
+    {
+      "surface": "self",
+      "route": "/ledger/transfers",
+      "reason": "Admin transfer ledger view pending fixture seed adaptation"
+    },
+    {
+      "surface": "self",
+      "route": "/libraries/{id}/items/{item_id}/chapters/frame-status",
+      "reason": "Optional chapter frame probe status pending fixture seed adaptation"
+    },
+    {
+      "surface": "self",
+      "route": "/libraries/{id}/items/{item_id}/markers",
+      "reason": "Item marker query pending marker fixture seed adaptation"
+    },
+    {
+      "surface": "self",
+      "route": "/notifications/bindings/flows/{flow_id}",
+      "reason": "Ephemeral QR binding flow polling endpoint"
+    },
+    {
+      "surface": "self",
+      "route": "/notifications/channel-kinds",
+      "reason": "Static channel kind descriptor registry added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/notifications/channels/{id}/bindings",
+      "reason": "Requires seeded notification channel ID"
+    },
+    {
+      "surface": "self",
+      "route": "/notifications/deliveries",
+      "reason": "Admin notification delivery log view added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/notifications/settings",
+      "reason": "Admin notification default image settings added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/notifications/webhooks/wecom/{channel_id}",
+      "reason": "Public signed Enterprise WeChat callback verification endpoint"
+    },
+    {
+      "surface": "self",
+      "route": "/plugin-hook-catalog",
+      "reason": "Static plugin hook catalog added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/plugin-operations/{id}",
+      "reason": "Requires active plugin operation ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugin-repositories",
+      "reason": "Admin plugin repository list pending plugin fixture seed adaptation"
+    },
+    {
+      "surface": "self",
+      "route": "/plugin-repositories/{repo_id}/catalog",
+      "reason": "External remote plugin repository catalog network fetch"
+    },
+    {
+      "surface": "self",
+      "route": "/plugin-ui-assets/{id}/{bundle_hash}/{*asset_path}",
+      "reason": "Static plugin UI asset serving requiring installed plugin bundle"
+    },
+    {
+      "surface": "self",
+      "route": "/plugin-ui-contract",
+      "reason": "Static plugin UI contract metadata added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/plugin-ui-navigation",
+      "reason": "Dynamic plugin UI navigation pending plugin fixture seed adaptation"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins",
+      "reason": "Admin plugin list pending plugin fixture seed adaptation"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}",
+      "reason": "Requires installed plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/audit",
+      "reason": "Requires installed plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/browser-availability",
+      "reason": "Requires installed plugin ID and browser availability check"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/brush-cleanup-preview",
+      "reason": "Requires installed boost plugin ID and cleanup preview"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/brush-state",
+      "reason": "Requires installed boost plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/config",
+      "reason": "Requires installed plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/config-schema",
+      "reason": "Requires installed plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/events",
+      "reason": "Requires installed plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/metrics",
+      "reason": "Requires installed plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/permissions",
+      "reason": "Requires installed plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/tasks",
+      "reason": "Requires installed plugin ID"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/tasks/{task_id}/receipts",
+      "reason": "Requires installed plugin and task IDs"
+    },
+    {
+      "surface": "self",
+      "route": "/plugins/{id}/ui",
+      "reason": "Requires installed plugin ID with UI bundle"
+    },
+    {
+      "surface": "self",
+      "route": "/probe/fingerprint/status",
+      "reason": "Admin fingerprint probe status added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/probe/status",
+      "reason": "Admin probe status added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/settings/plugins",
+      "reason": "Admin plugin global settings added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/settings/probe",
+      "reason": "Admin probe settings added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/settings/probe/fingerprint",
+      "reason": "Admin fingerprint probe settings added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/settings/probe/remote-reads",
+      "reason": "Admin remote read gate settings added after baseline fixture"
+    },
+    {
+      "surface": "self",
+      "route": "/sites/{id}/plugin-status",
+      "reason": "Requires seeded site ID and plugin runtime state"
+    },
+    {
+      "surface": "self",
+      "route": "/subscriptions/settings",
+      "reason": "Admin subscription settings added after baseline fixture"
     }
   ]
 }

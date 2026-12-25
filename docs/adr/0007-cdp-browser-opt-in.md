@@ -1,5 +1,7 @@
 # Browser 走 CDP：单一开关、仅用于登录与签到、受管 Obscura 兜底、导航前失败回退 HTTP
 
+> 后续扩展：[ADR-0013](0013-wasm-plugin-runtime.md) 为受信任插件新增窄 `BrowserSession` 接口（`browser:maintenance` 与 `browser:search`），须同时满足实例 CDP 开关、Site 用途 opt-in（`maintenance_via = browser` 或 `browser_search = true`）与插件精确站点授权；内置 YAML 搜索与 RSS 仍固定走 HTTP。
+
 **Browser**（CDP 会话）只用于 Site 的登录与 **Check-in**，二者是该会话上的第一方插件。**搜索与 RSS 永远走 HTTP，不使用 CDP**。默认 Docker 镜像不打包 Chromium 或 Obscura；受管 Obscura 默认使用预置归档或带部署者清单的二进制，Admin 显式允许后才下载。
 
 ## 决策
@@ -54,7 +56,7 @@
 
 ### 信任模型（受管二进制）
 
-- 发布归档的信任根是**代码中写死的各平台资产 SHA-256 与大小**，随 `OBSCURA_VERSION`（当前 `v0.2.3`）一起更新；不是无条件信任 `h4ckf0r0day/obscura` 仓库。`preinstalled` 另接受部署者提供 `obscura.sha256sums` 的二进制目录，该方式只校验与清单一致，不具有固定归档哈希同等的来源保证（`crates/api/src/obscura_install.rs`）。
+- 发布归档的信任根是**代码中写死的各平台资产 SHA-256 与大小**，随 `OBSCURA_VERSION`（当前 `v0.2.8`）一起更新；不是无条件信任 `h4ckf0r0day/obscura` 仓库。`preinstalled` 另接受部署者提供 `obscura.sha256sums` 的二进制目录，该方式只校验与清单一致，不具有固定归档哈希同等的来源保证（`crates/api/src/obscura_install.rs`）。
 - 下载先写临时文件，边写边计算哈希；大小上限 200 MiB，`Content-Length` 必须与表一致；不符即删除并报错。归档只接受 `obscura`、`obscura-worker` 两个普通文件，校验通过后原子 rename 到 `<data>/bin/`。
 - 预置二进制同样必须通过哈希校验（见 deploy 文档的预置规则）。
 - 更换受管二进制时，人工下载、核对哈希、更新资产表并重新执行端点兼容性检查。
