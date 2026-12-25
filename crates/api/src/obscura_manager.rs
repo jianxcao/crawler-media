@@ -10,12 +10,18 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Value;
 
+#[path = "obscura_config.rs"]
+mod config;
 #[path = "obscura_install.rs"]
 mod install;
+#[path = "obscura_launcher.rs"]
+mod launcher;
+pub use config::{OBSCURA_SHA256_ENV, OBSCURA_VERSION_ENV, effective_obscura_version};
 pub use install::{
-    ALLOW_PRIVATE_NETWORK_ENV, EXPECTED_ENTRIES, InstallError, MAX_ARCHIVE_BYTES, OBSCURA_ASSETS,
-    OBSCURA_VERSION, PREINSTALLED_MANIFEST, ProcessLauncher, ReleaseInstaller,
+    EXPECTED_ENTRIES, InstallError, MAX_ARCHIVE_BYTES, OBSCURA_ASSETS, OBSCURA_VERSION,
+    PREINSTALLED_MANIFEST, ReleaseInstaller,
 };
+pub use launcher::{ALLOW_PRIVATE_NETWORK_ENV, FakeIpDetector, ProcessLauncher};
 
 pub const DEFAULT_OBSCURA_PORT: u16 = 9223;
 
@@ -65,8 +71,26 @@ pub trait DaemonHandle: Send + Sync {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpawnOptions {
+    pub allow_private_network: bool,
+}
+
 pub trait DaemonLauncher: Send + Sync {
     fn spawn(&self, binary: &Path, port: u16) -> Result<Box<dyn DaemonHandle>, String>;
+    /// Compute per-start spawn options once before the retry loop (e.g. Fake-IP detection).
+    fn prepare_spawn(&self) -> SpawnOptions {
+        SpawnOptions::default()
+    }
+    /// Spawn using precomputed [`SpawnOptions`].
+    fn spawn_with_options(
+        &self,
+        binary: &Path,
+        port: u16,
+        _options: &SpawnOptions,
+    ) -> Result<Box<dyn DaemonHandle>, String> {
+        self.spawn(binary, port)
+    }
     /// `obscura --version` output, when the launcher can run the binary.
     fn version(&self, _binary: &Path) -> Option<String> {
         None
@@ -119,7 +143,7 @@ impl ObscuraManager {
             run_dir: run_dir.clone(),
             port: Mutex::new(DEFAULT_OBSCURA_PORT),
             installer: Arc::new(ReleaseInstaller::new()),
-            launcher: Arc::new(ProcessLauncher),
+            launcher: Arc::new(ProcessLauncher::default()),
             child: Arc::new(Mutex::new(None)),
             is_downloading: Arc::new(AtomicBool::new(false)),
             ready_timeout: Duration::from_secs(10),
@@ -249,7 +273,7 @@ impl ObscuraManager {
             downloading: self.is_downloading(),
             port,
             cdp_url,
-            expected_version: OBSCURA_VERSION.into(),
+            expected_version: effective_obscura_version(),
             reported_version: self.reported_version.lock().clone(),
             binary_path: self.binary_path().to_string_lossy().into(),
             install_policy: self.install_policy.lock().as_str().into(),
@@ -288,15 +312,16 @@ impl ObscuraManager {
         let mut last_err = None;
 
         let version = self.launcher.version(&bin);
+        let expected_ver = effective_obscura_version();
         if let Some(v) = &version
-            && !version_matches(v)
+            && !config::version_matches_expected(v, &expected_ver)
         {
-            tracing::warn!(reported = %v, expected = OBSCURA_VERSION, "Obscura binary version mismatch");
-            *self.last_error.lock() = Some(format!(
-                "Obscura 版本不符：期望 {OBSCURA_VERSION}，实际 {v}"
-            ));
+            tracing::warn!(reported = %v, expected = %expected_ver, "Obscura binary version mismatch");
+            *self.last_error.lock() =
+                Some(format!("Obscura 版本不符：期望 {expected_ver}，实际 {v}"));
         }
         *self.reported_version.lock() = version;
+        let spawn_options = self.launcher.prepare_spawn();
 
         for attempt in 0..=2 {
             let port = if let Some(picker) = &self.port_picker {
@@ -307,7 +332,7 @@ impl ObscuraManager {
             *self.port.lock() = port;
 
             tracing::info!(port, attempt, "Spawning Obscura daemon");
-            let child = match self.launcher.spawn(&bin, port) {
+            let child = match self.launcher.spawn_with_options(&bin, port, &spawn_options) {
                 Ok(c) => c,
                 Err(e) => {
                     last_err = Some(e);
@@ -458,11 +483,11 @@ impl ObscuraManager {
     }
 }
 
-/// `Browser` from /json/version must mention the pinned release (with or
+/// `Browser` from /json/version must mention the configured release (with or
 /// without the leading `v`).
 pub fn version_matches(reported: &str) -> bool {
-    let bare = OBSCURA_VERSION.trim_start_matches('v');
-    reported.contains(OBSCURA_VERSION) || reported.contains(bare)
+    let expected = effective_obscura_version();
+    config::version_matches_expected(reported, &expected)
 }
 
 fn pick_free_port() -> u16 {

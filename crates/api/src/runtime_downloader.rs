@@ -84,8 +84,8 @@ pub enum ChosenDownloader {
     Unavailable,
 }
 
-pub fn choose_downloader(
-    store: &Store,
+pub fn choose_downloader_from_default_row(
+    default_row: Option<crate::store::DownloaderRow>,
     env: &DownloaderEnv,
 ) -> Result<ChosenDownloader, StoreError> {
     if let (Some(url), Some(api_key)) = (
@@ -117,11 +117,19 @@ pub fn choose_downloader(
             path_maps: env.qb_path_maps.clone(),
         }));
     }
-    if let Some(row) = store.default_downloader()? {
+    if let Some(row) = default_row {
         return Ok(from_row(row, env));
     }
     tracing::error!("生产环境没有可用的默认 Downloader");
     Err(StoreError::Missing("default Downloader".into()))
+}
+
+pub fn choose_downloader(
+    store: &Store,
+    env: &DownloaderEnv,
+) -> Result<ChosenDownloader, StoreError> {
+    let default_row = store.default_downloader()?;
+    choose_downloader_from_default_row(default_row, env)
 }
 
 /// Convert a stored downloader row to a ChosenDownloader config using env overrides.
