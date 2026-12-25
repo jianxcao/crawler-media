@@ -21,9 +21,8 @@ export function ProbeQueueCard({
   onResume: () => void;
   onCancel: (libraryId?: string) => void;
 }) {
-  const runningCount = status.running_metadata + status.running_fingerprint;
-  const queuedCount =
-    status.queued_metadata + status.queued_fingerprint + status.pending_obligations;
+  const runningCount = status.running_metadata;
+  const queuedCount = status.queued_metadata + status.pending_obligations;
   const busy = busyAction != null;
 
   return (

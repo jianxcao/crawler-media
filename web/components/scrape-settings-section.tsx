@@ -3,7 +3,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { BrandLoader } from "@/components/brand-loader";
+import { FingerprintSettingsCard } from "@/components/fingerprint-settings-card";
 import { ProbeSettingsCard } from "@/components/probe-settings-card";
+import { RecentRefreshSettingsCard } from "@/components/recent-refresh-settings-card";
 import { useToast } from "@/components/feedback";
 import { CheckIcon, PlusIcon, XIcon } from "@/components/icons";
 import {
@@ -102,10 +104,56 @@ export function ScrapeSettingsSection() {
   const set = <K extends keyof ScrapeSetting>(key: K, value: ScrapeSetting[K]) =>
     setDraft((d) => ({ ...d, [key]: value }));
 
+  const isValidFpDuration = (value: number | null | undefined) =>
+    value == null || (Number.isInteger(value) && value >= 30 && value <= 3600);
+  const savedFpDuration = config?.setting.fingerprint_duration_secs ?? null;
+  const fallbackFpDuration = isValidFpDuration(savedFpDuration) ? savedFpDuration : null;
+
+  const isFullWindowMode = draft.fingerprint_sampling_mode === "full_window";
+  const invalidFpDuration =
+    isFullWindowMode && !isValidFpDuration(draft.fingerprint_duration_secs);
+  const invalidRefreshHours =
+    draft.recent_refresh_interval_hours != null &&
+    (!Number.isInteger(draft.recent_refresh_interval_hours) ||
+      draft.recent_refresh_interval_hours < 1 ||
+      draft.recent_refresh_interval_hours > 168);
+  const invalidRefreshDays =
+    draft.recent_refresh_days != null &&
+    (!Number.isInteger(draft.recent_refresh_days) ||
+      draft.recent_refresh_days < 0 ||
+      draft.recent_refresh_days > 365);
+
+  const handleSamplingModeChange = (nextMode: "full_window" | "adaptive" | null) => {
+    setDraft((d) => ({
+      ...d,
+      fingerprint_sampling_mode: nextMode,
+      fingerprint_duration_secs:
+        nextMode !== "full_window" && !isValidFpDuration(d.fingerprint_duration_secs)
+          ? fallbackFpDuration
+          : d.fingerprint_duration_secs,
+    }));
+  };
+
   const save = async () => {
+    if (invalidFpDuration) {
+      toast.error("单集音频采样时长必须为 30–3600 之间的整数秒");
+      return;
+    }
+    if (invalidRefreshHours) {
+      toast.error("目录元数据刷新间隔必须为 1–168 之间的整数小时");
+      return;
+    }
+    if (invalidRefreshDays) {
+      toast.error("近期入库刷新天数必须为 0–365 之间的整数天");
+      return;
+    }
+    const payload: ScrapeSetting =
+      !isFullWindowMode && !isValidFpDuration(draft.fingerprint_duration_secs)
+        ? { ...draft, fingerprint_duration_secs: fallbackFpDuration }
+        : draft;
     setBusy(true);
     try {
-      const next = await saveScrapeConfig(draft);
+      const next = await saveScrapeConfig(payload);
       setConfig(next);
       setDraft(next.setting);
       void previewScrapeNaming().then(setPreview).catch(() => undefined);
@@ -175,6 +223,9 @@ export function ScrapeSettingsSection() {
               searchable="countries"
             />
           </Group>
+          <div className="lg:col-span-2">
+            <RecentRefreshSettingsCard draft={draft} effective={effective} onChange={set} />
+          </div>
         </div>
       )}
 
@@ -353,28 +404,87 @@ export function ScrapeSettingsSection() {
           </Group>
 
           <Group label="本地声纹比对 (Chromaprint)">
-            <div className="space-y-2">
-              <label className="text-sub font-medium text-white/80">单集音频采样时长（秒）</label>
-              <input
-                type="number"
-                min={30}
-                max={3600}
-                step={10}
-                className={INPUT_CLASS}
-                placeholder="默认 180（3 分钟）"
-                value={draft.fingerprint_duration_secs ?? ""}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  const parsed = raw === "" ? null : Number(raw);
-                  set("fingerprint_duration_secs", parsed);
-                }}
-              />
-              <p className="text-caption text-white/40">
-                从每集开头截取多长音频做声纹比对以定位片头。越长越精确但越费流量：本地文件建议 180~300 秒；
-                STRM / 网盘挂载建议 90~180 秒，避免拉取过多音频流。留空跟随默认 180 秒。
-              </p>
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <label className="text-sub font-medium text-white/80">声纹采样模式</label>
+                <select
+                  aria-label="声纹采样模式"
+                  className={INPUT_CLASS}
+                  value={draft.fingerprint_sampling_mode ?? ""}
+                  onChange={(e) =>
+                    handleSamplingModeChange(
+                      (e.target.value || null) as "full_window" | "adaptive" | null,
+                    )
+                  }
+                >
+                  <option value="">跟随默认（自适应采样 adaptive）</option>
+                  <option value="adaptive">自适应采样（adaptive · 支持冷开场晚片头与模板复用）</option>
+                  <option value="full_window">固定整窗采样（full_window）</option>
+                </select>
+                <p className="text-caption text-white/40">
+                  自适应模式在识别到本季稳定模板后自动缩小后续集采样窗口，并可向前探索冷开场后的晚片头。
+                </p>
+              </div>
+              {isFullWindowMode ? (
+                <div className="space-y-2">
+                  <label
+                    htmlFor="scrape-fp-duration-secs"
+                    className="text-sub font-medium text-white/80"
+                  >
+                    单集音频采样时长（秒）
+                  </label>
+                  <input
+                    id="scrape-fp-duration-secs"
+                    type="number"
+                    min={30}
+                    max={3600}
+                    step={10}
+                    className={INPUT_CLASS}
+                    placeholder="默认 180（3 分钟）"
+                    value={
+                      draft.fingerprint_duration_secs == null ||
+                      Number.isNaN(draft.fingerprint_duration_secs)
+                        ? ""
+                        : draft.fingerprint_duration_secs
+                    }
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      const parsed = raw === "" ? null : Number(raw);
+                      set("fingerprint_duration_secs", parsed);
+                    }}
+                  />
+                  {invalidFpDuration && (
+                    <p role="alert" className="text-caption text-[var(--danger)]">
+                      单集音频采样时长需为 30–3600 之间的整数秒（留空跟随默认 180 秒）。
+                    </p>
+                  )}
+                  <p className="text-caption text-white/40">
+                    仅在「固定整窗采样（full_window）」下生效：从每集开头固定截取该时长做声纹比对。
+                    本地文件建议 180~300 秒；STRM / 网盘挂载建议 90~180 秒以控制单集拉流流量。留空默认 180 秒。
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5 rounded-xl border border-white/[0.06] bg-black/20 p-3 text-caption text-white/60">
+                  <p className="font-medium text-white/80">
+                    {draft.fingerprint_sampling_mode === null
+                      ? "当前生效模式：跟随默认（自适应采样 adaptive）"
+                      : "当前生效模式：自适应采样（adaptive）"}
+                  </p>
+                  <p className="leading-5 text-white/50">
+                    自适应模式的全窗基准固定为 180 秒，且在复用本季稳定模板或探索冷开场晚片头时，实际采样窗口长度会自动变化（窄窗验证或扩窗搜索），不会使用自定义固定采样时长。
+                  </p>
+                  {savedFpDuration != null && (
+                    <p className="leading-5 text-amber-200/80">
+                      已保存自定义时长 {savedFpDuration} 秒（当前在自适应模式下未生效；如需启用该固定时长，请将上方采样模式切换为「固定整窗采样（full_window）」并保存）。
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           </Group>
+          <div className="lg:col-span-2">
+            <FingerprintSettingsCard />
+          </div>
         </div>
       )}
 
@@ -384,7 +494,7 @@ export function ScrapeSettingsSection() {
         <button
           type="button"
           onClick={save}
-          disabled={busy || !dirty}
+          disabled={busy || !dirty || invalidFpDuration}
           className="rounded-xl bg-white/15 px-5 py-2.5 text-ui font-medium text-white transition hover:bg-white/25 disabled:opacity-40"
         >
           {busy ? "保存中…" : "保存设置"}

@@ -24,6 +24,7 @@ export interface LibraryActionsMenuProps {
   onOpenPending: () => void;
   onToggleMetaRefresh: () => void;
   onMediaInfo: () => void;
+  onMarkers?: () => void;
   onEdit: () => void;
   /**
    * 调用方仍传着「设为默认库」的完整实现（含二次确认），但菜单里目前没有这一项。
@@ -53,6 +54,7 @@ export function LibraryActionsMenu({
   onOpenPending,
   onToggleMetaRefresh,
   onMediaInfo,
+  onMarkers,
   onEdit,
   onDelete,
   onCoverModal,
@@ -107,8 +109,13 @@ export function LibraryActionsMenu({
                 刷新元数据
               </DropdownMenu.Item>
               <DropdownMenu.Item onSelect={onMediaInfo} className={itemClass}>
-                媒体信息抓取
+                探测媒体信息
               </DropdownMenu.Item>
+              {onMarkers && (
+                <DropdownMenu.Item onSelect={onMarkers} className={itemClass}>
+                  探测片头片尾
+                </DropdownMenu.Item>
+              )}
               <DropdownMenu.Item onSelect={onEdit} className={itemClass}>
                 编辑库
               </DropdownMenu.Item>

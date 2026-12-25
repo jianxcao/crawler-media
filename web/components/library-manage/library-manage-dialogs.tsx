@@ -5,6 +5,7 @@ import { LibraryCoverModal } from "@/components/library-cover-modal";
 import { LibraryFormDialog } from "@/components/library-form-dialog";
 import { applyOrganize } from "@/components/library-manage/library-maintenance-actions";
 import { ReorderDialog } from "@/components/library-manage/reorder-dialog";
+import { LibraryMarkersDialog } from "@/components/library-markers-dialog";
 import { LibraryMediaInfoDialog } from "@/components/library-media-info-dialog";
 import { LibraryOrganizeDialog } from "@/components/library-organize-dialog";
 import type { MediaLibrary, OrganizePreviewResult } from "@/lib/api/libraries";
@@ -19,6 +20,8 @@ export function LibraryManageDialogs({
   onCloseCoverModal,
   mediaInfoLibrary,
   onCloseMediaInfo,
+  markersLibrary,
+  onCloseMarkers,
   organizing,
   onCloseOrganizing,
   reorderOpen,
@@ -34,6 +37,8 @@ export function LibraryManageDialogs({
   onCloseCoverModal: () => void;
   mediaInfoLibrary: MediaLibrary | null;
   onCloseMediaInfo: () => void;
+  markersLibrary?: MediaLibrary | null;
+  onCloseMarkers?: () => void;
   organizing: { library: MediaLibrary; preview: OrganizePreviewResult } | null;
   onCloseOrganizing: () => void;
   reorderOpen: boolean;
@@ -51,6 +56,22 @@ export function LibraryManageDialogs({
           onClose={onCloseMediaInfo}
           onSubmitted={(receipt) => {
             toast.success(`已提交 ${receipt.queued} 个文件的媒体信息抓取，跳过 ${receipt.skipped} 个`);
+            reload();
+          }}
+        />
+      )}
+
+      {markersLibrary && onCloseMarkers && (
+        <LibraryMarkersDialog
+          library={markersLibrary}
+          onClose={onCloseMarkers}
+          onSubmitted={(receipt) => {
+            const pausedHint = receipt.remote_reads_paused
+              ? "（STRM 远程读取当前已暂停，恢复后将开始执行）"
+              : "";
+            toast.success(
+              `已提交 ${receipt.seasons_queued} 季（${receipt.files_queued} 集）片头片尾探测，跳过 ${receipt.seasons_skipped} 季${pausedHint}`,
+            );
             reload();
           }}
         />

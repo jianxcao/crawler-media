@@ -1,31 +1,18 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import {
-  EmptyHint,
-  SearchProgressBar,
-  type SiteProgress,
-  SiteStatusSummary,
-  SkeletonList,
-  SnapshotBadge,
+  EmptyHint, SearchProgressBar, SiteStatusSummary, SkeletonList, SnapshotBadge,
 } from "@/components/search/site-status-summary";
-import {
-  DownloadTargetPrefContext,
-  GrabContext,
-  useDownloadTargetPrefs,
-} from "@/components/search/torrent-contexts";
+import { DownloadTargetPrefContext, GrabContext, useDownloadTargetPrefs } from "@/components/search/torrent-contexts";
 import { AppliedChips, FilterToolbar } from "@/components/search/torrent-filter-toolbar";
 import { GroupedResults } from "@/components/search/torrent-grouped-results";
 import { PosterResults } from "@/components/search/torrent-poster-grid";
 import { TorrentRow } from "@/components/search/torrent-row";
-import {
-  getTorrentSearchHistoryResults,
-  streamSearchTorrents,
-  type SiteSearchStatus,
-  type TorrentHit,
-} from "@/lib/api/search";
+import { useSearchStream } from "@/components/search/use-search-stream";
+import type { SiteSearchStatus } from "@/lib/api/search";
 import { getSubscription } from "@/lib/api/subscriptions";
 import type { SearchScope } from "@/lib/categories";
 import { usePermissions } from "@/lib/permissions";
@@ -50,8 +37,8 @@ import { useScrollRestoration } from "@/lib/use-scroll-restoration";
 /**
  * 搜索结果页（主内容区）——消费 SSE 流式搜索，结果渐进渲染。
  *
- * 数据流：streamSearchTorrents 逐事件回调，快的站点先出结果先上屏，不被最慢的
- * 站点拖住；筛选与排序是纯前端操作，委派给 lib/torrent-search-view.ts。
+ * 数据流：useSearchStream 管理主查询、单站重试与分页隔离；筛选与排序是纯前端操作，
+ * 委派给 lib/torrent-search-view.ts。
  */
 export interface SearchResultsProps {
   query: SearchQuery;
@@ -62,33 +49,11 @@ export interface SearchResultsProps {
   grabForSubscriptionId?: string | null;
 }
 
-type Phase = "connecting" | "streaming" | "done" | "error";
-
-function toSiteProgress(s: SiteSearchStatus): SiteProgress {
-  return {
-    site_id: s.site_id,
-    site_name: s.site_name,
-    phase: s.error ? "error" : "ok",
-    count: s.count,
-    error: s.error,
-    elapsed_ms: s.elapsed_ms ?? null,
-  };
-}
-
-function patchSiteProgress(
-  list: SiteProgress[],
-  siteId: string,
-  patch: Partial<SiteProgress>,
-): SiteProgress[] {
-  return list.map((s) => (s.site_id === siteId ? { ...s, ...patch } : s));
-}
-
 export function SearchResults({ query, onResearch, grabForSubscriptionId }: SearchResultsProps) {
   const { canDirectDownload: pageCanDirectDownload } = usePermissions();
   const scrollRef = useScrollRestoration(
     `search:torrent:${query.keyword}:${query.scope.label ?? "all"}:${query.scope.categories.join(",")}:${query.scope.siteIds.join(",")}:${query.snapshotId ?? "live"}`,
   );
-  const [phase, setPhase] = useState<Phase>("connecting");
   const [grabTarget, setGrabTarget] = useState<{ id: string; title: string } | null>(null);
   useEffect(() => {
     if (!grabForSubscriptionId) {
@@ -108,24 +73,35 @@ export function SearchResults({ query, onResearch, grabForSubscriptionId }: Sear
     };
   }, [grabForSubscriptionId]);
 
-  const [fatalError, setFatalError] = useState<string | null>(null);
-  const [items, setItems] = useState<TorrentHit[]>([]);
-  const [siteProgress, setSiteProgress] = useState<SiteProgress[]>([]);
-  const [totalElapsedMs, setTotalElapsedMs] = useState<number | null>(null);
-  const [snapshotAt, setSnapshotAt] = useState<string | null>(null);
   const [filters, setFilters] = useState<Filters>(emptyFilters);
   const [sort, setSort] = useState<SortState>(readSortFromUrl);
   const [view, setView] = useState<ResultView>(initialView);
-  const [page, setPage] = useState(1);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [exhausted, setExhausted] = useState(false);
-  const auxAbortsRef = useRef<Set<AbortController>>(new Set());
+
+  const {
+    phase,
+    fatalError,
+    items,
+    siteProgress,
+    totalElapsedMs,
+    snapshotAt,
+    page,
+    loadingMore,
+    pageError,
+    exhausted,
+    retrySite,
+    loadMore,
+  } = useSearchStream(query, () => {
+    setFilters(emptyFilters());
+    setView((prev) =>
+      query.scope.posterMode ? "poster" : prev === "poster" ? "group" : prev,
+    );
+  });
 
   // 视图态（排序 / 展示视图）实时同步进地址栏，不触发路由切换
   useEffect(() => {
     if (typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
-    if (sort.key === "seeders" && sort.dir === "desc") params.delete("sort");
+    if (sort.key === "policy") params.delete("sort");
     else params.set("sort", `${sort.key}:${sort.dir}`);
     if (view === "poster") params.set("poster", "1");
     else params.delete("poster");
@@ -138,176 +114,6 @@ export function SearchResults({ query, onResearch, grabForSubscriptionId }: Sear
       qs ? `${window.location.pathname}?${qs}` : window.location.pathname,
     );
   }, [sort, view]);
-
-  // 查询（关键词/范围/快照）变化即重置状态并发起快照加载或流式搜索
-  useEffect(() => {
-    const controller = new AbortController();
-    setPhase("connecting");
-    setFatalError(null);
-    setItems([]);
-    setSiteProgress([]);
-    setTotalElapsedMs(null);
-    setSnapshotAt(null);
-    setFilters(emptyFilters());
-    setPage(1);
-    setLoadingMore(false);
-    setExhausted(false);
-    for (const aux of auxAbortsRef.current) aux.abort();
-    auxAbortsRef.current.clear();
-    setView((prev) =>
-      query.scope.posterMode ? "poster" : prev === "poster" ? "group" : prev,
-    );
-
-    if (query.snapshotId != null) {
-      getTorrentSearchHistoryResults(query.snapshotId, { signal: controller.signal })
-        .then((snap) => {
-          setItems(snap.items);
-          setSiteProgress(snap.sites.map(toSiteProgress));
-          setTotalElapsedMs(snap.elapsed_ms ?? null);
-          setSnapshotAt(snap.snapshot_at);
-          setPhase("done");
-        })
-        .catch((err: unknown) => {
-          if (controller.signal.aborted) return;
-          setPhase("error");
-          setFatalError(
-            err instanceof Error ? err.message : "快照加载失败，请稍后重试",
-          );
-        });
-      return () => controller.abort();
-    }
-
-    const patchSite = (siteId: string, patch: Partial<SiteProgress>) =>
-      setSiteProgress((prev) => patchSiteProgress(prev, siteId, patch));
-
-    streamSearchTorrents(
-      { keyword: query.keyword, scope: query.scope, saveHistory: true },
-      (event) => {
-        switch (event.type) {
-          case "start":
-            setPhase("streaming");
-            setSiteProgress(
-              event.data.sites.map((s) => ({
-                ...s,
-                phase: "searching",
-                count: 0,
-                error: null,
-                elapsed_ms: null,
-              })),
-            );
-            break;
-          case "site_start":
-            break;
-          case "site_result": {
-            const d = event.data;
-            setItems((prev) => [...prev, ...d.items]);
-            patchSite(d.site_id, { phase: "ok", count: d.count, elapsed_ms: d.elapsed_ms });
-            break;
-          }
-          case "site_error": {
-            const d = event.data;
-            patchSite(d.site_id, { phase: "error", error: d.error, elapsed_ms: d.elapsed_ms });
-            break;
-          }
-          case "done":
-            setTotalElapsedMs(event.data.elapsed_ms);
-            setPhase("done");
-            break;
-        }
-      },
-      { signal: controller.signal },
-    ).catch((err: unknown) => {
-      if (controller.signal.aborted) return;
-      setPhase("error");
-      setFatalError(err instanceof Error ? err.message : "搜索失败，请稍后重试");
-    });
-    return () => controller.abort();
-  }, [query]);
-
-  const retrySite = (siteId: string) => {
-    setItems((prev) => prev.filter((h) => h.site_id !== siteId));
-    setSiteProgress((prev) =>
-      patchSiteProgress(prev, siteId, {
-        phase: "searching",
-        count: 0,
-        error: null,
-        elapsed_ms: null,
-      }),
-    );
-    const controller = new AbortController();
-    auxAbortsRef.current.add(controller);
-    streamSearchTorrents(
-      { keyword: query.keyword, scope: { ...query.scope, siteIds: [siteId] } },
-      (event) => {
-        if (event.type === "site_result") {
-          const d = event.data;
-          setItems((prev) => [...prev, ...d.items]);
-          setSiteProgress((prev) =>
-            patchSiteProgress(prev, d.site_id, {
-              phase: "ok",
-              count: d.count,
-              error: null,
-              elapsed_ms: d.elapsed_ms,
-            }),
-          );
-        } else if (event.type === "site_error") {
-          const d = event.data;
-          setSiteProgress((prev) =>
-            patchSiteProgress(prev, d.site_id, {
-              phase: "error",
-              error: d.error,
-              elapsed_ms: d.elapsed_ms,
-            }),
-          );
-        }
-      },
-      { signal: controller.signal },
-    )
-      .catch(() => {
-        if (controller.signal.aborted) return;
-        setSiteProgress((prev) =>
-          prev.map((s) =>
-            s.site_id === siteId && s.phase === "searching"
-              ? { ...s, phase: "error", error: "重试失败，请稍后再试" }
-              : s,
-          ),
-        );
-      })
-      .finally(() => auxAbortsRef.current.delete(controller));
-  };
-
-  const loadMore = () => {
-    if (loadingMore || exhausted) return;
-    const next = page + 1;
-    setLoadingMore(true);
-    const controller = new AbortController();
-    auxAbortsRef.current.add(controller);
-    let added = 0;
-    streamSearchTorrents(
-      { keyword: query.keyword, scope: query.scope, page: next },
-      (event) => {
-        if (event.type !== "site_result") return;
-        const d = event.data;
-        setItems((prev) => {
-          const seen = new Set(prev.map((h) => `${h.site_id}/${torrentIdOf(h)}`));
-          const fresh = d.items.filter((h) => !seen.has(`${h.site_id}/${torrentIdOf(h)}`));
-          added += fresh.length;
-          return fresh.length > 0 ? [...prev, ...fresh] : prev;
-        });
-      },
-      { signal: controller.signal },
-    )
-      .then(() => {
-        if (controller.signal.aborted) return;
-        setPage(next);
-        if (added === 0) setExhausted(true);
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        auxAbortsRef.current.delete(controller);
-        setLoadingMore(false);
-      });
-  };
 
   const facets = useMemo(() => aggregateFacets(items, filters), [items, filters]);
   const entities = useMemo(() => collectEntities(items), [items]);
@@ -466,19 +272,24 @@ export function SearchResults({ query, onResearch, grabForSubscriptionId }: Sear
               />
             ) : null}
 
-            {phase === "done" && !snapshotAt && items.length > 0 && !exhausted && (
-              <div className="mt-4 flex justify-center">
+            {phase === "done" && !snapshotAt && !exhausted && (
+              <div className="mt-4 flex flex-col items-center gap-2 text-center">
+                {pageError && (
+                  <p role="alert" className="text-caption text-[var(--danger)]">
+                    第 {page + 1} 页加载失败：{pageError}
+                  </p>
+                )}
                 <button
                   type="button"
                   disabled={loadingMore}
                   onClick={loadMore}
                   className="btn-glass px-5 py-2 text-sub font-medium disabled:opacity-50"
                 >
-                  {loadingMore ? "正在加载…" : `加载更多（第 ${page + 1} 页）`}
+                  {loadingMore ? "正在加载…" : pageError ? `重试第 ${page + 1} 页` : `加载更多（第 ${page + 1} 页）`}
                 </button>
               </div>
             )}
-            {phase === "done" && exhausted && items.length > 0 && (
+            {phase === "done" && exhausted && !snapshotAt && (items.length > 0 || page > 1) && (
               <p className="mt-4 text-center text-caption text-[var(--text-faint)]">
                 已加载全部 {page} 页结果
               </p>

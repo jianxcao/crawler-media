@@ -108,7 +108,7 @@ export function libraryFrom(raw: unknown): MediaLibrary {
     enable_fingerprint: r.enable_fingerprint == null ? false : bool(r.enable_fingerprint),
     realtime_watch: r.realtime_watch == null ? true : bool(r.realtime_watch),
     generate_thumbnails: r.generate_thumbnails == null ? true : bool(r.generate_thumbnails),
-    extract_chapter_images: r.extract_chapter_images == null ? true : bool(r.extract_chapter_images),
+    extract_chapter_images: r.extract_chapter_images == null ? false : bool(r.extract_chapter_images),
     exclude_from_home: r.exclude_from_home == null ? false : bool(r.exclude_from_home),
     auto_series_collections:
       r.auto_series_collections == null ? true : bool(r.auto_series_collections),

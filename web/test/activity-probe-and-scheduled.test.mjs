@@ -334,7 +334,7 @@ test("TaskCenterView shows five tabs, renders ProbeQueueCard in active/all, and 
   });
 });
 
-test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast instead of native alert", async () => {
+test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast instead of native alert", async (t) => {
   const scheduledSource = readFileSync(
     new URL("../components/scheduled-jobs-view.tsx", import.meta.url),
     "utf8",
@@ -342,7 +342,11 @@ test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast inst
   assert.doesNotMatch(scheduledSource, /\balert\s*\(/);
 
   const toastErrors = [];
+  const runIds = [];
   const { ScheduledJobsView } = loadTsModule("../components/scheduled-jobs-view.tsx", {
+    "react-router-dom": {
+      Link: ({ to, children }) => React.createElement("a", { href: to }, children),
+    },
     "@/components/feedback": {
       useToast: () => ({
         success() {},
@@ -350,6 +354,7 @@ test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast inst
       }),
     },
     "@/components/maintenance-job-settings": { MaintenanceJobSettings: () => null },
+    "@/lib/permissions": { usePermissions: () => ({ isAdmin: true }) },
     "@/lib/api/jobs": {
       isMaintenanceJob: () => false,
       parseMaintenanceReport: () => null,
@@ -368,8 +373,29 @@ test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast inst
           last_report: null,
           payload: null,
         },
+        {
+          id: "plugin-nightly",
+          kind: "plugin_task",
+          name: "plugin:cm.checkin:check-in",
+          friendly_name: "站点自动签到",
+          plugin_id: "cm.checkin",
+          plugin_name: "站点自动签到",
+          task_id: "check-in",
+          enabled: true,
+          schedule: { interval_secs: 3600 },
+          last_status: "succeeded",
+        },
+        {
+          id: "plugin-fallback",
+          kind: "plugin_task",
+          name: "插件签到",
+          enabled: false,
+          schedule: { interval_secs: 86400 },
+          last_status: null,
+        },
       ],
-      runJob: async () => {
+      runJob: async (id) => {
+        runIds.push(id);
         throw new Error("服务维护中");
       },
       toggleJob: async () => ({ id: "job-rss", enabled: false }),
@@ -382,21 +408,28 @@ test("ScheduledJobsView embedded mode omits standalone h1 and uses useToast inst
   await act(async () => {
     renderer = create(React.createElement(ScheduledJobsView, { embedded: true }));
   });
+  t.after(async () => {
+    await act(async () => renderer.unmount());
+  });
   assert.equal(renderer.root.findAllByType("h1").length, 0);
   const content = collectText(renderer.toJSON());
   assert.match(content, /RSS 订阅巡检/);
 
-  const runBtn = renderer.root
+  assert.match(content, /站点自动签到/);
+  assert.match(content, /插件签到/);
+  assert.equal(renderer.root.findByProps({ href: "/settings/plugins/cm.checkin" }).type, "a");
+  assert.equal(renderer.root.findByProps({ href: "/settings/plugins" }).type, "a");
+  const runButtons = renderer.root
     .findAllByType("button")
-    .find((node) => collectText(node) === "立即执行");
+    .filter((node) => collectText(node) === "立即执行");
+  assert.equal(runButtons.length, 1);
+  const [runBtn] = runButtons;
   await act(async () => {
     await runBtn.props.onClick();
   });
   assert.equal(toastErrors.length, 1);
   assert.match(toastErrors[0], /服务维护中/);
-  await act(async () => {
-    renderer.unmount();
-  });
+  assert.deepEqual(runIds, ["job-rss"]);
 });
 
 test("ProbeSettingsCard surfaces a shortcut link to /activity?view=active", async () => {
@@ -440,6 +473,46 @@ test("ProbeQueueProvider ignores stale in-flight refresh started before pause an
       pauseProbeQueue: async () => PAUSED_STATUS,
       resumeProbeQueue: async () => RUNNING_STATUS,
       cancelProbeQueue: async () => ({ cancelled_units: 0, cleared_obligations: 0 }),
+      getFingerprintQueueStatus: async () => ({
+        paused: false,
+        background_paused: true,
+        remote_reads_paused: false,
+        workers: 1,
+        active_workers: 0,
+        queued_fingerprint: 0,
+        running_fingerprint: 0,
+        queued_analysis: 0,
+        running_analysis: 0,
+        total_pending: 0,
+        libraries: [],
+      }),
+      pauseFingerprintQueue: async () => ({
+        paused: true,
+        background_paused: true,
+        remote_reads_paused: false,
+        workers: 1,
+        active_workers: 0,
+        queued_fingerprint: 0,
+        running_fingerprint: 0,
+        queued_analysis: 0,
+        running_analysis: 0,
+        total_pending: 0,
+        libraries: [],
+      }),
+      resumeFingerprintQueue: async () => ({
+        paused: false,
+        background_paused: true,
+        remote_reads_paused: false,
+        workers: 1,
+        active_workers: 0,
+        queued_fingerprint: 0,
+        running_fingerprint: 0,
+        queued_analysis: 0,
+        running_analysis: 0,
+        total_pending: 0,
+        libraries: [],
+      }),
+      cancelFingerprintQueue: async () => ({ cancelled_units: 0, aborted_running: 0 }),
     },
     "@/lib/session": { useSession: () => ({ session: { role: "admin" } }) },
     "@/lib/use-visible-polling": {
@@ -506,6 +579,7 @@ test("ScheduledJobsView uses useVisiblePolling and silent refresh without flashi
       useToast: () => ({ success() {}, error() {} }),
     },
     "@/components/maintenance-job-settings": { MaintenanceJobSettings: () => null },
+    "@/lib/permissions": { usePermissions: () => ({ isAdmin: true }) },
     "@/lib/use-visible-polling": {
       useVisiblePolling: (cb, ms) => {
         pollCallback = cb;
@@ -576,6 +650,71 @@ test("ScheduledJobsView uses useVisiblePolling and silent refresh without flashi
   }
 });
 
+test("ScheduledJobsView hides admin mutation controls for non-admin members", async () => {
+  const { ScheduledJobsView } = loadTsModule("../components/scheduled-jobs-view.tsx", {
+    "react-router-dom": {
+      Link: ({ to, children }) => React.createElement("a", { href: to }, children),
+    },
+    "@/components/feedback": {
+      useToast: () => ({ success() {}, error() {} }),
+    },
+    "@/components/maintenance-job-settings": { MaintenanceJobSettings: () => null },
+    "@/lib/permissions": { usePermissions: () => ({ isAdmin: false }) },
+    "@/lib/use-visible-polling": { useVisiblePolling: () => {} },
+    "@/lib/api/jobs": {
+      isMaintenanceJob: () => true,
+      parseMaintenanceReport: () => null,
+      listJobs: async () => [
+        {
+          id: "job-maint",
+          kind: "jobs_retention",
+          name: "数据库维护",
+          friendly_name: "数据库维护",
+          enabled: true,
+          schedule: { interval_secs: 86400 },
+          next_run_after: Math.floor(Date.now() / 1000) + 120,
+          last_status: "succeeded",
+          last_finished_at: null,
+          last_error: null,
+          last_report: null,
+          payload: {},
+          payload_token: null,
+          concurrency_key: null,
+        },
+      ],
+      runJob: async () => {
+        throw new Error("member must not invoke runJob");
+      },
+      toggleJob: async () => {
+        throw new Error("member must not invoke toggleJob");
+      },
+      updateJobSchedule: async () => {
+        throw new Error("member must not invoke updateJobSchedule");
+      },
+      updateMaintenanceConfig: async () => {
+        throw new Error("member must not invoke updateMaintenanceConfig");
+      },
+    },
+  });
+
+  let renderer;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(ScheduledJobsView, { embedded: true }));
+    });
+    const text = collectText(renderer.toJSON());
+    assert.match(text, /数据库维护/);
+    assert.doesNotMatch(text, /立即执行/);
+    assert.doesNotMatch(text, /维护参数/);
+    const buttons = renderer.root.findAllByType("button").map((b) => collectText(b));
+    assert.deepEqual(buttons, ["刷新"]);
+  } finally {
+    await act(async () => {
+      renderer.unmount();
+    });
+  }
+});
+
 test("NetflixSubscriptionsPage ComingSoonCard key includes statusLabel and episodeLabel to avoid duplicate keys", () => {
   const source = readFileSync(
     new URL("../components/netflix/subscriptions-page.tsx", import.meta.url),
@@ -585,4 +724,26 @@ test("NetflixSubscriptionsPage ComingSoonCard key includes statusLabel and episo
     source,
     /key=\{`\$\{group\.subscriptionId\}-\$\{group\.presentation\.statusLabel\}-\$\{group\.episodeLabel\}`\}/,
   );
+});
+
+test("ActiveJobFeedItem leads plugin schedules to their owner and still cancels ordinary jobs", async () => {
+  const { ActiveJobFeedItem } = loadTsModule("../components/task-center/job-feed-items.tsx", {
+    "react-router-dom": {
+      Link: ({ to, children, ...rest }) => React.createElement("a", { href: to, ...rest }, children),
+    },
+    "@/components/job-center": { JOB_TYPE_LABELS: {}, JOB_STATUS_LABELS: {} },
+    "@/components/overflow-text": { OverflowText: ({ children }) => React.createElement("span", null, children) },
+  });
+  let renderer; let cancellations = 0;
+  const job = { id: "def", kind: "plugin_task", last_status: "queued", plugin_id: "org.example.test", payload: {} };
+  const render = (data) => React.createElement(ActiveJobFeedItem, {
+    job: data, cancelling: false, onCancel: () => { cancellations++; },
+  });
+  await act(async () => { renderer = create(render(job)); });
+  assert.doesNotMatch(collectText(renderer.toJSON()), /取消任务/);
+  assert.equal(renderer.root.findByType("a").props.href, "/settings/plugins/org.example.test?tab=tasks");
+  await act(async () => { renderer.update(render({ ...job, kind: "library.scan" })); });
+  await act(async () => { renderer.root.findByType("button").props.onClick(); });
+  assert.equal(cancellations, 1);
+  await act(async () => { renderer.unmount(); });
 });

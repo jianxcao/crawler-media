@@ -145,3 +145,88 @@ test('active status adopts a superseding task while chapter GETs keep failing wi
   await f.time.fire(); assert.equal(expected.length, 3);
   f.session.stop(); assert.equal(f.time.pending(), 0);
 });
+
+test('background chapter reads coalesce behind a frame write without dropping its running task', async () => {
+  const post = deferred(); const reads = []; let generationSignal;
+  const f = fixture(async (identity) => {
+    assert.deepEqual(identity, { task_id: 'a', generation: 'g' });
+    return { task: task({ state: 'completed', ready: 2 }), empty: false };
+  }, async (_, options) => { reads.push(options); return ['stored chapters']; });
+  const generation = f.session.generate((signal) => { generationSignal = signal; return post.promise; });
+  void f.session.discover({ storedOnly: true });
+  void f.session.discover();
+  assert.equal(generationSignal.aborted, false);
+  assert.deepEqual(reads, []);
+  post.resolve({ task: task(), empty: false });
+  await generation;
+  assert.deepEqual(reads, [{ storedOnly: true }]);
+  assert.equal(f.updates.tasks.at(-1).state, 'running');
+  assert.equal(f.time.pending(), 1);
+  await f.time.fire();
+  assert.equal(f.updates.tasks.at(-1).state, 'completed');
+  assert.equal(f.time.pending(), 0);
+  assert.deepEqual(reads, [{ storedOnly: true }, { storedOnly: true }]);
+});
+
+test('a queued marker refresh cannot hide a rejected write or leak to a retired chapter session', async () => {
+  const failed = deferred();
+  const f = fixture(async () => ({ task: null, empty: true }), async (_, options) =>
+    [options?.storedOnly ? 'updated' : 'ordinary']);
+  const writing = f.session.run(async () => { await failed.promise; throw new Error('刷新提交失败'); });
+  void f.session.discover({ storedOnly: true });
+  failed.resolve(); await writing;
+  assert.deepEqual(f.updates.chapters.at(-1), ['updated']);
+  assert.equal(f.updates.errors.at(-1), '刷新提交失败');
+  assert.equal(f.updates.busy.at(-1), false);
+  const late = deferred();
+  const next = f.session.generate(() => late.promise);
+  void f.session.discover({ storedOnly: true });
+  f.session.stop();
+  const before = globalThis.structuredClone(f.updates);
+  late.resolve({ task: task(), empty: false }); await next;
+  assert.deepEqual(f.updates, before);
+  assert.equal(f.time.pending(), 0);
+});
+
+test('a marker clear supersedes a generation read already in flight, even when the stored read must retry', async () => {
+  const stale = deferred(); const started = deferred(); let storedAttempts = 0;
+  const f = fixture(async () => ({ task: null, empty: true }), async (_, options) => {
+    if (!options?.storedOnly) { started.resolve(); return stale.promise; }
+    if (++storedAttempts === 1) throw new Error('offline');
+    return ['kept'];
+  });
+  const generation = f.session.generate(async () => ({ task: task({ state: 'completed' }), empty: false }));
+  await started.promise;
+  f.session.setStoredOnly(true);
+  void f.session.discover({ storedOnly: true });
+  stale.resolve(['cleared marker']); await generation;
+  assert.deepEqual(f.updates.chapters, []);
+  assert.equal(f.updates.errors.at(-1), '章节暂不可用');
+  assert.equal(f.time.pending(), 1);
+  await f.time.fire();
+  assert.deepEqual(f.updates.chapters, [['kept']]);
+  assert.equal(f.time.pending(), 0);
+});
+
+test('terminal generation rediscovers replacement after marker change', async () => {
+  for (const empty of [false, true]) {
+    const post = deferred(); let posts = 0;
+    const pendingReads = [];
+    const f = fixture(async (identity) => {
+      pendingReads.push(identity);
+      return { task: task({ task_id: 'b', state: identity ? 'completed' : 'queued' }), empty: false };
+    }, async () => [pendingReads.at(-1)?.task_id === 'b' ? 'new image' : 'old image']);
+    const generation = f.session.generate(() => { posts++; return post.promise; });
+    await f.session.discover({ storedOnly: true });
+    post.resolve({ task: empty ? null : task({ state: 'completed' }), empty });
+    await generation;
+    assert.equal(f.updates.tasks.at(-1)?.task_id, 'b');
+    assert.equal(f.time.pending(), 1);
+    await f.time.fire();
+    assert.deepEqual(f.updates.chapters.at(-1), ['new image']);
+    assert.deepEqual(pendingReads, [undefined, { task_id: 'b', generation: 'g' }]);
+    assert.equal(f.time.pending(), 0);
+    assert.equal(posts, 1);
+    f.session.stop();
+  }
+});

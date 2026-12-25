@@ -40,6 +40,7 @@ import type {
   ConfirmResult,
   PromptOptions,
 } from "@/lib/confirm-types";
+import { takeUpgradeReloadNotice } from "@/lib/plugins/reload-notice";
 
 export type { ConfirmCheckbox, ConfirmOptions, ConfirmResult, PromptOptions } from "@/lib/confirm-types";
 
@@ -161,6 +162,15 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
       timers.clear();
     };
   }, []);
+
+  useEffect(() => {
+    // Wait past StrictMode's setup/cleanup replay before taking the one-use receipt.
+    const timer = window.setTimeout(() => {
+      const notice = takeUpgradeReloadNotice();
+      if (notice) push(notice.tone, notice.message);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [push]);
 
   // 当前在场弹窗的镜像 ref：打开新弹窗时需要同步拿到上一个请求去结算，
   // 走 state 闭包可能读到旧值，ref 始终是最新的
@@ -318,7 +328,7 @@ function ConfirmDialog({
       <div className="p-6 max-md:p-5">
         <h2 className="text-title-sm font-bold text-white">{options.title}</h2>
         {options.description && (
-          <p className="mt-2 whitespace-pre-line text-sub leading-6 text-[var(--text-muted)]">
+          <p className="mt-2 max-h-[45vh] overflow-y-auto whitespace-pre-wrap break-all pr-1 text-sub leading-6 text-[var(--text-muted)]">
             {options.description}
           </p>
         )}

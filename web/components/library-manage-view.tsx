@@ -76,6 +76,7 @@ export function LibraryManageView() {
   const [editing, setEditing] = useState<MediaLibrary | "new" | null>(null);
   const [coverModalLibrary, setCoverModalLibrary] = useState<MediaLibrary | null>(null);
   const [mediaInfoLibrary, setMediaInfoLibrary] = useState<MediaLibrary | null>(null);
+  const [markersLibrary, setMarkersLibrary] = useState<MediaLibrary | null>(null);
   const [reorderOpen, setReorderOpen] = useState(false);
   const [organizing, setOrganizing] = useState<{
     library: MediaLibrary;
@@ -195,6 +196,7 @@ export function LibraryManageView() {
         });
       },
       onMediaInfo: setMediaInfoLibrary,
+      onMarkers: setMarkersLibrary,
       onEdit: (library) => setEditing(library),
       onSetDefault: (library) => {
         void confirm({
@@ -457,6 +459,8 @@ export function LibraryManageView() {
         onCloseCoverModal={() => setCoverModalLibrary(null)}
         mediaInfoLibrary={mediaInfoLibrary}
         onCloseMediaInfo={() => setMediaInfoLibrary(null)}
+        markersLibrary={markersLibrary}
+        onCloseMarkers={() => setMarkersLibrary(null)}
         organizing={organizing}
         onCloseOrganizing={() => setOrganizing(null)}
         reorderOpen={reorderOpen}

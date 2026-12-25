@@ -40,6 +40,10 @@ export interface JobDef {
   payload_token?: string;
   /** 最近一次维护运行报告（`job.progress` 的原始 JSON 字符串，可能为 null）。 */
   last_report?: string | null;
+  /** 插件周期任务的来源插件元数据（仅 `kind === "plugin_task"` 返回）。 */
+  plugin_id?: string | null;
+  plugin_name?: string | null;
+  task_id?: string | null;
 }
 
 /** 维护任务策略摘要（与后端 `MaintenancePolicy` 的 typed 投影一致）。 */
@@ -146,6 +150,11 @@ export function parseMaintenanceReport(report: string | null | undefined): Maint
 
 /** 任务中心的视图模型 = 任务定义（组件引用名保持旧名 JobView）。 */
 export type JobView = JobDef;
+
+export function pluginJobSettingsPath(pluginId?: string | null): string {
+  return pluginId ? `/settings/plugins/${encodeURIComponent(pluginId)}?tab=tasks` : "/settings/plugins";
+}
+
 
 /** 活跃（未终结）任务状态集合：用于轮询「还有没有任务在跑」。 */
 export const ACTIVE_JOB_STATUSES = new Set<JobStatus>(["queued", "running"]);

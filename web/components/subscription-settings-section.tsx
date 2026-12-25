@@ -8,6 +8,7 @@ import type { MediaSearchItem } from "@/lib/api/discover";
 import { searchTitles } from "@/lib/api/search";
 import { BrandLoader } from "@/components/brand-loader";
 import { RuleSetsPanel } from "@/components/rule-sets-panel";
+import { SubscriptionCompletionSettingsCard } from "@/components/subscription-completion-settings-card";
 import { libraryPipelineIdentity } from "@/lib/subscription-pipeline";
 import {
   checkSubscriptionAutomationReadiness,
@@ -36,6 +37,7 @@ import {
 export function SubscriptionSettingsSection() {
   return (
     <div className="space-y-10">
+      <SubscriptionCompletionSettingsCard />
       <SimulatePanel />
       <RuleSetsPanel />
     </div>

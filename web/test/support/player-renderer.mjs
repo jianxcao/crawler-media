@@ -37,7 +37,7 @@ function session(sid, startMs) {
   };
 }
 
-export async function mountPlayer({ grant, progress, scope, startMsOverride, engineStats } = {}) {
+export async function mountPlayer({ grant, progress, scope, startMsOverride, engineStats, fetchChapters } = {}) {
   const target = new EventTarget();
   const timers = new Set();
   const intervals = new Set();
@@ -75,7 +75,12 @@ export async function mountPlayer({ grant, progress, scope, startMsOverride, eng
       if (name === "media-chrome/react") return { MediaController: "media-controller" };
       if (name === "@/lib/api/playback") return {
         DEFAULT_PLAYBACK_SCOPE: { base: "/playback", progress: "server", telemetry: true },
-        startPlaybackSession: async body => { calls.push(body); return grant ? grant(body, calls.length) : session(`sid-${calls.length}`, body.start_ms ?? 0); },
+        startPlaybackSession: async body => {
+          const attempt = calls.push(body);
+          const baseline = session(`sid-${attempt}`, body.start_ms ?? 0);
+          return grant ? grant(body, attempt, baseline) : baseline;
+        },
+        fetchPlaybackChapters: async sid => fetchChapters?.(sid),
         resolveStreamUrl: url => url,
         reportPlaybackProgress: async body => { reports.push(body); return progress ? progress(body) : {}; },
         reportPlaybackProgressOnUnload: body => reports.push({ ...body, unload: true }),

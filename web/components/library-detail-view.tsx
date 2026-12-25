@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { BrandLoader } from "@/components/brand-loader";
@@ -8,6 +9,7 @@ import { LibraryCoverModal } from "@/components/library-cover-modal";
 import { FilterEmptyState, LibraryFilterBar, WallSortControl } from "@/components/library-filter-bar";
 import { LibraryFormDialog } from "@/components/library-form-dialog";
 import { LIBRARY_KIND_META } from "@/components/library-kind-meta";
+import { LibraryMarkersDialog } from "@/components/library-markers-dialog";
 import { LibraryMediaInfoDialog } from "@/components/library-media-info-dialog";
 import { LibraryRemovalNotice } from "@/components/library-removal-notice";
 import { PageNav } from "@/components/page-nav";
@@ -39,6 +41,7 @@ export function LibraryDetailView({ libraryId }: { libraryId: string }) {
   const confirm = useConfirm();
   const navigate = useNavigate();
   const c = useLibraryWallController(libraryId);
+  const [markersOpen, setMarkersOpen] = useState(false);
   const { libraries, toast } = c;
 
   const library = libraries?.find((l) => l.id === libraryId) ?? null;
@@ -160,6 +163,7 @@ export function LibraryDetailView({ libraryId }: { libraryId: string }) {
         onOpenPending={() => c.setIssueTab(c.pendingTab)}
         onToggleMetaRefresh={handleToggleMetaRefresh}
         onMediaInfo={() => c.setMediaInfoOpen(true)}
+        onMarkers={library.kind === "tv" ? () => setMarkersOpen(true) : undefined}
         onEdit={() => c.setEditing(library)}
         onDelete={() => void removeLibrary()}
         onCoverModal={() => c.setCoverModalOpen(true)}
@@ -361,6 +365,22 @@ export function LibraryDetailView({ libraryId }: { libraryId: string }) {
           onSubmitted={(receipt) => {
             toast.success(
               `已提交 ${receipt.queued} 个文件的媒体信息抓取，跳过 ${receipt.skipped} 个`,
+            );
+            c.reload();
+          }}
+        />
+      )}
+
+      {c.canManageLibraries && markersOpen && library.kind === "tv" && (
+        <LibraryMarkersDialog
+          library={library}
+          onClose={() => setMarkersOpen(false)}
+          onSubmitted={(receipt) => {
+            const pausedHint = receipt.remote_reads_paused
+              ? "（STRM 远程读取当前已暂停，恢复后将开始执行）"
+              : "";
+            toast.success(
+              `已提交 ${receipt.seasons_queued} 季（${receipt.files_queued} 集）片头片尾探测，跳过 ${receipt.seasons_skipped} 季${pausedHint}`,
             );
             c.reload();
           }}

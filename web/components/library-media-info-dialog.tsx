@@ -72,7 +72,7 @@ export function LibraryMediaInfoDialog({ library, onClose, onSubmitted }: {
           ))}
         </fieldset>
         <p className="mt-3 text-sub leading-6 text-[var(--text-muted)]">
-          片头片尾和声纹按媒体库设置处理；此操作不会刷新 TMDB 简介、海报或背景，也不会移动或删除视频文件。
+          仅抓取分辨率、编码、时长、音轨和字幕等媒体流信息，不会触发或修改片头片尾与声纹，也不会刷新 TMDB 简介、海报或移动视频文件。
         </p>
         {error && <p role="alert" className="mt-3 text-sub text-[var(--danger)]">{error}</p>}
         <div className="mt-5 flex justify-end gap-2">

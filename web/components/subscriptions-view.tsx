@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { BrandLoader } from "@/components/brand-loader";
+import { CleanupCompletedSubscriptionsAction } from "@/components/cleanup-completed-subscriptions-action";
 import { ContentEmptyState } from "@/components/content-empty-state";
 import {
   CalendarIcon,
@@ -207,6 +208,10 @@ export function SubscriptionsView() {
       : mediaType === "tv"
         ? tvSubscriptions
         : movieSubscriptions;
+  const completedCount = useMemo(
+    () => (subscriptions ?? []).filter((sub) => sub.tracking_state === "completed").length,
+    [subscriptions],
+  );
   const ruleSetNameById = useMemo(
     () => new Map(ruleSets.map((rule) => [rule.id, rule.name])),
     [ruleSets],
@@ -219,15 +224,23 @@ export function SubscriptionsView() {
       className="scroll-thin scroll-safe flex-1 overflow-y-auto pb-10"
     >
       <div className="px-6 pt-7 max-md:px-4 max-md:pt-4">
-        <h2 className="text-on-image text-[26px] font-bold leading-tight tracking-[-0.02em] text-white max-md:text-[21px]">
-          我的订阅
-        </h2>
-        <p className="text-on-image mt-1.5 text-ui text-[var(--text-muted)] max-md:mt-1 max-md:text-sub">
-          {mediaType === "all"
-            ? `共 ${visible.length} 部订阅 · ${tvSubscriptions.length} 部剧集 · ${movieSubscriptions.length} 部电影`
-            : `共 ${visible.length} 部${mediaType === "movie" ? "电影" : "剧集"}`}
-          {" · "}系统会按间隔持续搜索，命中后自动入库
-        </p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-on-image text-[26px] font-bold leading-tight tracking-[-0.02em] text-white max-md:text-[21px]">
+              我的订阅
+            </h2>
+            <p className="text-on-image mt-1.5 text-ui text-[var(--text-muted)] max-md:mt-1 max-md:text-sub">
+              {mediaType === "all"
+                ? `共 ${visible.length} 部订阅 · ${tvSubscriptions.length} 部剧集 · ${movieSubscriptions.length} 部电影`
+                : `共 ${visible.length} 部${mediaType === "movie" ? "电影" : "剧集"}`}
+              {" · "}系统会按间隔持续搜索，命中后自动入库
+            </p>
+          </div>
+          <CleanupCompletedSubscriptionsAction
+            completedCount={completedCount}
+            onCleaned={reload}
+          />
+        </div>
         {!isMobile && (
           <div className="mt-4">
             <MediaTypeSwitcher value={mediaType} onChange={switchMediaType} />

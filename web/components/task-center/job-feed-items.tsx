@@ -1,9 +1,11 @@
 "use client";
 
+import { Link } from "react-router-dom";
+
 import { JOB_STATUS_LABELS, JOB_TYPE_LABELS } from "@/components/job-center";
 import { ChevronRightIcon } from "@/components/icons";
 import { OverflowText } from "@/components/overflow-text";
-import { isSystemCancelled, type JobView } from "@/lib/api/jobs";
+import { isSystemCancelled, pluginJobSettingsPath, type JobView } from "@/lib/api/jobs";
 import { buildIngestHistoryDetail, type IngestHistoryDetail } from "@/lib/ingest-history";
 import { isDismissed } from "@/lib/job-attention";
 import {
@@ -32,7 +34,6 @@ const ACTIVE_JOB_ACTIONS: Record<string, string> = {
   subscribe_rss: "正在抓取 RSS",
   transfer: "正在转移文件",
   scrape: "正在刮削元数据",
-  check_in: "正在打卡签到",
   catalog_refresh: "正在刷新元数据",
   watch_intake: "正在导入监控目录",
 };
@@ -50,7 +51,6 @@ const COMPLETED_JOB_ACTIONS: Record<string, string> = {
   subscribe_rss: "RSS 抓取",
   transfer: "文件转移",
   scrape: "元数据刮削",
-  check_in: "打卡签到",
   catalog_refresh: "元数据刷新",
   watch_intake: "目录导入",
 };
@@ -141,7 +141,8 @@ export function ActiveJobFeedItem({
   cancelling: boolean;
   onCancel: () => void;
 }) {
-  const cancellable = job.last_status !== "cancelled";
+  const pluginManaged = job.kind === "plugin_task";
+  const cancellable = !pluginManaged && job.last_status !== "cancelled";
   const title = jobFeedIdentity(job) || JOB_TYPE_LABELS[job.kind] || job.kind;
   return (
     <article className="min-w-0 py-1.5">
@@ -154,6 +155,11 @@ export function ActiveJobFeedItem({
             <span className="font-medium text-white/70">{activeJobStatus(job)}</span>
           </p>
         </div>
+        {pluginManaged && (
+          <Link to={pluginJobSettingsPath(job.plugin_id)} className="shrink-0 px-2.5 py-1.5 text-caption text-[var(--text-muted)] underline">
+            管理插件任务
+          </Link>
+        )}
         {cancellable && (
           <button
             type="button"

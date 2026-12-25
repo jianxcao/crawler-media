@@ -30,8 +30,16 @@ export interface ScrapeSetting {
   fanart_language?: string[];
   /** 声纹识别单集采样时长（秒），空 = 跟随默认 180（3 分钟）。 */
   fingerprint_duration_secs?: number | null;
-  /** 声纹采样模式："full_window" | "adaptive"，空 = 跟随默认 "full_window"。 */
+  /** 声纹采样模式："full_window" | "adaptive"，空 = 跟随默认 "adaptive"。 */
   fingerprint_sampling_mode?: "full_window" | "adaptive" | "" | null;
+  /** 是否启用全局定期刷新目录元数据（近期入库、未完结 TV、活跃订阅）。空 = 默认 true。 */
+  recent_refresh_enabled?: boolean | null;
+  /** 定期刷新目录元数据间隔（小时，1~168）。空 = 默认 24。 */
+  recent_refresh_interval_hours?: number | null;
+  /** 近期入库刷新窗口（天，0~365；0 表示不按近期入库天数筛选）。空 = 默认 14。 */
+  recent_refresh_days?: number | null;
+  /** 定期刷新是否包含未完结 TV Media。空 = 默认 true。 */
+  recent_refresh_ongoing_tv?: boolean | null;
 }
 
 export interface EffectiveScrapeConfig {
@@ -57,6 +65,10 @@ export interface EffectiveScrapeConfig {
   fanart_configured: boolean;
   fingerprint_duration_secs: number;
   fingerprint_sampling_mode: "full_window" | "adaptive" | string;
+  recent_refresh_enabled: boolean;
+  recent_refresh_interval_hours: number;
+  recent_refresh_days: number;
+  recent_refresh_ongoing_tv: boolean;
 }
 
 export interface ScrapeConfig {
@@ -94,6 +106,10 @@ export const SCRAPE_DEFAULTS: ScrapeSetting = {
   fanart_language: [],
   fingerprint_duration_secs: null,
   fingerprint_sampling_mode: null,
+  recent_refresh_enabled: null,
+  recent_refresh_interval_hours: null,
+  recent_refresh_days: null,
+  recent_refresh_ongoing_tv: null,
 };
 
 export async function getScrapeConfig(): Promise<ScrapeConfig> {

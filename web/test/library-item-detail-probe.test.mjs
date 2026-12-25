@@ -27,16 +27,18 @@ function elements(tree) {
   return [tree, ...elements(tree.props?.children)];
 }
 
-test('item probe button submits without an episode selection after effect setup-cleanup-setup', async () => {
+test('item probe button submits without an episode selection after effect setup-cleanup-setup', async (t) => {
   const detail = { media_item_id: 'whole-item', kind: 'tv', title: 'Episodes', seasons: [1], cast: [], genres: [],
     files: [{ file_id: 'other-episode', units: [{ season: 1, episode: 2 }], presence: 'present', publication: 'published' }] };
   const library = { id: 'library', name: 'Episodes', kind: 'tv' };
-  const submitted = []; let reads = 0; let state = 0; const effects = [];
+  const submitted = []; let reads = 0; let state = 0;
+  const layoutEffects = []; const effects = [];
   const feedback = { info: noop, success: noop, error: noop };
   const fallback = new Proxy({}, { get: (_target, key) => key === '__esModule' ? false : noop });
   const mocks = {
     react: { useState: (initial) => [state++ === 0 ? detail : state === 2 ? library : typeof initial === 'function' ? initial() : initial, noop],
-      useMemo: (fn) => fn(), useCallback: (fn) => fn, useRef: (current) => ({ current }), useEffect: (effect) => effects.push(effect) },
+      useMemo: (fn) => fn(), useCallback: (fn) => fn, useRef: (current) => ({ current }),
+      useLayoutEffect: (effect) => layoutEffects.push(effect), useEffect: (effect) => effects.push(effect) },
     'react/jsx-runtime': { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) },
     'react-router-dom': { Link: 'a', useNavigate: () => noop },
     '@/lib/library-item-probe': { createLibraryItemProbe },
@@ -95,9 +97,16 @@ test('item probe button submits without an episode selection after effect setup-
     return fallback;
   }, module, module.exports);
   const tree = module.exports.LibraryItemDetailView({ libraryId: 'library', mediaItemId: 'whole-item' });
-  const cleanups = effects.map((effect) => effect());
-  cleanups.forEach((cleanup) => { if (typeof cleanup === 'function') cleanup(); });
-  effects.forEach((effect) => effect()); await tick();
+  // Replay the StrictMode effect lifecycle: layout effects precede passive effects
+  // on setup and cleanup, and both lifetimes are re-established before the click.
+  const setupEffects = () => [...layoutEffects, ...effects].map((effect) => effect());
+  const cleanupEffects = (cleanups) => cleanups.forEach((cleanup) => {
+    if (typeof cleanup === 'function') cleanup();
+  });
+  cleanupEffects(setupEffects());
+  const finalCleanups = setupEffects();
+  t.after(() => cleanupEffects(finalCleanups));
+  await tick();
   const initialReads = reads;
   const buttons = elements(tree).filter((element) => element.type === 'button');
   const generate = buttons.find((button) => button.props.children === '生成场景图');

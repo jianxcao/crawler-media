@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 
 import {
@@ -14,6 +14,7 @@ import { Modal } from "@/components/modal";
 import { OverflowText } from "@/components/overflow-text";
 import {
   cancelJob,
+  pluginJobSettingsPath,
   type JobStatus,
   type JobView,
 } from "@/lib/api/jobs";
@@ -43,7 +44,6 @@ export const JOB_TYPE_LABELS: Record<string, string> = {
   subscribe_rss: "RSS 抓取",
   transfer: "文件转移",
   scrape: "元数据刮削",
-  check_in: "站点签到",
   catalog_refresh: "刷新目录元数据",
   watch_intake: "目录监控入库",
 };
@@ -279,7 +279,8 @@ export function JobCard({ job, onNavigate }: { job: JobView; onNavigate: () => v
   // 等于没忽略。失败这个事实由状态点与摘要文案继续如实承担。
   const attention =
     status != null && ATTENTION_JOB_STATUSES.has(status) && !isDismissed(job);
-  const cancellable = active;
+  const pluginManaged = job.kind === "plugin_task";
+  const cancellable = active && !pluginManaged;
   // 忽略只开给失败任务：其余状态各有正确出口，不该被"藏起来"顶替。活跃任务
   // 要真正终结得走取消——它们仍占着去重键与资源锁，光藏掉提醒会留下一个谁也
   // 看不见、却挡着同名任务再次创建的幽灵。
@@ -390,6 +391,11 @@ export function JobCard({ job, onNavigate }: { job: JobView; onNavigate: () => v
               <OverflowText>{title}</OverflowText>
             </h3>
           </div>
+          {pluginManaged && active && (
+            <Link to={pluginJobSettingsPath(job.plugin_id)} className="shrink-0 text-caption text-[var(--text-muted)] underline">
+              管理插件任务
+            </Link>
+          )}
           {menuItems.length > 0 && (
             <TaskActionsMenu
               ariaLabel={`${title}的更多操作`}

@@ -82,6 +82,15 @@ export function redirectToLoginOn401(status: number): void {
     if (path !== "/login" && path !== "/setup" && !path.startsWith("/s/")) {
       const next = encodeURIComponent(path + window.location.search);
       window.localStorage.removeItem("mc_token");
+      if (typeof BroadcastChannel !== "undefined") {
+        try {
+          const bc = new BroadcastChannel("cm_auth_session");
+          bc.postMessage({ kind: "logout" });
+          bc.close();
+        } catch {
+          /* ignore */
+        }
+      }
       clearBackdropCache();
       clearUiPrefsCache();
       window.location.href = `/login?next=${next}`;
@@ -96,10 +105,15 @@ function classifyRequestAbort(lease: { isLocalTimeout: () => boolean }, error: u
   throw error;
 }
 
+export interface RequestOptions {
+  timeoutMs?: number;
+  skipAuthRedirectOnInvalidCredentials?: boolean;
+}
+
 export async function request<T>(
   path: string,
   init: RequestInit = {},
-  options: { timeoutMs?: number } = {},
+  options: RequestOptions = {},
 ): Promise<T> {
   // 兜底超时：后端异常/负载过高时不让页面无限「正在连接服务…」。
   // 调用方的取消信号与超时同时生效，避免带 signal 的请求无限占用连接。
@@ -124,7 +138,7 @@ export async function request<T>(
       return undefined as T;
     }
 
-    if (!response.ok) {
+    if (!response.ok && !options.skipAuthRedirectOnInvalidCredentials) {
       redirectToLoginOn401(response.status);
     }
 
@@ -138,6 +152,21 @@ export async function request<T>(
     }
 
     if (!response.ok) {
+      if (response.status === 401 && options.skipAuthRedirectOnInvalidCredentials) {
+        const errorCode =
+          isJson &&
+          payload &&
+          typeof payload === "object" &&
+          "error" in payload &&
+          payload.error &&
+          typeof payload.error === "object" &&
+          typeof (payload.error as { code?: unknown }).code === "string"
+            ? (payload.error as { code: string }).code
+            : null;
+        if (errorCode === "auth.required") {
+          redirectToLoginOn401(response.status);
+        }
+      }
       // Self API error envelope: { ok: false, error: { code, message } }.
       const message =
         isJson && payload && typeof payload === "object"

@@ -351,6 +351,92 @@ export interface SearchStreamDone {
   total: number;
   elapsed_ms: number;
   sites: SiteSearchStatus[];
+  /** 经 search.after / filter.after 钩子过滤、去重与重排后的最终命中列表。 */
+  items: TorrentHit[];
+}
+
+export function hitStreamKey(hit: TorrentHit): string {
+  return `${hit.site_id}/${hit.id ?? hit.enclosure}`;
+}
+
+/** 同一页内主请求与按站点隔离的重试覆盖批次。 */
+export interface SearchPageBatch {
+  items: TorrentHit[];
+  retries: Map<string, TorrentHit[]>;
+}
+
+/** 合并单页内主结果与重试覆盖：被重试站点只保留重试结果，其余站点保持原序。 */
+export function mergeSearchPage(batch: SearchPageBatch): TorrentHit[] {
+  const merged: TorrentHit[] = [];
+  const seen = new Set<string>();
+  for (const hit of batch.items) {
+    if (batch.retries.has(hit.site_id)) continue;
+    const key = hitStreamKey(hit);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(hit);
+    }
+  }
+  for (const retryHits of batch.retries.values()) {
+    for (const hit of retryHits) {
+      const key = hitStreamKey(hit);
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(hit);
+      }
+    }
+  }
+  return merged;
+}
+
+/** 按页码升序合并所有页批次并跨页去重（保留首次出现顺序）。 */
+export function mergeSearchPages(pages: ReadonlyMap<number, SearchPageBatch>): TorrentHit[] {
+  const pageNums = [...pages.keys()].sort((a, b) => a - b);
+  const merged: TorrentHit[] = [];
+  const seen = new Set<string>();
+  for (const p of pageNums) {
+    const batch = pages.get(p);
+    if (!batch) continue;
+    for (const hit of mergeSearchPage(batch)) {
+      const key = hitStreamKey(hit);
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(hit);
+      }
+    }
+  }
+  return merged;
+}
+
+/** 用单站重试 `done.items` 替换该站点此前的暂存命中。 */
+export function reconcileRetriedSiteItems(
+  prev: TorrentHit[],
+  siteId: string,
+  finalItems: TorrentHit[],
+): TorrentHit[] {
+  return [...prev.filter((h) => h.site_id !== siteId), ...finalItems];
+}
+
+/** 用分页加载 `done.items` 替换本页暂存命中并保留此前各页去重结果。 */
+export function reconcilePagedStreamItems(
+  prev: TorrentHit[],
+  pageBatchKeys: ReadonlySet<string>,
+  finalItems: TorrentHit[],
+): { items: TorrentHit[]; added: number } {
+  const prior = prev.filter((h) => !pageBatchKeys.has(hitStreamKey(h)));
+  const seenPrior = new Set(prior.map(hitStreamKey));
+  const reconciled: TorrentHit[] = [];
+  for (const h of finalItems) {
+    const key = hitStreamKey(h);
+    if (!seenPrior.has(key)) {
+      seenPrior.add(key);
+      reconciled.push(h);
+    }
+  }
+  return {
+    items: reconciled.length > 0 ? [...prior, ...reconciled] : prior,
+    added: reconciled.length,
+  };
 }
 
 /** 流式搜索事件的可辨识联合，事件序列：start → site_start×N → (site_result|site_error)×N → done。 */
@@ -377,8 +463,12 @@ export async function streamSearchTorrents(
 ): Promise<void> {
   const url = resolveRequestUrl(`/search/torrents/stream?${searchParamsOf(params)}`);
   const token = getAuthToken();
+  // 一次性流以 done 为终点，不等连接关闭，也不让后续断线撤销已确认的结果。
+  const completed = new AbortController();
+  const signal = init?.signal ? AbortSignal.any([init.signal, completed.signal]) : completed.signal;
+  init?.signal?.throwIfAborted();
   await fetchEventSource(url, {
-    signal: init?.signal,
+    signal,
     headers: {
       Accept: "text/event-stream",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -387,12 +477,26 @@ export async function streamSearchTorrents(
     async onopen(response) {
       if (response.ok) return;
       // 把非 2xx 收敛成 HttpError（401 走统一跳登录），并停止重连。
+      // Self API error envelope: { ok: false, error: { code, message } }.
       let message = `Request failed with status ${response.status}`;
       let details: unknown = null;
       try {
         details = await response.json();
-        if (details && typeof details === "object" && "message" in details) {
-          message = String((details as { message: unknown }).message);
+        if (details && typeof details === "object") {
+          const nested =
+            "error" in details &&
+            details.error &&
+            typeof details.error === "object" &&
+            "message" in details.error
+              ? String((details.error as { message?: unknown }).message ?? "")
+              : "";
+          const top =
+            "message" in details
+              ? String((details as { message?: unknown }).message ?? "")
+              : "";
+          if (nested || top) {
+            message = nested || top;
+          }
         }
       } catch {
         // 非 JSON 错误体，保留默认 message
@@ -401,8 +505,13 @@ export async function streamSearchTorrents(
       throw new HttpError(message, response.status, details);
     },
     onmessage(block) {
-      if (!block.data) return;
-      onEvent({ type: block.event, data: JSON.parse(block.data) } as SearchStreamEvent);
+      if (!block.data || signal.aborted) return;
+      const event = { type: block.event, data: JSON.parse(block.data) } as SearchStreamEvent;
+      if (event.type === "done" && (!Array.isArray(event.data?.items) || !Array.isArray(event.data?.sites))) {
+        throw new Error("搜索结果不完整，请重试");
+      }
+      onEvent(event);
+      if (event.type === "done") completed.abort();
     },
     onerror(error) {
       if (error instanceof HttpError) throw error; // 认证/业务错误：终止
@@ -410,4 +519,7 @@ export async function streamSearchTorrents(
       throw error; // 网络断线：搜索是一次性动作，抛给调用方重试
     },
   });
+  // fetchEventSource 在正常 EOF 和调用方取消时都会 resolve。只有 done 才能确认最终结果。
+  init?.signal?.throwIfAborted();
+  if (!completed.signal.aborted) throw new Error("搜索连接中断，请重试");
 }

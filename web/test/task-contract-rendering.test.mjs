@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import * as downloadActions from "../lib/download-task-actions.ts";
 
 function load(relative, overrides = {}) {
   const jsx = (type, props) => ({ type, props });
@@ -71,7 +72,7 @@ function expand(tree) {
 const text = (tree) => expand(tree).filter((node) => typeof node === "string" || typeof node === "number").join("");
 
 test("task center renders actual task snapshots without sources, units or placeholder errors", () => {
-  const task = { id: "s1:fixture", info_hash: null, name: "Fixture task", downloader_id: null,
+  const task = { id: "pending:s1:fixture", actionable: true, info_hash: null, name: "Fixture task", downloader_id: null,
     downloader_name: null, progress: null, size_bytes: 100, dlspeed_bytes: null, upspeed_bytes: null,
     uploaded_bytes: null, completed_bytes: null, state: "error", site_id: "site1",
     media_item_id: "media1", media_title: "Fixture Media", media_kind: "movie", score: 80,
@@ -79,7 +80,7 @@ test("task center renders actual task snapshots without sources, units or placeh
   const group = { key: "media:media1", mediaItemId: "media1", title: "Fixture Media", kind: "movie", tasks: [task] };
   const { TaskCenterView } = load("../components/task-center-view.tsx", {
     "@/lib/download-tasks": { useDownloadTasks: () => ({ tasks: [task], loading: false, error: null, refreshedAt: null, refresh() {} }) },
-    "@/lib/download-task-actions": { shouldOfferInlineReplacement: () => true },
+    "@/lib/download-task-actions": downloadActions,
     "@/lib/task-activity": { useTaskActivity: () => ({ ingestJobsByHash: new Map(),
       attentionDownloadGroups: [group], activeDownloadGroups: [], boostTasks: [], standaloneAttentionJobs: [],
       standaloneActiveJobs: [], standaloneHistoricalJobs: [], attentionTotal: 1, activeTotal: 0 }),
@@ -91,6 +92,11 @@ test("task center renders actual task snapshots without sources, units or placeh
   assert.match(content, /Fixture Media/);
   assert.match(content, /下载器报告该任务出错/);
   assert.match(content, /换种/);
+  const displayOnly = { ...task, id: "display:s1:fixture", actionable: false };
+  group.tasks = [displayOnly];
+  const readonlyContent = text(TaskCenterView({ view: "all", onViewChange() {} }));
+  assert.match(readonlyContent, /Fixture Media/);
+  assert.doesNotMatch(readonlyContent, /立即换种|删除下载任务/);
 });
 
 test("browser diagnostics retain session decisions and a working close control without server diagnostics", () => {
@@ -109,4 +115,61 @@ test("browser diagnostics retain session decisions and a working close control w
   const close = expand(panel).find((node) => node?.props?.["aria-label"] === "关闭播放诊断");
   close.props.onClick();
   assert.equal(closed, true);
+});
+
+test("a stale confirmation closes, reloads, and never confirms a newly listed delivery", async () => {
+  const shown = { id: "pending:s1:original", actionable: true, state: "error" };
+  const current = { ...shown, id: "pending:s1:current" };
+  const group = { key: "media:media1", mediaItemId: "media1", title: "Fixture", kind: "movie", tasks: [shown] };
+  const retained = [];
+  const attempted = [];
+  let hook = 0;
+  let refreshed = 0;
+  const { TaskCenterView } = load("../components/task-center-view.tsx", {
+    react: {
+      useState(initial) {
+        const slot = hook++;
+        if (!(slot in retained)) retained[slot] = typeof initial === "function" ? initial() : initial;
+        return [retained[slot], (next) => {
+          retained[slot] = typeof next === "function" ? next(retained[slot]) : next;
+        }];
+      },
+      useRef: (current) => ({ current }),
+      useEffect() {},
+    },
+    "@/lib/download-task-actions": downloadActions,
+    "@/lib/download-tasks": { useDownloadTasks: () => ({
+      refresh() { refreshed += 1; group.tasks = [current]; },
+    }) },
+    "@/lib/api/downloaders": { async deleteDownloadTask(id, deleteFiles) {
+      attempted.push([id, deleteFiles]);
+      throw { status: 409, details: { error: { code: "task.stale" } } };
+    } },
+    "@/lib/task-activity": { useTaskActivity: () => ({
+      ingestJobsByHash: new Map(), attentionDownloadGroups: [group], activeDownloadGroups: [],
+      boostTasks: [], standaloneAttentionJobs: [], standaloneActiveJobs: [],
+      standaloneHistoricalJobs: [], attentionTotal: 1, activeTotal: 0,
+    }) },
+  });
+  function findNode(tree, name) {
+    if (Array.isArray(tree)) return tree.map((child) => findNode(child, name)).find(Boolean);
+    if (!tree || typeof tree !== "object") return undefined;
+    return tree.type?.name === name ? tree : findNode(tree.props?.children, name);
+  }
+  function render() {
+    hook = 0;
+    return TaskCenterView({ view: "all", onViewChange() {} });
+  }
+
+  findNode(render(), "DownloadTaskGroupCard").props.onDelete(shown);
+  const confirmation = findNode(render(), "DeleteDownloadTaskDialog");
+  assert.equal(confirmation.props.task.id, shown.id);
+  confirmation.props.onConfirm(false);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const updated = render();
+  assert.equal(refreshed, 1);
+  assert.deepEqual(attempted, [[shown.id, false]]);
+  assert.equal(findNode(updated, "DeleteDownloadTaskDialog"), undefined);
+  assert.equal(findNode(updated, "DownloadTaskGroupCard").props.group.tasks[0].id, current.id);
 });

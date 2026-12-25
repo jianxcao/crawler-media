@@ -2,10 +2,12 @@ import type { ComponentType, SVGProps } from "react";
 
 import {
   ActivityIcon,
+  BellIcon,
   BookmarkIcon,
   DownloadIcon,
   PaletteIcon,
   PhotoIcon,
+  PlugIcon,
   ServerIcon,
   ShieldIcon,
   TerminalIcon,
@@ -27,5 +29,7 @@ export const SETTINGS_SECTION_ICON: Record<SettingsSectionId, IconComponent> = {
   scrape: WandIcon,
   sites: ServerIcon,
   downloaders: DownloadIcon,
+  notifications: BellIcon,
+  plugins: PlugIcon,
   logs: TerminalIcon,
 };

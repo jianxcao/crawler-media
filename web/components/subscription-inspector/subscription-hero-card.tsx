@@ -198,9 +198,11 @@ export function SubscriptionHeroCard({
               value={
                 detail.tracking_state === "paused"
                   ? "已暂停"
-                  : searchJob?.next_run_after
-                    ? formatDateTime(searchJob.next_run_after)
-                    : "排队中"
+                  : detail.tracking_state === "completed"
+                    ? "已完成"
+                    : searchJob?.next_run_after
+                      ? formatDateTime(searchJob.next_run_after)
+                      : "排队中"
               }
             />
             {canSubscribe && (

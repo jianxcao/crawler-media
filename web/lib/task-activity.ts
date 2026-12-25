@@ -25,10 +25,16 @@ import {
 import type { DownloadTask } from "@/lib/api/downloaders";
 import type { JobView } from "@/lib/api/jobs";
 import {
+  cancelFingerprintQueue,
   cancelProbeQueue,
+  getFingerprintQueueStatus,
   getProbeStatus,
+  pauseFingerprintQueue,
   pauseProbeQueue,
+  resumeFingerprintQueue,
   resumeProbeQueue,
+  type FingerprintCancelReceipt,
+  type FingerprintQueueStatus,
   type ProbeCancelReceipt,
   type ProbeQueueStatus,
 } from "@/lib/api/probe";
@@ -63,15 +69,38 @@ const ACTIVITY_PROBE_POLL_MS = 5_000;
 
 export function probeQueueHasWork(status: ProbeQueueStatus | null | undefined): boolean {
   if (!status) return false;
-  return (
-    status.total_pending > 0 ||
-    status.running_metadata + status.running_fingerprint > 0
-  );
+  return status.total_pending > 0 || status.running_metadata > 0;
 }
 
 export function probeQueueCountsAsActive(status: ProbeQueueStatus | null | undefined): boolean {
   if (!status) return false;
   return !status.paused && probeQueueHasWork(status);
+}
+
+export function fingerprintQueueHasWork(
+  status: FingerprintQueueStatus | null | undefined,
+): boolean {
+  if (!status) return false;
+  const running = status.running_fingerprint + (status.running_analysis ?? 0);
+  const queued = status.queued_fingerprint + status.queued_analysis;
+  const total = status.total_pending ?? running + queued;
+  return total > 0 || running > 0;
+}
+
+export function fingerprintQueueCountsAsActive(
+  status: FingerprintQueueStatus | null | undefined,
+): boolean {
+  if (!status) return false;
+  return !status.paused && fingerprintQueueHasWork(status);
+}
+
+export interface FingerprintQueueController {
+  status: FingerprintQueueStatus | null;
+  busyAction: "pause" | "resume" | "cancel" | null;
+  refresh: () => void;
+  pause: () => Promise<FingerprintQueueStatus>;
+  resume: () => Promise<FingerprintQueueStatus>;
+  cancel: (libraryId?: string) => Promise<FingerprintCancelReceipt>;
 }
 
 export interface ProbeQueueContextValue {
@@ -81,8 +110,24 @@ export interface ProbeQueueContextValue {
   pause: () => Promise<ProbeQueueStatus>;
   resume: () => Promise<ProbeQueueStatus>;
   cancel: (libraryId?: string) => Promise<ProbeCancelReceipt>;
+  fingerprint: FingerprintQueueController;
   retainFastPolling: () => () => void;
 }
+
+const DEFAULT_FINGERPRINT_QUEUE: FingerprintQueueController = {
+  status: null,
+  busyAction: null,
+  refresh: () => undefined,
+  pause: async () => {
+    throw new Error("ProbeQueueProvider 未挂载");
+  },
+  resume: async () => {
+    throw new Error("ProbeQueueProvider 未挂载");
+  },
+  cancel: async () => {
+    throw new Error("ProbeQueueProvider 未挂载");
+  },
+};
 
 const DEFAULT_PROBE_QUEUE: ProbeQueueContextValue = {
   status: null,
@@ -97,6 +142,7 @@ const DEFAULT_PROBE_QUEUE: ProbeQueueContextValue = {
   cancel: async () => {
     throw new Error("ProbeQueueProvider 未挂载");
   },
+  fingerprint: DEFAULT_FINGERPRINT_QUEUE,
   retainFastPolling: () => () => undefined,
 };
 
@@ -107,14 +153,18 @@ export function ProbeQueueProvider({ children }: { children: ReactNode }) {
   const enabled = session.role === "admin";
   const [status, setStatus] = useState<ProbeQueueStatus | null>(null);
   const [busyAction, setBusyAction] = useState<"pause" | "resume" | "cancel" | null>(null);
+  const [fpStatus, setFpStatus] = useState<FingerprintQueueStatus | null>(null);
+  const [fpBusyAction, setFpBusyAction] = useState<"pause" | "resume" | "cancel" | null>(null);
   const [fastCount, setFastCount] = useState(0);
   const inFlight = useRef(false);
   const queued = useRef(false);
   const mutationSeqRef = useRef(0);
+  const fpMutationSeqRef = useRef(0);
 
   const refresh = useCallback(() => {
     if (!enabled) {
       setStatus(null);
+      setFpStatus(null);
       return;
     }
     queued.current = true;
@@ -125,15 +175,28 @@ export function ProbeQueueProvider({ children }: { children: ReactNode }) {
         while (queued.current) {
           queued.current = false;
           const seqAtStart = mutationSeqRef.current;
-          try {
-            const next = await getProbeStatus();
+          const fpSeqAtStart = fpMutationSeqRef.current;
+          const [metaRes, fpRes] = await Promise.allSettled([
+            getProbeStatus(),
+            getFingerprintQueueStatus(),
+          ]);
+          let retry = false;
+          if (metaRes.status === "fulfilled") {
             if (mutationSeqRef.current !== seqAtStart) {
-              queued.current = true;
-              continue;
+              retry = true;
+            } else {
+              setStatus(metaRes.value);
             }
-            setStatus(next);
-          } catch {
-            // 瞬时网络波动保留上一次快照，下一轮轮询恢复
+          }
+          if (fpRes.status === "fulfilled") {
+            if (fpMutationSeqRef.current !== fpSeqAtStart) {
+              retry = true;
+            } else {
+              setFpStatus(fpRes.value);
+            }
+          }
+          if (retry) {
+            queued.current = true;
           }
         }
       } finally {
@@ -195,10 +258,65 @@ export function ProbeQueueProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const pauseFingerprint = useCallback(async () => {
+    fpMutationSeqRef.current += 1;
+    setFpBusyAction("pause");
+    try {
+      const next = await pauseFingerprintQueue();
+      fpMutationSeqRef.current += 1;
+      setFpStatus(next);
+      return next;
+    } finally {
+      setFpBusyAction(null);
+    }
+  }, []);
+
+  const resumeFingerprint = useCallback(async () => {
+    fpMutationSeqRef.current += 1;
+    setFpBusyAction("resume");
+    try {
+      const next = await resumeFingerprintQueue();
+      fpMutationSeqRef.current += 1;
+      setFpStatus(next);
+      return next;
+    } finally {
+      setFpBusyAction(null);
+    }
+  }, []);
+
+  const cancelFingerprint = useCallback(async (libraryId?: string) => {
+    fpMutationSeqRef.current += 1;
+    setFpBusyAction("cancel");
+    try {
+      const receipt = await cancelFingerprintQueue(libraryId ? { library_id: libraryId } : {});
+      fpMutationSeqRef.current += 1;
+      const seqAfterCancel = fpMutationSeqRef.current;
+      const next = await getFingerprintQueueStatus();
+      if (fpMutationSeqRef.current === seqAfterCancel) {
+        setFpStatus(next);
+      }
+      return receipt;
+    } finally {
+      setFpBusyAction(null);
+    }
+  }, []);
+
   const retainFastPolling = useCallback(() => {
     setFastCount((count) => count + 1);
     return () => setFastCount((count) => Math.max(0, count - 1));
   }, []);
+
+  const fingerprint = useMemo<FingerprintQueueController>(
+    () => ({
+      status: enabled ? fpStatus : null,
+      busyAction: fpBusyAction,
+      refresh,
+      pause: pauseFingerprint,
+      resume: resumeFingerprint,
+      cancel: cancelFingerprint,
+    }),
+    [cancelFingerprint, enabled, fpBusyAction, fpStatus, pauseFingerprint, refresh, resumeFingerprint],
+  );
 
   const value = useMemo<ProbeQueueContextValue>(
     () => ({
@@ -208,9 +326,10 @@ export function ProbeQueueProvider({ children }: { children: ReactNode }) {
       pause,
       resume,
       cancel,
+      fingerprint,
       retainFastPolling,
     }),
-    [busyAction, cancel, enabled, pause, refresh, retainFastPolling, resume, status],
+    [busyAction, cancel, enabled, fingerprint, pause, refresh, retainFastPolling, resume, status],
   );
 
   return createElement(ProbeQueueContext.Provider, { value }, children);
@@ -232,6 +351,8 @@ export interface TaskActivity {
   standaloneHistoricalJobs: JobView[];
   probeStatus: ProbeQueueStatus | null;
   probeQueue?: ProbeQueueContextValue;
+  fingerprintStatus?: FingerprintQueueStatus | null;
+  fingerprintQueue?: FingerprintQueueController;
   /** 需要处理的条数（下载过程按作品合并后计一条）。 */
   attentionTotal: number;
   /** 进行中的条数。 */
@@ -294,6 +415,8 @@ export function useTaskActivity(): TaskActivity {
   );
 
   const probeActiveCount = probeQueueCountsAsActive(probeStatus) ? 1 : 0;
+  const fingerprintStatus = probeQueue.fingerprint.status;
+  const fingerprintActiveCount = fingerprintQueueCountsAsActive(fingerprintStatus) ? 1 : 0;
 
   return {
     ingestJobsByHash,
@@ -305,9 +428,14 @@ export function useTaskActivity(): TaskActivity {
     standaloneHistoricalJobs,
     probeStatus,
     probeQueue,
+    fingerprintStatus,
+    fingerprintQueue: probeQueue.fingerprint,
     attentionTotal: attentionDownloadGroups.length + standaloneAttentionJobs.length,
     activeTotal:
-      activeDownloadGroups.length + standaloneActiveJobs.length + probeActiveCount,
+      activeDownloadGroups.length +
+      standaloneActiveJobs.length +
+      probeActiveCount +
+      fingerprintActiveCount,
     historyTotal: standaloneHistoricalJobs.length,
   };
 }

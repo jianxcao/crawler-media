@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 
 import { useToast } from "@/components/feedback";
 import { MaintenanceJobSettings } from "@/components/maintenance-job-settings";
@@ -15,6 +16,7 @@ import {
   type JobView,
 } from "@/lib/api/jobs";
 import { maintenanceReportSummary } from "@/lib/maintenance-preview";
+import { usePermissions } from "@/lib/permissions";
 import { useVisiblePolling } from "@/lib/use-visible-polling";
 
 function formatInterval(secs: number): string {
@@ -63,6 +65,7 @@ function clampScheduleSecs(raw: string, job: JobView): number {
 
 export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } = {}) {
   const toast = useToast();
+  const { isAdmin } = usePermissions();
   const [jobs, setJobs] = useState<JobView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -106,10 +109,11 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
   const [maintenanceError, setMaintenanceError] = useState<string | null>(null);
 
   const handleUpdateSchedule = async (jobId: string, secs: number) => {
+    const targetJob = jobs.find((j) => j.id === jobId);
+    if (!isAdmin || !targetJob || targetJob.kind === "plugin_task") return;
     try {
       setUpdatingSchedule(true);
-      const targetJob = jobs.find((j) => j.id === jobId);
-      if (targetJob && isMaintenanceJob(targetJob)) {
+      if (isMaintenanceJob(targetJob)) {
         const draft = targetJob.payload || {};
         const expectedPayload = expectedMaintenancePayload(targetJob);
         await updateMaintenanceConfig(jobId, draft, expectedPayload, secs);
@@ -127,6 +131,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
   };
 
   const handleToggle = async (job: JobView) => {
+    if (!isAdmin || job.kind === "plugin_task") return;
     try {
       setTogglingId(job.id);
       await toggleJob(job.id, !job.enabled);
@@ -140,7 +145,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
   };
 
   const handleRunNow = async (job: JobView) => {
-    if (runningJobId === job.id || job.last_status === "running") {
+    if (!isAdmin || job.kind === "plugin_task" || runningJobId === job.id || job.last_status === "running") {
       return;
     }
     try {
@@ -200,6 +205,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
 
       <div className={`${embedded ? "mt-4" : "mt-6"} grid grid-cols-1 gap-4 md:grid-cols-2`}>
         {jobs.map((job) => {
+          const pluginManaged = job.kind === "plugin_task";
           const isRunning = runningJobId === job.id || job.last_status === "running";
           const intervalLabel = job.schedule
             ? formatInterval(job.schedule.interval_secs)
@@ -223,18 +229,33 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                       {job.friendly_name || job.name}
                     </h3>
                     <div className="mt-1 flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingScheduleId(editingScheduleId === job.id ? null : job.id);
-                          setScheduleSecs(String(job.schedule ? job.schedule.interval_secs : 30));
-                        }}
-                        title="点击调整调度周期"
-                        className="inline-flex cursor-pointer items-center gap-1 rounded bg-white/10 px-2 py-0.5 text-xs text-white/90 transition hover:bg-white/20"
-                      >
-                        <span>{intervalLabel}</span>
-                        <span className="text-[10px] text-white/50">✏️</span>
-                      </button>
+                      {pluginManaged ? (
+                        <>
+                          <span className="rounded bg-violet-500/20 px-2 py-0.5 text-xs font-medium text-violet-300">
+                            插件
+                          </span>
+                          <span className="rounded bg-white/10 px-2 py-0.5 text-xs text-white/90">
+                            {intervalLabel}
+                          </span>
+                        </>
+                      ) : isAdmin ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingScheduleId(editingScheduleId === job.id ? null : job.id);
+                            setScheduleSecs(String(job.schedule ? job.schedule.interval_secs : 30));
+                          }}
+                          title="点击调整调度周期"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded bg-white/10 px-2 py-0.5 text-xs text-white/90 transition hover:bg-white/20"
+                        >
+                          <span>{intervalLabel}</span>
+                          <span className="text-[10px] text-white/50">✏️</span>
+                        </button>
+                      ) : (
+                        <span className="rounded bg-white/10 px-2 py-0.5 text-xs text-white/90">
+                          {intervalLabel}
+                        </span>
+                      )}
                       {job.last_status && (
                         <span
                           className={`rounded px-2 py-0.5 text-xs font-medium ${
@@ -253,7 +274,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                               : "运行中"}
                         </span>
                       )}
-                      {isMaintenanceJob(job) && (
+                      {isAdmin && isMaintenanceJob(job) && (
                         <button
                           type="button"
                           onClick={() => {
@@ -270,27 +291,50 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => void handleToggle(job)}
-                    disabled={togglingId === job.id}
-                    title={job.enabled ? "点击暂停任务调度" : "点击启用任务调度"}
-                    className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
-                      job.enabled
-                        ? "border border-emerald-500/20 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
-                        : "border border-white/10 bg-white/5 text-white/40 hover:bg-white/10"
-                    }`}
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        job.enabled ? "animate-pulse bg-emerald-400" : "bg-white/40"
+                  {pluginManaged || !isAdmin ? (
+                    <span className="shrink-0 rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-xs text-white/70">
+                      {job.enabled ? "已启用" : "已暂停"}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleToggle(job)}
+                      disabled={togglingId === job.id}
+                      title={job.enabled ? "点击暂停任务调度" : "点击启用任务调度"}
+                      className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                        job.enabled
+                          ? "border border-emerald-500/20 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
+                          : "border border-white/10 bg-white/5 text-white/40 hover:bg-white/10"
                       }`}
-                    />
-                    {togglingId === job.id ? "切换中..." : job.enabled ? "已启用" : "已暂停"}
-                  </button>
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          job.enabled ? "animate-pulse bg-emerald-400" : "bg-white/40"
+                        }`}
+                      />
+                      {togglingId === job.id ? "切换中..." : job.enabled ? "已启用" : "已暂停"}
+                    </button>
+                  )}
                 </div>
 
-                {editingScheduleId === job.id && (
+                {pluginManaged && (
+                  <p className="mt-2 text-xs text-[var(--text-muted)]">
+                    在{" "}
+                    <Link
+                      to={
+                        job.plugin_id
+                          ? `/settings/plugins/${encodeURIComponent(job.plugin_id)}`
+                          : "/settings/plugins"
+                      }
+                      className="underline"
+                    >
+                      {job.plugin_name ? `${job.plugin_name} 插件设置` : "插件设置"}
+                    </Link>{" "}
+                    中启停周期任务或手动运行。修改周期需插件支持，或使用插件任务 API。
+                  </p>
+                )}
+
+                {isAdmin && !pluginManaged && editingScheduleId === job.id && (
                   <div className="mt-3 rounded-lg border border-white/10 bg-white/[0.05] p-3 text-xs">
                     <div className="mb-2 font-semibold text-white/90">修改执行周期:</div>
                     <div className="mb-2 flex flex-wrap gap-2">
@@ -363,7 +407,7 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                   </div>
                 )}
 
-                {isMaintenanceJob(job) && settingsJobId === job.id && (
+                {isAdmin && isMaintenanceJob(job) && settingsJobId === job.id && (
                   <>
                     <MaintenanceJobSettings
                       job={job}
@@ -419,16 +463,18 @@ export function ScheduledJobsView({ embedded = false }: { embedded?: boolean } =
                 </div>
               </div>
 
-              <div className="mt-4 flex items-center justify-end gap-3 border-t border-white/5 pt-4">
-                <button
-                  type="button"
-                  onClick={() => void handleRunNow(job)}
-                  disabled={isRunning}
-                  className="rounded-lg bg-[var(--info)]/15 px-3.5 py-1.5 text-xs font-semibold text-[var(--info)] transition hover:bg-[var(--info)]/25 disabled:opacity-50"
-                >
-                  {isRunning ? "正在执行..." : "立即执行"}
-                </button>
-              </div>
+              {isAdmin && !pluginManaged && (
+                <div className="mt-4 flex items-center justify-end gap-3 border-t border-white/5 pt-4">
+                  <button
+                    type="button"
+                    onClick={() => void handleRunNow(job)}
+                    disabled={isRunning}
+                    className="rounded-lg bg-[var(--info)]/15 px-3.5 py-1.5 text-xs font-semibold text-[var(--info)] transition hover:bg-[var(--info)]/25 disabled:opacity-50"
+                  >
+                    {isRunning ? "正在执行..." : "立即执行"}
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}

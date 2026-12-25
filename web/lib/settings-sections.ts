@@ -9,6 +9,8 @@ export type SettingsSectionId =
   | "scrape"
   | "sites"
   | "downloaders"
+  | "notifications"
+  | "plugins"
   | "logs";
 
 /** 设置页的分区（进入设置后替换左侧菜单）。 */
@@ -65,8 +67,19 @@ export const settingsSectionGroups: SettingsSectionGroup[] = [
     ],
   },
   {
+    label: "通知与集成",
+    items: [
+      {
+        id: "notifications",
+        label: "通知渠道",
+        description: "通知封面、企业微信 / Telegram / 个人微信 / Notify 接入与交互配对",
+      },
+    ],
+  },
+  {
     label: "系统",
     items: [
+      { id: "plugins", label: "插件", description: "插件管理、权限授予、UI 信任与任务运维" },
       { id: "logs", label: "系统日志", description: "查看实时运行日志、下载调度与错误排查" },
     ],
   },
