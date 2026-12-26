@@ -81,6 +81,7 @@ permissions = [
   "library:read",
   "events:transfer.completed",
   "command:library.replace-with-strm",
+  "command:library.refresh",
   "endpoints",
   "endpoints:public",
   "endpoints:external-redirect",
@@ -1008,6 +1009,317 @@ async fn slice3_and_4_scoped_roots_events_actions_and_proxy_hardening() {
         )
         .await;
     assert_eq!(st_revoked_pub, StatusCode::FORBIDDEN);
+
+    let _ = env
+        .state
+        .plugins()
+        .process_supervisor()
+        .stop_plugin(PLUGIN_ID)
+        .await;
+}
+
+#[tokio::test]
+async fn path_based_library_refresh_matches_longest_root_and_targets_subdir() {
+    let env = ProxyEnv::new().await;
+    let outer_root = env.dir.path().join("outer");
+    let inner_root = outer_root.join("inner");
+    let ungranted_root = env.dir.path().join("ungranted");
+    let inner_show_dir = inner_root.join("Show");
+    let outer_other_dir = outer_root.join("Other");
+    std::fs::create_dir_all(&inner_show_dir).expect("mkdir inner show");
+    std::fs::create_dir_all(&outer_other_dir).expect("mkdir outer other");
+    std::fs::create_dir_all(&ungranted_root).expect("mkdir ungranted");
+    let inner_strm = inner_show_dir.join("Show (2025) - S01E01.strm");
+    let outer_other_strm = outer_other_dir.join("Other (2025) - S01E01.strm");
+    std::fs::write(&inner_strm, "https://example.invalid/inner\n").expect("write inner strm");
+    std::fs::write(&outer_other_strm, "https://example.invalid/outer\n").expect("write outer strm");
+
+    let outer_id = env
+        .state
+        .store()
+        .create_library(
+            MediaKind::Tv,
+            "Outer",
+            &[outer_root.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .expect("outer lib")
+        .id;
+    let inner_id = env
+        .state
+        .store()
+        .create_library(
+            MediaKind::Tv,
+            "Inner",
+            &[inner_root.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .expect("inner lib")
+        .id;
+    let _ungranted_id = env
+        .state
+        .store()
+        .create_library(
+            MediaKind::Movie,
+            "Ungranted",
+            &[ungranted_root.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .expect("ungranted lib")
+        .id;
+
+    let pkg = build_fixture_pkg();
+    let (_, br) = env
+        .post_json(
+            "/api/v1/plugin-reauth",
+            "\"0\"",
+            json!({ "password": ADMIN_PASS, "purpose": "plugin:upload" }),
+        )
+        .await;
+    let tok = br["data"]["reauth_token"].as_str().expect("reauth");
+    let uid = Uuid::new_v4().to_string();
+    let bd = "----PathRefreshBoundary";
+    let mut raw = Vec::new();
+    for (name, fname, data) in [
+        ("upload_id", None, uid.as_bytes()),
+        ("file", Some("fixture.cmplugin"), pkg.as_slice()),
+        ("reauth_token", None, tok.as_bytes()),
+    ] {
+        raw.extend_from_slice(format!("--{bd}\r\n").as_bytes());
+        let hdr = match fname {
+            Some(f) => format!(
+                "Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            ),
+            None => format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n"),
+        };
+        raw.extend_from_slice(hdr.as_bytes());
+        raw.extend_from_slice(data);
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(format!("--{bd}--\r\n").as_bytes());
+    let (su, _, bu) = env
+        .send_raw(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/plugin-uploads")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", "\"0\"")
+                .header("idempotency-key", format!("up-{uid}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={bd}"),
+                )
+                .body(Body::from(raw))
+                .expect("upload"),
+        )
+        .await;
+    assert_eq!(su, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bu));
+
+    let (_, bp) = env
+        .post_json(
+            "/api/v1/plugin-installations/prepare",
+            "\"0\"",
+            json!({ "upload_id": uid }),
+        )
+        .await;
+    let p = &bp["data"]["result"];
+    let grants = json!([
+        { "capability": "endpoints", "scope": "Global", "sensitive": true },
+        { "capability": "command:library.refresh", "scope": { "Object": { "kind": "library", "id": outer_id } }, "sensitive": false },
+        { "capability": "command:library.refresh", "scope": { "Object": { "kind": "library", "id": inner_id } }, "sensitive": false },
+    ]);
+    let (si, bi) = env
+        .post_json(
+            "/api/v1/plugin-installations",
+            "\"0\"",
+            json!({
+                "preparation_id": p["preparation_id"],
+                "consent_token": p["consent_token"],
+                "grants": grants,
+            }),
+        )
+        .await;
+    assert_eq!(
+        (si, &bi["data"]["state"]),
+        (StatusCode::ACCEPTED, &json!("succeeded")),
+        "{bi:?}"
+    );
+    let (_, br_pt) = env
+        .post_json(
+            "/api/v1/plugin-reauth",
+            "\"0\"",
+            json!({ "password": ADMIN_PASS, "purpose": "plugin-process-trust" }),
+        )
+        .await;
+    let pt_tok = br_pt["data"]["reauth_token"].as_str().expect("pt");
+    let (sg, bg) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"),
+            "\"0\"",
+            json!({ "expected_revision": 0, "reauth_token": pt_tok }),
+        )
+        .await;
+    assert_eq!(sg, StatusCode::OK, "{bg:?}");
+    let (_, _, det_bytes) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .expect("detail"),
+        )
+        .await;
+    let det: Value = serde_json::from_slice(&det_bytes).expect("det json");
+    let rev = det["data"]["revision"].as_i64().expect("rev");
+    let (se, be) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/enable"),
+            &format!("\"{rev}\""),
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        (se, &be["data"]["state"]),
+        (StatusCode::ACCEPTED, &json!("succeeded")),
+        "{be:?}"
+    );
+    env.state
+        .plugins()
+        .process_supervisor()
+        .wait_ready(PLUGIN_ID, Duration::from_secs(10))
+        .await
+        .expect("ready");
+
+    let enqueue = |payload: Value| {
+        let env_ref = &env;
+        async move {
+            let (st, _, body) = env_ref
+                .send_raw(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+                        ))
+                        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .expect("enqueue"),
+                )
+                .await;
+            assert!(st.is_success(), "{st}: {}", String::from_utf8_lossy(&body));
+        }
+    };
+
+    enqueue(json!({
+        "kind": "library_refresh",
+        "action_id": "act-path-inner",
+        "paths": [inner_strm.to_string_lossy()],
+    }))
+    .await;
+    enqueue(json!({
+        "kind": "library_refresh",
+        "action_id": "act-path-unmatched",
+        "paths": ["/tmp/not-a-library/clip.strm"],
+    }))
+    .await;
+    enqueue(json!({
+        "kind": "library_refresh",
+        "action_id": "act-path-ungranted",
+        "paths": [ungranted_root.join("Movie.strm").to_string_lossy()],
+    }))
+    .await;
+    enqueue(json!({
+        "kind": "library_refresh",
+        "action_id": "act-path-rel",
+        "paths": ["relative/clip.strm"],
+    }))
+    .await;
+    enqueue(json!({
+        "kind": "library_refresh",
+        "action_id": "act-path-traversal",
+        "paths": [format!("{}/../escape.strm", outer_root.to_string_lossy())],
+    }))
+    .await;
+    enqueue(json!({
+        "kind": "library_refresh",
+        "action_id": "act-path-deleted",
+        "paths": [inner_show_dir.join("Deleted (2025) - S01E02.strm").to_string_lossy()],
+    }))
+    .await;
+
+    let processed =
+        api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+            .await
+            .expect("drain");
+    assert_eq!(processed, 6);
+
+    let receipt = |aid: &str| {
+        env.state
+            .store()
+            .get_action_receipt(PLUGIN_ID, aid)
+            .expect("receipt q")
+            .unwrap_or_else(|| panic!("missing receipt {aid}"))
+    };
+    assert_eq!(
+        receipt("act-path-inner").outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+    assert_eq!(
+        receipt("act-path-unmatched").outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+    assert_eq!(
+        receipt("act-path-ungranted").outcome,
+        store::plugins::PluginActionOutcome::Rejected
+    );
+    assert_eq!(
+        receipt("act-path-rel").outcome,
+        store::plugins::PluginActionOutcome::Rejected
+    );
+    assert_eq!(
+        receipt("act-path-traversal").outcome,
+        store::plugins::PluginActionOutcome::Rejected
+    );
+    assert_eq!(
+        receipt("act-path-deleted").outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+
+    let inner_ops = env
+        .state
+        .store()
+        .scan_operations_for_library(&inner_id)
+        .expect("inner ops");
+    assert!(
+        !inner_ops.is_empty(),
+        "inner library must have a scan operation"
+    );
+    assert!(
+        !inner_ops[0].is_full_scope(),
+        "path-based refresh must enqueue targeted scan, not full scan: {:?}",
+        inner_ops[0]
+    );
+    assert_eq!(
+        inner_ops[0].targets,
+        vec![inner_show_dir.clone()],
+        "scan target must be the .strm parent directory"
+    );
+    let outer_ops = env
+        .state
+        .store()
+        .scan_operations_for_library(&outer_id)
+        .expect("outer ops");
+    assert!(
+        outer_ops.is_empty(),
+        "outer library must not be scanned when inner root is a longer prefix"
+    );
 
     let _ = env
         .state

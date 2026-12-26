@@ -50,9 +50,15 @@ async fn unix_socket_server_sets_0600_and_serves_health_events_and_actions() {
     let hub = ActionHub::default();
     hub.enqueue(PluginAction::LibraryRefresh(LibraryRefreshAction {
         action_id: "act-1".into(),
-        library_id: "lib-1".into(),
+        library_id: Some("lib-1".into()),
         root_id: Some("root-1".into()),
         relative_paths: vec!["Movies/Demo".into()],
+        paths: Vec::new(),
+    }));
+    hub.enqueue(PluginAction::LibraryRefresh(LibraryRefreshAction {
+        action_id: "act-2".into(),
+        paths: vec!["/strm/disk/media/tv/Show/E01.strm".into()],
+        ..Default::default()
     }));
 
     let router = Router::new()
@@ -88,6 +94,16 @@ async fn unix_socket_server_sets_0600_and_serves_health_events_and_actions() {
     // GET /actions/pending over UDS
     let pending_body = uds_request(&sock_path, "GET", "/actions/pending?limit=10", None).await;
     assert!(pending_body.contains("act-1"));
+    assert!(pending_body.contains("act-2"));
+    let pending_val: serde_json::Value = serde_json::from_str(&pending_body).unwrap();
+    let act2 = pending_val["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["action_id"] == "act-2")
+        .unwrap();
+    assert!(act2.get("library_id").is_none());
+    assert_eq!(act2["paths"][0], "/strm/disk/media/tv/Show/E01.strm");
 
     // POST /actions/act-1/ack over UDS
     let ack_json = serde_json::to_vec(&ActionAckRequest {
@@ -95,7 +111,8 @@ async fn unix_socket_server_sets_0600_and_serves_health_events_and_actions() {
         detail: None,
     })
     .unwrap();
-    let _ = uds_request(&sock_path, "POST", "/actions/act-1/ack", Some(ack_json)).await;
+    let _ = uds_request(&sock_path, "POST", "/actions/act-1/ack", Some(ack_json.clone())).await;
+    let _ = uds_request(&sock_path, "POST", "/actions/act-2/ack", Some(ack_json)).await;
     assert!(hub.pending(10).is_empty());
 
     let _ = tx.send(());
