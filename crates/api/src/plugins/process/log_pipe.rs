@@ -103,9 +103,16 @@ async fn flush_line(
         line_buf.pop();
     }
     let body = String::from_utf8_lossy(line_buf);
-    let ts = store::unix_now_ms().unwrap_or(0);
+    if body.is_empty() && !overflow {
+        line_buf.clear();
+        return;
+    }
     let suffix = if overflow { TRUNCATION_SUFFIX } else { "" };
-    let entry = format!("{ts} [{stream_name}] {body}{suffix}\n");
+    let entry = if stream_name == "stdout" {
+        format!("{body}{suffix}\n")
+    } else {
+        format!("[{stream_name}] {body}{suffix}\n")
+    };
     line_buf.clear();
 
     let dir = log_dir.to_path_buf();
@@ -218,5 +225,36 @@ mod tests {
             "oversized line exceeded bound: {}",
             big_line.len()
         );
+        assert!(
+            lines.iter().any(|l| l == "after"),
+            "stdout line should not have timestamp or [stdout] prefix, got {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("[stdout]")),
+            "no line should contain [stdout] prefix, got {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "[stderr] errline"),
+            "stderr line should keep [stderr] prefix without timestamp, got {lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_stdout_lines_are_skipped() {
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let log_dir = dir.path().to_path_buf();
+        let pid = "cm.logempty".to_string();
+        let lock = Arc::new(Mutex::new(()));
+
+        let (mut tx_out, rx_out) = tokio::io::duplex(4096);
+        let t1 = spawn_log_pipe(rx_out, log_dir.clone(), pid.clone(), "stdout", lock);
+        tokio::io::AsyncWriteExt::write_all(&mut tx_out, b"\n\r\nhello\n\n")
+            .await
+            .expect("write");
+        drop(tx_out);
+        t1.await.expect("t1");
+
+        let lines = read_recent_logs(&log_dir, &pid, 20).expect("read logs");
+        assert_eq!(lines, vec!["hello".to_string()]);
     }
 }

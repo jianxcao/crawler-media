@@ -6,6 +6,7 @@ import React from "react";
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 
 import { PluginProcessBanner, PluginProcessPanel } from "../components/plugins/PluginProcessPanel";
+import { parseProcessLogLine } from "../components/plugins/processLogFormat";
 
 const PLUGIN_ID = "cm.pan115";
 const PKG_SHA = "a".repeat(64);
@@ -137,7 +138,96 @@ test("PluginProcessPanel requires password reauth and hash confirmation before g
   assert.equal(changedCount, 2);
 
   fireEvent.click(view.getByRole("button", { name: "查看日志" }));
-  await view.findByText(/1000 \[stdout\] ready/);
+  await view.findByText("ready");
+  assert.equal(view.container.textContent?.includes("1000 [stdout]"), false);
+});
+
+test("parseProcessLogLine strips legacy stdout prefix and extracts level and fields", () => {
+  const legacy = parseProcessLogLine(
+    "1798289860569 [stdout] 2026-12-26T12:57:40.569502Z  INFO cookie fast two-stage sync completed cloud_dir=/test dirs=5 files=3",
+  );
+  assert.equal(legacy.stream, "stdout");
+  assert.equal(legacy.timestamp, "2026-12-26T12:57:40.569502Z");
+  assert.ok(legacy.localTime);
+  assert.equal(legacy.level, "INFO");
+  assert.equal(legacy.message, "cookie fast two-stage sync completed");
+  assert.deepEqual(legacy.fields, [
+    { key: "cloud_dir", value: "/test" },
+    { key: "dirs", value: "5" },
+    { key: "files", value: "3" },
+  ]);
+
+  const stderr = parseProcessLogLine("[stderr] 2026-12-26T12:57:40.000Z  WARN something failed reason=\"timeout\"");
+  assert.equal(stderr.stream, "stderr");
+  assert.equal(stderr.level, "WARN");
+  assert.equal(stderr.message, "something failed");
+  assert.deepEqual(stderr.fields, [{ key: "reason", value: "timeout" }]);
+
+  const quoted = parseProcessLogLine(
+    '2026-12-26T12:57:36.920080Z  INFO starting cm.pan115 process plugin listen=Unix("/tmp/cm-psock/a.sock")',
+  );
+  assert.equal(quoted.level, "INFO");
+  assert.equal(quoted.message, "starting cm.pan115 process plugin");
+  assert.deepEqual(quoted.fields, [{ key: "listen", value: 'Unix("/tmp/cm-psock/a.sock")' }]);
+
+  const plain = parseProcessLogLine("plain unstructured output");
+  assert.equal(plain.stream, "stdout");
+  assert.equal(plain.level, null);
+  assert.equal(plain.timestamp, null);
+  assert.equal(plain.message, "plain unstructured output");
+  assert.deepEqual(plain.fields, []);
+});
+
+test("PluginProcessPanel log viewer filters by level and keyword", async (t) => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.endsWith(`/plugins/${PLUGIN_ID}/process/status`)) {
+      return okEnvelope({
+        status: {
+          plugin_id: PLUGIN_ID,
+          state: "ready",
+          pid: 123,
+          platform: "darwin-arm64",
+          socket_path: null,
+          restart_count: 0,
+          last_exit_code: null,
+          last_error: null,
+          active_jobs: 0,
+          started_at: null,
+        },
+        trust: null,
+      });
+    }
+    if (url.includes(`/plugins/${PLUGIN_ID}/process/logs`)) {
+      return okEnvelope({
+        lines: [
+          "1798289860569 [stdout] 2026-12-26T12:57:40Z  INFO sync completed cloud_dir=/test files=3",
+          "2026-12-26T12:57:41Z  WARN retrying request code=502",
+        ],
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    cleanup();
+  });
+
+  const view = render(<PluginProcessPanel pluginId={PLUGIN_ID} pluginEnabled />);
+  fireEvent.click(await view.findByRole("button", { name: "查看日志" }));
+  await view.findByText("sync completed");
+  assert.ok(view.getByText("retrying request"));
+  assert.equal(view.container.textContent?.includes("1798289860569"), false);
+
+  fireEvent.click(view.getByRole("button", { name: "WARN" }));
+  assert.equal(view.queryByText("sync completed"), null);
+  assert.ok(view.getByText("retrying request"));
+
+  fireEvent.click(view.getByRole("button", { name: "全部" }));
+  fireEvent.change(view.getByLabelText("过滤日志关键词"), { target: { value: "/test" } });
+  assert.ok(view.getByText("sync completed"));
+  assert.equal(view.queryByText("retrying request"), null);
 });
 
 test("PluginProcessBanner stays hidden when trusted and ready, and exposes compact recovery/grant strips", async (t) => {

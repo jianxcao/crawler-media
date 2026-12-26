@@ -3,6 +3,7 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 
 import { Modal } from "@/components/modal";
+import { ProcessLogViewer } from "@/components/plugins/ProcessLogViewer";
 import {
   getProcessPluginLogs,
   getProcessPluginStatus,
@@ -354,11 +355,7 @@ export function PluginProcessPanel({
     }
   };
 
-  const handleToggleLogs = async () => {
-    if (logs !== null) {
-      setLogs(null);
-      return;
-    }
+  const refreshLogs = async () => {
     setBusy("logs");
     setError(null);
     try {
@@ -368,6 +365,14 @@ export function PluginProcessPanel({
     } finally {
       setBusy(null);
     }
+  };
+
+  const handleToggleLogs = async () => {
+    if (logs !== null) {
+      setLogs(null);
+      return;
+    }
+    await refreshLogs();
   };
 
   const statusBadge = PROCESS_BADGE[info?.status.state ?? "stopped"] ?? PROCESS_BADGE.stopped;
@@ -466,9 +471,11 @@ export function PluginProcessPanel({
       )}
 
       {logs !== null && (
-        <pre className="max-h-64 overflow-auto rounded-lg border border-white/10 bg-black/50 p-3 font-mono text-[11px] leading-relaxed text-[var(--text-muted)] scroll-thin">
-          {logs.length ? logs.join("\n") : "（暂无日志输出）"}
-        </pre>
+        <ProcessLogViewer
+          lines={logs}
+          loading={busy === "logs"}
+          onRefresh={() => void refreshLogs()}
+        />
       )}
 
       {grantOpen && info?.trust && (

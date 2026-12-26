@@ -537,8 +537,8 @@ function PluginDetailPane({ pluginId, preferredSurfaceId }: PluginDetailProps) {
       </div>
 
       {advancedOpen && (
-        <Modal open onClose={() => setAdvancedOpen(false)} label={`${state.detail.name} 高级管理`} width="lg">
-          <div className="max-h-[82vh] space-y-4 overflow-y-auto p-6 scroll-thin">
+        <Modal open onClose={() => setAdvancedOpen(false)} label={`${state.detail.name} 高级管理`} width="4xl">
+          <div className="max-h-[86vh] space-y-4 overflow-y-auto p-6 scroll-thin">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-title font-bold text-[var(--text)]">{state.detail.name} · 高级管理</h2>
               <button type="button" onClick={() => setAdvancedOpen(false)} className="btn-glass px-3 py-1 text-caption">
