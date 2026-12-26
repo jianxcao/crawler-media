@@ -1494,3 +1494,308 @@ async fn upgrade_scoped_reset_does_not_wipe_process_private_dir() {
         "scoped reset must not wipe global process plugin data dir"
     );
 }
+
+#[tokio::test]
+async fn review_976_cancel_purge() {
+    let env = TestEnv::new().await;
+    let (pkg_v1, _, _) = build_process_fixture_package_version("0.1.0");
+    let (pkg_v2, _, _) = build_process_fixture_package_version("0.2.0");
+    let installed = env.install_fixture(&pkg_v1).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::write(&dir, b"obstacle").unwrap();
+
+    let uid = env.upload_package(&pkg_v2).await;
+    let (sp, bp) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{rev}\""),
+            "upg-reset-prep",
+            json!({
+                "upload_id": uid,
+                "version": "0.2.0",
+                "state_policy": "reset",
+                "target_config": { "use_schema_defaults": true },
+            }),
+        )
+        .await;
+    assert_eq!(sp, StatusCode::ACCEPTED, "{bp}");
+    let prep = &bp["data"]["result"];
+    let reauth = env.reauth("plugin:upgrade").await;
+    let exec_body = json!({
+        "preparation_id": prep["preparation_id"],
+        "consent_token": prep["consent_token"],
+        "grants": [],
+        "state_policy": "reset",
+        "target_config_digest": prep["target_config_digest"],
+        "reauth_token": reauth,
+    });
+    let url = format!("/api/v1/plugins/{PLUGIN_ID}/upgrade");
+    let send = || {
+        env.send(
+            Request::post(&url)
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", format!("\"{rev}\""))
+                .header("idempotency-key", "upg-reset-idem-1")
+                .header("content-type", "application/json")
+                .body(Body::from(exec_body.to_string()))
+                .unwrap(),
+        )
+    };
+    let (first, err) = send().await;
+    assert_eq!(first, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "plugin.private_purge_failed", "{err}");
+
+    let ops = env
+        .state
+        .store()
+        .list_plugin_operations_admin(Some(PLUGIN_ID), None, None, Some(20))
+        .unwrap();
+    let upg = ops.items.iter().find(|o| o.kind == "upgrade").unwrap();
+    assert_ne!(
+        upg.state,
+        store::plugins::PluginOperationState::Succeeded,
+        "upgrade reset must not settle as Succeeded before private dir purge"
+    );
+    let plugin = env.state.store().get_plugin(PLUGIN_ID).unwrap().unwrap();
+    assert!(
+        plugin.active_operation_id.is_some(),
+        "plugin must stay fenced by active_operation_id until purge completes"
+    );
+
+    let (replay_status, replay_body) = send().await;
+    assert_ne!(
+        replay_body["data"]["state"], "succeeded",
+        "replay must not report succeeded before purge: {replay_status} {replay_body}"
+    );
+
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("private.db"), b"stale").unwrap();
+    let op_path = format!("/api/v1/plugin-operations/{}", upg.operation_id);
+    let (st, view) = env.get_json(&op_path).await;
+    assert_eq!(st, StatusCode::OK, "{view}");
+    let current_rev = view["data"]["revision"].as_i64().unwrap();
+    let (cancel_st, cancel) = env
+        .post_json(
+            &format!("{op_path}/cancel"),
+            &format!("\"{current_rev}\""),
+            "cancel-after-switch",
+            json!({"reason":"stop"}),
+        )
+        .await;
+    assert_eq!(
+        cancel_st,
+        StatusCode::CONFLICT,
+        "cancel must be blocked while switch purge is pending: {cancel}"
+    );
+    let (st_mid, view_mid) = env.get_json(&op_path).await;
+    assert_eq!(st_mid, StatusCode::OK, "{view_mid}");
+    assert_eq!(
+        view_mid["data"]["result"]["private_data_removed"],
+        json!(false),
+        "GET before purge completion must not report private_data_removed=true: {view_mid}"
+    );
+    let (replay_st2, replay_mid) = send().await;
+    assert_eq!(
+        replay_mid["data"]["result"]["private_data_removed"],
+        json!(false),
+        "replay before purge completion must not report private_data_removed=true: {replay_st2} {replay_mid}"
+    );
+    api::plugins::recover_startup(&env.state).unwrap();
+    let after = env.state.store().get_plugin(PLUGIN_ID).unwrap().unwrap();
+    assert!(after.active_operation_id.is_none());
+    let ops_after = env
+        .state
+        .store()
+        .list_plugin_operations_admin(Some(PLUGIN_ID), None, None, Some(20))
+        .unwrap();
+    let upg_after = ops_after
+        .items
+        .iter()
+        .find(|o| o.kind == "upgrade")
+        .unwrap();
+    assert_eq!(
+        upg_after.state,
+        store::plugins::PluginOperationState::Succeeded
+    );
+    let (st_final, view_final) = env.get_json(&op_path).await;
+    assert_eq!(st_final, StatusCode::OK, "{view_final}");
+    assert_eq!(
+        view_final["data"]["result"]["private_data_removed"],
+        json!(true),
+        "GET after recovery purge must report private_data_removed=true: {view_final}"
+    );
+    assert!(
+        !dir.exists(),
+        "cancel={cancel_st}, recovered={:?} phase={}, private.db exists={}",
+        upg_after.state,
+        upg_after.phase,
+        dir.join("private.db").exists()
+    );
+    let after_ver = env
+        .state
+        .store()
+        .get_plugin_version(PLUGIN_ID, &after.package_hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_ver.version, "0.2.0");
+}
+
+#[tokio::test]
+async fn review_976_empty_reset() {
+    let env = TestEnv::new().await;
+    let (pkg_v1, _, _) = build_process_fixture_package_version("0.1.0");
+    let (pkg_v2, _, _) = build_process_fixture_package_version("0.2.0");
+    let installed = env.install_fixture(&pkg_v1).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("state.db");
+    std::fs::write(&sentinel, b"keep-for-scoped-reset").unwrap();
+
+    {
+        let db = rusqlite::Connection::open(env.state.store().data_dir().join("app.db")).unwrap();
+        db.execute(
+            "INSERT INTO plugin_kv (plugin_id, security_scope, key, revision, value) VALUES (?1, ?2, 'k1', 1, ?3)",
+            rusqlite::params![PLUGIN_ID, r#""Global""#, b"v1".as_slice()],
+        ).unwrap();
+    }
+    let uid = env.upload_package(&pkg_v2).await;
+    let (sp, bp) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{rev}\""),
+            "upg-scoped-prep",
+            json!({
+                "upload_id": uid,
+                "version": "0.2.0",
+                "state_policy": "reset",
+                "reset_scopes": [],
+                "target_config": { "use_schema_defaults": true },
+            }),
+        )
+        .await;
+    assert_eq!(
+        sp,
+        StatusCode::BAD_REQUEST,
+        "empty reset_scopes must be rejected with 400: {bp}"
+    );
+    assert!(sentinel.exists());
+    let after_plugin = env.state.store().get_plugin(PLUGIN_ID).unwrap().unwrap();
+    assert_eq!(after_plugin.revision, rev);
+    let left = env
+        .state
+        .store()
+        .preview_plugin_state_reset(PLUGIN_ID, None)
+        .unwrap();
+    assert_eq!(left.kv_entries, 1);
+
+    // Full reset preview must declare removes_private_data=true, scoped reset false.
+    let (sp_full, bp_full) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{rev}\""),
+            "upg-full-prep",
+            json!({
+                "upload_id": uid,
+                "version": "0.2.0",
+                "state_policy": "reset",
+                "target_config": { "use_schema_defaults": true },
+            }),
+        )
+        .await;
+    assert_eq!(sp_full, StatusCode::ACCEPTED, "{bp_full}");
+    assert_eq!(
+        bp_full["data"]["result"]["state_diff"]["reset_preview"]["removes_private_data"],
+        json!(true)
+    );
+    let (sp_scoped, bp_scoped) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{rev}\""),
+            "upg-global-prep",
+            json!({
+                "upload_id": uid,
+                "version": "0.2.0",
+                "state_policy": "reset",
+                "reset_scopes": ["global"],
+                "target_config": { "use_schema_defaults": true },
+            }),
+        )
+        .await;
+    assert_eq!(sp_scoped, StatusCode::ACCEPTED, "{bp_scoped}");
+    assert_eq!(
+        bp_scoped["data"]["result"]["state_diff"]["reset_preview"]["removes_private_data"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn review_976_switch_purge_generation_mismatch_preserves_new_dir() {
+    let env = TestEnv::new().await;
+    let (pkg_v1, _, _) = build_process_fixture_package_version("0.1.0");
+    let (pkg_v2, _, _) = build_process_fixture_package_version("0.2.0");
+    let installed = env.install_fixture(&pkg_v1).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::write(&dir, b"obstacle").unwrap();
+    let uid = env.upload_package(&pkg_v2).await;
+    let (sp, bp) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{rev}\""),
+            "upg-gen-prep",
+            json!({
+                "upload_id": uid,
+                "version": "0.2.0",
+                "state_policy": "reset",
+                "target_config": { "use_schema_defaults": true },
+            }),
+        )
+        .await;
+    assert_eq!(sp, StatusCode::ACCEPTED, "{bp}");
+    let prep = &bp["data"]["result"];
+    let reauth = env.reauth("plugin:upgrade").await;
+    let (first, err) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrade"),
+            &format!("\"{rev}\""),
+            "upg-gen-exec",
+            json!({
+                "preparation_id": prep["preparation_id"],
+                "consent_token": prep["consent_token"],
+                "grants": [],
+                "state_policy": "reset",
+                "target_config_digest": prep["target_config_digest"],
+                "reauth_token": reauth,
+            }),
+        )
+        .await;
+    assert_eq!(first, StatusCode::CONFLICT, "{err}");
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("new-gen.db"), b"keep").unwrap();
+    {
+        let db = rusqlite::Connection::open(env.state.store().data_dir().join("app.db")).unwrap();
+        db.execute(
+            "UPDATE plugins SET generation = generation + 1 WHERE plugin_id = ?1",
+            [PLUGIN_ID],
+        )
+        .unwrap();
+    }
+    api::plugins::recover_startup(&env.state).unwrap();
+    assert!(
+        dir.join("new-gen.db").exists(),
+        "recovery must not delete private dir when plugin generation changed"
+    );
+    let ops = env
+        .state
+        .store()
+        .list_plugin_operations_admin(Some(PLUGIN_ID), None, None, Some(20))
+        .unwrap();
+    let upg = ops.items.iter().find(|o| o.kind == "upgrade").unwrap();
+    assert_eq!(upg.state, store::plugins::PluginOperationState::Failed);
+}

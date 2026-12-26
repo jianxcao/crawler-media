@@ -38,6 +38,17 @@ pub(super) struct SwitchRequest {
     pub request: store::plugins::CanonicalPluginRequest,
 }
 
+fn should_settle_failed_switch(err: &PluginServiceError) -> bool {
+    !super::recovery::is_transient_or_admission_err(err)
+        && !matches!(
+            err,
+            PluginServiceError::Conflict {
+                code: "plugin.private_purge_failed",
+                ..
+            }
+        )
+}
+
 struct UpgradeConsentData {
     version: String,
     package_hash: String,
@@ -81,6 +92,14 @@ impl PluginService {
                 Ok(pair) => pair,
                 Err(replayed) => return Ok(replayed),
             };
+        if req_in.state_policy == "reset"
+            && consent.reset_scopes.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(PluginServiceError::invalid(
+                "plugin.invalid_reset_scopes",
+                "reset_scopes must be omitted or nonempty",
+            ));
+        }
         // Store still validates on write. Reject duplicates before disabling a running plugin.
         PluginGrant::validate_set(&req_in.grants)?;
         let reset_token_owned = reset_token.map(str::to_string);
@@ -108,8 +127,6 @@ impl PluginService {
             }
         };
 
-        let is_full_reset = req_in.state_policy == "reset"
-            && consent.reset_scopes.as_deref().is_none_or(<[_]>::is_empty);
         let state_policy_exec = if req_in.state_policy == "reset" {
             PluginStatePolicy::Reset {
                 scopes: consent.reset_scopes,
@@ -141,21 +158,11 @@ impl PluginService {
                 &consent.package_hash,
                 &consent.version,
                 state_policy_exec,
-                is_full_reset,
                 consent.target_config,
                 grants_exec,
             );
             drop(pin);
-            if res.as_ref().is_err_and(|e| {
-                !super::recovery::is_transient_or_admission_err(e)
-                    && !matches!(
-                        e,
-                        PluginServiceError::Conflict {
-                            code: "plugin.private_purge_failed",
-                            ..
-                        }
-                    )
-            }) {
+            if res.as_ref().is_err_and(should_settle_failed_switch) {
                 let _ = super::op_settlement::settle_failed_staged_operation_mode(
                     &s, op_id, fail_phase, true,
                 );

@@ -210,6 +210,44 @@ pub(super) fn execute_staged_uninstall_with_purge(
     view.ok_or_else(|| PluginServiceError::Io("missing uninstall operation view".into()))
 }
 
+fn finalize_switch_purge_result(
+    recorded: Option<serde_json::Value>,
+    plugin: &store::plugins::PluginRecord,
+    had_pending: bool,
+) -> serde_json::Value {
+    match recorded {
+        Some(mut val) => {
+            if let Some(obj) = val.as_object_mut()
+                && had_pending
+            {
+                obj.insert("private_data_removed".into(), serde_json::Value::Bool(true));
+                obj.remove("private_data_purge_pending");
+            }
+            val
+        }
+        None => serde_json::json!({
+            "plugin_id": plugin.plugin_id,
+            "package_hash": plugin.package_hash,
+            "generation": plugin.generation,
+            "plugin_generation": plugin.generation,
+            "private_data_removed": had_pending,
+            "recovered": true,
+        }),
+    }
+}
+
+fn switch_purge_matches(
+    plugin: &store::plugins::PluginRecord,
+    pending: &store::plugins::PendingSwitchPurge,
+    op_id: uuid::Uuid,
+) -> bool {
+    plugin.plugin_id == pending.plugin_id
+        && plugin.generation == pending.generation
+        && plugin.package_hash == pending.package_hash
+        && !plugin.desired_enabled
+        && plugin.active_operation_id == Some(op_id)
+}
+
 pub(super) fn finalize_recovered_switch_purge(
     state: &ApiState,
     claim: &mut PluginCommandClaim,
@@ -219,29 +257,18 @@ pub(super) fn finalize_recovered_switch_purge(
     resume_ctx: Option<&ResumeIdempotencyCtx>,
 ) -> Result<(), PluginServiceError> {
     let op_id = claim.operation_id();
+    let pending = state.store.get_pending_switch_purge(op_id)?;
     let admin = state.store.get_plugin_operation_admin(op_id)?;
     let recorded_result = admin.as_ref().and_then(|a| a.result_json.clone());
-    let needs_private_purge = admin.as_ref().is_some_and(|a| {
-        a.operation.phase == "purging_private_data"
-            || a.result_json
-                .as_ref()
-                .and_then(|r| r.get("private_data_removed"))
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-    });
-    if needs_private_purge {
-        let recorded_gen = recorded_result
-            .as_ref()
-            .and_then(|r| r.get("plugin_generation"))
-            .and_then(serde_json::Value::as_i64);
-        if recorded_gen.is_some_and(|g| g != plugin.generation) || plugin.desired_enabled {
+    if let Some(ref p) = pending {
+        if !switch_purge_matches(plugin, p, op_id) {
             return run_foreground_app_tx(state, foreground, |app| {
                 app.complete_staged_plugin_operation(
                     claim,
                     PluginOperationState::Failed,
                     "recovery-aborted",
                     recorded_result.as_ref(),
-                    Some("plugin generation changed before private data purge"),
+                    Some("plugin state or generation changed before private data purge"),
                     now,
                 )?;
                 settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
@@ -257,14 +284,20 @@ pub(super) fn finalize_recovered_switch_purge(
             ));
         }
     }
-    let result = recorded_result.unwrap_or_else(|| {
-        serde_json::json!({
-            "plugin_id": plugin.plugin_id,
-            "package_hash": plugin.package_hash,
-            "recovered": true,
-        })
-    });
+    let result = finalize_switch_purge_result(recorded_result, plugin, pending.is_some());
     run_foreground_app_tx(state, foreground, |app| {
+        if let Some(ref p) = pending {
+            let cur = app.get_plugin(&p.plugin_id)?;
+            if !cur
+                .as_ref()
+                .is_some_and(|c| switch_purge_matches(c, p, op_id))
+            {
+                return Err(PluginServiceError::conflict(
+                    "plugin.conflict",
+                    "plugin state changed before completing private data purge",
+                ));
+            }
+        }
         let _ = super::recovery::best_effort_seed_tasks_for_plugin_in_app(app, plugin);
         app.complete_staged_plugin_operation(
             claim,

@@ -454,6 +454,8 @@ pub struct StateResetPreviewView {
     pub kv_bytes: i64,
     pub blob_bytes: i64,
     pub state_revision: i64,
+    #[serde(default)]
+    pub removes_private_data: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

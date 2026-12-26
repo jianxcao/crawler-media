@@ -271,6 +271,18 @@ impl ProbeManager {
                     self.stage_queue_paused(key.stage),
                 );
             }
+            DueStageDecision::NotApplicable(error_kind, error) => {
+                return self.finish_not_applicable_stage(
+                    stage,
+                    lease_until,
+                    now_ms,
+                    error_kind,
+                    error,
+                );
+            }
+            DueStageDecision::Defer => {
+                return self.defer_due_stage(stage, lease_until, now_ms);
+            }
             DueStageDecision::Skip => return RetryDispatch::Skipped,
         }
         if self.stage_queue_paused(key.stage)
@@ -456,6 +468,84 @@ impl ProbeManager {
         }
     }
 
+    fn finish_not_applicable_stage(
+        &self,
+        stage: &store::ProbeStageState,
+        lease_until: i64,
+        now_ms: i64,
+        error_kind: &str,
+        error: &str,
+    ) -> RetryDispatch {
+        let key = &stage.key;
+        let Some(token) = stage.dispatch_claim_token.as_deref() else {
+            return RetryDispatch::Skipped;
+        };
+        match self.store.library_write(|db| {
+            db.mark_leased_due_probe_stage_not_applicable(
+                key,
+                lease_until,
+                stage.retry_fingerprint,
+                token,
+                error_kind,
+                error,
+                now_ms,
+            )
+        }) {
+            Ok(_) => {
+                tracing::info!(
+                    ledger_id = %key.ledger_id,
+                    context = %key.context_key,
+                    stage = key.stage.as_str(),
+                    reason = error_kind,
+                    "【媒体探测】到期阶段不适用，标记为 not_applicable"
+                );
+                RetryDispatch::Retired
+            }
+            Err(err) => {
+                tracing::error!(%err, ledger_id = %key.ledger_id, "【媒体探测】标记不适用阶段失败");
+                RetryDispatch::Skipped
+            }
+        }
+    }
+
+    fn defer_due_stage(
+        &self,
+        stage: &store::ProbeStageState,
+        lease_until: i64,
+        now_ms: i64,
+    ) -> RetryDispatch {
+        let key = &stage.key;
+        let Some(token) = stage.dispatch_claim_token.as_deref() else {
+            return RetryDispatch::Skipped;
+        };
+        let next_retry_at_ms = now_ms.saturating_add(60_000);
+        match self.store.library_write(|db| {
+            db.defer_leased_due_probe_stage(
+                key,
+                lease_until,
+                stage.retry_fingerprint,
+                token,
+                next_retry_at_ms,
+                now_ms,
+            )
+        }) {
+            Ok(_) => {
+                tracing::info!(
+                    ledger_id = %key.ledger_id,
+                    context = %key.context_key,
+                    stage = key.stage.as_str(),
+                    next_retry_at_ms,
+                    "【媒体探测】音轨事实暂不可用，延后到期阶段检查"
+                );
+                RetryDispatch::Retired
+            }
+            Err(err) => {
+                tracing::error!(%err, ledger_id = %key.ledger_id, "【媒体探测】延后到期阶段失败");
+                RetryDispatch::Skipped
+            }
+        }
+    }
+
     fn evaluate_due_stage(
         &self,
         row: &domain::FileCoverage,
@@ -492,13 +582,9 @@ impl ProbeManager {
             return DueStageDecision::Proceed;
         }
         // Never retire a pending stage using a default profile key when audio tracks
-        // or capture source facts are temporarily unavailable. Only a targetless row
-        // whose stored context already matches the default key may proceed.
-        if need.expected_source.is_none() {
-            if stage.retry_target.is_none() && need.context_key == key.context_key {
-                return DueStageDecision::Proceed;
-            }
-            return DueStageDecision::Skip;
+        // or capture source facts are unavailable.
+        if let Some(decision) = evaluate_audio_availability(stage, need) {
+            return decision;
         }
         if need.context_key != key.context_key {
             return DueStageDecision::Retire("superseded_context");
@@ -576,10 +662,32 @@ impl ProbeManager {
     }
 }
 
+fn evaluate_audio_availability(
+    stage: &store::ProbeStageState,
+    need: &super::policy::ProbeNeed,
+) -> Option<DueStageDecision> {
+    match &need.audio_availability {
+        super::policy::AudioAvailability::ConfirmedSilent => Some(DueStageDecision::NotApplicable(
+            "no_audio_track",
+            "confirmed video with no audio tracks",
+        )),
+        super::policy::AudioAvailability::TemporarilyUnavailable => {
+            if stage.retry_target.is_none() && need.context_key == stage.key.context_key {
+                Some(DueStageDecision::Proceed)
+            } else {
+                Some(DueStageDecision::Defer)
+            }
+        }
+        super::policy::AudioAvailability::Ready(_) => None,
+    }
+}
+
 enum DueStageDecision {
     Proceed,
     Retire(&'static str),
     Covered,
     Exhausted,
+    NotApplicable(&'static str, &'static str),
+    Defer,
     Skip,
 }

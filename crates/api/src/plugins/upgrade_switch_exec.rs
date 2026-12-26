@@ -31,7 +31,6 @@ pub(super) fn execute_package_switch_sync(
     package_hash: &str,
     version: &str,
     state_policy_exec: PluginStatePolicy,
-    is_full_reset: bool,
     target_config: Option<PluginUpgradeConfig>,
     grants_exec: Vec<PluginGrant>,
 ) -> Result<OperationAdminView, PluginServiceError> {
@@ -107,7 +106,6 @@ pub(super) fn execute_package_switch_sync(
             &target_ver,
             &validated,
             state_policy_exec,
-            is_full_reset,
             target_config,
             grants_exec,
         )
@@ -121,10 +119,32 @@ pub(super) fn execute_package_switch_sync(
     };
 
     finalize_switched_operation(s, pid, &cur.package_hash, switched_gen)?;
-    if let Some(result) = pending_purge {
-        return purge_and_complete_switched_op(s, claim, pid, op_id, result);
+    if let Some((expected_hash, result)) = pending_purge {
+        return purge_and_complete_switched_op(
+            s,
+            claim,
+            pid,
+            op_id,
+            switched_gen,
+            &expected_hash,
+            result,
+        );
     }
     Ok(view)
+}
+
+fn switch_purge_target_matches(
+    plugin: Option<&store::plugins::PluginRecord>,
+    expected_gen: i64,
+    expected_hash: &str,
+    op_id: Uuid,
+) -> bool {
+    plugin.is_some_and(|p| {
+        p.generation == expected_gen
+            && p.package_hash == expected_hash
+            && !p.desired_enabled
+            && p.active_operation_id == Some(op_id)
+    })
 }
 
 fn purge_and_complete_switched_op(
@@ -132,8 +152,17 @@ fn purge_and_complete_switched_op(
     claim: &store::plugins::PluginCommandClaim,
     pid: &str,
     op_id: Uuid,
+    expected_gen: i64,
+    expected_hash: &str,
     result: serde_json::Value,
 ) -> Result<OperationAdminView, PluginServiceError> {
+    let cur = s.store.get_plugin(pid)?;
+    if !switch_purge_target_matches(cur.as_ref(), expected_gen, expected_hash, op_id) {
+        return Err(PluginServiceError::conflict(
+            "plugin.conflict",
+            "plugin state changed before private data purge",
+        ));
+    }
     if let Err(err) = super::uninstall_purge::purge_dir_sync(s, pid) {
         tracing::error!(
             plugin_id = pid,
@@ -147,6 +176,13 @@ fn purge_and_complete_switched_op(
         ));
     }
     run_foreground_app_tx(s, true, |app| {
+        let cur = app.get_plugin(pid)?;
+        if !switch_purge_target_matches(cur.as_ref(), expected_gen, expected_hash, op_id) {
+            return Err(PluginServiceError::conflict(
+                "plugin.conflict",
+                "plugin state changed before completing private data purge",
+            ));
+        }
         app.complete_staged_plugin_operation(
             claim,
             PluginOperationState::Succeeded,
@@ -159,9 +195,16 @@ fn purge_and_complete_switched_op(
     })
 }
 
-fn version_is_process(ver: Option<&store::plugins::PluginVersionMetadata>) -> bool {
-    ver.and_then(|v| super::process::lifecycle::parse_manifest(v).ok())
-        .is_some_and(|m| m.runtime == plugin_package::PluginRuntime::Process)
+pub(super) fn version_is_process(
+    ver: Option<&store::plugins::PluginVersionMetadata>,
+) -> Result<bool, PluginServiceError> {
+    match ver {
+        Some(v) => Ok(super::process::lifecycle::parse_manifest(v)
+            .map_err(|e| PluginServiceError::invalid("plugin.invalid_package", e))?
+            .runtime
+            == plugin_package::PluginRuntime::Process),
+        None => Ok(false),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -177,18 +220,21 @@ fn commit_package_switch_in_app(
     target_ver: &store::plugins::PluginVersionMetadata,
     validated: &plugin_package::ValidatedPackage,
     state_policy_exec: PluginStatePolicy,
-    is_full_reset: bool,
     target_config: Option<PluginUpgradeConfig>,
     grants_exec: Vec<PluginGrant>,
-) -> Result<(OperationAdminView, i64, Option<serde_json::Value>), PluginServiceError> {
+) -> Result<(OperationAdminView, i64, Option<(String, serde_json::Value)>), PluginServiceError> {
     check_package_source_enabled(
         PackageSource::from_label(&target_ver.package_source)?,
         app.plugin_developer_mode()?.enabled,
     )?;
-    let cur_is_process = app
-        .get_plugin(pid)?
-        .and_then(|p| app.get_plugin_version(pid, &p.package_hash).ok().flatten())
-        .is_some_and(|v| version_is_process(Some(&v)));
+    let is_full_reset = matches!(
+        &state_policy_exec,
+        PluginStatePolicy::Reset { scopes: None }
+    );
+    let cur_is_process = match app.get_plugin(pid)? {
+        Some(p) => version_is_process(app.get_plugin_version(pid, &p.package_hash)?.as_ref())?,
+        None => false,
+    };
     let purge_private_dir = is_full_reset
         && (cur_is_process || validated.manifest.runtime == plugin_package::PluginRuntime::Process);
     revalidate_switch_config_in_app(app, &validated.config_schema, target_config.as_ref())?;
@@ -208,7 +254,7 @@ fn commit_package_switch_in_app(
         },
     )?;
     seed_manifest_task_bindings_in_app(app, &switched, &validated.manifest)?;
-    let result = serde_json::json!({
+    let final_result = serde_json::json!({
         "plugin_id": switched.plugin_id,
         "package_hash": switched.package_hash,
         "version": version,
@@ -218,18 +264,38 @@ fn commit_package_switch_in_app(
         "private_data_removed": purge_private_dir,
     });
     if purge_private_dir {
-        let result_str = serde_json::to_string(&result)
+        let pending_result = serde_json::json!({
+            "plugin_id": switched.plugin_id,
+            "package_hash": switched.package_hash,
+            "version": version,
+            "revision": switched.revision,
+            "generation": switched.generation,
+            "plugin_generation": switched.generation,
+            "private_data_removed": false,
+            "private_data_purge_pending": true,
+        });
+        let result_str = serde_json::to_string(&pending_result)
             .map_err(|e| PluginServiceError::invalid("plugin.invalid_state", e.to_string()))?;
         app.put_setting(&format!("plugin_op.result.{op_id}"), &result_str)?;
+        app.record_pending_switch_purge(
+            op_id,
+            &switched.plugin_id,
+            switched.generation,
+            &switched.package_hash,
+        )?;
         app.advance_staged_plugin_phase(claim, "purging_private_data", None, now)?;
         let view = load_app_operation_admin_view(app, op_id)?;
-        Ok((view, switched.generation, Some(result)))
+        Ok((
+            view,
+            switched.generation,
+            Some((switched.package_hash, final_result)),
+        ))
     } else {
         app.complete_staged_plugin_operation(
             claim,
             PluginOperationState::Succeeded,
             "switched",
-            Some(&result),
+            Some(&final_result),
             None,
             now,
         )?;

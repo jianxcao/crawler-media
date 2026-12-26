@@ -441,6 +441,23 @@ async fn tv_scan_waits_for_fingerprint_after_playback() {
             &id,
             &library::Tracks {
                 video: Some(Default::default()),
+                audio: vec![library::AudioTrack {
+                    stream_index: Some(0),
+                    codec: Some("aac".into()),
+                    channels: Some(2),
+                    is_default: true,
+                    capture_source: Some(marker::CaptureSourceFacts {
+                        audio_stream_index: 0,
+                        format_start_time_us: Some(0),
+                        stream_start_pts: Some(0),
+                        stream_time_base: Some("1/16000".into()),
+                        codec_name: Some("aac".into()),
+                        native_sample_rate: Some(48_000),
+                        audio_channels: Some(2),
+                        provenance: "fixture".into(),
+                    }),
+                    ..Default::default()
+                }],
                 ..Default::default()
             },
             Some(source),

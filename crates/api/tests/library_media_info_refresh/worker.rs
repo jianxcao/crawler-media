@@ -21,6 +21,23 @@ impl api::probe_manager::TracksProbe for Tracks {
                     height: Some(2160),
                     ..Default::default()
                 }),
+                audio: vec![library::AudioTrack {
+                    stream_index: Some(0),
+                    codec: Some("aac".into()),
+                    channels: Some(2),
+                    is_default: true,
+                    capture_source: Some(marker::CaptureSourceFacts {
+                        audio_stream_index: 0,
+                        format_start_time_us: Some(0),
+                        stream_start_pts: Some(0),
+                        stream_time_base: Some("1/16000".into()),
+                        codec_name: Some("aac".into()),
+                        native_sample_rate: Some(48_000),
+                        audio_channels: Some(2),
+                        provenance: "fixture".into(),
+                    }),
+                    ..Default::default()
+                }],
                 ..Default::default()
             },
             Some(120_000),
@@ -456,12 +473,7 @@ fn round35_pause_retry_tick_dispatches_fingerprint_with_only_metadata_paused() {
     assert!(!fixture.state.probe.fingerprint_is_paused());
     let key = store::ProbeStageKey {
         ledger_id: file.file_id.to_string(),
-        context_key: api::fingerprint_job::fingerprint_cache_key_with_profile(
-            &file.version.source_version,
-            180,
-            Some(2_400_000),
-            &api::fingerprint_job::profile_for_source(None),
-        ),
+        context_key: fixture_context_key(&store, &file, 180, Some(2_400_000)),
         stage: store::ProbeStage::Intro,
     };
     let failure_at = (now - 60) * 1000;

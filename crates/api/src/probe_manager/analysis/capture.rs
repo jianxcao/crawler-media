@@ -164,6 +164,42 @@ async fn capture(
         selected_audio,
     )
     .map_err(store_abort)?;
+    let stage_key = crate::fingerprint_job::key_for_file_selected(
+        &manager.store,
+        &unit.row.file,
+        policy.full_window_duration_secs,
+        duration,
+        source.as_ref().map(|s| s.audio_stream_index),
+    );
+    if source.is_none()
+        && matches!(
+            super::super::policy::audio_availability_for_file(
+                &manager.store,
+                &unit.row.file,
+                selected_audio,
+            )
+            .map_err(store_abort)?,
+            super::super::policy::AudioAvailability::ConfirmedSilent
+        )
+    {
+        let mut stages = vec![store::ProbeStage::Intro];
+        if crate::fingerprint_job::outro_expected(duration, policy.full_window_duration_secs) {
+            stages.push(store::ProbeStage::Outro);
+        }
+        let now = manager.clock.lock().now_ms();
+        super::super::stages::mark_stages_not_applicable(
+            manager,
+            &unit.row.file.file_id.to_string(),
+            &job_id,
+            &stage_key,
+            &stages,
+            "no_audio_track",
+            "confirmed video with no audio tracks",
+            now,
+        )
+        .map_err(store_abort)?;
+        return Ok(());
+    }
     let (gate, _leases) = super::super::progress::MetadataPriorityGate::for_rows(
         manager,
         std::slice::from_ref(unit),
@@ -200,13 +236,6 @@ async fn capture(
         templates,
         cost_summary: load_source_cost_summary(manager, unit.row.file.media_id, season),
     };
-    let stage_key = crate::fingerprint_job::key_for_file_selected(
-        &manager.store,
-        &unit.row.file,
-        policy.full_window_duration_secs,
-        duration,
-        source.as_ref().map(|s| s.audio_stream_index),
-    );
     capture_pending(
         manager,
         unit,

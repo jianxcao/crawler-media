@@ -381,10 +381,75 @@ impl App<'_> {
                 params![op.operation_id.to_string(), reason],
             )?;
         }
+        tx.execute(
+            "DELETE FROM plugin_pending_switch_purges WHERE operation_id=?1",
+            [op.operation_id.to_string()],
+        )?;
         release_locks(self, op.operation_id)?;
         let updated = operation_rows::get(self, op.operation_id)?.ok_or(PluginError::NotFound)?;
         tx.commit()?;
         Ok(updated)
+    }
+
+    pub fn record_pending_switch_purge(
+        &self,
+        operation_id: uuid::Uuid,
+        plugin_id: &str,
+        generation: i64,
+        package_hash: &str,
+    ) -> Result<(), StoreError> {
+        let tx = crate::write_tx(self.app)?;
+        tx.execute(
+            "INSERT INTO plugin_pending_switch_purges (operation_id, plugin_id, generation, package_hash)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(operation_id) DO UPDATE SET
+               plugin_id = excluded.plugin_id,
+               generation = excluded.generation,
+               package_hash = excluded.package_hash",
+            params![operation_id.to_string(), plugin_id, generation, package_hash],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_pending_switch_purge(
+        &self,
+        operation_id: uuid::Uuid,
+    ) -> Result<Option<PendingSwitchPurge>, StoreError> {
+        self.app
+            .query_row(
+                "SELECT operation_id, plugin_id, generation, package_hash
+                 FROM plugin_pending_switch_purges
+                 WHERE operation_id = ?1",
+                [operation_id.to_string()],
+                |row| {
+                    let raw_id: String = row.get(0)?;
+                    let parsed = uuid::Uuid::parse_str(&raw_id).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    Ok(PendingSwitchPurge {
+                        operation_id: parsed,
+                        plugin_id: row.get(1)?,
+                        generation: row.get(2)?,
+                        package_hash: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn has_pending_switch_purge(&self, operation_id: uuid::Uuid) -> Result<bool, StoreError> {
+        let exists: i64 = self.app.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plugin_pending_switch_purges WHERE operation_id = ?1)",
+            [operation_id.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
     }
 
     pub fn cancel_plugin_operation_admin(
@@ -396,6 +461,9 @@ impl App<'_> {
         let tx = crate::write_tx(self.app)?;
         let op = operation_rows::get(self, id)?.ok_or(PluginError::NotFound)?;
         if op.revision != revision || revision == i64::MAX || op.state.is_terminal() {
+            return Err(PluginError::Conflict.into());
+        }
+        if self.has_pending_switch_purge(id)? {
             return Err(PluginError::Conflict.into());
         }
         if op.state == PluginOperationState::Unknown {
@@ -493,4 +561,23 @@ impl Store {
     ) -> Result<PluginOperation, StoreError> {
         self.with_app(|app| app.cancel_plugin_operation_admin(id, revision, now))
     }
+
+    pub fn get_pending_switch_purge(
+        &self,
+        operation_id: uuid::Uuid,
+    ) -> Result<Option<PendingSwitchPurge>, StoreError> {
+        self.with_app_read(|app| app.get_pending_switch_purge(operation_id))
+    }
+
+    pub fn has_pending_switch_purge(&self, operation_id: uuid::Uuid) -> Result<bool, StoreError> {
+        self.with_app_read(|app| app.has_pending_switch_purge(operation_id))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSwitchPurge {
+    pub operation_id: uuid::Uuid,
+    pub plugin_id: String,
+    pub generation: i64,
+    pub package_hash: String,
 }

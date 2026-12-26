@@ -18,12 +18,7 @@ fn fixture_with_missing_fingerprints() -> (Fixture, store::ProbeStageKey, domain
         .unwrap();
     let key = store::ProbeStageKey {
         ledger_id: file.file_id.to_string(),
-        context_key: api::fingerprint_job::fingerprint_cache_key_with_profile(
-            &file.version.source_version,
-            180,
-            Some(2_400_000),
-            &api::fingerprint_job::profile_for_source(None),
-        ),
+        context_key: fixture_context_key(&store, &file, 180, Some(2_400_000)),
         stage: store::ProbeStage::Intro,
     };
     let row = store.file_coverage_by_id(file.file_id).unwrap().unwrap();
@@ -438,12 +433,7 @@ fn adaptive_backoff_covers_reusable_sample_short_episode_exhaustion_and_claim_ra
         .unwrap();
     let short_outro = store::ProbeStageKey {
         ledger_id: file.file_id.to_string(),
-        context_key: api::fingerprint_job::fingerprint_cache_key_with_profile(
-            &file.version.source_version,
-            180,
-            Some(200_000),
-            &api::fingerprint_job::profile_for_source(None),
-        ),
+        context_key: fixture_context_key(&store, &file, 180, Some(200_000)),
         stage: store::ProbeStage::Outro,
     };
     record_intro_failure(&store, &short_outro, 1_000_000);

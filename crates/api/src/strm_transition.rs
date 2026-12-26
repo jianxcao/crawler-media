@@ -59,6 +59,7 @@ pub enum ReplaceWithStrmError {
 fn validate_strm_url(raw: &str) -> Result<(), ReplaceWithStrmError> {
     if raw.is_empty()
         || raw.len() > MAX_STRM_URL_BYTES
+        || raw.trim() != raw
         || raw
             .chars()
             .any(|c| c.is_control() || c == '\r' || c == '\n')
@@ -67,11 +68,13 @@ fn validate_strm_url(raw: &str) -> Result<(), ReplaceWithStrmError> {
             "strm_url must be non-empty, <= 8192 bytes, and free of control characters".into(),
         ));
     }
-    let parsed = url::Url::parse(raw)
-        .map_err(|e| ReplaceWithStrmError::Invalid(format!("invalid strm_url: {e}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
+    let playable = marker::target::parse_strm_url(raw.as_bytes())
+        .ok_or_else(|| ReplaceWithStrmError::Invalid("unreadable STRM URL".into()))?;
+    let parsed = url::Url::parse(&playable)
+        .map_err(|_| ReplaceWithStrmError::Invalid("invalid STRM URL".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(ReplaceWithStrmError::Invalid(
-            "strm_url scheme must be http or https".into(),
+            "strm_url must be a valid http or https URL with a host".into(),
         ));
     }
     Ok(())
@@ -311,9 +314,10 @@ async fn check_duplicate_strm(
     let existing_url = tokio::task::spawn_blocking(move || library::read_strm_url(&existing_path))
         .await
         .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?;
-    if existing_url
-        .as_deref()
-        .is_some_and(|u| library::strm_urls_equivalent(u, &req.strm_url))
+    let requested_playable = marker::target::parse_strm_url(req.strm_url.as_bytes());
+    if let (Some(existing), Some(requested)) =
+        (existing_url.as_deref(), requested_playable.as_deref())
+        && library::strm_urls_equivalent(existing, requested)
     {
         return Ok(ReplaceWithStrmOutcome::Duplicate {
             file_id: lookup.file.file_id,

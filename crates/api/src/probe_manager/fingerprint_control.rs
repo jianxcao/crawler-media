@@ -266,14 +266,19 @@ impl ProbeManager {
             unit.reuse_media_info_cache = true;
             let actual_version =
                 crate::fingerprint_job::current_source_version(&unit.row.file.path);
-            let cached_meta = match self.store.get_media_info_cache_version(&ledger_id) {
-                Ok(v) => v.filter(|v| {
-                    v.source_version == actual_version
-                        && v.source_version == unit.row.file.version.source_version
-                }),
-                Err(err) => return MarkerDetectEnqueue::Failed(err),
+            let duration = if actual_version == unit.row.file.version.source_version {
+                match super::tracks::try_reusable_media_duration(
+                    &self.store,
+                    &ledger_id,
+                    &actual_version,
+                ) {
+                    Ok(value) => value,
+                    Err(err) => return MarkerDetectEnqueue::Failed(err),
+                }
+            } else {
+                None
             };
-            let job_kind = if cached_meta.is_some() {
+            let job_kind = if duration.is_some() {
                 "fingerprint_probe"
             } else {
                 "media_probe"
@@ -283,7 +288,7 @@ impl ProbeManager {
                 ledger_id,
                 job_id: uuid::Uuid::new_v4().to_string(),
                 job_kind,
-                media_duration_ms: cached_meta.and_then(|v| v.format_duration_ms),
+                media_duration_ms: duration,
                 actual_version,
             });
         }

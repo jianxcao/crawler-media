@@ -31,41 +31,84 @@ impl crate::LibraryConnection<'_> {
         now_ms: i64,
     ) -> Result<PluginScanAcceptanceResult, StoreError> {
         let tx = crate::write_tx(self.library)?;
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT target_digest, scan_operation_id
-                 FROM plugin_scan_acceptances
-                 WHERE plugin_id = ?1 AND action_id = ?2 AND library_id = ?3",
-                params![plugin_id, action_id, library_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((saved_digest, op_id)) = existing {
-            return Ok(if saved_digest == target_digest {
-                PluginScanAcceptanceResult::Replayed(op_id)
-            } else {
-                PluginScanAcceptanceResult::Conflict
-            });
-        }
-        let op = match active_scan_operation(&tx, library_id)? {
-            Some(existing_op) => merge_scan_intent(&tx, existing_op, targets)?,
-            None => create_scan_operation(&tx, library_id, signature, targets, now_ms)?,
-        };
-        tx.execute(
-            "INSERT INTO plugin_scan_acceptances(
-                plugin_id, action_id, library_id, target_digest, scan_operation_id, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                plugin_id,
-                action_id,
-                library_id,
-                target_digest,
-                op.id,
-                now_ms
-            ],
+        let res = enqueue_plugin_refresh_entry_in_tx(
+            &tx,
+            plugin_id,
+            action_id,
+            library_id,
+            target_digest,
+            signature,
+            targets,
+            now_ms,
         )?;
         tx.commit()?;
-        Ok(PluginScanAcceptanceResult::Accepted(op))
+        Ok(res)
+    }
+
+    pub fn get_plugin_refresh_action(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+    ) -> Result<Option<PluginRefreshActionRecord>, StoreError> {
+        query_plugin_refresh_action(self.library, plugin_id, action_id)
+    }
+
+    pub fn enqueue_plugin_refresh_action_checked<F>(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+        request_digest: &str,
+        primary_library_id: Option<&str>,
+        entries: &[PluginRefreshAcceptanceEntry],
+        now_ms: i64,
+        validate_library: F,
+    ) -> Result<PluginRefreshActionOutcome, StoreError>
+    where
+        F: Fn(&crate::Library) -> Result<String, StoreError>,
+    {
+        let tx = crate::write_tx(self.library)?;
+        let outcome = enqueue_plugin_refresh_action_in_tx(
+            self,
+            &tx,
+            plugin_id,
+            action_id,
+            request_digest,
+            primary_library_id,
+            entries,
+            now_ms,
+            Some(&validate_library),
+        )?;
+        if matches!(outcome, PluginRefreshActionOutcome::Accepted(_)) {
+            tx.commit()?;
+        }
+        Ok(outcome)
+    }
+
+    pub fn enqueue_plugin_refresh_action(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+        request_digest: &str,
+        primary_library_id: Option<&str>,
+        entries: &[PluginRefreshAcceptanceEntry],
+        now_ms: i64,
+    ) -> Result<PluginRefreshActionOutcome, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        let outcome = enqueue_plugin_refresh_action_in_tx(
+            self,
+            &tx,
+            plugin_id,
+            action_id,
+            request_digest,
+            primary_library_id,
+            entries,
+            now_ms,
+            None,
+        )?;
+        if matches!(outcome, PluginRefreshActionOutcome::Accepted(_)) {
+            tx.commit()?;
+        }
+        Ok(outcome)
     }
 
     pub fn scan_operation(&self, id: &str) -> Result<Option<ScanOperation>, StoreError> {
@@ -286,4 +329,169 @@ impl crate::LibraryConnection<'_> {
         }
         Ok(recovered)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_plugin_refresh_entry_in_tx(
+    tx: &rusqlite::Connection,
+    plugin_id: &str,
+    action_id: &str,
+    library_id: &str,
+    target_digest: &str,
+    signature: &str,
+    targets: &[PathBuf],
+    now_ms: i64,
+) -> Result<PluginScanAcceptanceResult, StoreError> {
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT target_digest, scan_operation_id
+             FROM plugin_scan_acceptances
+             WHERE plugin_id = ?1 AND action_id = ?2 AND library_id = ?3",
+            params![plugin_id, action_id, library_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((saved_digest, op_id)) = existing {
+        return Ok(if saved_digest == target_digest {
+            PluginScanAcceptanceResult::Replayed(op_id)
+        } else {
+            PluginScanAcceptanceResult::Conflict
+        });
+    }
+    let op = match active_scan_operation(tx, library_id)? {
+        Some(existing_op) => merge_scan_intent(tx, existing_op, targets)?,
+        None => create_scan_operation(tx, library_id, signature, targets, now_ms)?,
+    };
+    tx.execute(
+        "INSERT INTO plugin_scan_acceptances(
+            plugin_id, action_id, library_id, target_digest, scan_operation_id, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            plugin_id,
+            action_id,
+            library_id,
+            target_digest,
+            op.id,
+            now_ms
+        ],
+    )?;
+    Ok(PluginScanAcceptanceResult::Accepted(op))
+}
+
+fn query_plugin_refresh_action(
+    conn: &rusqlite::Connection,
+    plugin_id: &str,
+    action_id: &str,
+) -> Result<Option<PluginRefreshActionRecord>, StoreError> {
+    conn.query_row(
+        "SELECT plugin_id, action_id, request_digest, outcome, detail,
+                primary_library_id, library_ids_json, created_at_ms
+         FROM plugin_refresh_actions
+         WHERE plugin_id = ?1 AND action_id = ?2",
+        params![plugin_id, action_id],
+        |r| {
+            let libs_raw: String = r.get(6)?;
+            let library_ids: Vec<String> = serde_json::from_str(&libs_raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok(PluginRefreshActionRecord {
+                plugin_id: r.get(0)?,
+                action_id: r.get(1)?,
+                request_digest: r.get(2)?,
+                outcome: r.get(3)?,
+                detail: r.get(4)?,
+                primary_library_id: r.get(5)?,
+                library_ids,
+                created_at_ms: r.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_plugin_refresh_action_in_tx(
+    conn: &crate::LibraryConnection<'_>,
+    tx: &rusqlite::Connection,
+    plugin_id: &str,
+    action_id: &str,
+    request_digest: &str,
+    primary_library_id: Option<&str>,
+    entries: &[PluginRefreshAcceptanceEntry],
+    now_ms: i64,
+    validate_library: Option<&dyn Fn(&crate::Library) -> Result<String, StoreError>>,
+) -> Result<PluginRefreshActionOutcome, StoreError> {
+    if let Some(existing) = query_plugin_refresh_action(tx, plugin_id, action_id)? {
+        return Ok(if existing.request_digest == request_digest {
+            PluginRefreshActionOutcome::Replayed(existing)
+        } else {
+            PluginRefreshActionOutcome::Conflict
+        });
+    }
+    let mut accepted = Vec::with_capacity(entries.len());
+    let mut library_ids = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let signature = if let Some(validate) = validate_library {
+            let lib = conn
+                .get_library(&entry.library_id)?
+                .ok_or_else(|| StoreError::Missing("Library 不存在".into()))?;
+            if let Some(root_id) = entry.expected_root_id.as_deref() {
+                let owns_root: i64 = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM library_roots WHERE library_id = ?1 AND root_id = ?2)",
+                    params![entry.library_id, root_id],
+                    |r| r.get(0),
+                )?;
+                if owns_root == 0 {
+                    return Err(StoreError::Invalid(
+                        "root_id does not belong to library_id".into(),
+                    ));
+                }
+            }
+            validate(&lib)?
+        } else {
+            entry.signature.clone()
+        };
+        match enqueue_plugin_refresh_entry_in_tx(
+            tx,
+            plugin_id,
+            action_id,
+            &entry.library_id,
+            &entry.target_digest,
+            &signature,
+            &entry.targets,
+            now_ms,
+        )? {
+            PluginScanAcceptanceResult::Accepted(op) => {
+                accepted.push(op);
+                library_ids.push(entry.library_id.clone());
+            }
+            PluginScanAcceptanceResult::Replayed(_) => {
+                library_ids.push(entry.library_id.clone());
+            }
+            PluginScanAcceptanceResult::Conflict => {
+                return Ok(PluginRefreshActionOutcome::Conflict);
+            }
+        }
+    }
+    let libs_json = serde_json::to_string(&library_ids)?;
+    tx.execute(
+        "INSERT INTO plugin_refresh_actions (
+            plugin_id, action_id, request_digest, outcome, detail,
+            primary_library_id, library_ids_json, created_at_ms
+         ) VALUES (?1, ?2, ?3, 'applied', NULL, ?4, ?5, ?6)",
+        params![
+            plugin_id,
+            action_id,
+            request_digest,
+            primary_library_id,
+            libs_json,
+            now_ms
+        ],
+    )?;
+    Ok(PluginRefreshActionOutcome::Accepted(accepted))
 }

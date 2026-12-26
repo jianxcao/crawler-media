@@ -107,6 +107,39 @@ pub(super) fn finish_all_cached_full_window(
     FingerprintRunOutcome::Complete
 }
 
+fn maybe_finish_silent_full_window(
+    mgr: &ProbeManager,
+    unit: &ProbeUnit,
+    ledger_id: &str,
+    ctx: &FullWindowContext,
+    missing_stages: &[store::ProbeStage],
+) -> Option<FingerprintRunOutcome> {
+    if ctx.capture_source.is_some() {
+        return None;
+    }
+    let selected = mgr.selected_audio_for_unit(unit);
+    match super::super::policy::audio_availability_for_file(&mgr.store, &unit.row.file, selected) {
+        Ok(super::super::policy::AudioAvailability::ConfirmedSilent) => {
+            let now = mgr.clock.lock().now_ms();
+            if let Err(error) = super::super::stages::mark_stages_not_applicable(
+                mgr,
+                ledger_id,
+                &ctx.job_id,
+                &ctx.stage_key,
+                missing_stages,
+                "no_audio_track",
+                "confirmed video with no audio tracks",
+                now,
+            ) {
+                return Some(map_stage_store_error(ledger_id, error, false));
+            }
+            Some(FingerprintRunOutcome::Complete)
+        }
+        Err(error) => Some(map_stage_store_error(ledger_id, error, false)),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_full_window_capture(
     mgr: &ProbeManager,
@@ -124,6 +157,11 @@ pub(super) async fn dispatch_full_window_capture(
     outro_hit: bool,
     missing_stages: &[store::ProbeStage],
 ) -> FingerprintRunOutcome {
+    if let Some(outcome) =
+        maybe_finish_silent_full_window(mgr, unit, ledger_id, &ctx, missing_stages)
+    {
+        return outcome;
+    }
     let runnable = match precheck_capture_stages(
         mgr,
         &ctx.job_id,

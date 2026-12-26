@@ -161,35 +161,33 @@ async fn enqueue_multi_library_refresh(
     state: &ApiState,
     plugin_id: &str,
     action_id: &str,
+    request_digest: &str,
     targets_by_lib: Vec<(String, Vec<PathBuf>)>,
     first_path: Option<String>,
 ) -> Option<ActionDecision> {
     let first_lib = targets_by_lib[0].0.clone();
+    let items: Vec<crate::scan_operations::PluginRefreshLibraryTarget> = targets_by_lib
+        .into_iter()
+        .map(
+            |(library_id, targets)| crate::scan_operations::PluginRefreshLibraryTarget {
+                library_id,
+                root_id: None,
+                targets,
+            },
+        )
+        .collect();
     let enqueue_state = state.clone();
     let pid_enq = plugin_id.to_string();
     let aid_enq = action_id.to_string();
+    let digest_enq = request_digest.to_string();
     let enqueue_res = tokio::task::spawn_blocking(move || {
-        for (lib_id, targets) in targets_by_lib {
-            match enqueue_state.scan_coordinator.enqueue_plugin_refresh_once(
-                &enqueue_state,
-                &pid_enq,
-                &aid_enq,
-                &lib_id,
-                targets,
-            ) {
-                Ok(store::PluginScanAcceptanceResult::Accepted(_))
-                | Ok(store::PluginScanAcceptanceResult::Replayed(_)) => {}
-                Ok(store::PluginScanAcceptanceResult::Conflict) => {
-                    return Ok(Some((lib_id, "conflicting library_refresh replay targets")));
-                }
-                Err(err) => return Err((lib_id, err)),
-            }
-        }
-        Ok(None)
+        enqueue_state
+            .scan_coordinator
+            .enqueue_plugin_refresh_action(&enqueue_state, &pid_enq, &aid_enq, &digest_enq, items)
     })
     .await;
     match enqueue_res {
-        Ok(Ok(None)) => Some(ActionDecision {
+        Ok(Ok(store::PluginRefreshActionOutcome::Accepted(_))) => Some(ActionDecision {
             outcome: PluginActionOutcome::Applied,
             detail: None,
             action_kind: "library_refresh",
@@ -197,14 +195,27 @@ async fn enqueue_multi_library_refresh(
             root_id: None,
             relative_path: first_path,
         }),
-        Ok(Ok(Some((lib_id, msg)))) => Some(rejected_refresh(msg, Some(lib_id), None, first_path)),
-        Ok(Err((lib_id, crate::scan_operations::ScanEnqueueError::Busy))) => {
-            tracing::debug!(library_id = %lib_id, "library_refresh scan queue busy; retrying");
+        Ok(Ok(store::PluginRefreshActionOutcome::Replayed(rec))) => Some(ActionDecision {
+            outcome: PluginActionOutcome::Applied,
+            detail: rec.detail,
+            action_kind: "library_refresh",
+            library_id: rec.primary_library_id.or(Some(first_lib)),
+            root_id: None,
+            relative_path: first_path,
+        }),
+        Ok(Ok(store::PluginRefreshActionOutcome::Conflict)) => Some(rejected_refresh(
+            "conflicting library_refresh replay targets",
+            Some(first_lib),
+            None,
+            first_path,
+        )),
+        Ok(Err(crate::scan_operations::ScanEnqueueError::Busy)) => {
+            tracing::debug!(library_id = %first_lib, "library_refresh scan queue busy; retrying");
             None
         }
-        Ok(Err((lib_id, err))) => Some(rejected_refresh(
+        Ok(Err(err)) => Some(rejected_refresh(
             format!("enqueue scan failed: {err:?}"),
-            Some(lib_id),
+            Some(first_lib),
             None,
             first_path,
         )),
@@ -219,6 +230,7 @@ pub(super) async fn execute_path_based_refresh(
     state: &ApiState,
     plugin_id: &str,
     action_id: &str,
+    request_digest: &str,
     grants: &[PluginGrant],
     paths: Vec<String>,
 ) -> Option<ActionDecision> {
@@ -280,6 +292,7 @@ pub(super) async fn execute_path_based_refresh(
         state,
         plugin_id,
         action_id,
+        request_digest,
         targets_by_lib,
         paths.first().cloned(),
     )
@@ -395,37 +408,45 @@ async fn resolve_explicit_refresh_targets(
     Some(Ok(Vec::new()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_explicit_refresh(
     state: &ApiState,
     plugin_id: &str,
     action_id: &str,
+    request_digest: &str,
     library_id: String,
     root_id: Option<String>,
     first_rel: Option<String>,
     targets: Vec<PathBuf>,
 ) -> Option<ActionDecision> {
+    let items = vec![crate::scan_operations::PluginRefreshLibraryTarget {
+        library_id: library_id.clone(),
+        root_id: root_id.clone(),
+        targets,
+    }];
     let enqueue_state = state.clone();
     let pid_enq = plugin_id.to_string();
     let aid_enq = action_id.to_string();
-    let lib_for_enq = library_id.clone();
+    let digest_enq = request_digest.to_string();
     let enqueue_res = tokio::task::spawn_blocking(move || {
-        enqueue_state.scan_coordinator.enqueue_plugin_refresh_once(
-            &enqueue_state,
-            &pid_enq,
-            &aid_enq,
-            &lib_for_enq,
-            targets,
-        )
+        enqueue_state
+            .scan_coordinator
+            .enqueue_plugin_refresh_action(&enqueue_state, &pid_enq, &aid_enq, &digest_enq, items)
     })
     .await;
-    let (outcome, detail) = match enqueue_res {
-        Ok(Ok(store::PluginScanAcceptanceResult::Accepted(_)))
-        | Ok(Ok(store::PluginScanAcceptanceResult::Replayed(_))) => {
-            (PluginActionOutcome::Applied, None)
+    let (outcome, detail, out_lib) = match enqueue_res {
+        Ok(Ok(store::PluginRefreshActionOutcome::Accepted(_))) => {
+            (PluginActionOutcome::Applied, None, Some(library_id))
         }
-        Ok(Ok(store::PluginScanAcceptanceResult::Conflict)) => (
+        Ok(Ok(store::PluginRefreshActionOutcome::Replayed(rec))) => (
+            PluginActionOutcome::Applied,
+            rec.detail,
+            rec.primary_library_id.or(Some(library_id)),
+        ),
+        Ok(Ok(store::PluginRefreshActionOutcome::Conflict)) => (
             PluginActionOutcome::Rejected,
             Some("conflicting library_refresh replay targets".into()),
+            Some(library_id),
         ),
         Ok(Err(crate::scan_operations::ScanEnqueueError::Busy)) => {
             tracing::debug!(library_id, "library_refresh scan queue busy; retrying");
@@ -434,6 +455,7 @@ async fn enqueue_explicit_refresh(
         Ok(Err(err)) => (
             PluginActionOutcome::Rejected,
             Some(format!("enqueue scan failed: {err:?}")),
+            Some(library_id),
         ),
         Err(err) => {
             tracing::warn!(library_id, error = %err, "library_refresh scan enqueue interrupted");
@@ -444,16 +466,18 @@ async fn enqueue_explicit_refresh(
         outcome,
         detail,
         action_kind: "library_refresh",
-        library_id: Some(library_id),
+        library_id: out_lib,
         root_id,
         relative_path: first_rel,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_explicit_library_refresh(
     state: &ApiState,
     plugin_id: &str,
     action_id: &str,
+    request_digest: &str,
     grants: &[PluginGrant],
     library_id: String,
     root_id: Option<String>,
@@ -499,7 +523,14 @@ pub(super) async fn execute_explicit_library_refresh(
         Err(msg) => return Some(rejected_refresh(msg, Some(library_id), root_id, first_rel)),
     };
     enqueue_explicit_refresh(
-        state, plugin_id, action_id, library_id, root_id, first_rel, targets,
+        state,
+        plugin_id,
+        action_id,
+        request_digest,
+        library_id,
+        root_id,
+        first_rel,
+        targets,
     )
     .await
 }

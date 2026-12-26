@@ -391,7 +391,7 @@ title = "115 网盘"
 坚持**单向连接**：子进程把待宿主执行的通用动作持久化在自己的独立 SQLite 队列中，由宿主通过 `.sock` 拉取并在宿主 SQLite 事务提交后显式 Ack。
 
 1. **`GET /actions/stream`**（`Accept: text/event-stream`，支持 `Last-Event-ID`）：每 20s 心跳 `: keepalive\n\n`；事件格式 `id: <action_id>\nevent: action\ndata: <Action JSON>\n\n`。
-2. **`GET /actions/pending?limit=50`**：启动与重连后立即调用，返回 `{ "items": [ <Action JSON>, ... ] }`。
+2. **`GET /actions/pending?limit=50[&cursor=<opaque>]`**：启动与重连后立即调用，返回 `{ "items": [ <Action JSON>, ... ], "next_cursor": "<opaque>" | null }`。游标必须基于单调递增的入队序号（而非偏移量或 `action_id` 字典序），已 Ack 删除的游标记录仍可继续向后翻页；宿主每轮对账最多推进 2 页（每页默认 50 条），达到页预算时保留 `next_cursor` 供下一轮继续，到尾后回到首页，进程重启或游标失效时重置游标。
 3. **`POST /actions/{action_id}/ack`**：请求体 `{ "outcome": "applied" | "duplicate" | "rejected", "detail": "optional reason" }`。
 
 #### 允许的通用动作白名单（仅 2 种，均 0 网盘概念）
@@ -434,7 +434,7 @@ title = "115 网盘"
 - 用于插件在授权目录批量生成 `.strm` 或通过云端生活事件完成增量同步后，通知宿主增量刷新入库。
 - `library_id` 与 `paths` 互斥；`root_id` 与 `relative_paths` 必须配合 `library_id` 使用。
 - 指定 `library_id` + `root_id` 且省略 `relative_paths` 时仅扫描该根（若该根暂不可用则保持未回执，绝不放大为整库扫描）；仅当 `root_id` 与 `relative_paths` 均省略时才触发整库扫描。
-- 宿主在 Library 库 `plugin_scan_acceptances` 中按 `(plugin_id, action_id, library_id)` 与目标摘要做持久化幂等：回执写入前丢失并重放同一动作时不会新建扫描或推进 `dirty_rev`。
+- 宿主在 Library 库 `plugin_refresh_actions` 中按 `(plugin_id, action_id)` 与原始请求摘要（模式、明确的 `library_id`/`root_id` 与排序去重后的原始路径）做持久化幂等，并保留逐库 `plugin_scan_acceptances` 记录：App 回执写入前丢失并重放同一动作时（即使目录已删除）直接补写原结果，不会重新解析磁盘、新建扫描或推进 `dirty_rev`；多 Library 首次接收在单一 Library 事务内原子提交。
 
 ### 5.4 管理接口与公开接口路由约定
 

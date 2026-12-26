@@ -102,6 +102,12 @@ pub(super) async fn prepare_upgrade(
     Path(id): Path<String>,
     w: CanonicalWrite<PrepareUpgradeRequest>,
 ) -> Response {
+    if w.body.reset_scopes.as_ref().is_some_and(Vec::is_empty) {
+        return service_error_response(crate::plugins::PluginServiceError::invalid(
+            "plugin.invalid_reset_scopes",
+            "reset_scopes must be omitted or nonempty",
+        ));
+    }
     let reset_scopes = match w.body.reset_scopes {
         Some(scopes) => match resolve_security_scopes(&state, scopes).await {
             Ok(resolved) => Some(resolved),

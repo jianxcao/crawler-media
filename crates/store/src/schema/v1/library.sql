@@ -591,6 +591,17 @@ CREATE TABLE plugin_scan_acceptances (
  created_at_ms INTEGER NOT NULL,
  PRIMARY KEY(plugin_id,action_id,library_id)
 );
+CREATE TABLE plugin_refresh_actions (
+ plugin_id TEXT NOT NULL,
+ action_id TEXT NOT NULL,
+ request_digest TEXT NOT NULL,
+ outcome TEXT NOT NULL CHECK(outcome IN ('applied','rejected')),
+ detail TEXT,
+ primary_library_id TEXT,
+ library_ids_json TEXT NOT NULL CHECK(json_valid(library_ids_json) AND json_type(library_ids_json)='array'),
+ created_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(plugin_id,action_id)
+);
 CREATE TABLE scan_seen (operation_id TEXT NOT NULL,path TEXT NOT NULL,path_key TEXT NOT NULL,mtime_ms INTEGER NOT NULL DEFAULT 0,file_size INTEGER NOT NULL DEFAULT 0,content_digest TEXT,PRIMARY KEY(operation_id,path_key));
 CREATE TABLE probe_jobs (
  id TEXT PRIMARY KEY NOT NULL,kind TEXT NOT NULL,media_id TEXT NOT NULL,season INTEGER,scope_key TEXT NOT NULL,status TEXT NOT NULL,

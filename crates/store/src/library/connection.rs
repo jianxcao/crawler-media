@@ -33,13 +33,25 @@ impl crate::LibraryConnection<'_> {
                     if video_raw.is_none() {
                         return Ok(None);
                     }
-                    let audio =
-                        serde_json::from_str::<Vec<library::AudioTrack>>(&row.get::<_, String>(0)?)
-                            .unwrap_or_default();
-                    let subtitles = serde_json::from_str::<Vec<library::SubtitleTrack>>(
-                        &row.get::<_, String>(1)?,
-                    )
-                    .unwrap_or_default();
+                    let audio_raw: String = row.get(0)?;
+                    let audio = serde_json::from_str::<Vec<library::AudioTrack>>(&audio_raw)
+                        .map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })?;
+                    let subtitle_raw: String = row.get(1)?;
+                    let subtitles =
+                        serde_json::from_str::<Vec<library::SubtitleTrack>>(&subtitle_raw)
+                            .map_err(|e| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    1,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(e),
+                                )
+                            })?;
                     let video = video_raw
                         .and_then(|s| serde_json::from_str::<library::VideoTrack>(&s).ok());
                     Ok(Some(library::Tracks {

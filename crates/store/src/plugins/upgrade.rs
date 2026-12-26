@@ -86,6 +86,9 @@ fn clear_scopes(
     plugin_id: &str,
     scopes: Option<&[PluginSecurityScope]>,
 ) -> Result<(usize, usize), StoreError> {
+    if scopes.is_some_and(<[_]>::is_empty) {
+        return Err(PluginError::Invalid("reset_scopes must be omitted or nonempty").into());
+    }
     let agg_rev: Option<i64> = tx
         .query_row(
             "SELECT revision FROM plugin_quota WHERE plugin_id=?1 AND security_scope='aggregate'",
@@ -270,6 +273,9 @@ impl App<'_> {
         plugin_id: &str,
         scopes: Option<&[PluginSecurityScope]>,
     ) -> Result<PluginStateResetPreview, StoreError> {
+        if scopes.is_some_and(<[_]>::is_empty) {
+            return Err(PluginError::Invalid("reset_scopes must be omitted or nonempty").into());
+        }
         let tx = crate::read_tx(self.app)?;
         let _ = self.get_plugin(plugin_id)?.ok_or(PluginError::NotFound)?;
         let state_revision: i64 = tx

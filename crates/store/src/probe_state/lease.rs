@@ -211,6 +211,88 @@ impl crate::LibraryConnection<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn mark_leased_due_probe_stage_not_applicable(
+        &self,
+        key: &ProbeStageKey,
+        lease_until_ms: i64,
+        retry_fingerprint: bool,
+        dispatch_claim_token: &str,
+        error_kind: &str,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        Ok(self.library.execute(
+            "UPDATE probe_stage_state
+             SET status = 'not_applicable',
+                 next_retry_at_ms = NULL,
+                 active_job_id = NULL,
+                 dispatched_until_ms = NULL,
+                 dispatch_claim_token = NULL,
+                 retry_target_json = NULL,
+                 error_kind = ?5,
+                 error = ?6,
+                 updated_at_ms = ?7
+             WHERE file_id = ?1
+               AND context_key = ?2
+               AND stage = ?3
+               AND status = 'failed'
+               AND active_job_id IS NULL
+               AND dispatched_until_ms = ?4
+               AND retry_fingerprint = ?8
+               AND dispatch_claim_token = ?9",
+            params![
+                key.ledger_id,
+                key.context_key,
+                key.stage.as_str(),
+                lease_until_ms,
+                error_kind,
+                error,
+                now_ms,
+                retry_fingerprint,
+                dispatch_claim_token,
+            ],
+        )? > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn defer_leased_due_probe_stage(
+        &self,
+        key: &ProbeStageKey,
+        lease_until_ms: i64,
+        retry_fingerprint: bool,
+        dispatch_claim_token: &str,
+        next_retry_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        Ok(self.library.execute(
+            "UPDATE probe_stage_state
+             SET next_retry_at_ms = ?5,
+                 active_job_id = NULL,
+                 dispatched_until_ms = NULL,
+                 dispatch_claim_token = NULL,
+                 updated_at_ms = ?6
+             WHERE file_id = ?1
+               AND context_key = ?2
+               AND stage = ?3
+               AND status = 'failed'
+               AND active_job_id IS NULL
+               AND dispatched_until_ms = ?4
+               AND retry_fingerprint = ?7
+               AND dispatch_claim_token = ?8",
+            params![
+                key.ledger_id,
+                key.context_key,
+                key.stage.as_str(),
+                lease_until_ms,
+                next_retry_at_ms,
+                now_ms,
+                retry_fingerprint,
+                dispatch_claim_token,
+            ],
+        )? > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn fail_leased_due_probe_stage(
         &self,
         key: &ProbeStageKey,

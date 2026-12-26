@@ -230,6 +230,33 @@ pub(super) fn record_fingerprint_stages(
     })
 }
 
+pub(super) fn mark_stages_not_applicable(
+    mgr: &ProbeManager,
+    ledger_id: &str,
+    job_id: &str,
+    context_key: &str,
+    stages: &[ProbeStage],
+    error_kind: &str,
+    error: &str,
+    now_ms: i64,
+) -> Result<(), store::StoreError> {
+    let completion = ProbeStageCompletion::NotApplicable {
+        error_kind: Some(error_kind.to_string()),
+        error: Some(error.to_string()),
+    };
+    mgr.store.library_write(|db| {
+        for &stage in stages {
+            let key = ProbeStageKey {
+                ledger_id: ledger_id.to_string(),
+                context_key: context_key.to_string(),
+                stage,
+            };
+            finish_capture_stage(db, &key, job_id, &completion, None, now_ms)?;
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn record_intro_failure(
     mgr: &ProbeManager,
     key: &ProbeStageKey,

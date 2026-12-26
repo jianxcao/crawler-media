@@ -18,36 +18,90 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::protocol::{ActionAckRequest, PendingActionsResponse, PluginAction};
 
+/// Page returned by [`ActionStore::pending_page`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingActionsPage {
+    pub items: Vec<PluginAction>,
+    pub next_cursor: Option<String>,
+}
+
 /// Persistent or in-memory backing store for outbound host actions.
 pub trait ActionStore: Send + Sync + 'static {
     fn push(&self, action: PluginAction);
-    fn pending(&self, limit: usize) -> Vec<PluginAction>;
+    fn pending_page(&self, after_cursor: Option<&str>, limit: usize) -> PendingActionsPage;
     fn ack(&self, action_id: &str, ack: &ActionAckRequest) -> bool;
+}
+
+struct StoredAction {
+    seq: u64,
+    action: PluginAction,
+}
+
+#[derive(Default)]
+struct MemoryQueueState {
+    next_seq: u64,
+    entries: VecDeque<StoredAction>,
 }
 
 /// Default in-memory queue (useful for fixtures and lightweight plugins).
 #[derive(Default)]
 pub struct MemoryActionStore {
-    queue: Mutex<VecDeque<PluginAction>>,
+    queue: Mutex<MemoryQueueState>,
 }
 
 impl ActionStore for MemoryActionStore {
     fn push(&self, action: PluginAction) {
         let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if !q.iter().any(|a| a.action_id() == action.action_id()) {
-            q.push_back(action);
+        if !q
+            .entries
+            .iter()
+            .any(|e| e.action.action_id() == action.action_id())
+        {
+            q.next_seq = q.next_seq.saturating_add(1);
+            let seq = q.next_seq;
+            q.entries.push_back(StoredAction { seq, action });
         }
     }
 
-    fn pending(&self, limit: usize) -> Vec<PluginAction> {
+    fn pending_page(&self, after_cursor: Option<&str>, limit: usize) -> PendingActionsPage {
+        let after_seq = after_cursor.and_then(|c| c.parse::<u64>().ok()).unwrap_or(0);
         let q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-        q.iter().take(limit).cloned().collect()
+        let mut matches = q
+            .entries
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .take(limit.saturating_add(1));
+        let mut items = Vec::with_capacity(limit);
+        let mut last_seq = None;
+        let mut has_more = false;
+        for _ in 0..limit {
+            let Some(entry) = matches.next() else {
+                break;
+            };
+            last_seq = Some(entry.seq);
+            items.push(entry.action.clone());
+        }
+        if matches.next().is_some() {
+            has_more = true;
+        }
+        PendingActionsPage {
+            items,
+            next_cursor: if has_more {
+                last_seq.map(|s| s.to_string())
+            } else {
+                None
+            },
+        }
     }
 
     fn ack(&self, action_id: &str, _ack: &ActionAckRequest) -> bool {
         let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(pos) = q.iter().position(|a| a.action_id() == action_id) {
-            q.remove(pos);
+        if let Some(pos) = q
+            .entries
+            .iter()
+            .position(|e| e.action.action_id() == action_id)
+        {
+            q.entries.remove(pos);
             true
         } else {
             false
@@ -81,7 +135,11 @@ impl ActionHub {
     }
 
     pub fn pending(&self, limit: usize) -> Vec<PluginAction> {
-        self.store.pending(limit)
+        self.store.pending_page(None, limit).items
+    }
+
+    pub fn pending_page(&self, after_cursor: Option<&str>, limit: usize) -> PendingActionsPage {
+        self.store.pending_page(after_cursor, limit)
     }
 
     pub fn ack(&self, action_id: &str, ack: &ActionAckRequest) -> bool {
@@ -101,6 +159,7 @@ impl ActionHub {
 #[derive(Deserialize)]
 struct PendingQuery {
     limit: Option<usize>,
+    cursor: Option<String>,
 }
 
 async fn list_pending(
@@ -108,8 +167,10 @@ async fn list_pending(
     Query(query): Query<PendingQuery>,
 ) -> Json<PendingActionsResponse> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let page = hub.pending_page(query.cursor.as_deref(), limit);
     Json(PendingActionsResponse {
-        items: hub.pending(limit),
+        items: page.items,
+        next_cursor: page.next_cursor,
     })
 }
 
@@ -140,4 +201,65 @@ async fn stream_actions(
             .interval(Duration::from_secs(20))
             .text("keepalive"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::LibraryRefreshAction;
+
+    fn refresh_action(id: &str) -> PluginAction {
+        PluginAction::LibraryRefresh(LibraryRefreshAction {
+            action_id: id.into(),
+            library_id: Some("lib-1".into()),
+            root_id: None,
+            relative_paths: vec![],
+            paths: vec![],
+        })
+    }
+
+    #[test]
+    fn memory_action_store_paginates_by_monotonic_seq_even_after_ack() {
+        let store = MemoryActionStore::default();
+        for i in 1..=5 {
+            store.push(refresh_action(&format!("act-{i}")));
+        }
+        let p1 = store.pending_page(None, 2);
+        assert_eq!(
+            p1.items
+                .iter()
+                .map(PluginAction::action_id)
+                .collect::<Vec<_>>(),
+            vec!["act-1", "act-2"]
+        );
+        let cursor = p1.next_cursor.clone().expect("first page has next_cursor");
+
+        // Acking the cursor item must not lose or duplicate subsequent entries.
+        assert!(store.ack(
+            "act-2",
+            &ActionAckRequest {
+                outcome: crate::protocol::ActionAckOutcome::Applied,
+                detail: None,
+            }
+        ));
+        let p2 = store.pending_page(Some(&cursor), 2);
+        assert_eq!(
+            p2.items
+                .iter()
+                .map(PluginAction::action_id)
+                .collect::<Vec<_>>(),
+            vec!["act-3", "act-4"]
+        );
+        let cursor2 = p2.next_cursor.expect("second page has next_cursor");
+
+        let p3 = store.pending_page(Some(&cursor2), 2);
+        assert_eq!(
+            p3.items
+                .iter()
+                .map(PluginAction::action_id)
+                .collect::<Vec<_>>(),
+            vec!["act-5"]
+        );
+        assert!(p3.next_cursor.is_none());
+    }
 }

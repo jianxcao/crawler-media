@@ -151,7 +151,10 @@ mod scan_seen;
 pub use scan_context::ScanWriteContext;
 mod scanned_ledger;
 pub mod schema;
-pub use scan_operations::{PluginScanAcceptanceResult, ScanOperation, ScanOperationStatus};
+pub use scan_operations::{
+    PluginRefreshAcceptanceEntry, PluginRefreshActionOutcome, PluginRefreshActionRecord,
+    PluginScanAcceptanceResult, ScanOperation, ScanOperationStatus,
+};
 mod auto_fingerprint;
 pub use auto_fingerprint::{AutoFingerprintBackfill, AutoFingerprintObligation};
 pub use scan_probe_obligations::ScannedLedger;

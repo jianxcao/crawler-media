@@ -3,13 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::http::Method;
 use domain::{FileVersion, LedgerId, LibraryId};
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use store::plugins::{
     PluginActionOutcome, PluginActionReceiptRecord, PluginGrant, RecordPluginActionReceipt,
 };
@@ -27,6 +28,68 @@ use crate::strm_transition::{
 
 static IN_FLIGHT_ACTIONS: LazyLock<Mutex<HashSet<(String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+static PLUGIN_POLL_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct PollCursorState {
+    pid: Option<u32>,
+    started_at: Option<i64>,
+    cursor: Option<String>,
+}
+
+static PLUGIN_POLL_CURSORS: LazyLock<Mutex<HashMap<String, PollCursorState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn plugin_poll_lock(plugin_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = PLUGIN_POLL_LOCKS.lock().unwrap_or_else(|p| p.into_inner());
+    map.entry(plugin_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn load_poll_cursor(plugin_id: &str, pid: Option<u32>, started_at: Option<i64>) -> Option<String> {
+    let mut map = PLUGIN_POLL_CURSORS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let state = map.get(plugin_id)?;
+    if state.pid == pid && state.started_at == started_at {
+        state.cursor.clone()
+    } else {
+        map.remove(plugin_id);
+        None
+    }
+}
+
+fn store_poll_cursor(
+    plugin_id: &str,
+    pid: Option<u32>,
+    started_at: Option<i64>,
+    cursor: Option<String>,
+) {
+    let mut map = PLUGIN_POLL_CURSORS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(cursor) = cursor {
+        map.insert(
+            plugin_id.to_string(),
+            PollCursorState {
+                pid,
+                started_at,
+                cursor: Some(cursor),
+            },
+        );
+    } else {
+        map.remove(plugin_id);
+    }
+}
+
+fn clear_poll_cursor(plugin_id: &str) {
+    let mut map = PLUGIN_POLL_CURSORS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.remove(plugin_id);
+}
 
 struct InFlightActionGuard {
     key: (String, String),
@@ -50,10 +113,14 @@ impl Drop for InFlightActionGuard {
 
 const ACTION_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+const PENDING_PAGE_LIMIT: usize = 50;
+const MAX_PAGES_PER_POLL: usize = 2;
 
 #[derive(Debug, Deserialize)]
 struct PendingActionsEnvelope {
     items: Vec<ProcessAction>,
+    #[serde(default)]
+    next_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,36 +189,67 @@ struct ActionDecision {
     relative_path: Option<String>,
 }
 
+fn pending_actions_uri(cursor: Option<&str>) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("limit", &PENDING_PAGE_LIMIT.to_string());
+    if let Some(cursor) = cursor {
+        query.append_pair("cursor", cursor);
+    }
+    format!("/actions/pending?{}", query.finish())
+}
+
 /// Poll pending actions from a ready process plugin and execute authorized ones idempotently.
+///
+/// Advances up to two cursor-paginated pages per round (limit 50) so blocked actions
+/// at the head of the queue cannot starve ready items behind them.
 pub async fn drain_pending_actions(state: &ApiState, plugin_id: &str) -> Result<usize, String> {
-    let Some(sock) = state
+    let poll_lock = plugin_poll_lock(plugin_id);
+    let _poll_guard = poll_lock.lock().await;
+    let Some((sock, pid, started_at)) = state
         .plugins
         .process_supervisor()
-        .socket_path_if_ready(plugin_id)
+        .ready_instance_if_ready(plugin_id)
     else {
+        clear_poll_cursor(plugin_id);
         return Ok(0);
     };
-    let (status, body) = send_json_request(
-        &sock,
-        Method::GET,
-        "/actions/pending",
-        None,
-        ACTION_POLL_TIMEOUT,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        return Err(format!(
-            "GET /actions/pending returned HTTP {}",
-            status.as_u16()
-        ));
-    }
-    let pending: PendingActionsEnvelope =
-        serde_json::from_slice(&body).map_err(|e| format!("invalid pending actions JSON: {e}"))?;
+    let mut cursor = load_poll_cursor(plugin_id, pid, started_at);
     let mut processed = 0usize;
-    for action in pending.items {
-        process_single_action(state, plugin_id, &sock, action).await;
-        processed += 1;
+    for _ in 0..MAX_PAGES_PER_POLL {
+        let uri = pending_actions_uri(cursor.as_deref());
+        let (status, body) = send_json_request(&sock, Method::GET, &uri, None, ACTION_POLL_TIMEOUT)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            if matches!(status.as_u16(), 400 | 422) {
+                clear_poll_cursor(plugin_id);
+            }
+            return Err(format!(
+                "GET /actions/pending returned HTTP {}",
+                status.as_u16()
+            ));
+        }
+        let pending: PendingActionsEnvelope = serde_json::from_slice(&body)
+            .map_err(|e| format!("invalid pending actions JSON: {e}"))?;
+        for action in pending.items {
+            process_single_action(state, plugin_id, &sock, action).await;
+            processed += 1;
+        }
+        let next_cursor = pending.next_cursor;
+        if next_cursor.is_some() && next_cursor == cursor {
+            tracing::warn!(
+                plugin_id,
+                cursor = ?cursor,
+                "process plugin /actions/pending returned stalled cursor; resetting"
+            );
+            clear_poll_cursor(plugin_id);
+            break;
+        }
+        cursor = next_cursor;
+        store_poll_cursor(plugin_id, pid, started_at, cursor.clone());
+        if cursor.is_none() {
+            break;
+        }
     }
     Ok(processed)
 }
@@ -422,6 +520,53 @@ fn rejected_refresh(
     }
 }
 
+fn hash_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update((v.len() as u64).to_be_bytes());
+            hasher.update(v.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn hash_sorted_unique(hasher: &mut Sha256, values: &[String]) {
+    let mut sorted = values.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    hasher.update((sorted.len() as u64).to_be_bytes());
+    for item in &sorted {
+        hasher.update((item.len() as u64).to_be_bytes());
+        hasher.update(item.as_bytes());
+    }
+}
+
+pub(super) fn refresh_request_digest(
+    library_id: Option<&str>,
+    root_id: Option<&str>,
+    relative_paths: &[String],
+    paths: &[String],
+) -> String {
+    let mut hasher = Sha256::new();
+    let mode = if library_id.is_some() {
+        b"explicit" as &[u8]
+    } else {
+        b"paths" as &[u8]
+    };
+    hasher.update((mode.len() as u64).to_be_bytes());
+    hasher.update(mode);
+    hash_opt_str(&mut hasher, library_id);
+    hash_opt_str(&mut hasher, root_id);
+    hash_sorted_unique(&mut hasher, relative_paths);
+    hash_sorted_unique(&mut hasher, paths);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_library_refresh(
     state: &ApiState,
@@ -454,9 +599,59 @@ async fn execute_library_refresh(
             relative_paths.first().cloned(),
         ));
     }
+    let request_digest = refresh_request_digest(
+        lib_trimmed.as_deref(),
+        root_id.as_deref(),
+        &relative_paths,
+        &paths,
+    );
+    let pid_chk = plugin_id.to_string();
+    let aid_chk = action_id.to_string();
+    let prior = match store_read(state, &[store::Db::Library], move |store| {
+        store.get_plugin_refresh_action(&pid_chk, &aid_chk)
+    })
+    .await
+    {
+        Ok(Ok(rec)) => rec,
+        Ok(Err(err)) => {
+            tracing::warn!(plugin_id, action_id, error = %err, "library_refresh action replay read failed; retrying");
+            return None;
+        }
+        Err(_) => {
+            tracing::debug!(
+                plugin_id,
+                action_id,
+                "library_refresh action replay read busy; retrying"
+            );
+            return None;
+        }
+    };
+    if let Some(rec) = prior {
+        let first_path = relative_paths
+            .first()
+            .cloned()
+            .or_else(|| paths.first().cloned());
+        if rec.request_digest == request_digest {
+            return Some(ActionDecision {
+                outcome: PluginActionOutcome::Applied,
+                detail: rec.detail,
+                action_kind: "library_refresh",
+                library_id: rec.primary_library_id,
+                root_id,
+                relative_path: first_path,
+            });
+        }
+        return Some(rejected_refresh(
+            "conflicting library_refresh replay targets",
+            rec.primary_library_id,
+            root_id,
+            first_path,
+        ));
+    }
     match lib_trimmed {
         None if !paths.is_empty() => {
-            execute_path_based_refresh(state, plugin_id, action_id, grants, paths).await
+            execute_path_based_refresh(state, plugin_id, action_id, &request_digest, grants, paths)
+                .await
         }
         None => Some(rejected_refresh(
             "library_refresh requires library_id or paths",
@@ -469,6 +664,7 @@ async fn execute_library_refresh(
                 state,
                 plugin_id,
                 action_id,
+                &request_digest,
                 grants,
                 lib_id,
                 root_id,

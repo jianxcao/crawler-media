@@ -82,6 +82,22 @@ fn has_current_metadata(version: Option<&store::MediaInfoCacheVersion>, source: 
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AudioAvailability {
+    Ready(marker::CaptureSourceFacts),
+    ConfirmedSilent,
+    TemporarilyUnavailable,
+}
+
+impl AudioAvailability {
+    fn ready_source(&self) -> Option<marker::CaptureSourceFacts> {
+        match self {
+            Self::Ready(facts) => Some(facts.clone()),
+            Self::ConfirmedSilent | Self::TemporarilyUnavailable => None,
+        }
+    }
+}
+
 pub(super) struct ProbeNeed {
     pub kind: MediaKind,
     pub fingerprint_enabled: bool,
@@ -94,6 +110,7 @@ pub(super) struct ProbeNeed {
     pub sampling_mode: String,
     pub profile_key: String,
     pub expected_source: Option<marker::CaptureSourceFacts>,
+    pub audio_availability: AudioAvailability,
     pub metadata_read_failed: bool,
     pub source_read_failed: bool,
     pub cache_read_failed: bool,
@@ -154,13 +171,14 @@ pub(super) fn assess_probe_need_selected(
     let media_duration_ms = cached_meta
         .as_ref()
         .and_then(|version| version.format_duration_ms);
-    let (source_facts, source_read_failed) = resolve_source_facts(
+    let (audio_availability, source_read_failed) = resolve_audio_availability(
         store,
         &ledger_id,
         cached_meta.as_ref(),
         &file.version.source_version,
         selected_audio,
     );
+    let source_facts = audio_availability.ready_source();
     let profile = crate::fingerprint_job::profile_for_source(source_facts.as_ref());
     let profile_key = crate::fingerprint_job::capture_profile_key(&profile);
     let expected_key = crate::fingerprint_job::fingerprint_cache_key_with_profile(
@@ -183,7 +201,7 @@ pub(super) fn assess_probe_need_selected(
         sample_duration_secs,
         &sampling_mode,
         &profile_key,
-        source_facts.as_ref(),
+        &audio_availability,
         expected_outro,
     );
     let defer_for_capture =
@@ -218,6 +236,7 @@ pub(super) fn assess_probe_need_selected(
         sampling_mode,
         profile_key,
         expected_source: source_facts,
+        audio_availability,
         metadata_read_failed,
         source_read_failed,
         cache_read_failed,
@@ -227,22 +246,57 @@ pub(super) fn assess_probe_need_selected(
     }
 }
 
-fn resolve_source_facts(
+pub(super) fn audio_availability_for_file(
+    store: &Store,
+    file: &domain::LibraryFile,
+    selected_audio: Option<u32>,
+) -> Result<AudioAvailability, store::StoreError> {
+    let ledger_id = file.file_id.to_string();
+    let Some(version) = store.get_media_info_cache_version(&ledger_id)? else {
+        return Ok(AudioAvailability::TemporarilyUnavailable);
+    };
+    if version.source_version != file.version.source_version
+        || !version.format_duration_ms.is_some_and(|d| d > 0)
+    {
+        return Ok(AudioAvailability::TemporarilyUnavailable);
+    }
+    let Some(tracks) = store.get_file_meta(&ledger_id)? else {
+        return Ok(AudioAvailability::TemporarilyUnavailable);
+    };
+    if tracks.video.is_some() && tracks.audio.is_empty() {
+        return Ok(AudioAvailability::ConfirmedSilent);
+    }
+    Ok(match library::capture_source(&tracks, selected_audio) {
+        Ok(facts) => AudioAvailability::Ready(facts),
+        Err(_) => AudioAvailability::TemporarilyUnavailable,
+    })
+}
+
+fn resolve_audio_availability(
     store: &Store,
     ledger_id: &str,
     cached_meta: Option<&store::MediaInfoCacheVersion>,
     file_source_version: &str,
     selected_audio: Option<u32>,
-) -> (Option<marker::CaptureSourceFacts>, bool) {
-    if !cached_meta.is_some_and(|version| version.source_version == file_source_version) {
-        return (None, false);
+) -> (AudioAvailability, bool) {
+    if !cached_meta.is_some_and(|version| {
+        version.source_version == file_source_version
+            && version.format_duration_ms.is_some_and(|d| d > 0)
+    }) {
+        return (AudioAvailability::TemporarilyUnavailable, false);
     }
     match store.get_file_meta(ledger_id) {
-        Ok(Some(tracks)) => (library::capture_source(&tracks, selected_audio).ok(), false),
-        Ok(None) => (None, false),
+        Ok(Some(tracks)) if tracks.video.is_some() && tracks.audio.is_empty() => {
+            (AudioAvailability::ConfirmedSilent, false)
+        }
+        Ok(Some(tracks)) => match library::capture_source(&tracks, selected_audio) {
+            Ok(facts) => (AudioAvailability::Ready(facts), false),
+            Err(_) => (AudioAvailability::TemporarilyUnavailable, false),
+        },
+        Ok(None) => (AudioAvailability::TemporarilyUnavailable, false),
         Err(error) => {
             tracing::warn!(%error, ledger_id, "读取音轨元数据失败，保留待办阶段");
-            (None, true)
+            (AudioAvailability::TemporarilyUnavailable, true)
         }
     }
 }
@@ -260,9 +314,16 @@ fn resolve_capture_missing_stages(
     sample_duration_secs: u32,
     sampling_mode: &str,
     profile_key: &str,
-    source_facts: Option<&marker::CaptureSourceFacts>,
+    audio_availability: &AudioAvailability,
     expected_outro: Option<marker::SampleWindow>,
 ) -> (bool, bool, bool) {
+    if matches!(audio_availability, AudioAvailability::ConfirmedSilent) {
+        return (false, false, false);
+    }
+    let source_facts = match audio_availability {
+        AudioAvailability::Ready(facts) => Some(facts),
+        AudioAvailability::ConfirmedSilent | AudioAvailability::TemporarilyUnavailable => None,
+    };
     let outro_present = expected_outro.is_some();
     if sampling_config_read_failed {
         // Placeholder sampling settings must never be used to read caches or claim coverage.

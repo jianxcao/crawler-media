@@ -15,6 +15,25 @@ use tower::ServiceExt;
 mod common;
 use common::{Fixtures, json_body, request};
 
+fn fixture_context_key(
+    store: &api::Store,
+    file: &LibraryFile,
+    secs: u32,
+    duration_ms: Option<i64>,
+) -> String {
+    let source = store
+        .get_file_meta(&file.file_id.to_string())
+        .ok()
+        .flatten()
+        .and_then(|tracks| api::fingerprint_job::capture_source(&tracks, None).ok());
+    api::fingerprint_job::fingerprint_cache_key_with_profile(
+        &file.version.source_version,
+        secs,
+        duration_ms,
+        &api::fingerprint_job::profile_for_source(source.as_ref()),
+    )
+}
+
 struct Fixture {
     _tmp: tempfile::TempDir,
     state: ApiState,
@@ -84,6 +103,23 @@ impl Fixture {
                 &file.file_id.to_string(),
                 &library::Tracks {
                     video: Some(library::VideoTrack::default()),
+                    audio: vec![library::AudioTrack {
+                        stream_index: Some(0),
+                        codec: Some("aac".into()),
+                        channels: Some(2),
+                        is_default: true,
+                        capture_source: Some(marker::CaptureSourceFacts {
+                            audio_stream_index: 0,
+                            format_start_time_us: Some(0),
+                            stream_start_pts: Some(0),
+                            stream_time_base: Some("1/16000".into()),
+                            codec_name: Some("aac".into()),
+                            native_sample_rate: Some(48_000),
+                            audio_channels: Some(2),
+                            provenance: "fixture".into(),
+                        }),
+                        ..Default::default()
+                    }],
                     ..Default::default()
                 },
                 Some(&file.version.source_version),

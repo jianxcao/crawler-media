@@ -32,15 +32,15 @@ impl TracksProbe for FfprobeTracks {
     }
 }
 
-pub(super) fn reusable_media_duration(
+pub(super) fn try_reusable_media_duration(
     store: &crate::Store,
     ledger_id: &str,
     source_version: &str,
-) -> Option<i64> {
-    let cached_version = store.get_media_info_cache_version(ledger_id);
-    let cached_tracks = store.get_file_meta(ledger_id);
-    match (cached_version, cached_tracks) {
-        (Ok(Some(version)), Ok(Some(tracks)))
+) -> Result<Option<i64>, store::StoreError> {
+    let cached_version = store.get_media_info_cache_version(ledger_id)?;
+    let cached_tracks = store.get_file_meta(ledger_id)?;
+    Ok(match (cached_version, cached_tracks) {
+        (Some(version), Some(tracks))
             if version.source_version == source_version
                 && tracks
                     .audio
@@ -52,11 +52,21 @@ pub(super) fn reusable_media_duration(
         {
             version.format_duration_ms
         }
-        (Err(error), _) | (_, Err(error)) => {
+        _ => None,
+    })
+}
+
+pub(super) fn reusable_media_duration(
+    store: &crate::Store,
+    ledger_id: &str,
+    source_version: &str,
+) -> Option<i64> {
+    match try_reusable_media_duration(store, ledger_id, source_version) {
+        Ok(duration) => duration,
+        Err(error) => {
             tracing::warn!(%error, ledger_id, "【媒体信息】读取版本缓存失败，回退到重新探测");
             None
         }
-        _ => None,
     }
 }
 

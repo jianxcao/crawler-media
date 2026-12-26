@@ -74,7 +74,7 @@ pub(super) fn resolve_target(
     }))
 }
 
-fn lookup_active_session_id(
+pub(super) fn lookup_active_session_id(
     provider: &ApiServerProvider,
     user_id: UserId,
     device_id: &str,

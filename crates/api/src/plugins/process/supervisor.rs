@@ -198,13 +198,21 @@ impl ProcessSupervisor {
     }
 
     pub(crate) fn socket_path_if_ready(&self, plugin_id: &str) -> Option<std::path::PathBuf> {
+        self.ready_instance_if_ready(plugin_id)
+            .map(|(path, _, _)| path)
+    }
+
+    pub(crate) fn ready_instance_if_ready(
+        &self,
+        plugin_id: &str,
+    ) -> Option<(std::path::PathBuf, Option<u32>, Option<i64>)> {
         let entry = self.entries.read().get(plugin_id).cloned()?;
         if entry.stop.load(Ordering::SeqCst) || !entry.owner.is_current() {
             return None;
         }
         let snap = entry.snapshot();
         if snap.state == ProcessPluginState::Ready {
-            Some(entry.spec.socket_path.clone())
+            Some((entry.spec.socket_path.clone(), snap.pid, snap.started_at))
         } else {
             None
         }

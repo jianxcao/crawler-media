@@ -952,3 +952,76 @@ async fn review_df_rescanned_source() {
         "{result:?}"
     );
 }
+
+#[tokio::test]
+async fn review_976_unreadable_strm() {
+    let fix = PresenceFixture::new();
+    let rel = "Invalid/Invalid.mkv";
+    let (lib, _, path, _, size) = seed_local_movie(&fix, rel, false);
+    let before = std::fs::read(&path).unwrap();
+    let raw = "https:/nas.example/movie";
+    let req = current_req(&fix, lib, rel, raw.into(), true, Some(size));
+    let result = replace_with_strm(&fix.state, req).await;
+    let target = path.with_extension("strm");
+    let parsed = marker::read_strm_url(&target);
+    assert_eq!(
+        (
+            matches!(result, Err(ReplaceWithStrmError::Invalid(_))),
+            std::fs::read(&path).ok() == Some(before),
+            target.exists(),
+        ),
+        (true, true, false),
+        "{result:?}, playable={parsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_976_strm_url_validation_controls() {
+    let fix = PresenceFixture::new();
+    let rel = "Controls/Controls.mkv";
+    let (lib, _, path, _, size) = seed_local_movie(&fix, rel, false);
+    let before = std::fs::read(&path).unwrap();
+    let target = path.with_extension("strm");
+    let too_long = format!("https://nas.example/{}", "a".repeat(8192));
+    let invalid_urls = [
+        "nas.example/movie",
+        "https:/nas.example/movie",
+        " https://nas.example/movie",
+        "https://nas.example/movie\n",
+        too_long.as_str(),
+    ];
+    for raw in invalid_urls {
+        for delete_local in [false, true] {
+            let req = current_req(&fix, lib, rel, raw.into(), delete_local, Some(size));
+            let res = replace_with_strm(&fix.state, req).await;
+            assert!(
+                matches!(res, Err(ReplaceWithStrmError::Invalid(_))),
+                "expected Invalid for delete_local={delete_local}, len={}, got {res:?}",
+                raw.len()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!target.exists());
+        }
+    }
+
+    let valid = "HtTpS://nas.example/v%201?k=1&k=2";
+    let applied = replace_with_strm(
+        &fix.state,
+        current_req(&fix, lib, rel, valid.into(), false, Some(size)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(applied, ReplaceWithStrmOutcome::Applied { .. }));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), valid);
+    assert_eq!(
+        marker::read_strm_url(&target).as_deref(),
+        Some("https://nas.example/v%201?k=1&k=2")
+    );
+    let dup = replace_with_strm(
+        &fix.state,
+        current_req(&fix, lib, rel, valid.into(), false, Some(size)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(dup, ReplaceWithStrmOutcome::Duplicate { .. }));
+}

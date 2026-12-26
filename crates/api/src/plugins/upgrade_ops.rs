@@ -245,6 +245,12 @@ fn validate_prepare_upgrade_input(input: &PrepareUpgradeInput) -> Result<(), Plu
     if !matches!(input.state_policy.as_str(), "preserve" | "reset") {
         return Err(bad("state_policy must be `preserve` or `reset`"));
     }
+    if input.reset_scopes.as_ref().is_some_and(Vec::is_empty) {
+        return Err(PluginServiceError::invalid(
+            "plugin.invalid_reset_scopes",
+            "reset_scopes must be omitted or nonempty",
+        ));
+    }
     if input
         .repo_id
         .as_deref()
@@ -423,6 +429,7 @@ async fn analyze_upgrade_target(
         .ui
         .as_ref()
         .map(|u| u.remote_name.clone());
+    let target_is_process = validated.manifest.runtime == plugin_package::PluginRuntime::Process;
 
     run_app_read(state, move |store| {
         if let Some(existing_ver) = store.get_plugin_version_by_semver(&pid_check, &ver_check)?
@@ -451,12 +458,23 @@ async fn analyze_upgrade_target(
         )?;
         let reset_preview = if state_policy_str == "reset" {
             let p = store.preview_plugin_state_reset(&pid_check, reset_scopes_clone.as_deref())?;
+            let cur_is_process = match store.get_plugin(&pid_check)? {
+                Some(plugin) => super::upgrade_switch_exec::version_is_process(
+                    store
+                        .get_plugin_version(&pid_check, &plugin.package_hash)?
+                        .as_ref(),
+                )?,
+                None => false,
+            };
+            let removes_private_data =
+                reset_scopes_clone.is_none() && (cur_is_process || target_is_process);
             Some(StateResetPreviewView {
                 kv_entries: p.kv_entries,
                 blob_entries: p.blob_entries,
                 kv_bytes: p.kv_bytes,
                 blob_bytes: p.blob_bytes,
                 state_revision: p.state_revision,
+                removes_private_data,
             })
         } else {
             None

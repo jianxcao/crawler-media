@@ -194,6 +194,37 @@ pub enum PluginScanAcceptanceResult {
     Conflict,
 }
 
+/// Durable action-level receipt for a plugin `library_refresh` stored in `library.db`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRefreshActionRecord {
+    pub plugin_id: String,
+    pub action_id: String,
+    pub request_digest: String,
+    pub outcome: String,
+    pub detail: Option<String>,
+    pub primary_library_id: Option<String>,
+    pub library_ids: Vec<String>,
+    pub created_at_ms: i64,
+}
+
+/// Per-library acceptance entry committed atomically inside `enqueue_plugin_refresh_action`.
+#[derive(Clone, Debug)]
+pub struct PluginRefreshAcceptanceEntry {
+    pub library_id: String,
+    pub expected_root_id: Option<String>,
+    pub target_digest: String,
+    pub signature: String,
+    pub targets: Vec<PathBuf>,
+}
+
+/// Outcome of atomically accepting an entire multi-library `library_refresh` action.
+#[derive(Clone, Debug)]
+pub enum PluginRefreshActionOutcome {
+    Accepted(Vec<ScanOperation>),
+    Replayed(PluginRefreshActionRecord),
+    Conflict,
+}
+
 impl Store {
     /// Enqueue a scan operation. If an active scan exists for this library, returns the existing operation.
     ///
@@ -208,6 +239,35 @@ impl Store {
         now_ms: i64,
     ) -> Result<ScanOperation, StoreError> {
         self.with_library_write(|db| db.enqueue_scan(library_id, signature, targets, now_ms))
+    }
+
+    pub fn get_plugin_refresh_action(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+    ) -> Result<Option<PluginRefreshActionRecord>, StoreError> {
+        self.with_library_read(|db| db.get_plugin_refresh_action(plugin_id, action_id))
+    }
+
+    pub fn enqueue_plugin_refresh_action(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+        request_digest: &str,
+        primary_library_id: Option<&str>,
+        entries: &[PluginRefreshAcceptanceEntry],
+        now_ms: i64,
+    ) -> Result<PluginRefreshActionOutcome, StoreError> {
+        self.with_library_write(|db| {
+            db.enqueue_plugin_refresh_action(
+                plugin_id,
+                action_id,
+                request_digest,
+                primary_library_id,
+                entries,
+                now_ms,
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

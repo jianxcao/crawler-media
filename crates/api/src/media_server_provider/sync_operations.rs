@@ -189,13 +189,26 @@ impl ApiServerProvider {
         let entry = self.bounded_reader(&[store::Db::Library, store::Db::App], |store| {
             items::resolve_entry_with_source(store, Some(user_id), id, preferred_source)
         })?;
+        let implicit = if entry.is_none() && play_session_id.is_none() && explicit_source.is_some()
+        {
+            let Some(device) = device_id else {
+                return Ok(None);
+            };
+            if self.is_device_revoked_sync(user_id, device)? {
+                return Ok(None);
+            }
+            playback::lookup_active_session_id(self, user_id, device)?
+        } else {
+            None
+        };
+        let effective_session = play_session_id.or(implicit.as_deref());
         let entry = match entry {
             Some(entry) => entry,
             None => {
-                let (Some(session_id), Some(device_id)) = (play_session_id, device_id) else {
+                let (Some(session_id), Some(device_id)) = (effective_session, device_id) else {
                     return Ok(None);
                 };
-                if self.is_device_revoked_sync(user_id, device_id)? {
+                if implicit.is_none() && self.is_device_revoked_sync(user_id, device_id)? {
                     return Ok(None);
                 }
                 let Some(entry) = self.resolve_active_strm_local_entry(
@@ -221,7 +234,7 @@ impl ApiServerProvider {
         // For Season IDs this makes the source's own covered Episode the logical target,
         // rather than reusing whichever Episode is currently preferred for the Season.
         let file = entry.file.clone();
-        if let Some(session_id) = play_session_id
+        if let Some(session_id) = effective_session
             && !self.stream_matches_binding(user_id, device_id, session_id, &entry, &file)?
         {
             tracing::warn!(%user_id, item_id = %id, "Jellyfin 取流与签发的播放会话绑定不符，拒绝");

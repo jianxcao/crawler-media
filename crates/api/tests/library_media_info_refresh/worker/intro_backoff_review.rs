@@ -435,6 +435,23 @@ impl api::probe_manager::TracksProbe for FixedDurationTracks {
                     height: Some(1080),
                     ..Default::default()
                 }),
+                audio: vec![library::AudioTrack {
+                    stream_index: Some(0),
+                    codec: Some("aac".into()),
+                    channels: Some(2),
+                    is_default: true,
+                    capture_source: Some(marker::CaptureSourceFacts {
+                        audio_stream_index: 0,
+                        format_start_time_us: Some(0),
+                        stream_start_pts: Some(0),
+                        stream_time_base: Some("1/16000".into()),
+                        codec_name: Some("aac".into()),
+                        native_sample_rate: Some(48_000),
+                        audio_channels: Some(2),
+                        provenance: "fixture".into(),
+                    }),
+                    ..Default::default()
+                }],
                 ..Default::default()
             },
             self.0,
@@ -479,12 +496,7 @@ fn run_adaptive_case(
     p.set_clock(Arc::new(FakeClock::new(1_000_001)));
     let outro_key = store::ProbeStageKey {
         ledger_id: file.file_id.to_string(),
-        context_key: api::fingerprint_job::fingerprint_cache_key_with_profile(
-            &file.version.source_version,
-            180,
-            duration_ms,
-            &api::fingerprint_job::profile_for_source(None),
-        ),
+        context_key: fixture_context_key(&s, &file, 180, duration_ms),
         stage: store::ProbeStage::Outro,
     };
     if seed_outro_backoff {
@@ -570,12 +582,7 @@ fn adaptive_claim_deferred_is_not_network_failure() {
     let ledger = file.file_id.to_string();
     let outro_key = store::ProbeStageKey {
         ledger_id: ledger.clone(),
-        context_key: api::fingerprint_job::fingerprint_cache_key_with_profile(
-            &file.version.source_version,
-            180,
-            Some(2_400_000),
-            &api::fingerprint_job::profile_for_source(None),
-        ),
+        context_key: fixture_context_key(&s, &file, 180, Some(2_400_000)),
         stage: store::ProbeStage::Outro,
     };
     record_intro_failure(&s, &outro_key, 1_000_000);

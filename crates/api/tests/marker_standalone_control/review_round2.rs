@@ -112,16 +112,14 @@ pub(super) fn insert_file_in_root(
         )
         .unwrap();
     if with_cached_meta {
+        let (tracks, _) = api::probe_manager::TracksProbe::probe(
+            &StubTracks,
+            &path,
+            &library::WorkControl::default(),
+        )
+        .unwrap();
         store
-            .put_file_meta_versioned(
-                &fid.to_string(),
-                &library::Tracks {
-                    video: Some(Default::default()),
-                    ..Default::default()
-                },
-                Some(&sv),
-                Some(1_500_000),
-            )
+            .put_file_meta_versioned(&fid.to_string(), &tracks, Some(&sv), Some(1_500_000))
             .unwrap();
     }
     (fid, path)

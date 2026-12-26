@@ -59,7 +59,8 @@ pub(crate) fn recover_one_staged_operation(
     if op.state.is_terminal() {
         return Ok(());
     }
-    if op.phase == "cancel-requested" {
+    let has_pending_purge = state.store.has_pending_switch_purge(op.operation_id)?;
+    if !has_pending_purge && op.phase == "cancel-requested" {
         if op.state == PluginOperationState::Unknown {
             reconcile_cancel_requested_staged_op(state, admin_op)?;
         }
@@ -358,6 +359,32 @@ pub(super) fn reconcile_cancel_requested_staged_op_mode(
     foreground: bool,
 ) -> Result<(), PluginServiceError> {
     let op = &admin_op.operation;
+    if let Some(pending) = state.store.get_pending_switch_purge(op.operation_id)? {
+        let now = now_unix();
+        let mut claim = state.store.recover_staged_plugin_operation(
+            op.operation_id,
+            op.revision,
+            admin_op.attempt,
+            "purging_private_data",
+            now,
+        )?;
+        let Some(plugin) = state.store.get_plugin(&pending.plugin_id)? else {
+            return complete_staged_with_resume_tx(
+                state,
+                foreground,
+                &claim,
+                PluginOperationState::Failed,
+                "recovery-aborted",
+                None,
+                Some("plugin-missing"),
+                now,
+                None,
+            );
+        };
+        return super::uninstall_purge::finalize_recovered_switch_purge(
+            state, &mut claim, &plugin, now, foreground, None,
+        );
+    }
     let res = evaluate_cancel_requested_staged_op(state, admin_op, foreground)?;
     run_foreground_app_tx(state, foreground, |app| {
         if let Some(ref plugin) = res.plugin_to_seed {
@@ -598,6 +625,11 @@ fn recover_staged_upgrade_or_rollback(
             resume_ctx,
         );
     };
+    if state.store.has_pending_switch_purge(claim.operation_id())? {
+        return super::uninstall_purge::finalize_recovered_switch_purge(
+            state, claim, &plugin, now, foreground, resume_ctx,
+        );
+    }
     if let Some(target_hash) = &intent.package_hash
         && &plugin.package_hash == target_hash
         && matches!(

@@ -2321,3 +2321,207 @@ capabilities = ["read:library"]
     assert_eq!(ej["error"]["code"], "plugin.permission_denied");
     env.state.plugins().process_supervisor().stop_all().await;
 }
+
+#[tokio::test]
+async fn review_976_replay_after_delete() {
+    let env = ProxyEnv::new().await;
+    let root = env.dir.path().join("library");
+    let show = root.join("Series");
+    std::fs::create_dir_all(&show).unwrap();
+    let store = env.state.store();
+    let lib = store
+        .create_library(
+            MediaKind::Tv,
+            "Test",
+            &[root.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    env.install_with_refresh_grant(true).await;
+    let db = rusqlite::Connection::open(store.data_dir().join("app.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_df BEFORE INSERT ON plugin_action_receipts WHEN NEW.action_id='df-replay' BEGIN SELECT RAISE(ABORT,'injected IO failure'); END;").unwrap();
+    df_emit(
+        &env,
+        json!({"action_id":"df-replay","kind":"library_refresh","paths":[show.join("Movie.strm")]}),
+    )
+    .await;
+    assert!(
+        store
+            .get_action_receipt(PLUGIN_ID, "df-replay")
+            .unwrap()
+            .is_none()
+    );
+    let initial = store.scan_operations_for_library(&lib.id).unwrap();
+    assert_eq!(initial.len(), 1);
+    std::fs::remove_dir(&show).unwrap();
+    db.execute_batch("DROP TRIGGER fail_df").unwrap();
+    assert_eq!(
+        api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+            .await
+            .unwrap(),
+        1
+    );
+    let after = store.scan_operations_for_library(&lib.id).unwrap();
+    let receipt = store
+        .get_action_receipt(PLUGIN_ID, "df-replay")
+        .unwrap()
+        .unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(
+        receipt.outcome,
+        store::plugins::PluginActionOutcome::Applied,
+        "{:?}",
+        receipt.detail
+    );
+    assert_eq!((after.len(), after[0].dirty_rev), (1, initial[0].dirty_rev));
+}
+
+#[tokio::test]
+async fn review_976_offline_queue() {
+    use api::plugins::process::action_consumer::drain_pending_actions;
+    let env = ProxyEnv::new().await;
+    let offline = env.dir.path().join("offline");
+    let online = env.dir.path().join("online");
+    std::fs::create_dir_all(&offline).unwrap();
+    std::fs::create_dir_all(&online).unwrap();
+    let store = env.state.store();
+    let lib = store
+        .create_library(
+            MediaKind::Tv,
+            "Mixed",
+            &[offline.to_str().unwrap(), online.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    env.install_with_refresh_grant(true).await;
+    std::fs::remove_dir(&offline).unwrap();
+    for n in 0..=50 {
+        let path = if n == 50 { &online } else { &offline };
+        let action = json!({"kind":"library_refresh", "action_id":format!("queued-{n}"),
+            "paths":[path.join(format!("show-{n}.strm"))]});
+        let (st, _, _) = env
+            .send_raw(
+                Request::post(format!(
+                    "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+                ))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(action.to_string()))
+                .unwrap(),
+            )
+            .await;
+        assert!(st.is_success());
+    }
+    for _ in 0..3 {
+        drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap();
+    }
+    let ready = store.get_action_receipt(PLUGIN_ID, "queued-50").unwrap();
+    let blocked = store.get_action_receipt(PLUGIN_ID, "queued-0").unwrap();
+    let scans = store.scan_operations_for_library(&lib.id).unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert!(blocked.is_none());
+    assert_eq!(
+        (ready.map(|r| r.outcome), scans.len()),
+        (Some(store::plugins::PluginActionOutcome::Applied), 1)
+    );
+}
+
+#[tokio::test]
+async fn review_976_refresh_conflict_and_multi_lib_rollback_controls() {
+    let env = ProxyEnv::new().await;
+    let root_a = env.dir.path().join("lib-a");
+    let root_b = env.dir.path().join("lib-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let store = env.state.store();
+    let lib_a = store
+        .create_library(
+            MediaKind::Tv,
+            "A",
+            &[root_a.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    let lib_b = store
+        .create_library(
+            MediaKind::Tv,
+            "B",
+            &[root_b.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    env.install_with_refresh_grant(true).await;
+
+    // Different original path for same action_id must conflict even if resolved dir matches.
+    df_emit(
+        &env,
+        json!({"action_id":"df-diff-path","kind":"library_refresh","paths":[root_a.join("one.strm")]}),
+    )
+    .await;
+    let r1 = store
+        .get_action_receipt(PLUGIN_ID, "df-diff-path")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.outcome, store::plugins::PluginActionOutcome::Applied);
+    let conflict = env
+        .state
+        .scan_coordinator
+        .enqueue_plugin_refresh_action(
+            &env.state,
+            PLUGIN_ID,
+            "df-diff-path",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            vec![api::scan_operations::PluginRefreshLibraryTarget {
+                library_id: lib_a.id.clone(),
+                root_id: None,
+                targets: vec![root_a.clone()],
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        conflict,
+        store::PluginRefreshActionOutcome::Conflict
+    ));
+
+    // Multi-library atomic rollback when second library is deleting.
+    let before_a = store.scan_operations_for_library(&lib_a.id).unwrap().len();
+    store.begin_library_removal(&lib_b.id).unwrap();
+    let multi = env.state.scan_coordinator.enqueue_plugin_refresh_action(
+        &env.state,
+        PLUGIN_ID,
+        "df-multi-rollback",
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        vec![
+            api::scan_operations::PluginRefreshLibraryTarget {
+                library_id: lib_a.id.clone(),
+                root_id: None,
+                targets: vec![root_a.clone()],
+            },
+            api::scan_operations::PluginRefreshLibraryTarget {
+                library_id: lib_b.id.clone(),
+                root_id: None,
+                targets: vec![root_b.clone()],
+            },
+        ],
+    );
+    assert!(multi.is_err());
+    assert_eq!(
+        store.scan_operations_for_library(&lib_a.id).unwrap().len(),
+        before_a
+    );
+    assert!(
+        store
+            .get_plugin_refresh_action(PLUGIN_ID, "df-multi-rollback")
+            .unwrap()
+            .is_none()
+    );
+    env.state.plugins().process_supervisor().stop_all().await;
+}

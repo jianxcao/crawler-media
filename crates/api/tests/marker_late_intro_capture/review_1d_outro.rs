@@ -667,3 +667,87 @@ async fn tail_budget_repeated_window_counts_once() {
     s.manager.shutdown_workers().await.unwrap();
     assert_eq!((n, reads), (1, vec![(2_320_000, 2_500_000)]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_976_silent_video() {
+    use api::probe_manager::ProbeManager;
+    use std::sync::Arc;
+    let (mut s, engine) = scenario(1, -1, 0, None).await;
+    s.manager.shutdown_workers().await.unwrap();
+    let file = &s.ledgers[0].file;
+    let id = file.file_id.to_string();
+    let mut tracks = s.store.get_file_meta(&id).unwrap().unwrap();
+    tracks.audio.clear();
+    s.store
+        .put_file_meta_versioned(
+            &id,
+            &tracks,
+            Some(&file.version.source_version),
+            Some(2_400_000),
+        )
+        .unwrap();
+    s.store.delete_fingerprint_cache(&id).unwrap();
+    s.manager = Arc::new(
+        ProbeManager::with_engines(s.store.clone(), engine, Arc::new(marker::ChromaprintEngine))
+            .unwrap(),
+    );
+    s.manager.set_clock(s.clock.clone());
+    assert!(s.manager.try_start_workers());
+    let job = run(&s).await;
+    let now = s.clock.now_ms() + 61_000;
+    s.set_time_ms(now);
+    let n = s.dispatch_due();
+    s.drain().await;
+    let again = s.dispatch_due();
+    s.drain().await;
+    let overdue = s.store.claim_due_probe_stages(now, 1, 20).unwrap();
+    s.manager.shutdown_workers().await.unwrap();
+    assert!(
+        overdue.is_empty(),
+        "job={:?} dispatch={n}/{again}, still due={:?}",
+        job.status,
+        overdue
+            .iter()
+            .map(|s| (&s.key.stage, s.failure_count, s.next_retry_at_ms, &s.error))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_976_temp_unavailable_audio_defers_due_stage() {
+    let (s, engine) = scenario(1, -1, 0, None).await;
+    *engine.fault.lock().unwrap() = Some("first_io");
+    let _ = run(&s).await;
+    let file = &s.ledgers[0].file;
+    let id = file.file_id.to_string();
+    let mut tracks = s.store.get_file_meta(&id).unwrap().unwrap();
+    assert!(!tracks.audio.is_empty());
+    tracks.audio[0].capture_source = None;
+    s.store
+        .put_file_meta_versioned(
+            &id,
+            &tracks,
+            Some(&file.version.source_version),
+            Some(2_400_000),
+        )
+        .unwrap();
+    let now = s.clock.now_ms() + 61_000;
+    s.set_time_ms(now);
+    let dispatched = s.dispatch_due();
+    s.drain().await;
+    let overdue = s.store.claim_due_probe_stages(now, 1, 20).unwrap();
+    let later = s.store.claim_due_probe_stages(now + 60_000, 1, 20).unwrap();
+    s.manager.shutdown_workers().await.unwrap();
+    assert_eq!(dispatched, 0);
+    assert!(
+        overdue.is_empty(),
+        "temporarily unavailable audio must not stay immediately claimable: {overdue:?}"
+    );
+    let deferred = later
+        .iter()
+        .find(|st| st.key.ledger_id == id && st.key.stage == store::ProbeStage::Intro)
+        .expect("deferred stage must resurface after backoff window");
+    assert_eq!(deferred.status, store::ProbeStageStatus::Failed);
+    assert_eq!(deferred.failure_count, 1);
+    assert!(deferred.retry_target.is_some());
+}

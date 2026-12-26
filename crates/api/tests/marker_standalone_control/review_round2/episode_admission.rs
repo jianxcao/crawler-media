@@ -694,3 +694,197 @@ async fn chapter_refresh_does_not_report_an_episode_job_as_a_season_receipt() {
     assert!(store.get_probe_job(job_id).unwrap().unwrap().is_active());
     assert!(!store.is_probe_queued(&second.to_string()).unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_976_missing_duration() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = ControllableFingerprint::fast();
+    let state = test_state(dir.path(), fp.clone());
+    let app = api::router(state.clone());
+
+    let tv_root = dir.path().join("tv-disabled");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let lib = state
+        .store()
+        .create_library(
+            MediaKind::Tv,
+            "Disabled Auto FP",
+            &[tv_root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap();
+    state
+        .store()
+        .set_library_intro_settings(&lib.id, true, false)
+        .unwrap();
+    let media_id = domain::MediaId::new();
+    state
+        .store()
+        .insert_media(&domain::Media {
+            id: media_id,
+            kind: MediaKind::Tv,
+            title: "Explicit Single Ep".into(),
+            year: Some(2025),
+            original_title: None,
+            aliases: Vec::new(),
+            tmdb_id: None,
+            douban_id: None,
+            tvdb_id: None,
+            bangumi_id: None,
+            anilist_id: None,
+        })
+        .unwrap();
+
+    let (hot_fid, hot_path) = insert_file_in_root(
+        &state.store(),
+        &tv_root,
+        "Show.S01E01.mkv",
+        media_id,
+        UnitKey::new(1, 1),
+        true,
+    );
+    let source = api::fingerprint_job::current_source_version(&hot_path);
+    let (mut tracks, _) = api::probe_manager::TracksProbe::probe(
+        &super::super::StubTracks,
+        &hot_path,
+        &library::WorkControl::default(),
+    )
+    .unwrap();
+    tracks.video.as_mut().unwrap().duration_secs = None;
+    let ledger = hot_fid.to_string();
+    state
+        .store()
+        .put_file_meta_versioned(&ledger, &tracks, Some(&source), None)
+        .unwrap();
+    state.probe.try_start_workers();
+    let (st, rec) = post_json(
+        &app,
+        &format!(
+            "/api/v1/libraries/{}/items/{media_id}/markers/detect",
+            lib.id
+        ),
+        json!({"season":1,"episode":1,"file_id":ledger,"mode":"recapture"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rec}");
+    let job_id = rec["job"]["id"].as_str().unwrap();
+    let job = wait_job_terminal(&state.store(), job_id).await;
+    super::super::wait_until_unit_inactive(
+        &state.store(),
+        hot_fid,
+        "review_976_missing_duration handoff",
+    )
+    .await;
+    let info = state
+        .store()
+        .get_media_info_cache_version(&ledger)
+        .unwrap()
+        .unwrap();
+    let attempts = state
+        .store()
+        .list_season_fingerprint_attempts(media_id, 1, 100)
+        .unwrap();
+    let outro_attempt = attempts
+        .iter()
+        .find(|a| a.ledger_id == ledger && a.kind == "outro");
+    state.probe.shutdown_workers().await.unwrap();
+    assert_eq!(job.kind, "media_probe", "{job:?}");
+    assert_eq!(
+        (info.format_duration_ms, outro_attempt.is_some()),
+        (Some(1_500_000), true),
+        "{job:?}, attempts={attempts:?}"
+    );
+    assert_eq!(outro_attempt.unwrap().window_end_ms, 1_500_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_976_duration_and_capture_source_controls() {
+    for case in ["zero", "negative", "missing_source", "hot"] {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = ControllableFingerprint::fast();
+        let state = test_state(dir.path(), fp.clone());
+        let app = api::router(state.clone());
+        let tv_root = dir.path().join("tv");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        let lib = state
+            .store()
+            .create_library(
+                MediaKind::Tv,
+                "Controls",
+                &[tv_root.to_str().unwrap()],
+                "everyone",
+                true,
+                &[],
+            )
+            .unwrap();
+        let media_id = domain::MediaId::new();
+        state
+            .store()
+            .insert_media(&domain::Media {
+                id: media_id,
+                kind: MediaKind::Tv,
+                title: "Duration Controls".into(),
+                year: Some(2025),
+                original_title: None,
+                aliases: Vec::new(),
+                tmdb_id: None,
+                douban_id: None,
+                tvdb_id: None,
+                bangumi_id: None,
+                anilist_id: None,
+            })
+            .unwrap();
+        let (fid, path) = insert_file_in_root(
+            &state.store(),
+            &tv_root,
+            "Show.S01E01.mkv",
+            media_id,
+            UnitKey::new(1, 1),
+            true,
+        );
+        let source = api::fingerprint_job::current_source_version(&path);
+        let (mut tracks, _) = api::probe_manager::TracksProbe::probe(
+            &super::super::StubTracks,
+            &path,
+            &library::WorkControl::default(),
+        )
+        .unwrap();
+        let duration = match case {
+            "zero" => Some(0),
+            "negative" => Some(-1),
+            "missing_source" => {
+                tracks.audio[0].capture_source = None;
+                Some(1_500_000)
+            }
+            "hot" => Some(1_500_000),
+            _ => unreachable!(),
+        };
+        let ledger = fid.to_string();
+        state
+            .store()
+            .put_file_meta_versioned(&ledger, &tracks, Some(&source), duration)
+            .unwrap();
+        state.probe.try_start_workers();
+        let (st, rec) = post_json(
+            &app,
+            &format!(
+                "/api/v1/libraries/{}/items/{media_id}/markers/detect",
+                lib.id
+            ),
+            json!({"season":1,"episode":1,"file_id":ledger,"mode":"recapture"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "case={case}: {rec}");
+        let job_id = rec["job"]["id"].as_str().unwrap();
+        let job = wait_job_terminal(&state.store(), job_id).await;
+        state.probe.shutdown_workers().await.unwrap();
+        let expected_kind = if case == "hot" {
+            "fingerprint_probe"
+        } else {
+            "media_probe"
+        };
+        assert_eq!(job.kind, expected_kind, "case={case}: {job:?}");
+    }
+}
