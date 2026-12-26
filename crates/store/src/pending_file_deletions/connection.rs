@@ -77,11 +77,12 @@ pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
     wait_for_playback_file_id: domain::LedgerId,
     target: &crate::library_write::DeferredLocalDeletion,
     expected_target_version: &domain::FileVersion,
-) -> Result<(), StoreError> {
+) -> Result<String, StoreError> {
     let path_str = target.path.to_string_lossy();
     let lib_str = library_id.to_string();
     let wait_str = wait_for_playback_file_id.to_string();
     let req = &target.require_target;
+    let new_deletion_id = uuid::Uuid::new_v4().to_string();
     let inserted = tx.execute(
         "INSERT INTO pending_file_deletions (
             path, path_key, deletion_id, reason, scope,
@@ -97,7 +98,7 @@ pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
          ON CONFLICT DO NOTHING",
         params![
             path_str,
-            uuid::Uuid::new_v4().to_string(),
+            new_deletion_id,
             lib_str,
             target.size_bytes as i64,
             target.device as i64,
@@ -123,7 +124,7 @@ pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
             .optional()?;
         let mut expected_req = req.clone();
         expected_req.expected_version = Some(expected_target_version.clone());
-        let equivalent = existing.is_some_and(|e| {
+        let Some(existing) = existing.filter(|e| {
             e.file_id.is_none()
                 && e.library_id.as_deref() == Some(lib_str.as_str())
                 && e.wait_for_playback_file_id.as_deref() == Some(wait_str.as_str())
@@ -132,14 +133,14 @@ pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
                 && e.file_inode == Some(target.inode)
                 && e.file_mtime_ns == Some(target.mtime_ns)
                 && e.require_target.as_ref() == Some(&expected_req)
-        });
-        if !equivalent {
+        }) else {
             return Err(StoreError::Protected(
                 "conflicting pending deletion for local source".into(),
             ));
-        }
+        };
+        return Ok(existing.deletion_id);
     }
-    Ok(())
+    Ok(new_deletion_id)
 }
 
 impl crate::LibraryConnection<'_> {
@@ -169,7 +170,10 @@ impl crate::LibraryConnection<'_> {
                AND next_retry_at<=?2 AND attempts<?3
                AND NOT EXISTS (
                    SELECT 1 FROM library_removals r
-                   WHERE r.library_id=pending_file_deletions.library_id)"
+                   WHERE r.library_id=pending_file_deletions.library_id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM pending_strm_fact_rewrites AS rw
+                   WHERE rw.deletion_id = pending_file_deletions.deletion_id)"
         );
         Ok(self
             .library
@@ -340,7 +344,11 @@ impl crate::LibraryConnection<'_> {
              WHERE next_retry_at <= ?1 AND attempts < ?2
              AND NOT EXISTS (
                    SELECT 1 FROM library_removals r
-                   WHERE r.library_id=pending_file_deletions.library_id) ORDER BY next_retry_at"
+                   WHERE r.library_id=pending_file_deletions.library_id)
+             AND NOT EXISTS (
+                   SELECT 1 FROM pending_strm_fact_rewrites AS rw
+                   WHERE rw.deletion_id = pending_file_deletions.deletion_id)
+             ORDER BY next_retry_at"
         );
         let mut stmt = self.library.prepare(&sql)?;
         let rows = stmt.query_map(
@@ -360,7 +368,10 @@ impl crate::LibraryConnection<'_> {
              WHERE path_key=?1 AND deletion_id=?2 AND next_retry_at<=?3 AND attempts<?4
              AND NOT EXISTS (
                    SELECT 1 FROM library_removals r
-                   WHERE r.library_id=pending_file_deletions.library_id)"
+                   WHERE r.library_id=pending_file_deletions.library_id)
+             AND NOT EXISTS (
+                   SELECT 1 FROM pending_strm_fact_rewrites AS rw
+                   WHERE rw.deletion_id = pending_file_deletions.deletion_id)"
         );
         Ok(self
             .library

@@ -553,8 +553,12 @@ CREATE TABLE pending_strm_fact_rewrites (
  target_source_version TEXT NOT NULL,
  old_path TEXT NOT NULL,
  strm_path TEXT NOT NULL,
+ deletion_id TEXT,
  created_at_ms INTEGER NOT NULL
 );
+CREATE INDEX pending_strm_fact_rewrites_deletion
+ ON pending_strm_fact_rewrites(deletion_id)
+ WHERE deletion_id IS NOT NULL;
 CREATE UNIQUE INDEX pending_deletions_path_key ON pending_file_deletions(path_key);
 CREATE INDEX pending_deletions_library ON pending_file_deletions(library_id,path_key);
 -- Store::list_due_file_deletions reads the retry window; the caller orders by

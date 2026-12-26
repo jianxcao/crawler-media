@@ -2646,3 +2646,334 @@ async fn review_fcd_same_hash_reset_controls() {
         gen_after
     );
 }
+
+#[tokio::test]
+async fn review_70_preserve_revocation() {
+    check_same_package_preserve("recover").await;
+}
+
+#[tokio::test]
+async fn review_70_preserve_cancel() {
+    check_same_package_preserve("cancel").await;
+}
+
+#[tokio::test]
+async fn review_70_preserve_normal() {
+    check_same_package_preserve("normal").await;
+}
+
+async fn check_same_package_preserve(path: &str) {
+    use store::plugins::{
+        AcceptStagedPluginOperation, CanonicalPluginRequest, PluginCommandCause,
+        PluginOperationState, PluginSubject, StagedPluginIntent, StagedPluginOpKind,
+    };
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package_version("0.1.0");
+    env.install_fixture(&pkg).await;
+    let store = env.state.store();
+    let initial = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let upload = env.upload_package(&pkg).await;
+    let (st, prepared) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{}\"", initial.revision),
+            "baseline-prepare",
+            json!({"upload_id":upload, "version":"0.1.0", "state_policy":"preserve",
+            "target_config":{"use_schema_defaults":true}}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{prepared}");
+    let prep = &prepared["data"]["result"];
+    let auth = env.reauth("plugin:upgrade").await;
+    let (st, response) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrade"),
+            &format!("\"{}\"", initial.revision),
+            "baseline-grant",
+            json!({"preparation_id":prep["preparation_id"], "consent_token":prep["consent_token"],
+            "state_policy":"preserve", "reauth_token":auth,
+            "grants":[{"capability":"library:read", "scope":"Global", "sensitive":false}],
+            "target_config_digest":prep["target_config_digest"]}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{response}");
+    assert_eq!(response["data"]["state"], "succeeded", "{response}");
+    assert_eq!(store.get_plugin_grants(PLUGIN_ID).unwrap().len(), 1);
+    let cur = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let dir = plugin_data_dir(store.data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("private.db");
+    std::fs::write(&sentinel, b"old").unwrap();
+    let uid = env.upload_package(&pkg).await;
+    let (status,body)=env.post_json(&format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+    &format!("\"{}\"",cur.revision),"same-prepare",json!({
+        "upload_id":uid,"version":"0.1.0","state_policy":"preserve","target_config":{"use_schema_defaults":true}
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let result = &body["data"]["result"];
+    assert_eq!(result["package_hash"], cur.package_hash);
+    if path == "normal" {
+        let auth = env.reauth("plugin:upgrade").await;
+        let (st, response) = env.post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrade"),
+            &format!("\"{}\"", cur.revision), "ordinary-revoke",
+            json!({"preparation_id":result["preparation_id"], "consent_token":result["consent_token"],
+                "state_policy":"preserve", "reauth_token":auth, "grants":[],
+                "target_config_digest":result["target_config_digest"]}),
+        ).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{response}");
+        assert_eq!(response["data"]["state"], "succeeded", "{response}");
+        assert!(store.get_plugin_grants(PLUGIN_ID).unwrap().is_empty());
+        assert_eq!(
+            store.get_plugin(PLUGIN_ID).unwrap().unwrap().generation,
+            cur.generation + 1
+        );
+        return;
+    }
+    let acc = store
+        .begin_staged_plugin_operation(&AcceptStagedPluginOperation {
+            subject: PluginSubject::User(domain::UserId::default()),
+            idempotency_key: "same-claim".into(),
+            request: CanonicalPluginRequest {
+                method: "POST".into(),
+                path: format!("/plugins/{PLUGIN_ID}/upgrade"),
+                body_digest: [8; 32],
+            },
+            op_kind: StagedPluginOpKind::Upgrade,
+            expected_revision: cur.revision,
+            intent: StagedPluginIntent {
+                target_plugin_id: PLUGIN_ID.into(),
+                package_hash: Some(cur.package_hash.clone()),
+                version: Some("0.1.0".into()),
+                artifact_path: Some(format!("plugins/uploads/{uid}/package.cmplugin")),
+                state_policy: Some("preserve".into()),
+                target_config_digest: Some(result["target_config_digest"].as_str().unwrap().into()),
+                grants: vec![],
+            },
+            cause: PluginCommandCause::root("same-claim".to_owned()),
+        })
+        .unwrap();
+    let id = acc.operation.operation_id;
+    store
+        .claim_staged_plugin_operation(id, acc.operation.revision, 0, 1_700_000_000)
+        .unwrap();
+    if path == "cancel" {
+        let rev = store
+            .get_plugin_operation_admin(id)
+            .unwrap()
+            .unwrap()
+            .operation
+            .revision;
+        store
+            .cancel_plugin_operation_admin(id, rev, 1_700_000_001)
+            .unwrap();
+        let pending = store
+            .get_plugin_operation_admin(id)
+            .unwrap()
+            .unwrap()
+            .operation;
+        assert_eq!(pending.phase, "cancel-requested");
+    }
+    api::plugins::recover_startup(&env.state).unwrap();
+    let after = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let op = store
+        .get_plugin_operation_admin(id)
+        .unwrap()
+        .unwrap()
+        .operation;
+    let remaining = store.get_plugin_grants(PLUGIN_ID).unwrap();
+    assert!(sentinel.is_file());
+    if path == "recover" {
+        assert_eq!(
+            op.state,
+            PluginOperationState::Succeeded,
+            "phase={}",
+            op.phase
+        );
+        assert!(remaining.is_empty(), "{remaining:?}");
+        assert_eq!(after.generation, cur.generation + 1);
+        // Second recovery must be idempotent and keep generation & private file intact.
+        api::plugins::recover_startup(&env.state).unwrap();
+        assert_eq!(
+            store.get_plugin(PLUGIN_ID).unwrap().unwrap().generation,
+            after.generation
+        );
+        assert!(sentinel.is_file());
+    } else if path == "cancel" {
+        assert_eq!(
+            op.state,
+            PluginOperationState::Cancelled,
+            "phase={}",
+            op.phase
+        );
+        assert_eq!(after.generation, cur.generation);
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        // Repeated recovery keeps Cancelled state and original grant.
+        api::plugins::recover_startup(&env.state).unwrap();
+        let op2 = store
+            .get_plugin_operation_admin(id)
+            .unwrap()
+            .unwrap()
+            .operation;
+        assert_eq!(op2.state, PluginOperationState::Cancelled);
+        assert_eq!(store.get_plugin_grants(PLUGIN_ID).unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn review_70_preserve_controls() {
+    use store::plugins::{
+        AcceptStagedPluginOperation, CanonicalPluginRequest, PluginCommandCause, PluginGrant,
+        PluginGrantScope, PluginOperationState, PluginSubject, StagedPluginIntent,
+        StagedPluginOpKind,
+    };
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package_version("0.1.0");
+    env.install_fixture(&pkg).await;
+    let store = env.state.store();
+    let initial = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let upload = env.upload_package(&pkg).await;
+    let (st, prepared) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{}\"", initial.revision),
+            "ctl-base-prep",
+            json!({"upload_id":upload,"version":"0.1.0","state_policy":"preserve",
+                "target_config":{"use_schema_defaults":true}}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{prepared}");
+    let prep = &prepared["data"]["result"];
+    let auth = env.reauth("plugin:upgrade").await;
+    let (st, resp) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrade"),
+            &format!("\"{}\"", initial.revision),
+            "ctl-base-grant",
+            json!({"preparation_id":prep["preparation_id"],"consent_token":prep["consent_token"],
+                "state_policy":"preserve","reauth_token":auth,
+                "grants":[{"capability":"library:read","scope":"Global","sensitive":false}],
+                "target_config_digest":prep["target_config_digest"]}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{resp}");
+    let cur = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let uid = env.upload_package(&pkg).await;
+    let target_grant = PluginGrant {
+        capability: "library:refresh".into(),
+        scope: PluginGrantScope::Global,
+        sensitive: false,
+    };
+
+    // 1. Stale config digest aborts recovery and keeps old grant & generation.
+    let stale_acc = store
+        .begin_staged_plugin_operation(&AcceptStagedPluginOperation {
+            subject: PluginSubject::User(domain::UserId::default()),
+            idempotency_key: "ctl-stale-digest".into(),
+            request: CanonicalPluginRequest {
+                method: "POST".into(),
+                path: format!("/plugins/{PLUGIN_ID}/upgrade"),
+                body_digest: [1; 32],
+            },
+            op_kind: StagedPluginOpKind::Upgrade,
+            expected_revision: cur.revision,
+            intent: StagedPluginIntent {
+                target_plugin_id: PLUGIN_ID.into(),
+                package_hash: Some(cur.package_hash.clone()),
+                version: Some("0.1.0".into()),
+                artifact_path: Some(format!("plugins/uploads/{uid}/package.cmplugin")),
+                state_policy: Some("preserve".into()),
+                target_config_digest: Some("00".repeat(32)),
+                grants: vec![target_grant.clone()],
+            },
+            cause: PluginCommandCause::root("ctl-stale-digest"),
+        })
+        .unwrap();
+    let stale_id = stale_acc.operation.operation_id;
+    let _c1 = store
+        .claim_staged_plugin_operation(stale_id, stale_acc.operation.revision, 0, 1_700_000_000)
+        .unwrap();
+    api::plugins::recover_startup(&env.state).unwrap();
+    let stale_op = store
+        .get_plugin_operation_admin(stale_id)
+        .unwrap()
+        .unwrap()
+        .operation;
+    assert_eq!(stale_op.state, PluginOperationState::Failed);
+    assert_eq!(stale_op.phase, "recovery-aborted");
+    assert_eq!(
+        store.get_plugin(PLUGIN_ID).unwrap().unwrap().generation,
+        cur.generation
+    );
+    assert_eq!(
+        store.get_plugin_grants(PLUGIN_ID).unwrap()[0].capability,
+        "library:read"
+    );
+
+    // 2. Replacing grant set on valid same-hash preserve recovery applies exact target grants.
+    let (status, body) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{}\"", cur.revision),
+            "ctl-narrow-prep",
+            json!({"upload_id":uid,"version":"0.1.0","state_policy":"preserve",
+                "target_config":{"use_schema_defaults":true}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let digest = body["data"]["result"]["target_config_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let acc2 = store
+        .begin_staged_plugin_operation(&AcceptStagedPluginOperation {
+            subject: PluginSubject::User(domain::UserId::default()),
+            idempotency_key: "ctl-replace-grant".into(),
+            request: CanonicalPluginRequest {
+                method: "POST".into(),
+                path: format!("/plugins/{PLUGIN_ID}/upgrade"),
+                body_digest: [2; 32],
+            },
+            op_kind: StagedPluginOpKind::Upgrade,
+            expected_revision: cur.revision,
+            intent: StagedPluginIntent {
+                target_plugin_id: PLUGIN_ID.into(),
+                package_hash: Some(cur.package_hash.clone()),
+                version: Some("0.1.0".into()),
+                artifact_path: Some(format!("plugins/uploads/{uid}/package.cmplugin")),
+                state_policy: Some("preserve".into()),
+                target_config_digest: Some(digest),
+                grants: vec![target_grant.clone()],
+            },
+            cause: PluginCommandCause::root("ctl-replace-grant"),
+        })
+        .unwrap();
+    let id2 = acc2.operation.operation_id;
+    let _c2 = store
+        .claim_staged_plugin_operation(id2, acc2.operation.revision, 0, 1_700_000_001)
+        .unwrap();
+    api::plugins::recover_startup(&env.state).unwrap();
+    let op2 = store
+        .get_plugin_operation_admin(id2)
+        .unwrap()
+        .unwrap()
+        .operation;
+    assert_eq!(op2.state, PluginOperationState::Succeeded);
+    assert_eq!(
+        store.get_plugin_grants(PLUGIN_ID).unwrap(),
+        vec![target_grant]
+    );
+    let gen2 = store.get_plugin(PLUGIN_ID).unwrap().unwrap().generation;
+    assert_eq!(gen2, cur.generation + 1);
+    // Cancel after commit must be rejected and preserve Succeeded.
+    assert!(
+        store
+            .cancel_plugin_operation_admin(id2, op2.revision, 1_700_000_002)
+            .is_err()
+    );
+    api::plugins::recover_startup(&env.state).unwrap();
+    assert_eq!(
+        store.get_plugin(PLUGIN_ID).unwrap().unwrap().generation,
+        gen2
+    );
+}

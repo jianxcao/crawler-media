@@ -16,9 +16,11 @@ pub struct PendingStrmFactRewrite {
     pub target_version: FileVersion,
     pub old_path: PathBuf,
     pub strm_path: PathBuf,
+    pub deletion_id: Option<String>,
     pub created_at_ms: i64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record_in_tx(
     tx: &rusqlite::Connection,
     transition_id: &str,
@@ -27,13 +29,14 @@ pub(super) fn record_in_tx(
     target_version: &FileVersion,
     old_path: &str,
     strm_path: &str,
+    deletion_id: Option<&str>,
     created_at_ms: i64,
 ) -> Result<(), StoreError> {
     tx.execute(
         "INSERT OR REPLACE INTO pending_strm_fact_rewrites (
             transition_id, media_id, file_id, target_revision,
-            target_source_version, old_path, strm_path, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            target_source_version, old_path, strm_path, deletion_id, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             transition_id,
             media_id,
@@ -42,6 +45,7 @@ pub(super) fn record_in_tx(
             target_version.source_version,
             old_path,
             strm_path,
+            deletion_id,
             created_at_ms,
         ],
     )?;
@@ -59,8 +63,26 @@ impl Store {
     pub fn complete_pending_strm_fact_rewrite(
         &self,
         transition_id: &str,
+        expected_target_version: &FileVersion,
+        expected_deletion_id: Option<&str>,
     ) -> Result<bool, StoreError> {
-        self.with_library_write(|db| db.complete_pending_strm_fact_rewrite(transition_id))
+        self.with_library_write(|db| {
+            db.complete_pending_strm_fact_rewrite(
+                transition_id,
+                expected_target_version,
+                expected_deletion_id,
+            )
+        })
+    }
+
+    /// Revoke the old-version deferred deletion (if linked) and record a path
+    /// registration review in one Library transaction when target version/path
+    /// changed or `old_path` was reused before the rewrite drained.
+    pub fn revoke_strm_fact_rewrite_deletion_and_record_review(
+        &self,
+        item: &PendingStrmFactRewrite,
+    ) -> Result<(), StoreError> {
+        self.with_library_write(|db| db.revoke_strm_fact_rewrite_deletion_and_record_review(item))
     }
 }
 
@@ -71,7 +93,7 @@ impl LibraryConnection<'_> {
     ) -> Result<Vec<PendingStrmFactRewrite>, StoreError> {
         let mut stmt = self.library.prepare(
             "SELECT transition_id, media_id, file_id, target_revision,
-                    target_source_version, old_path, strm_path, created_at_ms
+                    target_source_version, old_path, strm_path, deletion_id, created_at_ms
              FROM pending_strm_fact_rewrites
              ORDER BY created_at_ms, transition_id
              LIMIT ?1",
@@ -92,7 +114,8 @@ impl LibraryConnection<'_> {
                 },
                 old_path: PathBuf::from(r.get::<_, String>(5)?),
                 strm_path: PathBuf::from(r.get::<_, String>(6)?),
-                created_at_ms: r.get(7)?,
+                deletion_id: r.get(7)?,
+                created_at_ms: r.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -101,13 +124,44 @@ impl LibraryConnection<'_> {
     pub fn complete_pending_strm_fact_rewrite(
         &self,
         transition_id: &str,
+        expected_target_version: &FileVersion,
+        expected_deletion_id: Option<&str>,
     ) -> Result<bool, StoreError> {
         let tx = crate::write_tx(self.library)?;
         let changed = tx.execute(
-            "DELETE FROM pending_strm_fact_rewrites WHERE transition_id = ?1",
-            [transition_id],
+            "DELETE FROM pending_strm_fact_rewrites
+             WHERE transition_id = ?1
+               AND target_revision = ?2
+               AND target_source_version = ?3
+               AND deletion_id IS ?4",
+            params![
+                transition_id,
+                expected_target_version.revision,
+                expected_target_version.source_version,
+                expected_deletion_id,
+            ],
         )?;
         tx.commit()?;
         Ok(changed > 0)
+    }
+
+    pub fn revoke_strm_fact_rewrite_deletion_and_record_review(
+        &self,
+        item: &PendingStrmFactRewrite,
+    ) -> Result<(), StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        if let Some(deletion_id) = item.deletion_id.as_deref() {
+            tx.execute(
+                "DELETE FROM pending_file_deletions WHERE deletion_id = ?1",
+                [deletion_id],
+            )?;
+        }
+        crate::path_registration_reviews::record_in_tx(
+            &tx,
+            &item.old_path.to_string_lossy(),
+            None,
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 }

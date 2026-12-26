@@ -1891,3 +1891,274 @@ async fn review_fcd_recovered_subscription_controls() {
         (expected_strm, expected_key, 88)
     );
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_70_active_publish() {
+    let fix = PresenceFixture::new();
+    let rel = "InFlight/Movie.mkv";
+    let (lib, fid, old, _, size) = seed_local_movie(&fix, rel, false);
+    let req = current_req(&fix, lib, rel, STRM_URL.into(), false, Some(size));
+    let state = fix.state.clone();
+    let dest = old.with_extension("strm");
+    let published = dest.clone();
+    let result = api::strm_transition::replace_with_strm_after_publish_for_test(
+        &fix.state,
+        req,
+        move || {
+            assert!(published.is_file());
+            assert_eq!(
+                state.store().list_pending_strm_transitions().unwrap().len(),
+                1
+            );
+            api::strm_transition::recover_pending_strm_transitions(&state).unwrap();
+        },
+    )
+    .await;
+    let row = fix.state.store().file_coverage_by_id(fid).unwrap().unwrap();
+    assert!(
+        result.is_ok() && dest.is_file() && row.file.path == dest,
+        "result={result:?}, dest_exists={}, ledger={:?}",
+        dest.exists(),
+        row.file.path
+    );
+    assert!(old.is_file());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_70_cancel_prepared() {
+    use std::time::Duration;
+    let fix = PresenceFixture::new();
+    let rel = "CancelledPrep/Movie.mkv";
+    let (lib, _, old, _, size) = seed_local_movie(&fix, rel, false);
+    let req = current_req(&fix, lib, rel, STRM_URL.into(), false, Some(size));
+    let private_files = || {
+        std::fs::read_dir(old.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
+            .collect::<Vec<_>>()
+    };
+    let mut request = Box::pin(replace_with_strm(&fix.state, req));
+    for _ in 0..50 {
+        assert!(futures_util::poll!(request.as_mut()).is_pending());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if !private_files().is_empty() {
+            break;
+        }
+    }
+    let before = private_files();
+    assert_eq!(before.len(), 1);
+    assert_eq!(std::fs::read(&before[0]).unwrap(), STRM_URL.as_bytes());
+    assert!(
+        fix.state
+            .store()
+            .list_pending_strm_transitions()
+            .unwrap()
+            .is_empty()
+    );
+    drop(request);
+    api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    for _ in 0..50 {
+        if private_files().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(old.is_file() && !old.with_extension("strm").exists());
+    assert!(
+        private_files().is_empty(),
+        "leftovers={:?}",
+        private_files()
+    );
+}
+
+#[tokio::test]
+async fn review_70_delete_before_rewrite() {
+    // Subscribe write failure retains pending_strm_fact_rewrites; retry updates path/path_key and keeps score.
+    let fix = PresenceFixture::new();
+    let (file_id, mkv_path, target) = committed_for_review(&fix);
+    let store = fix.state.store();
+    let cov = store.file_coverage_by_id(file_id).unwrap().unwrap();
+    let user_id = UserId::new();
+    store
+        .insert_user(&domain::User {
+            id: user_id,
+            login: format!("subc-{user_id}"),
+            enabled: true,
+            role: domain::UserRole::Member,
+        })
+        .unwrap();
+    let sub_db = Connection::open(store.data_dir().join("subscribe.db")).unwrap();
+    sub_db
+        .execute(
+            "INSERT INTO subscribes(id, user_id, media_id, coverage_kind, fetch_mode, filter_id, created_at, updated_at, jobs_sync_generation, lifecycle_epoch)
+             VALUES ('sub-c', ?1, ?2, 'work', 'auto', 'default', 100, 100, 'gen-c', 1)",
+            params![user_id.to_string(), cov.file.media_id.to_string()],
+        )
+        .unwrap();
+    let mkv_str = mkv_path.to_string_lossy().into_owned();
+    let mkv_key = store.recorded_path_key(&mkv_str);
+    sub_db
+        .execute(
+            "INSERT INTO subscribe_facts(subscribe_id, season, episode, score, path, path_key)
+             VALUES ('sub-c', -1, -1, 88, ?1, ?2)",
+            params![mkv_str, mkv_key],
+        )
+        .unwrap();
+    sub_db
+        .execute_batch(
+            "CREATE TRIGGER fail_fact_rewrite BEFORE UPDATE ON subscribe_facts
+             BEGIN SELECT RAISE(ABORT, 'subscribe busy'); END;",
+        )
+        .unwrap();
+    drop(sub_db);
+
+    assert!(api::strm_transition::recover_pending_strm_transitions(&fix.state).is_err());
+    assert_eq!(store.list_pending_strm_fact_rewrites(10).unwrap().len(), 1);
+    api::strm_transition::retry_queued_deletions_for_test(&fix.state).unwrap();
+    assert!(target.is_file());
+    let current = store
+        .resolve_strm_transition_target(cov.file.library_id, None, "RecoverStaged/Movie.strm")
+        .unwrap();
+    assert_eq!(current.file.file_id, file_id);
+    let scope = store::library_write::WriteScope {
+        library_id: cov.file.library_id,
+        config_revision: current.config_revision,
+    };
+    std::fs::write(&target, b"https://example.invalid/new-playback-location").unwrap();
+    let obs = library::observe_source(&target).unwrap();
+    let new_version = store
+        .replace_file_source(&scope, file_id, &current.file.version, &obs, 5000)
+        .unwrap();
+    assert_ne!(new_version, current.file.version);
+    let db = Connection::open(store.data_dir().join("subscribe.db")).unwrap();
+    db.execute_batch("DROP TRIGGER fail_fact_rewrite").unwrap();
+    api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    let remaining = store.list_pending_strm_fact_rewrites(10).unwrap().len();
+    let stale: i64 = db
+        .query_row(
+            "SELECT count(*) FROM subscribe_facts WHERE subscribe_id='sub-c' AND path=?1",
+            [&mkv_str],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        mkv_path.exists() || stale == 0 || remaining > 0,
+        "old missing, stale={stale}, pending rewrites={remaining}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_70_strm_controls() {
+    // 1. Periodic recovery during committed-before-confirmed window skips active foreground transition.
+    let fix = PresenceFixture::new();
+    let rel = "CommittedActive/Movie.mkv";
+    let (lib, fid, old, _, size) = seed_local_movie(&fix, rel, true);
+    let req = current_req(&fix, lib, rel, STRM_URL.into(), false, Some(size));
+    let state = fix.state.clone();
+    let dest = old.with_extension("strm");
+    let out =
+        api::strm_transition::replace_with_strm_after_commit_for_test(&fix.state, req, move || {
+            let pending = state.store().list_pending_strm_transitions().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(
+                pending[0].phase,
+                store::library_write::PendingStrmPhase::Committed
+            );
+            api::strm_transition::recover_pending_strm_transitions(&state).unwrap();
+            assert_eq!(
+                state.store().list_pending_strm_transitions().unwrap().len(),
+                1
+            );
+        })
+        .await;
+    assert!(out.is_ok(), "{out:?}");
+    let row = fix.state.store().file_coverage_by_id(fid).unwrap().unwrap();
+    assert_eq!(row.file.path, dest);
+    assert!(
+        fix.state
+            .store()
+            .list_pending_strm_transitions()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Subscribe transient failure protects old MKV without burning deletion attempts;
+    //    after clearing trigger and draining, fact updates preserving score and MKV deletes.
+    let fix2 = PresenceFixture::new();
+    let (fid2, mkv2, target2) = committed_for_review(&fix2);
+    let s2 = fix2.state.store();
+    let cov2 = s2.file_coverage_by_id(fid2).unwrap().unwrap();
+    let uid2 = UserId::new();
+    s2.insert_user(&domain::User {
+        id: uid2,
+        login: format!("r70-{uid2}"),
+        enabled: true,
+        role: domain::UserRole::Member,
+    })
+    .unwrap();
+    let mkv2_str = mkv2.to_string_lossy().into_owned();
+    let mkv2_key = s2.recorded_path_key(&mkv2_str);
+    let sub_db = Connection::open(s2.data_dir().join("subscribe.db")).unwrap();
+    sub_db
+        .execute(
+            "INSERT INTO subscribes(id, user_id, media_id, coverage_kind, fetch_mode, filter_id, created_at, updated_at, jobs_sync_generation, lifecycle_epoch)
+             VALUES ('sub-r70', ?1, ?2, 'work', 'auto', 'default', 100, 100, 'gen-r', 1)",
+            params![uid2.to_string(), cov2.file.media_id.to_string()],
+        )
+        .unwrap();
+    sub_db
+        .execute(
+            "INSERT INTO subscribe_facts(subscribe_id, season, episode, score, path, path_key)
+             VALUES ('sub-r70', -1, -1, 88, ?1, ?2)",
+            params![mkv2_str, mkv2_key],
+        )
+        .unwrap();
+    sub_db
+        .execute_batch(
+            "CREATE TRIGGER fail_r70 BEFORE UPDATE ON subscribe_facts
+             BEGIN SELECT RAISE(ABORT, 'subscribe busy'); END;",
+        )
+        .unwrap();
+    drop(sub_db);
+    assert!(api::strm_transition::recover_pending_strm_transitions(&fix2.state).is_err());
+    api::strm_transition::retry_queued_deletions_for_test(&fix2.state).unwrap();
+    assert!(
+        mkv2.exists(),
+        "old MKV must stay protected while fact rewrite is pending"
+    );
+    let lib_db = Connection::open(s2.data_dir().join("library.db")).unwrap();
+    let attempts: i64 = lib_db
+        .query_row(
+            "SELECT attempts FROM pending_file_deletions WHERE path = ?1",
+            [&mkv2_str],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        attempts, 0,
+        "waiting for rewrite must not burn deletion attempts"
+    );
+    drop(lib_db);
+    let sub_db = Connection::open(s2.data_dir().join("subscribe.db")).unwrap();
+    sub_db.execute_batch("DROP TRIGGER fail_r70").unwrap();
+    drop(sub_db);
+    assert_eq!(
+        api::strm_transition::drain_strm_fact_rewrites(&fix2.state).unwrap(),
+        1
+    );
+    api::strm_transition::retry_queued_deletions_for_test(&fix2.state).unwrap();
+    assert!(
+        !mkv2.exists(),
+        "old MKV should delete once fact rewrite completes"
+    );
+    let sub_db = Connection::open(s2.data_dir().join("subscribe.db")).unwrap();
+    let (p, sc): (String, i64) = sub_db
+        .query_row(
+            "SELECT path, score FROM subscribe_facts WHERE subscribe_id = 'sub-r70'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((p, sc), (target2.to_string_lossy().into_owned(), 88));
+}

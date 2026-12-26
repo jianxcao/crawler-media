@@ -84,6 +84,7 @@ pub struct ApiState {
     /// Library 封面渲染与版本化发布（生产默认真实渲染器，测试可注入）。
     pub(crate) cover_service: Arc<crate::library_cover_service::LibraryCoverService>,
     pub(crate) library_work: Arc<crate::library_lifecycle::LibraryWorkRegistry>,
+    pub(crate) strm_transitions: Arc<crate::strm_transition::TransitionOwners>,
     pub jobs: Arc<crate::JobsWriter>,
     pub(crate) jobs_readers: Arc<store::ReaderPool>,
     /// 后台 job_loop 控制（停止意图与正在运行的 blocking worker 跟踪）。

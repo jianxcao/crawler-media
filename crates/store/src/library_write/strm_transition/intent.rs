@@ -215,6 +215,13 @@ impl Store {
     pub fn list_pending_strm_transitions(&self) -> Result<Vec<PendingStrmTransition>, StoreError> {
         self.with_library_read(|db| db.list_pending_strm_transitions())
     }
+
+    pub fn read_pending_transition(
+        &self,
+        transition_id: &str,
+    ) -> Result<Option<PendingStrmTransition>, StoreError> {
+        self.with_library_read(|db| db.read_pending_transition(transition_id))
+    }
 }
 
 impl LibraryConnection<'_> {
@@ -401,19 +408,23 @@ impl LibraryConnection<'_> {
             revision: committed_rev,
             source_version: pending.strm_source_version.clone(),
         };
-        let deferred_local_deletion = if enqueue_local_deletion && pending.delete_local {
-            let target = pending.deferred_local_deletion(version.clone());
-            enqueue_deferred_strm_local_deletion_in_tx(
-                &tx,
-                pending.library_id,
-                pending.file_id,
-                &target,
-                &version,
-            )?;
-            active_local_playback_in_tx(&tx, pending.file_id)?
-        } else {
-            false
-        };
+        let (deferred_local_deletion, deletion_id) =
+            if enqueue_local_deletion && pending.delete_local {
+                let target = pending.deferred_local_deletion(version.clone());
+                let deletion_id = enqueue_deferred_strm_local_deletion_in_tx(
+                    &tx,
+                    pending.library_id,
+                    pending.file_id,
+                    &target,
+                    &version,
+                )?;
+                (
+                    active_local_playback_in_tx(&tx, pending.file_id)?,
+                    Some(deletion_id),
+                )
+            } else {
+                (false, None)
+            };
         let old_path_str = pending.old_path.to_string_lossy();
         let strm_path_str = pending.strm_path.to_string_lossy();
         if review_old_path {
@@ -427,6 +438,7 @@ impl LibraryConnection<'_> {
             &version,
             &old_path_str,
             &strm_path_str,
+            deletion_id.as_deref(),
             pending.created_at_ms,
         )?;
         tx.execute(
@@ -562,5 +574,12 @@ impl LibraryConnection<'_> {
         ))?;
         let rows = stmt.query_map([], map_pending)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn read_pending_transition(
+        &self,
+        transition_id: &str,
+    ) -> Result<Option<PendingStrmTransition>, StoreError> {
+        load_pending(self.library, transition_id)
     }
 }

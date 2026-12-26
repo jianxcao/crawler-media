@@ -283,39 +283,21 @@ fn evaluate_cancel_requested_staged_op(
             }
         }
         "upgrade" | "rollback" => {
-            if let Some(mut plugin) = state.store.get_plugin(&intent.target_plugin_id)? {
-                if plugin.lifecycle == PluginLifecycle::Draining
-                    && plugin.active_operation_id == Some(op.operation_id)
-                {
-                    if drain_plugin_sync_mode(
-                        &state.plugins,
-                        state,
-                        &plugin.plugin_id,
-                        op.operation_id,
-                        &plugin,
-                        Some("cancel-requested"),
-                        foreground,
-                    )
-                    .is_ok()
-                    {
-                        let _ = super::registry_sync::sync_registry_snapshot(state, true);
-                    }
-                    if let Some(refreshed) = state.store.get_plugin(&plugin.plugin_id)? {
-                        plugin = refreshed;
-                    }
-                }
-                if intent.state_policy.as_deref() != Some("reset")
-                    && intent.package_hash.as_deref() == Some(plugin.package_hash.as_str())
-                    && matches!(
-                        plugin.lifecycle,
-                        PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
-                    )
-                {
-                    res.evict_cache_id = Some(plugin.plugin_id.clone());
-                    res.sync_registry = true;
-                    res.plugin_to_seed = Some(plugin);
-                    res.outcome = PluginReconciliationOutcome::Succeeded;
-                }
+            if let Some(plugin) = state.store.get_plugin(&intent.target_plugin_id)?
+                && plugin.lifecycle == PluginLifecycle::Draining
+                && plugin.active_operation_id == Some(op.operation_id)
+                && drain_plugin_sync_mode(
+                    &state.plugins,
+                    state,
+                    &plugin.plugin_id,
+                    op.operation_id,
+                    &plugin,
+                    Some("cancel-requested"),
+                    foreground,
+                )
+                .is_ok()
+            {
+                let _ = super::registry_sync::sync_registry_snapshot(state, true);
             }
         }
         "uninstall" => match state.store.get_plugin(&intent.target_plugin_id)? {
@@ -649,18 +631,6 @@ fn recover_staged_upgrade_or_rollback(
     if state
         .store
         .has_pending_private_purge(claim.operation_id())?
-    {
-        return super::uninstall_purge::finalize_recovered_switch_purge(
-            state, claim, &plugin, now, foreground, resume_ctx,
-        );
-    }
-    if intent.state_policy.as_deref() != Some("reset")
-        && let Some(target_hash) = &intent.package_hash
-        && &plugin.package_hash == target_hash
-        && matches!(
-            plugin.lifecycle,
-            PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
-        )
     {
         return super::uninstall_purge::finalize_recovered_switch_purge(
             state, claim, &plugin, now, foreground, resume_ctx,

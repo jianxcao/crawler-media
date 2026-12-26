@@ -5,13 +5,17 @@
 //! file when idle) runs strictly outside database locks.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use domain::{FileVersion, LedgerId, LibraryId};
 use store::library_write::RegisterPendingStrmTransition;
 
+mod ownership;
 mod recovery;
 mod staged_file;
 
+pub(crate) use ownership::TransitionOwners;
 use recovery::{LocalSourceState, inspect_local_source, settle_committed_transition};
 pub use recovery::{drain_strm_fact_rewrites, recover_pending_strm_transitions};
 use staged_file::{
@@ -65,38 +69,60 @@ pub enum ReplaceWithStrmError {
 }
 
 struct TempStrmGuard {
+    transition_id: String,
     temp_path: PathBuf,
     staged: StagedStrm,
-    armed: bool,
+    disarmed: Arc<AtomicBool>,
 }
 
 impl TempStrmGuard {
     fn new(prepared: &PreparedStrm) -> Self {
         Self {
+            transition_id: prepared.transition_id.clone(),
             temp_path: prepared.temp_path.clone(),
             staged: prepared.as_staged(),
-            armed: true,
+            disarmed: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn disarm(&mut self) {
-        self.armed = false;
+    fn disarm_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.disarmed)
+    }
+
+    fn disarm(&self) {
+        self.disarmed.store(true, Ordering::Release);
     }
 }
 
 impl Drop for TempStrmGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        if self.disarmed.load(Ordering::Acquire) {
             return;
         }
+        let transition_id = self.transition_id.clone();
         let temp_path = self.temp_path.clone();
         let staged = self.staged.clone();
+        let cleanup = move || {
+            if let Err(err) = cleanup_owned_temp(&temp_path, &staged) {
+                let error_kind = match err {
+                    ReplaceWithStrmError::Io(_) => "io",
+                    ReplaceWithStrmError::Busy(_) => "busy",
+                    ReplaceWithStrmError::Conflict(_) => "conflict",
+                    ReplaceWithStrmError::Invalid(_) => "invalid",
+                    ReplaceWithStrmError::NotFound(_) => "not_found",
+                };
+                tracing::warn!(
+                    transition_id = %transition_id,
+                    path = %temp_path.display(),
+                    error_kind,
+                    "清理未登记 STRM 临时文件失败"
+                );
+            }
+        };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || {
-                let _ = cleanup_owned_temp(&temp_path, &staged);
-            });
+            handle.spawn_blocking(cleanup);
         } else {
-            let _ = cleanup_owned_temp(&temp_path, &staged);
+            cleanup();
         }
     }
 }
@@ -203,7 +229,7 @@ fn prepare_disk_temp(
     expected_version: &FileVersion,
     expected_size_bytes: Option<u64>,
     claim_keys: &[String],
-) -> Result<(LocalFileIdentity, PreparedStrm), ReplaceWithStrmError> {
+) -> Result<(LocalFileIdentity, PreparedStrm, TempStrmGuard), ReplaceWithStrmError> {
     let mut keys = claim_keys.to_vec();
     keys.sort();
     keys.dedup();
@@ -211,18 +237,22 @@ fn prepare_disk_temp(
 
     let local_id = verified_local_source(old_path, expected_version, expected_size_bytes)?;
     let prepared = prepare_temp_strm(transition_id, strm_path, strm_url)?;
-    if let Err(err) = verified_local_source(old_path, expected_version, expected_size_bytes) {
-        let _ = cleanup_owned_temp(&prepared.temp_path, &prepared.as_staged());
-        return Err(err);
-    }
-    Ok((local_id, prepared))
+    let guard = TempStrmGuard::new(&prepared);
+    verified_local_source(old_path, expected_version, expected_size_bytes)?;
+    Ok((local_id, prepared, guard))
+}
+
+#[derive(Default)]
+struct TransitionHooks {
+    after_publish: Option<Box<dyn FnOnce() + Send>>,
+    after_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
 pub async fn replace_with_strm(
     state: &ApiState,
     req: ReplaceWithStrmRequest,
 ) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
-    replace_with_strm_inner(state, req, None).await
+    replace_with_strm_inner(state, req, TransitionHooks::default()).await
 }
 
 /// Test seam to synchronize right after exclusive publish and before the commit write.
@@ -232,13 +262,39 @@ pub async fn replace_with_strm_after_publish_for_test(
     req: ReplaceWithStrmRequest,
     before_commit: impl FnOnce() + Send + 'static,
 ) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
-    replace_with_strm_inner(state, req, Some(Box::new(before_commit))).await
+    replace_with_strm_inner(
+        state,
+        req,
+        TransitionHooks {
+            after_publish: Some(Box::new(before_commit)),
+            after_commit: None,
+        },
+    )
+    .await
+}
+
+/// Test seam to synchronize right after commit and before confirmation.
+#[doc(hidden)]
+pub async fn replace_with_strm_after_commit_for_test(
+    state: &ApiState,
+    req: ReplaceWithStrmRequest,
+    before_confirm: impl FnOnce() + Send + 'static,
+) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
+    replace_with_strm_inner(
+        state,
+        req,
+        TransitionHooks {
+            after_publish: None,
+            after_commit: Some(Box::new(before_confirm)),
+        },
+    )
+    .await
 }
 
 async fn replace_with_strm_inner(
     state: &ApiState,
     req: ReplaceWithStrmRequest,
-    before_commit: Option<Box<dyn FnOnce() + Send>>,
+    hooks: TransitionHooks,
 ) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
     validate_strm_url(&req.strm_url)?;
     let _lease = state
@@ -264,7 +320,7 @@ async fn replace_with_strm_inner(
     let transition_id = uuid::Uuid::new_v4().to_string();
     let old_path = lookup.file.path.clone();
     let strm_path = old_path.with_extension("strm");
-    let (local_id, prepared) = stage_temp_on_disk(
+    let (local_id, prepared, temp_guard) = stage_temp_on_disk(
         state,
         &transition_id,
         &old_path,
@@ -284,8 +340,9 @@ async fn replace_with_strm_inner(
         &local_id,
         &strm_path,
         &prepared,
+        temp_guard,
         req.expected_size_bytes,
-        before_commit,
+        hooks,
     )
     .await?;
 
@@ -390,7 +447,7 @@ async fn stage_temp_on_disk(
     strm_url: &str,
     expected_version: &FileVersion,
     expected_size: Option<u64>,
-) -> Result<(LocalFileIdentity, PreparedStrm), ReplaceWithStrmError> {
+) -> Result<(LocalFileIdentity, PreparedStrm, TempStrmGuard), ReplaceWithStrmError> {
     let claim_keys = vec![
         state.store.recorded_path_key(&old_path.to_string_lossy()),
         state.store.recorded_path_key(&strm_path.to_string_lossy()),
@@ -413,17 +470,6 @@ async fn stage_temp_on_disk(
     })
     .await
     .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?
-}
-
-async fn cleanup_staged_and_temp(state: &ApiState, prepared: &PreparedStrm) {
-    let store_rb = state.store.clone();
-    let staged_rb = prepared.as_staged();
-    let tmp_rb = prepared.temp_path.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = cleanup_owned_temp(&tmp_rb, &staged_rb);
-        let _ = rollback_if_owned(&store_rb, &staged_rb);
-    })
-    .await;
 }
 
 fn map_write_err(err: axum::response::Response) -> ReplaceWithStrmError {
@@ -461,10 +507,43 @@ fn build_register_pending_strm(
     }
 }
 
-async fn abort_and_cleanup(state: &ApiState, transition_id: &str, prepared: &PreparedStrm) {
+async fn abort_and_cleanup(
+    state: &ApiState,
+    transition_id: &str,
+    prepared: &PreparedStrm,
+    lease: ownership::TransitionLease,
+) {
+    let store_rb = state.store.clone();
+    let staged_rb = prepared.as_staged();
+    let tmp_rb = prepared.temp_path.clone();
+    let rb_lease = lease.clone();
+    let retryable = tokio::task::spawn_blocking(move || {
+        let _lease = rb_lease;
+        let tmp_res = cleanup_owned_temp(&tmp_rb, &staged_rb);
+        let dst_res = rollback_if_owned(&store_rb, &staged_rb);
+        matches!(
+            &tmp_res,
+            Err(ReplaceWithStrmError::Io(_) | ReplaceWithStrmError::Busy(_))
+        ) || matches!(
+            &dst_res,
+            Err(ReplaceWithStrmError::Io(_) | ReplaceWithStrmError::Busy(_))
+        )
+    })
+    .await
+    .unwrap_or(true);
+    if retryable {
+        tracing::warn!(
+            transition_id,
+            "STRM 前台撤回清理遇暂时错误，保留 staged 意图待恢复重试"
+        );
+        return;
+    }
     let tid = transition_id.to_string();
-    let _ = store_write(state, move |store| store.abort_staged_strm_transition(&tid)).await;
-    cleanup_staged_and_temp(state, prepared).await;
+    let _ = store_write(state, move |store| {
+        let _lease = lease;
+        store.abort_staged_strm_transition(&tid)
+    })
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -477,10 +556,18 @@ async fn execute_registered_transition(
     local_id: &LocalFileIdentity,
     strm_path: &Path,
     prepared: &PreparedStrm,
+    temp_guard: TempStrmGuard,
     expected_size: Option<u64>,
-    before_commit: Option<Box<dyn FnOnce() + Send>>,
+    hooks: TransitionHooks,
 ) -> Result<store::library_write::StrmTransitionResult, ReplaceWithStrmError> {
-    let mut temp_guard = TempStrmGuard::new(prepared);
+    let lease = state
+        .strm_transitions
+        .try_acquire(&transition_id)
+        .ok_or_else(|| {
+            ReplaceWithStrmError::Conflict(format!(
+                "strm transition {transition_id} already active"
+            ))
+        })?;
     let reg = build_register_pending_strm(
         transition_id.clone(),
         delete_local,
@@ -489,29 +576,30 @@ async fn execute_registered_transition(
         strm_path,
         prepared,
     );
+    let reg_disarm = temp_guard.disarm_handle();
+    let reg_lease = lease.clone();
     let reg_res = store_write(state, move |store| {
-        store.register_pending_strm_transition(&reg)
+        let _lease = reg_lease;
+        let res = store.register_pending_strm_transition(&reg);
+        if res.is_ok() {
+            reg_disarm.store(true, Ordering::Release);
+        }
+        res
     })
     .await;
     match reg_res {
         Ok(Ok(())) => temp_guard.disarm(),
-        Ok(Err(err)) => {
-            cleanup_staged_and_temp(state, prepared).await;
-            temp_guard.disarm();
-            return Err(map_store_error(err));
-        }
-        Err(err) => {
-            cleanup_staged_and_temp(state, prepared).await;
-            temp_guard.disarm();
-            return Err(map_write_err(err));
-        }
+        Ok(Err(err)) => return Err(map_store_error(err)),
+        Err(err) => return Err(map_write_err(err)),
     }
 
     let pub_prepared = prepared.clone();
     let pub_dest = strm_path.to_path_buf();
     let pub_old = old_path.to_path_buf();
     let pub_ver = lookup.file.version.clone();
+    let pub_lease = lease.clone();
     let pub_res = tokio::task::spawn_blocking(move || {
+        let _lease = pub_lease;
         publish_prepared(&pub_prepared, &pub_dest)?;
         verify_staged_target(&pub_prepared.as_staged(), &pub_dest)?;
         verified_local_source(&pub_old, &pub_ver, expected_size)?;
@@ -520,29 +608,35 @@ async fn execute_registered_transition(
     .await
     .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?;
     if let Err(err) = pub_res {
-        abort_and_cleanup(state, &transition_id, prepared).await;
+        abort_and_cleanup(state, &transition_id, prepared, lease).await;
         return Err(err);
     }
 
-    if let Some(hook) = before_commit {
+    if let Some(hook) = hooks.after_publish {
         hook();
     }
 
     let tid = transition_id.clone();
+    let commit_lease = lease.clone();
     let commit_res = store_write(state, move |store| {
+        let _lease = commit_lease;
         store.commit_pending_strm_transition(&tid)
     })
     .await;
     match commit_res {
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
-            abort_and_cleanup(state, &transition_id, prepared).await;
+            abort_and_cleanup(state, &transition_id, prepared, lease).await;
             return Err(map_store_error(err));
         }
         Err(err) => {
-            abort_and_cleanup(state, &transition_id, prepared).await;
+            abort_and_cleanup(state, &transition_id, prepared, lease).await;
             return Err(map_write_err(err));
         }
+    }
+
+    if let Some(hook) = hooks.after_commit {
+        hook();
     }
 
     let settle_state = state.clone();
@@ -553,6 +647,7 @@ async fn execute_registered_transition(
     let settle_strm = strm_path.to_path_buf();
     let settle_staged = prepared.as_staged();
     tokio::task::spawn_blocking(move || {
+        let _lease = lease;
         settle_committed_transition(
             &settle_state,
             true,

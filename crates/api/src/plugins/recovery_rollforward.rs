@@ -223,6 +223,8 @@ pub(super) fn try_roll_forward_preserve_upgrade(
         let result = serde_json::json!({
             "plugin_id": switched.plugin_id,
             "package_hash": target_hash,
+            "generation": switched.generation,
+            "plugin_generation": switched.generation,
             "recovered": true,
         });
         app.complete_staged_plugin_operation(

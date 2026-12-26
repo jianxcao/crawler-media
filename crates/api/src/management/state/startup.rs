@@ -354,6 +354,7 @@ fn build_api_state_struct<F: Fetcher + 'static>(inputs: ApiStateInputs<F>) -> Ap
         cover_service: Arc::new(crate::library_cover_service::LibraryCoverService::local()),
         scan_coordinator: Arc::new(crate::scan_operations::ScanCoordinator::new()),
         library_work: inputs.library_work,
+        strm_transitions: Arc::new(crate::strm_transition::TransitionOwners::new()),
         jobs: inputs.jobs,
         jobs_readers: inputs.jobs_readers,
         job_loop_control: Arc::new(crate::job_loop::JobLoopControl::new()),
