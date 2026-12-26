@@ -86,7 +86,8 @@ impl crate::LibraryConnection<'_> {
             tx.execute(
                 "UPDATE library_files SET file_revision = ?1, source_version = ?2,
                     size_bytes = COALESCE(?3, size_bytes), mtime_ns = COALESCE(?4, mtime_ns),
-                    created_ns = COALESCE(?5, created_ns), source_digest = ?6, stat_known = 1
+                    created_ns = COALESCE(?5, created_ns), source_digest = ?6, stat_known = 1,
+                    strm_from_revision = NULL, strm_from_source_version = NULL
                  WHERE file_id = ?7",
                 params![
                     new_revision,

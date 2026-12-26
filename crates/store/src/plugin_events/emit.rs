@@ -124,6 +124,8 @@ pub fn emit_outbox_event_in_tx(
         &input.entity_id,
         input.entity_sequence,
     )?;
+    let payload_json =
+        normalize_transfer_completed_payload(tx, &input.event_kind, &input.payload_json)?;
     let res = tx.execute(
         "INSERT INTO plugin_event_outbox(
             event_id, schema_version, event_domain, event_kind,
@@ -146,7 +148,7 @@ pub fn emit_outbox_event_in_tx(
             input.subscribe_id,
             input.library_id,
             input.handles_json,
-            input.payload_json,
+            payload_json,
             input.occurred_at,
             input.created_at,
         ],
@@ -158,6 +160,50 @@ pub fn emit_outbox_event_in_tx(
         return Err(err.into());
     }
     fetch_outbox_event(tx, &input.event_id)?.ok_or_else(|| PluginError::NotFound.into())
+}
+
+fn normalize_transfer_completed_payload(
+    tx: &Connection,
+    event_kind: &str,
+    payload_json: &str,
+) -> Result<String, StoreError> {
+    if event_kind != "transfer.completed" {
+        return Ok(payload_json.to_string());
+    }
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return Ok(payload_json.to_string());
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return Ok(payload_json.to_string());
+    };
+    let Some(file_id) = obj
+        .get("file_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(payload_json.to_string());
+    };
+    // Re-read authoritative identity from `library_files` in the same publish tx.
+    let row: Option<(String, i64, String)> = tx
+        .query_row(
+            "SELECT root_id, file_revision, source_version FROM library_files WHERE file_id = ?1",
+            [&file_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((root_id, file_revision, source_version)) = row {
+        obj.insert("root_id".into(), serde_json::Value::String(root_id));
+        obj.insert(
+            "file_revision".into(),
+            serde_json::Value::Number(file_revision.into()),
+        );
+        obj.insert(
+            "source_version".into(),
+            serde_json::Value::String(source_version),
+        );
+    }
+    serde_json::to_string(&val).map_err(Into::into)
 }
 
 fn insert_delivery_seed(

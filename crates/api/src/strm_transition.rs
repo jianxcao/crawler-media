@@ -22,6 +22,8 @@ pub struct ReplaceWithStrmRequest {
     pub library_id: LibraryId,
     pub root_id: Option<String>,
     pub relative_path: String,
+    pub expected_file_id: LedgerId,
+    pub expected_version: FileVersion,
     pub strm_url: String,
     pub delete_local: bool,
     pub expected_size_bytes: Option<u64>,
@@ -206,7 +208,18 @@ pub async fn replace_with_strm(
 
     let lookup = load_transition_lookup(state, &req).await?;
     if lookup.is_strm {
-        return check_duplicate_strm(&lookup, &req.strm_url).await;
+        return check_duplicate_strm(&lookup, &req).await;
+    }
+    if lookup.file.file_id != req.expected_file_id || lookup.file.version != req.expected_version {
+        return Err(ReplaceWithStrmError::Conflict(format!(
+            "source file identity/version mismatch: expected {} r{}v{}, got {} r{}v{}",
+            req.expected_file_id,
+            req.expected_version.revision,
+            req.expected_version.source_version,
+            lookup.file.file_id,
+            lookup.file.version.revision,
+            lookup.file.version.source_version,
+        )));
     }
 
     let old_path = lookup.file.path.clone();
@@ -283,15 +296,24 @@ async fn load_transition_lookup(
 
 async fn check_duplicate_strm(
     lookup: &store::library_write::StrmTransitionLookup,
-    strm_url: &str,
+    req: &ReplaceWithStrmRequest,
 ) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
+    if lookup.file.file_id != req.expected_file_id
+        || lookup.strm_from_revision != Some(req.expected_version.revision)
+        || lookup.strm_from_source_version.as_deref()
+            != Some(req.expected_version.source_version.as_str())
+    {
+        return Err(ReplaceWithStrmError::Conflict(
+            "target .strm does not match expected source file identity/version".into(),
+        ));
+    }
     let existing_path = lookup.file.path.clone();
     let existing_url = tokio::task::spawn_blocking(move || library::read_strm_url(&existing_path))
         .await
         .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?;
     if existing_url
         .as_deref()
-        .is_some_and(|u| library::strm_urls_equivalent(u, strm_url))
+        .is_some_and(|u| library::strm_urls_equivalent(u, &req.strm_url))
     {
         return Ok(ReplaceWithStrmOutcome::Duplicate {
             file_id: lookup.file.file_id,

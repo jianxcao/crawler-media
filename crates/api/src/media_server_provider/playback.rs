@@ -102,10 +102,27 @@ pub(super) fn report_event(
     let target = match resolve_target(provider, user_id, id, source)? {
         Some(target) => target,
         None => {
-            let Some(session_id) = identity.play_session_id.as_deref() else {
+            let active_sid = match identity.play_session_id.as_deref() {
+                Some(sid) => Some(sid.to_string()),
+                None if matches!(event, PlaybackEvent::Progress | PlaybackEvent::Stopped) => {
+                    if provider.is_device_revoked_sync(user_id, &client.device_id)? {
+                        return Ok(());
+                    }
+                    provider
+                        .state
+                        .store
+                        .get_session(user_id, &client.device_id)
+                        .map_err(|e| e.to_string())?
+                        .and_then(|s| s.play_session_id)
+                }
+                None => None,
+            };
+            let Some(session_id) = active_sid.as_deref() else {
                 return Ok(());
             };
-            if provider.is_device_revoked_sync(user_id, &client.device_id)? {
+            if identity.play_session_id.is_some()
+                && provider.is_device_revoked_sync(user_id, &client.device_id)?
+            {
                 return Ok(());
             }
             let Some(entry) = provider.resolve_active_strm_local_entry(

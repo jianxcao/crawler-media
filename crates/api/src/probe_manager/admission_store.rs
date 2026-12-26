@@ -45,6 +45,7 @@ pub(super) struct AdmissionGuards<'a> {
     pub retry_lease: Option<RetryLeaseGuard<'a>>,
     pub reconciled_target: Option<&'a store::ProbeRetryTarget>,
     pub retry_disposition: RetryDisposition,
+    pub covered_evidence: Option<&'a store::CoveredStageEvidence>,
     pub retry_failure_reason: Option<&'a str>,
     pub capture_retry_guard: Option<CaptureRetryGuard<'a>>,
     pub scan_fingerprint_obligation: Option<&'a store::ScanProbeObligation>,
@@ -69,6 +70,7 @@ struct SingleUnitTxSpec<'a> {
     retry_lease: Option<RetryLeaseGuard<'a>>,
     reconciled_target: Option<&'a store::ProbeRetryTarget>,
     retry_disposition: RetryDisposition,
+    covered_evidence: Option<&'a store::CoveredStageEvidence>,
     retry_failure_reason: Option<&'a str>,
     selected_audio_index: Option<u32>,
     now_ms: i64,
@@ -159,6 +161,7 @@ impl ProbeManager {
             let retry_lease = guards.retry_lease;
             let reconciled_target = guards.reconciled_target;
             let retry_disposition = guards.retry_disposition;
+            let covered_evidence = guards.covered_evidence;
             let retry_failure_reason = guards.retry_failure_reason;
             let selected_audio_index = guards.selected_audio_index;
             if let Some(rejected) = self.check_admission_writer_guards(
@@ -192,6 +195,7 @@ impl ProbeManager {
                         retry_lease,
                         reconciled_target,
                         retry_disposition,
+                        covered_evidence,
                         retry_failure_reason,
                         selected_audio_index,
                         now_ms,
@@ -508,6 +512,13 @@ fn apply_retry_disposition_tx(
             let Some(lease) = args.retry_lease else {
                 return Err(SingleTxErr::Rejected);
             };
+            if let Some(evidence) = args.covered_evidence
+                && !store
+                    .covered_evidence_still_current(&lease.key.ledger_id, evidence)
+                    .map_err(SingleTxErr::Store)?
+            {
+                return Err(SingleTxErr::Rejected);
+            }
             if !store
                 .finish_due_probe_stage_claim(
                     lease.key,

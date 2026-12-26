@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use tokio::process::{Child, Command};
 
+use super::super::directory_lease::try_claim_directory;
 use super::super::env::build_child_env;
 use super::super::log_pipe::spawn_log_pipe;
 use super::super::uds_client::check_health;
@@ -99,24 +100,93 @@ async fn wait_for_lease_loss(lost: &Option<Arc<tokio::sync::Notify>>) {
     }
 }
 
+fn is_fatal_preflight_error(err: &ProcessError) -> bool {
+    matches!(
+        err,
+        ProcessError::BinaryDigestMismatch { .. }
+            | ProcessError::BinaryMissing(_)
+            | ProcessError::TrustRequired(_)
+            | ProcessError::ReadOnlyInstance
+            | ProcessError::NotRunning(_)
+    )
+}
+
 pub(super) async fn supervise_loop(managed: Arc<ManagedProcess>) -> Result<(), String> {
     let mut crash_times: VecDeque<Instant> = VecDeque::new();
     let mut backoff_idx: usize = 0;
 
     while !managed.stop.load(Ordering::SeqCst) && managed.owner.is_current() {
-        let Some(_dir_lock) = try_acquire_plugin_dir_lock(&managed.spec.plugin_data_dir) else {
+        let dir_lock =
+            match try_claim_directory(&managed.spec.host_data_dir, &managed.spec.plugin_id) {
+                Ok(Some(lease)) => lease,
+                Ok(None) => {
+                    managed.set_status(|s| {
+                        s.state = ProcessPluginState::Backoff;
+                        s.last_error = Some("plugin data dir locked by another instance".into());
+                    });
+                    let lost = managed.owner.lost_notify();
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {},
+                        _ = managed.restart_notify.notified() => {},
+                        _ = wait_for_lease_loss(&lost) => {},
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    managed.set_status(|s| {
+                        s.state = ProcessPluginState::Backoff;
+                        s.last_error = Some(err.to_string());
+                    });
+                    let lost = managed.owner.lost_notify();
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {},
+                        _ = managed.restart_notify.notified() => {},
+                        _ = wait_for_lease_loss(&lost) => {},
+                    }
+                    continue;
+                }
+            };
+        let _dir_lock = dir_lock;
+        if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
+            break;
+        }
+        let bin_path = managed.spec.binary_path.clone();
+        let expected_sha = managed.spec.binary_sha256.clone();
+        let data_dir = managed.spec.plugin_data_dir.clone();
+        let preflight = Arc::clone(&managed.preflight);
+        let preflight_res = tokio::task::spawn_blocking(move || {
+            verify_and_prepare_binary(&bin_path, &expected_sha)?;
+            preflight()?;
+            prepare_private_dir(&data_dir)?;
+            Ok::<(), ProcessError>(())
+        })
+        .await
+        .unwrap_or_else(|e| Err(ProcessError::Io(format!("preflight join failed: {e}"))));
+        if let Err(err) = preflight_res {
+            let fatal = is_fatal_preflight_error(&err);
             managed.set_status(|s| {
-                s.state = ProcessPluginState::Backoff;
-                s.last_error = Some("plugin data dir locked by another instance".into());
+                s.last_error = Some(err.to_string());
+                s.pid = None;
+                s.state = if fatal {
+                    ProcessPluginState::Degraded
+                } else {
+                    ProcessPluginState::Backoff
+                };
             });
-            let lost = managed.owner.lost_notify();
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {},
-                _ = managed.restart_notify.notified() => {},
-                _ = wait_for_lease_loss(&lost) => {},
+            managed.ready_notify.notify_waiters();
+            if fatal {
+                tracing::error!(
+                    plugin_id = %managed.spec.plugin_id,
+                    error = %err,
+                    "进程插件重启前校验失败，停止重试"
+                );
+                break;
+            }
+            if !record_crash_or_degrade(&managed, &mut crash_times, &mut backoff_idx).await {
+                break;
             }
             continue;
-        };
+        }
         if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
             break;
         }
@@ -236,26 +306,6 @@ pub(super) fn remove_socket_if_owned(managed: &ManagedProcess) {
     if current_file_identity(&managed.spec.socket_path) == Some(expected) {
         let _ = fs::remove_file(&managed.spec.socket_path);
     }
-}
-
-fn try_acquire_plugin_dir_lock(dir: &Path) -> Option<fs::File> {
-    let lock_path = dir.join(".process.lock");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_path)
-        .ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: `file` owns a valid open fd; LOCK_EX|LOCK_NB is non-blocking.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            return None;
-        }
-    }
-    Some(file)
 }
 
 async fn run_child_lifecycle(managed: &ManagedProcess, child: &mut Child) -> Option<i32> {

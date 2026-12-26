@@ -94,6 +94,8 @@ pub(super) fn resolve_scan_target_dir(root: &Path, candidate: &Path) -> RefreshT
 
 pub(super) async fn execute_path_based_refresh(
     state: &ApiState,
+    plugin_id: &str,
+    action_id: &str,
     grants: &[PluginGrant],
     paths: Vec<String>,
 ) -> Option<ActionDecision> {
@@ -212,22 +214,31 @@ pub(super) async fn execute_path_based_refresh(
     let first_lib = targets_by_lib[0].0.clone();
     let first_path = paths.first().cloned();
     let enqueue_state = state.clone();
+    let pid_enq = plugin_id.to_string();
+    let aid_enq = action_id.to_string();
     let enqueue_res = tokio::task::spawn_blocking(move || {
         for (lib_id, targets) in targets_by_lib {
-            if let Err(err) =
-                enqueue_state
-                    .scan_coordinator
-                    .enqueue(&enqueue_state, &lib_id, targets)
-            {
-                return Err((lib_id, err));
+            match enqueue_state.scan_coordinator.enqueue_plugin_refresh_once(
+                &enqueue_state,
+                &pid_enq,
+                &aid_enq,
+                &lib_id,
+                targets,
+            ) {
+                Ok(store::PluginScanAcceptanceResult::Accepted(_))
+                | Ok(store::PluginScanAcceptanceResult::Replayed(_)) => {}
+                Ok(store::PluginScanAcceptanceResult::Conflict) => {
+                    return Ok(Some((lib_id, "conflicting library_refresh replay targets")));
+                }
+                Err(err) => return Err((lib_id, err)),
             }
         }
-        Ok(())
+        Ok(None)
     })
     .await;
 
     match enqueue_res {
-        Ok(Ok(())) => Some(ActionDecision {
+        Ok(Ok(None)) => Some(ActionDecision {
             outcome: PluginActionOutcome::Applied,
             detail: None,
             action_kind: "library_refresh",
@@ -235,6 +246,7 @@ pub(super) async fn execute_path_based_refresh(
             root_id: None,
             relative_path: first_path,
         }),
+        Ok(Ok(Some((lib_id, msg)))) => Some(rejected_refresh(msg, Some(lib_id), None, first_path)),
         Ok(Err((lib_id, crate::scan_operations::ScanEnqueueError::Busy))) => {
             tracing::debug!(library_id = %lib_id, "library_refresh scan queue busy; retrying");
             None
@@ -254,6 +266,8 @@ pub(super) async fn execute_path_based_refresh(
 
 pub(super) async fn execute_explicit_library_refresh(
     state: &ApiState,
+    plugin_id: &str,
+    action_id: &str,
     grants: &[PluginGrant],
     library_id: String,
     root_id: Option<String>,
@@ -357,20 +371,71 @@ pub(super) async fn execute_explicit_library_refresh(
                 return None;
             }
         }
+    } else if root_id.is_some() {
+        let Some(root_path) = selected_root else {
+            return Some(rejected_refresh(
+                "library has no roots",
+                Some(library_id),
+                root_id,
+                first_rel,
+            ));
+        };
+        let resolve_res = tokio::task::spawn_blocking(move || {
+            let outcome = resolve_scan_target_dir(&root_path, &root_path);
+            (root_path, outcome)
+        })
+        .await;
+        match resolve_res {
+            Ok((_, RefreshTarget::Directory(dir))) => vec![dir],
+            Ok((root_path, RefreshTarget::Unavailable(err))) => {
+                tracing::warn!(
+                    library_id,
+                    root = %root_path.display(),
+                    error = %err,
+                    "selected root_id temporarily unavailable; never widening to full scan"
+                );
+                return None;
+            }
+            Ok((_, RefreshTarget::Unmatched)) => {
+                return Some(rejected_refresh(
+                    "selected root_id could not be resolved",
+                    Some(library_id),
+                    root_id,
+                    first_rel,
+                ));
+            }
+            Err(err) => {
+                tracing::warn!(library_id, error = %err, "selected root_id resolution interrupted");
+                return None;
+            }
+        }
     } else {
         Vec::new()
     };
 
     let enqueue_state = state.clone();
+    let pid_enq = plugin_id.to_string();
+    let aid_enq = action_id.to_string();
     let lib_for_enq = library_id.clone();
     let enqueue_res = tokio::task::spawn_blocking(move || {
-        enqueue_state
-            .scan_coordinator
-            .enqueue(&enqueue_state, &lib_for_enq, targets)
+        enqueue_state.scan_coordinator.enqueue_plugin_refresh_once(
+            &enqueue_state,
+            &pid_enq,
+            &aid_enq,
+            &lib_for_enq,
+            targets,
+        )
     })
     .await;
     let (outcome, detail) = match enqueue_res {
-        Ok(Ok(_)) => (PluginActionOutcome::Applied, None),
+        Ok(Ok(store::PluginScanAcceptanceResult::Accepted(_)))
+        | Ok(Ok(store::PluginScanAcceptanceResult::Replayed(_))) => {
+            (PluginActionOutcome::Applied, None)
+        }
+        Ok(Ok(store::PluginScanAcceptanceResult::Conflict)) => (
+            PluginActionOutcome::Rejected,
+            Some("conflicting library_refresh replay targets".into()),
+        ),
         Ok(Err(crate::scan_operations::ScanEnqueueError::Busy)) => {
             tracing::debug!(library_id, "library_refresh scan queue busy; retrying");
             return None;

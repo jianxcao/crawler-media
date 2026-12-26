@@ -75,24 +75,60 @@ fn seed_local_movie(
     (lib_id, file_id, mkv_path, dl_src, size)
 }
 
+fn current_req(
+    fix: &PresenceFixture,
+    lib_id: LibraryId,
+    rel: &str,
+    strm_url: String,
+    delete_local: bool,
+    expected_size_bytes: Option<u64>,
+) -> ReplaceWithStrmRequest {
+    let cur = fix
+        .state
+        .store()
+        .resolve_strm_transition_target(lib_id, None, rel)
+        .unwrap();
+    let (expected_file_id, expected_version) = if cur.is_strm {
+        (
+            cur.file.file_id,
+            domain::FileVersion {
+                revision: cur.strm_from_revision.unwrap_or(cur.file.version.revision),
+                source_version: cur
+                    .strm_from_source_version
+                    .unwrap_or_else(|| cur.file.version.source_version.clone()),
+            },
+        )
+    } else {
+        (cur.file.file_id, cur.file.version)
+    };
+    ReplaceWithStrmRequest {
+        library_id: lib_id,
+        root_id: None,
+        relative_path: rel.into(),
+        expected_file_id,
+        expected_version,
+        strm_url,
+        delete_local,
+        expected_size_bytes,
+    }
+}
+
 #[test]
 fn replace_with_strm_keeps_single_transfer_row_sidecars_and_hardlink_source() {
     let fix = PresenceFixture::new();
     let (lib_id, file_id, mkv_path, dl_src, size) =
         seed_local_movie(&fix, "Movie (2024)/Movie (2024).mkv", true);
     let rt = tokio::runtime::Runtime::new().unwrap();
+    let req = current_req(
+        &fix,
+        lib_id,
+        "Movie (2024)/Movie (2024).mkv",
+        STRM_URL.into(),
+        true,
+        Some(size),
+    );
     let outcome = rt
-        .block_on(replace_with_strm(
-            &fix.state,
-            ReplaceWithStrmRequest {
-                library_id: lib_id,
-                root_id: None,
-                relative_path: "Movie (2024)/Movie (2024).mkv".into(),
-                strm_url: STRM_URL.into(),
-                delete_local: true,
-                expected_size_bytes: Some(size),
-            },
-        ))
+        .block_on(replace_with_strm(&fix.state, req.clone()))
         .unwrap();
     assert!(matches!(
         outcome,
@@ -136,12 +172,8 @@ fn replace_with_strm_keeps_single_transfer_row_sidecars_and_hardlink_source() {
         .block_on(replace_with_strm(
             &fix.state,
             ReplaceWithStrmRequest {
-                library_id: lib_id,
-                root_id: None,
-                relative_path: "Movie (2024)/Movie (2024).mkv".into(),
                 strm_url: STRM_URL.replace("127.0.0.1:18765", "media.example.com"),
-                delete_local: true,
-                expected_size_bytes: Some(size),
+                ..req
             },
         ))
         .unwrap();
@@ -157,14 +189,14 @@ fn replace_with_strm_rejects_size_mismatch_without_touching_disk() {
     let err = rt
         .block_on(replace_with_strm(
             &fix.state,
-            ReplaceWithStrmRequest {
-                library_id: lib_id,
-                root_id: None,
-                relative_path: "Changed/Changed.mkv".into(),
-                strm_url: STRM_URL.into(),
-                delete_local: true,
-                expected_size_bytes: Some(size + 100),
-            },
+            current_req(
+                &fix,
+                lib_id,
+                "Changed/Changed.mkv",
+                STRM_URL.into(),
+                true,
+                Some(size + 100),
+            ),
         ))
         .unwrap_err();
     assert!(matches!(err, ReplaceWithStrmError::Conflict(_)));
@@ -196,14 +228,14 @@ fn active_local_playback_defers_unlink_until_session_ends_without_burning_attemp
     let outcome = rt
         .block_on(replace_with_strm(
             &fix.state,
-            ReplaceWithStrmRequest {
-                library_id: lib_id,
-                root_id: None,
-                relative_path: "Active/Active.mkv".into(),
-                strm_url: STRM_URL.into(),
-                delete_local: true,
-                expected_size_bytes: Some(size),
-            },
+            current_req(
+                &fix,
+                lib_id,
+                "Active/Active.mkv",
+                STRM_URL.into(),
+                true,
+                Some(size),
+            ),
         ))
         .unwrap();
     assert!(matches!(
@@ -327,14 +359,14 @@ fn replace_with_strm_rewrites_subscribe_fact_paths_and_defers_until_real_stop_ev
     let outcome = rt
         .block_on(replace_with_strm(
             &fix.state,
-            ReplaceWithStrmRequest {
-                library_id: lib_id,
-                root_id: None,
-                relative_path: "SubMovie/SubMovie.mkv".into(),
-                strm_url: STRM_URL.into(),
-                delete_local: true,
-                expected_size_bytes: Some(size),
-            },
+            current_req(
+                &fix,
+                lib_id,
+                "SubMovie/SubMovie.mkv",
+                STRM_URL.into(),
+                true,
+                Some(size),
+            ),
         ))
         .unwrap();
     assert!(matches!(
@@ -401,14 +433,14 @@ fn stale_source_without_size_or_unlink_is_rejected() {
             .unwrap()
             .block_on(replace_with_strm(
                 &fix.state,
-                ReplaceWithStrmRequest {
-                    library_id: lib_id,
-                    root_id: None,
-                    relative_path: rel.into(),
-                    strm_url: STRM_URL.into(),
+                current_req(
+                    &fix,
+                    lib_id,
+                    rel,
+                    STRM_URL.into(),
                     delete_local,
-                    expected_size_bytes: with_size.then_some(size),
-                },
+                    with_size.then_some(size),
+                ),
             ));
         assert!(
             matches!(out, Err(ReplaceWithStrmError::Conflict(_))),
@@ -444,14 +476,7 @@ fn idle_strm_delete_survives_reopen_and_respects_freeze_or_reuse() {
         let out = rt
             .block_on(replace_with_strm(
                 &fix.state,
-                ReplaceWithStrmRequest {
-                    library_id: lib_id,
-                    root_id: None,
-                    relative_path: rel.into(),
-                    strm_url: STRM_URL.into(),
-                    delete_local: true,
-                    expected_size_bytes: Some(size),
-                },
+                current_req(&fix, lib_id, rel, STRM_URL.into(), true, Some(size)),
             ))
             .unwrap();
         assert!(matches!(
@@ -535,14 +560,7 @@ async fn strm_target_replaced_before_drain_preserves_movie() {
     let original_mkv = std::fs::read(&mkv_path).unwrap();
     let out = replace_with_strm(
         &fix.state,
-        ReplaceWithStrmRequest {
-            library_id: lib_id,
-            root_id: None,
-            relative_path: rel.into(),
-            strm_url: STRM_URL.into(),
-            delete_local: true,
-            expected_size_bytes: Some(size),
-        },
+        current_req(&fix, lib_id, rel, STRM_URL.into(), true, Some(size)),
     )
     .await
     .unwrap();
@@ -592,14 +610,7 @@ async fn strm_rollback_removes_only_own_stage_and_never_clobbers() {
     std::fs::write(&dest, existing_bytes).unwrap();
     let clobber = replace_with_strm(
         &fix.state,
-        ReplaceWithStrmRequest {
-            library_id: lib_id,
-            root_id: None,
-            relative_path: rel.into(),
-            strm_url: STRM_URL.into(),
-            delete_local: true,
-            expected_size_bytes: Some(size),
-        },
+        current_req(&fix, lib_id, rel, STRM_URL.into(), true, Some(size)),
     )
     .await;
     assert!(matches!(clobber, Err(ReplaceWithStrmError::Conflict(_))));
@@ -620,14 +631,7 @@ async fn strm_rollback_removes_only_own_stage_and_never_clobbers() {
     held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     let out = replace_with_strm(
         &fix.state,
-        ReplaceWithStrmRequest {
-            library_id: lib_id,
-            root_id: None,
-            relative_path: rel.into(),
-            strm_url: STRM_URL.into(),
-            delete_local: true,
-            expected_size_bytes: Some(size),
-        },
+        current_req(&fix, lib_id, rel, STRM_URL.into(), true, Some(size)),
     )
     .await;
     release_tx.send(()).unwrap();
@@ -659,19 +663,10 @@ fn review_f462_stale_upload_does_not_delete_new_bytes() {
         before.file.version.source_version,
         library::observe_source(&path).unwrap().source_version
     );
+    let req_before = current_req(&fix, lib_id, rel, STRM_URL.into(), true, Some(size));
     let out = tokio::runtime::Runtime::new()
         .unwrap()
-        .block_on(replace_with_strm(
-            &fix.state,
-            ReplaceWithStrmRequest {
-                library_id: lib_id,
-                root_id: None,
-                relative_path: rel.into(),
-                strm_url: STRM_URL.into(),
-                delete_local: true,
-                expected_size_bytes: Some(size),
-            },
-        ));
+        .block_on(replace_with_strm(&fix.state, req_before));
     let current = fix
         .state
         .store()
@@ -709,21 +704,9 @@ async fn review_f462_freeze_prevents_late_unlink() {
         })
     });
     held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let req_task = current_req(&fix, lib_id, rel, STRM_URL.into(), true, Some(size));
     let state = fix.state.clone();
-    let task = tokio::spawn(async move {
-        replace_with_strm(
-            &state,
-            ReplaceWithStrmRequest {
-                library_id: lib_id,
-                root_id: None,
-                relative_path: rel.into(),
-                strm_url: STRM_URL.into(),
-                delete_local: true,
-                expected_size_bytes: Some(size),
-            },
-        )
-        .await
-    });
+    let task = tokio::spawn(async move { replace_with_strm(&state, req_task).await });
     tokio::time::timeout(Duration::from_secs(3), async {
         while store.writer_waiters(store::Db::Subscribe) == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -814,14 +797,14 @@ fn review_f462_missing_strm_keeps_deferred_movie() {
     let outcome = rt
         .block_on(replace_with_strm(
             &fix.state,
-            ReplaceWithStrmRequest {
-                library_id: lib_id,
-                root_id: None,
-                relative_path: "SubMovie/SubMovie.mkv".into(),
-                strm_url: STRM_URL.into(),
-                delete_local: true,
-                expected_size_bytes: Some(size),
-            },
+            current_req(
+                &fix,
+                lib_id,
+                "SubMovie/SubMovie.mkv",
+                STRM_URL.into(),
+                true,
+                Some(size),
+            ),
         ))
         .unwrap();
     assert!(matches!(
@@ -887,21 +870,9 @@ async fn review_f462_rollback_preserves_replaced_strm() {
         })
     });
     held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let req_task = current_req(&fix, lib_id, rel, STRM_URL.into(), true, Some(size));
     let state = fix.state.clone();
-    let task = tokio::spawn(async move {
-        replace_with_strm(
-            &state,
-            ReplaceWithStrmRequest {
-                library_id: lib_id,
-                root_id: None,
-                relative_path: rel.into(),
-                strm_url: STRM_URL.into(),
-                delete_local: true,
-                expected_size_bytes: Some(size),
-            },
-        )
-        .await
-    });
+    let task = tokio::spawn(async move { replace_with_strm(&state, req_task).await });
     tokio::time::timeout(Duration::from_secs(3), async {
         while !dest.is_file() || store.writer_waiters(store::Db::Library) == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -924,5 +895,60 @@ async fn review_f462_rollback_preserves_replaced_strm() {
         std::fs::read(&dest).ok(),
         Some(other_bytes.to_vec()),
         "rollback deleted a different STRM"
+    );
+}
+
+#[tokio::test]
+async fn review_df_rescanned_source() {
+    let fix = PresenceFixture::new();
+    let rel = "Rescan/Changed.mkv";
+    let (lib_id, id, path, _, size) = seed_local_movie(&fix, rel, false);
+    let db = fix.state.store();
+    let a = db
+        .resolve_strm_transition_target(lib_id, None, rel)
+        .unwrap();
+    let req = ReplaceWithStrmRequest {
+        library_id: lib_id,
+        root_id: None,
+        relative_path: rel.into(),
+        expected_file_id: a.file.file_id,
+        expected_version: a.file.version.clone(),
+        strm_url: STRM_URL.into(),
+        delete_local: true,
+        expected_size_bytes: Some(size),
+    };
+    let bytes = vec![0x51; size as usize];
+    let temp = path.with_extension("new");
+    std::fs::write(&temp, &bytes).unwrap();
+    std::fs::rename(temp, &path).unwrap();
+    let obs = library::observe_source(&path).unwrap();
+    let scope = store::library_write::WriteScope {
+        library_id: lib_id,
+        config_revision: a.config_revision,
+    };
+    let b = db
+        .replace_file_source(&scope, id, &a.file.version, &obs, 5000)
+        .unwrap();
+    assert_ne!(a.file.version, b);
+    assert_eq!(
+        db.resolve_strm_transition_target(lib_id, None, rel)
+            .unwrap()
+            .file
+            .version,
+        b
+    );
+    let result = replace_with_strm(&fix.state, req).await;
+    let current = db
+        .resolve_strm_transition_target(lib_id, None, rel)
+        .unwrap();
+    assert_eq!(
+        (
+            matches!(result, Err(ReplaceWithStrmError::Conflict(_))),
+            std::fs::read(&path).ok() == Some(bytes),
+            current.file.version == b,
+            path.with_extension("strm").exists()
+        ),
+        (true, true, true, false),
+        "{result:?}"
     );
 }

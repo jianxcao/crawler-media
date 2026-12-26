@@ -19,8 +19,8 @@ use store::plugins::{PluginGrant, PluginLifecycle};
 use store::{Store, StoreError};
 
 pub(crate) use super::event_builders::{
-    build_download_after_event, build_site_checkin_after_event, build_transfer_completed_event,
-    compute_relative_path, strip_library_root_rel,
+    TransferSource, build_download_after_event, build_site_checkin_after_event,
+    build_transfer_completed_event, resolve_root_relative_path, strip_single_root_rel,
 };
 use super::events_delivery::deliver_claimed_item;
 use super::hooks_runtime::grant_covers_target_scope;

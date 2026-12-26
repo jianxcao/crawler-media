@@ -80,7 +80,9 @@ pub(crate) fn advance_to_new_content(
             resolution = NULL,
             codec = NULL,
             hdr = NULL,
-            hdr_observed = 0
+            hdr_observed = 0,
+            strm_from_revision = NULL,
+            strm_from_source_version = NULL
          WHERE file_id = ?7",
         params![
             new_revision,

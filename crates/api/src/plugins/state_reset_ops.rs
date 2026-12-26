@@ -557,12 +557,27 @@ pub(super) fn recover_staged_state_reset_purge(
             Ok(())
         });
     }
-    let dir = super::process::plugin_data_dir(state.store.data_dir(), &intent.target_plugin_id);
+    let host_data_dir = state.store.data_dir();
+    let dir = super::process::plugin_data_dir(host_data_dir, &intent.target_plugin_id);
     let purge_res = (|| -> Result<(), String> {
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| format!("purge {}: {e}", dir.display()))?;
+        let status = state
+            .plugins
+            .process_supervisor()
+            .status(&intent.target_plugin_id)
+            .state;
+        if status != super::process::ProcessPluginState::Stopped {
+            return Err(format!(
+                "process plugin `{}` is still {status:?}",
+                intent.target_plugin_id
+            ));
         }
-        Ok(())
+        let _lease = super::process::directory_lease::try_claim_directory(
+            host_data_dir,
+            &intent.target_plugin_id,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "plugin data dir locked by another instance".to_string())?;
+        super::process::directory_lease::remove_dir_strict(&dir).map_err(|e| e.to_string())
     })();
     if let Err(err) = purge_res {
         tracing::error!(plugin_id = %intent.target_plugin_id, %op_id, error = %err, "恢复清理进程插件私有目录失败，保持操作未完成");

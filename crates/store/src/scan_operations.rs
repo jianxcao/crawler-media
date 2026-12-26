@@ -186,6 +186,14 @@ fn map_scan_operation(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScanOperation
 const SCAN_OPERATION_COLUMNS: &str = "id, library_id, scope_signature, status, generation, report_json, targets_json, \
      scope_kind, dirty_rev, consumed_rev";
 
+/// Result of durably accepting a plugin-initiated `library_refresh` action.
+#[derive(Clone, Debug)]
+pub enum PluginScanAcceptanceResult {
+    Accepted(ScanOperation),
+    Replayed(String),
+    Conflict,
+}
+
 impl Store {
     /// Enqueue a scan operation. If an active scan exists for this library, returns the existing operation.
     ///
@@ -200,6 +208,30 @@ impl Store {
         now_ms: i64,
     ) -> Result<ScanOperation, StoreError> {
         self.with_library_write(|db| db.enqueue_scan(library_id, signature, targets, now_ms))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_plugin_refresh_once(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+        library_id: &str,
+        target_digest: &str,
+        signature: &str,
+        targets: &[PathBuf],
+        now_ms: i64,
+    ) -> Result<PluginScanAcceptanceResult, StoreError> {
+        self.with_library_write(|db| {
+            db.enqueue_plugin_refresh_once(
+                plugin_id,
+                action_id,
+                library_id,
+                target_digest,
+                signature,
+                targets,
+                now_ms,
+            )
+        })
     }
 
     /// Retrieve scan operation by ID.

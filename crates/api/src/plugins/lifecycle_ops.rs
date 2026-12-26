@@ -579,22 +579,49 @@ impl PluginService {
             }
         };
 
-        let (claim, _active_op_guard) =
+        let op_lock = self.process_supervisor().plugin_op_lock(plugin_id);
+        let _plugin_op_guard = if input.remove_private_data {
+            Some(op_lock.lock_owned().await)
+        } else {
+            None
+        };
+        let (mut claim, _active_op_guard) =
             match begin_staged_uninstall_claim(state, plugin_id, &input, drain_rev).await? {
                 OpBegin::Replayed(view) => return Ok(*view),
                 OpBegin::Proceed(pair) => pair,
             };
+        if input.remove_private_data {
+            self.process_supervisor()
+                .stop_plugin(plugin_id)
+                .await
+                .map_err(|err| {
+                    PluginServiceError::conflict("plugin.process_stop_failed", err.to_string())
+                })?;
+        }
         let op_id = claim.operation_id();
         let s = state.clone();
         let pid = plugin_id.to_string();
         let remove_private = input.remove_private_data;
-        let res = run_blocking(move || {
+        run_blocking(move || {
             let _guard = _active_op_guard;
-            let res = execute_staged_uninstall(&s, &claim, &pid, drain_rev, remove_private);
-            if res
-                .as_ref()
-                .is_err_and(|e| !super::recovery::is_transient_or_admission_err(e))
-            {
+            let _plock = _plugin_op_guard;
+            let res = if remove_private {
+                super::uninstall_purge::execute_staged_uninstall_with_purge(
+                    &s, &mut claim, &pid, drain_rev,
+                )
+            } else {
+                execute_staged_uninstall(&s, &claim, &pid, drain_rev)
+            };
+            if res.as_ref().is_err_and(|e| {
+                !super::recovery::is_transient_or_admission_err(e)
+                    && !matches!(
+                        e,
+                        PluginServiceError::Conflict {
+                            code: "plugin.private_purge_failed",
+                            ..
+                        }
+                    )
+            }) {
                 let _ = super::op_settlement::settle_failed_staged_operation_mode(
                     &s,
                     op_id,
@@ -604,19 +631,7 @@ impl PluginService {
             }
             res
         })
-        .await;
-        if res.is_ok()
-            && remove_private
-            && let Err(err) =
-                super::process::lifecycle::purge_process_plugin_data_dir(state, plugin_id).await
-        {
-            tracing::warn!(plugin_id, error = %err, "failed to purge process plugin data dir");
-            return Err(PluginServiceError::conflict(
-                "plugin.private_purge_failed",
-                format!("failed to purge process plugin data dir: {err}"),
-            ));
-        }
-        res
+        .await
     }
 }
 
@@ -741,15 +756,14 @@ fn execute_staged_uninstall(
     claim: &PluginCommandClaim,
     pid: &str,
     drain_rev: i64,
-    remove_private: bool,
 ) -> Result<OperationAdminView, PluginServiceError> {
     let op_id = claim.operation_id();
     let (uninstalled, prev_gen, view) = super::service::run_foreground_app_tx(s, true, |app| {
         let prev_gen = app.get_plugin(pid)?.map_or(0, |p| p.generation);
-        let uninstalled = app.uninstall_plugin(pid, drain_rev, Some(op_id), remove_private)?;
+        let uninstalled = app.uninstall_plugin(pid, drain_rev, Some(op_id), false)?;
         let result = serde_json::json!({
             "plugin_id": pid,
-            "private_data_removed": remove_private,
+            "private_data_removed": false,
             "removed_tasks": uninstalled.removed_task_bindings.len(),
         });
         app.complete_staged_plugin_operation(

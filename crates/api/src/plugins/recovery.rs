@@ -670,13 +670,18 @@ fn recover_staged_upgrade_or_rollback(
 
 fn recover_staged_uninstall(
     state: &ApiState,
-    claim: &store::plugins::PluginCommandClaim,
+    claim: &mut store::plugins::PluginCommandClaim,
     intent: &store::plugins::StagedPluginIntent,
     now: i64,
     foreground: bool,
     resume_ctx: Option<&ResumeIdempotencyCtx>,
 ) -> Result<(), PluginServiceError> {
     let remove_private = intent.state_policy.as_deref() == Some("remove");
+    if remove_private {
+        return super::uninstall_purge::recover_staged_uninstall_with_purge(
+            state, claim, intent, now, foreground, resume_ctx,
+        );
+    }
     let op_id = claim.operation_id();
     let uninstalled = run_foreground_app_tx(state, foreground, |app| {
         let mut removed = Vec::new();
@@ -702,7 +707,7 @@ fn recover_staged_uninstall(
                 &plugin.plugin_id,
                 plugin.revision,
                 Some(op_id),
-                remove_private,
+                false,
             ) {
                 Ok(r) => r,
                 Err(StoreError::Plugin(PluginError::NotDrained)) => {
@@ -723,7 +728,7 @@ fn recover_staged_uninstall(
         }
         let result = serde_json::json!({
             "plugin_id": intent.target_plugin_id,
-            "private_data_removed": remove_private,
+            "private_data_removed": false,
             "removed_tasks": removed.len(),
         });
         app.complete_staged_plugin_operation(

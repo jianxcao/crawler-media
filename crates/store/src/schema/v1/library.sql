@@ -101,6 +101,8 @@ CREATE TABLE library_files (
  poster_path_key TEXT, backdrop_path_key TEXT, still_path_key TEXT,
  parent_dir_key TEXT GENERATED ALWAYS AS (CASE WHEN rtrim(path_key, replace(path_key, '/', '')) = '/' THEN '/' ELSE substr(rtrim(path_key, replace(path_key, '/', '')), 1, length(rtrim(path_key, replace(path_key, '/', ''))) - 1) END) VIRTUAL,
  has_poster INTEGER NOT NULL DEFAULT 0, has_backdrop INTEGER NOT NULL DEFAULT 0, has_still INTEGER NOT NULL DEFAULT 0,
+ strm_from_revision INTEGER, strm_from_source_version TEXT,
+ CHECK((strm_from_revision IS NULL) = (strm_from_source_version IS NULL)),
  CHECK((poster_path IS NULL) = (poster_path_key IS NULL)),
  CHECK((backdrop_path IS NULL) = (backdrop_path_key IS NULL)),
  CHECK((still_path IS NULL) = (still_path_key IS NULL)),
@@ -580,6 +582,15 @@ CREATE TABLE scan_operations (
  scope_kind TEXT NOT NULL DEFAULT 'full' CHECK(scope_kind IN ('full','targeted')),dirty_rev INTEGER NOT NULL DEFAULT 0,consumed_rev INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX scan_library_status ON scan_operations(library_id,status);
+CREATE TABLE plugin_scan_acceptances (
+ plugin_id TEXT NOT NULL,
+ action_id TEXT NOT NULL,
+ library_id TEXT NOT NULL,
+ target_digest TEXT NOT NULL,
+ scan_operation_id TEXT NOT NULL,
+ created_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(plugin_id,action_id,library_id)
+);
 CREATE TABLE scan_seen (operation_id TEXT NOT NULL,path TEXT NOT NULL,path_key TEXT NOT NULL,mtime_ms INTEGER NOT NULL DEFAULT 0,file_size INTEGER NOT NULL DEFAULT 0,content_digest TEXT,PRIMARY KEY(operation_id,path_key));
 CREATE TABLE probe_jobs (
  id TEXT PRIMARY KEY NOT NULL,kind TEXT NOT NULL,media_id TEXT NOT NULL,season INTEGER,scope_key TEXT NOT NULL,status TEXT NOT NULL,

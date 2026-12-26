@@ -55,6 +55,7 @@ mod ui_queries;
 mod ui_query_handles;
 mod ui_query_readers;
 mod ui_trust_ops;
+mod uninstall_purge;
 mod upgrade_ops;
 mod upgrade_switch;
 mod upgrade_switch_exec;

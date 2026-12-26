@@ -43,6 +43,12 @@ pub struct TransferCompletedEvent {
     pub library_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<String>,
     pub media_id: String,
     pub relative_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +82,12 @@ pub struct ReplaceWithStrmAction {
     pub library_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<String>,
     pub relative_path: String,
     pub strm_url: String,
     pub delete_local: bool,

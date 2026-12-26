@@ -13,9 +13,10 @@ use store::plugins::{
     PluginVersionMetadata,
 };
 
+use super::directory_lease::{remove_dir_strict, try_claim_directory};
 use super::{
-    ProcessError, ProcessPluginSpec, compute_socket_path, current_host_platform, plugin_data_dir,
-    plugin_log_dir,
+    ProcessError, ProcessPluginSpec, ProcessPreflight, compute_socket_path, current_host_platform,
+    plugin_data_dir, plugin_log_dir,
 };
 use crate::management::ApiState;
 use crate::plugins::component_cache::resolve_artifact_path;
@@ -271,6 +272,7 @@ pub(crate) fn build_process_spec(
         binary_path,
         binary_sha256: bin_sha256.to_string(),
         platform: platform.to_string(),
+        host_data_dir: data_dir.to_path_buf(),
         plugin_data_dir: plugin_data_dir(data_dir, &plugin.plugin_id),
         socket_path: compute_socket_path(data_dir, &plugin.plugin_id),
         config_json,
@@ -359,10 +361,50 @@ pub(crate) async fn ensure_process_plugin_started(
         Some(Err("disabled")) => Ok(()),
         Some(Err(msg)) => Err(ProcessError::Io(msg.into())),
         Some(Ok((spec, trusted))) => {
+            let store = state.store.clone();
+            let pid = spec.plugin_id.clone();
+            let expected_generation = spec.generation;
+            let expected_package_hash = spec.package_hash.clone();
+            let expected_binary_sha256 = spec.binary_sha256.clone();
+            let expected_platform = spec.platform.clone();
+            let preflight: ProcessPreflight = std::sync::Arc::new(move || {
+                store
+                    .with_read_snapshot(&[store::Db::App], Duration::from_secs(1), || {
+                        let Some(plugin) = store
+                            .get_plugin(&pid)
+                            .map_err(|e| ProcessError::Io(e.to_string()))?
+                        else {
+                            return Err(ProcessError::NotRunning(pid.clone()));
+                        };
+                        if plugin.lifecycle != PluginLifecycle::Enabled || !plugin.desired_enabled {
+                            return Err(ProcessError::NotRunning(format!("{pid} disabled")));
+                        }
+                        if plugin.generation != expected_generation
+                            || plugin.package_hash != expected_package_hash
+                        {
+                            return Err(ProcessError::TrustRequired(format!(
+                                "{pid} generation or package changed"
+                            )));
+                        }
+                        let trusted = verify_active_process_trust(
+                            &store,
+                            &pid,
+                            &expected_package_hash,
+                            &expected_binary_sha256,
+                            &expected_platform,
+                        )
+                        .map_err(|e| ProcessError::Io(e.to_string()))?;
+                        if !trusted {
+                            return Err(ProcessError::TrustRequired(pid.clone()));
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| ProcessError::Io(format!("preflight read failed: {e}")))?
+            });
             state
                 .plugins
                 .process_supervisor()
-                .start_plugin(spec, state.instance_writable(), trusted)
+                .start_plugin(spec, state.instance_writable(), trusted, preflight)
                 .await
         }
     }
@@ -406,14 +448,13 @@ pub(crate) async fn purge_process_plugin_data_dir(
         .process_supervisor()
         .stop_plugin(plugin_id)
         .await?;
-    let dir = plugin_data_dir(state.store.data_dir(), plugin_id);
+    let host_data_dir = state.store.data_dir().to_path_buf();
+    let pid = plugin_id.to_string();
+    let dir = plugin_data_dir(&host_data_dir, plugin_id);
     tokio::task::spawn_blocking(move || {
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)
-                .map_err(|e| ProcessError::Io(format!("purge {}: {e}", dir.display())))
-        } else {
-            Ok(())
-        }
+        let _lease = try_claim_directory(&host_data_dir, &pid)?
+            .ok_or_else(|| ProcessError::Io("plugin data dir locked by another instance".into()))?;
+        remove_dir_strict(&dir)
     })
     .await
     .map_err(|e| ProcessError::Io(e.to_string()))??;

@@ -20,6 +20,7 @@ pub(in crate::probe_manager) fn reconcile_plan_for_duration(
     row: &domain::FileCoverage,
     encoded: &str,
     duration_ms: Option<i64>,
+    origin_job_id: Option<&str>,
 ) -> Result<ReconciledPlan, StoreError> {
     let mut plan: CapturePlan = serde_json::from_str(encoded)?;
     validate_plan_structure(&plan)?;
@@ -64,7 +65,18 @@ pub(in crate::probe_manager) fn reconcile_plan_for_duration(
         plan.policy.full_window_duration_secs,
     );
     let mut has_outro = false;
+    let ledger_id = row.file.file_id.to_string();
     for search in &mut plan.searches {
+        if let Some(prev_job) = origin_job_id {
+            let prior_windows = store.fingerprint_attempt_windows_for_target(
+                prev_job,
+                &ledger_id,
+                super::intro_search::name(search.kind),
+            )?;
+            for (start_ms, end_ms) in prior_windows {
+                search.record_consumed(SampleWindow::new(start_ms, end_ms));
+            }
+        }
         match search.kind {
             SegmentKind::Intro => reconcile_intro_search(search, duration),
             SegmentKind::Outro => {
@@ -293,6 +305,9 @@ fn reconcile_outro_search(
         return Ok(());
     }
     let had_windows = !search.windows.is_empty();
+    for existing in search.windows.clone() {
+        search.record_consumed(existing);
+    }
     search
         .windows
         .retain(|w| validate_window(w, SegmentKind::Outro, Some(duration)).is_ok());
@@ -327,7 +342,8 @@ fn reconcile_outro_search(
         } else {
             search.pending = None;
             search.pending_phase = None;
-            search.terminal_reason = Some("window_outside_duration".into());
+            search.terminal_reason =
+                Some("sampling_limit: distinct window budget exhausted".into());
         }
     }
     if search.windows.is_empty() && search.pending.is_none() && search.terminal_reason.is_none() {
@@ -456,7 +472,7 @@ mod tests {
         };
         let encoded = serde_json::to_string(&plan).unwrap();
         let reconciled =
-            reconcile_plan_for_duration(&store, &row, &encoded, Some(2_500_000)).unwrap();
+            reconcile_plan_for_duration(&store, &row, &encoded, Some(2_500_000), None).unwrap();
         assert!(
             !reconciled.changed,
             "fast_verify inside tail guard must not move"
@@ -504,7 +520,8 @@ mod tests {
         let encoded = serde_json::to_string(&plan).unwrap();
 
         // Shortened 2400s -> 1800s: keeps valid intro target & prior_attempts, recomputes outro.
-        let shorter = reconcile_plan_for_duration(&store, &row, &encoded, Some(1_800_000)).unwrap();
+        let shorter =
+            reconcile_plan_for_duration(&store, &row, &encoded, Some(1_800_000), None).unwrap();
         assert!(shorter.changed);
         let intro = shorter
             .plan
@@ -524,7 +541,8 @@ mod tests {
         assert!(outro.pending.as_ref().unwrap().start_ms >= 1_500_000);
 
         // Shortened to 190s (no outro expected): marks outro terminal cleanly.
-        let no_outro = reconcile_plan_for_duration(&store, &row, &encoded, Some(190_000)).unwrap();
+        let no_outro =
+            reconcile_plan_for_duration(&store, &row, &encoded, Some(190_000), None).unwrap();
         assert!(no_outro.changed);
         let outro = no_outro
             .plan
@@ -541,7 +559,8 @@ mod tests {
         // Lengthened back to 2400s from 190s plan: reopens outro.
         let no_outro_json = serde_json::to_string(&no_outro.plan).unwrap();
         let longer =
-            reconcile_plan_for_duration(&store, &row, &no_outro_json, Some(2_400_000)).unwrap();
+            reconcile_plan_for_duration(&store, &row, &no_outro_json, Some(2_400_000), None)
+                .unwrap();
         assert!(longer.changed);
         let outro = longer
             .plan
@@ -554,7 +573,7 @@ mod tests {
 
         // Corrupt JSON is rejected as invalid_capture_plan (not silently repaired).
         assert!(matches!(
-            reconcile_plan_for_duration(&store, &row, "{bad", Some(1_800_000)),
+            reconcile_plan_for_duration(&store, &row, "{bad", Some(1_800_000), None),
             Err(StoreError::Json(_))
         ));
     }
@@ -612,13 +631,14 @@ mod tests {
             ),
         );
         assert!(
-            !reconcile_plan_for_duration(&store, &row, &valid, Some(2_400_000))
+            !reconcile_plan_for_duration(&store, &row, &valid, Some(2_400_000), None)
                 .unwrap()
                 .changed
         );
 
         // Shortened 2400 -> 1800 with old finite-window reason: replans new tail, clears reason.
-        let replanned = reconcile_plan_for_duration(&store, &row, &valid, Some(1_800_000)).unwrap();
+        let replanned =
+            reconcile_plan_for_duration(&store, &row, &valid, Some(1_800_000), None).unwrap();
         assert!(replanned.changed);
         let outro = replanned
             .plan
@@ -632,7 +652,8 @@ mod tests {
 
         // Attempt budget already exhausted: must NOT revive outro.
         let exhausted = mk(SampleWindow::new(2_220_000, 2_400_000), 4, None);
-        let kept = reconcile_plan_for_duration(&store, &row, &exhausted, Some(1_800_000)).unwrap();
+        let kept =
+            reconcile_plan_for_duration(&store, &row, &exhausted, Some(1_800_000), None).unwrap();
         let outro = kept
             .plan
             .searches
@@ -679,13 +700,14 @@ mod tests {
 
         // Still short (190s): no outro expected, unchanged.
         assert!(
-            !reconcile_plan_for_duration(&store, &row, &encoded, Some(190_000))
+            !reconcile_plan_for_duration(&store, &row, &encoded, Some(190_000), None)
                 .unwrap()
                 .changed
         );
 
         // Grown to 1800s: creates Outro search, preserves Intro & budget.
-        let grown = reconcile_plan_for_duration(&store, &row, &encoded, Some(1_800_000)).unwrap();
+        let grown =
+            reconcile_plan_for_duration(&store, &row, &encoded, Some(1_800_000), None).unwrap();
         assert!(grown.changed);
         assert_eq!(grown.plan.searches.len(), 2);
         let intro = grown
@@ -707,7 +729,7 @@ mod tests {
         // Repeating reconciliation on the updated plan makes no further change.
         let grown_json = serde_json::to_string(&grown.plan).unwrap();
         assert!(
-            !reconcile_plan_for_duration(&store, &row, &grown_json, Some(1_800_000))
+            !reconcile_plan_for_duration(&store, &row, &grown_json, Some(1_800_000), None)
                 .unwrap()
                 .changed
         );
@@ -722,7 +744,7 @@ mod tests {
         };
         let empty_json = serde_json::to_string(&empty_plan).unwrap();
         assert!(
-            !reconcile_plan_for_duration(&store, &row, &empty_json, Some(1_800_000))
+            !reconcile_plan_for_duration(&store, &row, &empty_json, Some(1_800_000), None)
                 .unwrap()
                 .changed
         );

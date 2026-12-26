@@ -327,7 +327,9 @@ const UPDATE_FILE_ROW_SQL: &str = "UPDATE library_files SET
             still_path_key = COALESCE(norm_path_key(?25), still_path_key),
             has_poster = MAX(has_poster, ?26),
             has_backdrop = MAX(has_backdrop, ?27),
-            has_still = MAX(has_still, ?28)
+            has_still = MAX(has_still, ?28),
+            strm_from_revision = CASE WHEN source_version <> ?6 THEN NULL ELSE strm_from_revision END,
+            strm_from_source_version = CASE WHEN source_version <> ?6 THEN NULL ELSE strm_from_source_version END
          WHERE file_id = ?29";
 
 pub(crate) fn sync_coverage(

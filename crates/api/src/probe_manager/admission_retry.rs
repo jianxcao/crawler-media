@@ -99,6 +99,12 @@ impl ProbeManager {
             marker_refresh_id: None,
             job_id: None,
         };
+        let covered_evidence = (disposition == store_admission::RetryDisposition::RetireCovered)
+            .then(|| store::CoveredStageEvidence {
+                file_revision: row.file.version.revision,
+                source_version: row.file.version.source_version.clone(),
+                media_duration_ms: need.media_duration_ms,
+            });
         let guards = store_admission::AdmissionGuards {
             retry_lease: Some(store_admission::RetryLeaseGuard {
                 key: &stage.key,
@@ -108,13 +114,35 @@ impl ProbeManager {
             }),
             reconciled_target: None,
             retry_disposition: disposition,
+            covered_evidence: covered_evidence.as_ref(),
             retry_failure_reason,
             sampling_plan_json: plan_json.as_deref(),
             origin_job_id,
             selected_audio_index: selected_audio,
             ..Default::default()
         };
-        match self.enqueue_assessed_fingerprint(unit, need, false, true, guards)? {
+        let res = self.enqueue_assessed_fingerprint(unit, need, false, true, guards)?;
+        if disposition == store_admission::RetryDisposition::RetireCovered
+            && let Some(evidence) = covered_evidence.as_ref()
+            && matches!(res, policy::ProbeRequestResult::AlreadyRunning)
+        {
+            let _ = self.store.library_write(|db| {
+                db.with_write_tx(store::StoreError::from, |db| {
+                    if !db.covered_evidence_still_current(&stage.key.ledger_id, evidence)? {
+                        let _ = db.finish_due_probe_stage_claim(
+                            &stage.key,
+                            lease_until_ms,
+                            stage.retry_fingerprint,
+                            claim_token,
+                            false,
+                        )?;
+                    }
+                    Ok(())
+                })
+            });
+            return Ok(ExhaustedHandoff::Skipped);
+        }
+        match res {
             policy::ProbeRequestResult::Queued { job_id } => {
                 Ok(ExhaustedHandoff::Queued { job_id })
             }
@@ -160,6 +188,7 @@ impl ProbeManager {
             row,
             &target.sampling_plan_json,
             need.media_duration_ms,
+            target.origin_job_id.as_deref(),
         ) {
             Ok(reconciled) => reconciled,
             Err(error @ (store::StoreError::Json(_) | store::StoreError::Invalid(_))) => {
@@ -404,6 +433,7 @@ impl ProbeManager {
             row,
             &target.sampling_plan_json,
             need.media_duration_ms,
+            target.origin_job_id.as_deref(),
         ) {
             Ok(reconciled) if reconciled.changed => {
                 let encoded = serde_json::to_string(&reconciled.plan)?;

@@ -351,6 +351,9 @@ title = "115 网盘"
   "occurred_at": 1766630400000,
   "library_id": "0194...",
   "root_id": "0194...",
+  "file_id": "0194...",
+  "file_revision": 1,
+  "source_version": "s123-m456",
   "media_id": "0194...",
   "relative_path": "Movies/Example (2024)/Example (2024).mkv",
   "local_path": "/media/movies/Example (2024)/Example (2024).mkv",
@@ -360,8 +363,9 @@ title = "115 网盘"
 }
 ```
 
-- `root_id` 用于多根 Library 下精确消歧（无任何网盘 `fileId`）；
-- `local_path` 仅在插件持有 `library:read` 且对应 Library 处于授权范围时填充；
+- `root_id` 用于多根 Library 下精确消歧（宿主按发布时的根绑定写入，投递阶段不再通过磁盘探测回退到其他根）；
+- `file_id`、`file_revision`、`source_version` 在发布同一事务内取自 `library_files` 权威行，供后续 `replace_with_strm` 精确绑定源版本；
+- `local_path` 仅在插件持有 `library:read` 且对应 Library 处于授权范围、且 `root_id` 匹配已启用根时填充；
 - `is_strm = true` 表示已是 `.strm` 文件，上传类插件应直接忽略并返回 `200` 避免循环触发。
 
 **② `host.libraries.updated`**（运行期 Library 或其根路径变更时由宿主主动推送）
@@ -400,6 +404,9 @@ title = "115 网盘"
   "kind": "replace_with_strm",
   "library_id": "0194...",
   "root_id": "0194...",
+  "file_id": "0194...",
+  "file_revision": 1,
+  "source_version": "s123-m456",
   "relative_path": "Movies/Example (2024)/Example (2024).mkv",
   "strm_url": "http://192.168.1.10:18765/api/v1/plugins/cm.pan115/public/play/a8f92k?sig=...",
   "delete_local": true,
@@ -407,6 +414,7 @@ title = "115 网盘"
 }
 ```
 
+- `file_id`、`file_revision`、`source_version`：必填；宿主在暂存 `.strm` 前校验当前行身份与版本是否完全一致（防止重扫或 **Wash-cut** 后的新源文件被过期上传任务误替换）。仅当已转换 `.strm` 的 `strm_from_revision` / `strm_from_source_version` 与之匹配且 URL 等价时才返回 `duplicate`。
 - `root_id`：单根 Library 可省略，多根 Library 必填（否则宿主拒绝并返回 `ambiguous_root`）。
 - `strm_url`：合法的 `http://` 或 `https://` URL（≤ 8192 字节，无换行/控制字符），由插件完全控制域名前缀与参数。
 - `expected_size_bytes`：可选；提供时宿主在写入 `.strm` 前校验本地文件当前字节数是否一致（防 **Wash-cut** 或手动替换竞态）。
@@ -424,6 +432,9 @@ title = "115 网盘"
 ```
 
 - 用于插件在授权目录批量生成 `.strm` 或通过云端生活事件完成增量同步后，通知宿主增量刷新入库。
+- `library_id` 与 `paths` 互斥；`root_id` 与 `relative_paths` 必须配合 `library_id` 使用。
+- 指定 `library_id` + `root_id` 且省略 `relative_paths` 时仅扫描该根（若该根暂不可用则保持未回执，绝不放大为整库扫描）；仅当 `root_id` 与 `relative_paths` 均省略时才触发整库扫描。
+- 宿主在 Library 库 `plugin_scan_acceptances` 中按 `(plugin_id, action_id, library_id)` 与目标摘要做持久化幂等：回执写入前丢失并重放同一动作时不会新建扫描或推进 `dirty_rev`。
 
 ### 5.4 管理接口与公开接口路由约定
 

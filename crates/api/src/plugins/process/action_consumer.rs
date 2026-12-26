@@ -7,7 +7,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::http::Method;
-use domain::LibraryId;
+use domain::{FileVersion, LedgerId, LibraryId};
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use store::plugins::{
@@ -65,6 +65,12 @@ enum ProcessAction {
         library_id: String,
         #[serde(default)]
         root_id: Option<String>,
+        #[serde(default)]
+        file_id: Option<String>,
+        #[serde(default)]
+        file_revision: Option<i64>,
+        #[serde(default)]
+        source_version: Option<String>,
         relative_path: String,
         strm_url: String,
         #[serde(default = "default_true")]
@@ -195,7 +201,7 @@ async fn process_single_action(
         return;
     }
 
-    let Some(decision) = execute_action(state, &grants, action).await else {
+    let Some(decision) = execute_action(state, plugin_id, &grants, action).await else {
         // Transient busy/IO error: leave action unacked without poisoning receipts.
         return;
     };
@@ -238,6 +244,7 @@ fn has_scoped_command_grant(grants: &[PluginGrant], capability: &str, library_id
 
 async fn execute_action(
     state: &ApiState,
+    plugin_id: &str,
     grants: &[PluginGrant],
     action: ProcessAction,
 ) -> Option<ActionDecision> {
@@ -246,6 +253,9 @@ async fn execute_action(
             action_id,
             library_id,
             root_id,
+            file_id,
+            file_revision,
+            source_version,
             relative_path,
             strm_url,
             delete_local,
@@ -257,6 +267,9 @@ async fn execute_action(
                 &action_id,
                 library_id,
                 root_id,
+                file_id,
+                file_revision,
+                source_version,
                 relative_path,
                 strm_url,
                 delete_local,
@@ -265,13 +278,23 @@ async fn execute_action(
             .await
         }
         ProcessAction::LibraryRefresh {
+            action_id,
             library_id,
             root_id,
             relative_paths,
             paths,
-            ..
         } => {
-            execute_library_refresh(state, grants, library_id, root_id, relative_paths, paths).await
+            execute_library_refresh(
+                state,
+                plugin_id,
+                &action_id,
+                grants,
+                library_id,
+                root_id,
+                relative_paths,
+                paths,
+            )
+            .await
         }
     }
 }
@@ -283,6 +306,9 @@ async fn execute_replace_with_strm(
     action_id: &str,
     library_id: String,
     root_id: Option<String>,
+    file_id: Option<String>,
+    file_revision: Option<i64>,
+    source_version: Option<String>,
     relative_path: String,
     strm_url: String,
     delete_local: bool,
@@ -310,12 +336,51 @@ async fn execute_replace_with_strm(
             relative_path: Some(relative_path),
         });
     };
+    let (Some(raw_file_id), Some(revision), Some(src_ver)) =
+        (file_id, file_revision, source_version)
+    else {
+        return Some(ActionDecision {
+            outcome: PluginActionOutcome::Rejected,
+            detail: Some(
+                "replace_with_strm requires file_id, file_revision, and source_version".into(),
+            ),
+            action_kind: "replace_with_strm",
+            library_id: Some(library_id),
+            root_id,
+            relative_path: Some(relative_path),
+        });
+    };
+    let Ok(expected_file_id) = LedgerId::from_str(raw_file_id.trim()) else {
+        return Some(ActionDecision {
+            outcome: PluginActionOutcome::Rejected,
+            detail: Some("invalid file_id".into()),
+            action_kind: "replace_with_strm",
+            library_id: Some(library_id),
+            root_id,
+            relative_path: Some(relative_path),
+        });
+    };
+    if revision <= 0 || src_ver.trim().is_empty() {
+        return Some(ActionDecision {
+            outcome: PluginActionOutcome::Rejected,
+            detail: Some("invalid file_revision or source_version".into()),
+            action_kind: "replace_with_strm",
+            library_id: Some(library_id),
+            root_id,
+            relative_path: Some(relative_path),
+        });
+    }
     let (outcome, detail) = match replace_with_strm(
         state,
         ReplaceWithStrmRequest {
             library_id: lib,
             root_id: root_id.clone(),
             relative_path: relative_path.clone(),
+            expected_file_id,
+            expected_version: FileVersion {
+                revision,
+                source_version: src_ver,
+            },
             strm_url,
             delete_local,
             expected_size_bytes,
@@ -357,8 +422,11 @@ fn rejected_refresh(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_library_refresh(
     state: &ApiState,
+    plugin_id: &str,
+    action_id: &str,
     grants: &[PluginGrant],
     library_id: Option<String>,
     root_id: Option<String>,
@@ -370,8 +438,26 @@ async fn execute_library_refresh(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    if lib_trimmed.is_some() && !paths.is_empty() {
+        return Some(rejected_refresh(
+            "library_refresh cannot specify both library_id and paths",
+            lib_trimmed,
+            root_id,
+            None,
+        ));
+    }
+    if lib_trimmed.is_none() && (root_id.is_some() || !relative_paths.is_empty()) {
+        return Some(rejected_refresh(
+            "library_refresh root_id and relative_paths require library_id",
+            None,
+            root_id,
+            relative_paths.first().cloned(),
+        ));
+    }
     match lib_trimmed {
-        None if !paths.is_empty() => execute_path_based_refresh(state, grants, paths).await,
+        None if !paths.is_empty() => {
+            execute_path_based_refresh(state, plugin_id, action_id, grants, paths).await
+        }
         None => Some(rejected_refresh(
             "library_refresh requires library_id or paths",
             None,
@@ -379,7 +465,16 @@ async fn execute_library_refresh(
             None,
         )),
         Some(lib_id) => {
-            execute_explicit_library_refresh(state, grants, lib_id, root_id, relative_paths).await
+            execute_explicit_library_refresh(
+                state,
+                plugin_id,
+                action_id,
+                grants,
+                lib_id,
+                root_id,
+                relative_paths,
+            )
+            .await
         }
     }
 }

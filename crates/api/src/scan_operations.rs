@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+mod plugin_refresh;
+
 use parking_lot::Mutex;
 use store::{ScanOperation, ScanOperationStatus};
 

@@ -537,12 +537,21 @@ async fn process_plugin_proxy_security_public_redirect_range_and_action_strm() {
     )
     .expect("publish");
 
+    let published = env
+        .state
+        .store()
+        .file_coverage_by_path(&local_file.to_string_lossy())
+        .expect("coverage query")
+        .expect("published file");
     let ev_json = serde_json::to_vec(&json!({
         "event_kind": "transfer.completed",
         "event_id": "evt-proxy-1",
         "schema_version": 1,
         "occurred_at": 1700000000000i64,
         "library_id": lib_id,
+        "file_id": published.file.file_id.to_string(),
+        "file_revision": published.file.version.revision,
+        "source_version": published.file.version.source_version,
         "media_id": media.id.to_string(),
         "relative_path": "Demo.mkv",
         "file_count": 1,
@@ -1652,5 +1661,395 @@ async fn receipt_busy_and_ack_loss_replay_saved_outcome() {
     );
     let three = drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap();
     assert_eq!(three, 0);
+    env.state.plugins().process_supervisor().stop_all().await;
+}
+
+async fn df_emit(env: &ProxyEnv, action: Value) {
+    let (st, _, _) = env
+        .send_raw(
+            Request::post(format!(
+                "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+            ))
+            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(action.to_string()))
+            .unwrap(),
+        )
+        .await;
+    assert!(st.is_success());
+    assert_eq!(
+        api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn review_df_refresh_replay() {
+    let env = ProxyEnv::new().await;
+    let root = env.dir.path().join("library");
+    let show = root.join("Series");
+    std::fs::create_dir_all(&show).unwrap();
+    let store = env.state.store();
+    let lib = store
+        .create_library(
+            MediaKind::Tv,
+            "Test",
+            &[root.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    env.install_with_refresh_grant(true).await;
+    let db = rusqlite::Connection::open(store.data_dir().join("app.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_df BEFORE INSERT ON plugin_action_receipts WHEN NEW.action_id='df-replay' BEGIN SELECT RAISE(ABORT,'injected IO failure'); END;").unwrap();
+    df_emit(
+        &env,
+        json!({"action_id":"df-replay","kind":"library_refresh","paths":[show.join("Movie.strm")]}),
+    )
+    .await;
+    assert!(
+        store
+            .get_action_receipt(PLUGIN_ID, "df-replay")
+            .unwrap()
+            .is_none()
+    );
+    let initial = store.scan_operations_for_library(&lib.id).unwrap();
+    assert_eq!(initial.len(), 1);
+    db.execute_batch("DROP TRIGGER fail_df").unwrap();
+    assert_eq!(
+        api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+            .await
+            .unwrap(),
+        1
+    );
+    let after = store.scan_operations_for_library(&lib.id).unwrap();
+    let receipt = store
+        .get_action_receipt(PLUGIN_ID, "df-replay")
+        .unwrap()
+        .unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(
+        receipt.outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+    assert_eq!((after.len(), after[0].dirty_rev), (1, initial[0].dirty_rev));
+}
+
+#[tokio::test]
+async fn review_df_refresh_selected_root() {
+    let env = ProxyEnv::new().await;
+    let a = env.dir.path().join("root-a");
+    let b = env.dir.path().join("root-b");
+    for root in [&a, &b] {
+        std::fs::create_dir_all(root).unwrap();
+    }
+    let store = env.state.store();
+    let lib = store
+        .create_library(
+            MediaKind::Tv,
+            "Test",
+            &[a.to_str().unwrap(), b.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    let b_id = store
+        .list_library_roots()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.path == b)
+        .unwrap()
+        .id;
+    env.install_with_refresh_grant(true).await;
+    df_emit(
+        &env,
+        json!({"action_id":"df-root","kind":"library_refresh","library_id":lib.id,"root_id":b_id}),
+    )
+    .await;
+    let scans = store.scan_operations_for_library(&lib.id).unwrap();
+    let receipt = store
+        .get_action_receipt(PLUGIN_ID, "df-root")
+        .unwrap()
+        .unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(
+        receipt.outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+    assert_eq!(
+        (scans[0].is_full_scope(), scans[0].targets.clone()),
+        (false, vec![b])
+    );
+}
+
+#[tokio::test]
+async fn review_df_two_roots_event() {
+    let env = ProxyEnv::new().await;
+    let a = env.dir.path().join("root-a");
+    let b = env.dir.path().join("root-b");
+    for root in [&a, &b] {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("Demo.mkv"), root.to_str().unwrap()).unwrap();
+    }
+    let store = env.state.store();
+    let lib = store
+        .create_library(
+            MediaKind::Movie,
+            "Test",
+            &[a.to_str().unwrap(), b.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    let b_id = store
+        .list_library_roots()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.path == b)
+        .unwrap()
+        .id;
+    env.install_with_refresh_grant(true).await;
+    let media_id = domain::MediaId::new();
+    let make_transfer_ev =
+        |id: &str, lib: &str, rel: &str, ts: i64| store::plugin_events::EmitOutboxEventInput {
+            event_id: id.into(),
+            schema_version: 1,
+            event_domain: "transfer".into(),
+            event_kind: "transfer.completed".into(),
+            entity_type: "media".into(),
+            entity_id: media_id.to_string(),
+            entity_sequence: None,
+            entity_revision: 1,
+            cause_id: format!("transfer:{id}"),
+            subject: "system".into(),
+            site_id: None,
+            subscribe_id: None,
+            library_id: Some(lib.into()),
+            handles_json: serde_json::to_string(&[media_id.to_string()]).unwrap(),
+            payload_json: json!({
+                "media_id": media_id.to_string(),
+                "library_id": lib,
+                "relative_path": rel, "root_id": b_id,
+                "file_count": 1,
+                "total_bytes": 100,
+                "is_strm": false,
+            })
+            .to_string(),
+            occurred_at: ts,
+            created_at: ts,
+        };
+    let ev_a = make_transfer_ev("evt-df", &lib.id, "Demo.mkv", 1_700_000_000_000);
+    store
+        .emit_outbox_event(store::plugin_events::OutboxDb::Library, &ev_a)
+        .unwrap();
+    let _ = api::drain_plugin_events_for_test(&env.state, 1_700_000_000_100).await;
+    let _ = api::drain_plugin_events_for_test(&env.state, 1_700_000_000_200).await;
+
+    let (_, _, bevents) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/events"
+                ))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .expect("events"),
+        )
+        .await;
+    let events_val: Value = serde_json::from_slice(&bevents).expect("events json");
+    let events_arr = events_val.as_array().expect("events array");
+    env.state.plugins().process_supervisor().stop_all().await;
+    let event = events_arr
+        .iter()
+        .find(|v| v["event_id"] == "evt-df")
+        .unwrap();
+    assert_eq!(event["local_path"], json!(b.join("Demo.mkv")));
+    assert_eq!(event["root_id"], b_id);
+}
+
+#[tokio::test]
+async fn root_refresh_matrix_and_replay_isolation() {
+    let env = ProxyEnv::new().await;
+    let a = env.dir.path().join("root-a");
+    let b = env.dir.path().join("root-b");
+    let show_b = b.join("ShowB");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&show_b).unwrap();
+    let store = env.state.store();
+    let lib = store
+        .create_library(
+            MediaKind::Tv,
+            "Matrix",
+            &[a.to_str().unwrap(), b.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    let b_id = store
+        .list_library_roots()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.path == b)
+        .unwrap()
+        .id;
+    env.install_with_refresh_grant(true).await;
+
+    // 1. Contradictory combinations must be rejected.
+    df_emit(
+        &env,
+        json!({
+            "action_id": "bad-both",
+            "kind": "library_refresh",
+            "library_id": lib.id,
+            "paths": [show_b.join("Ep.strm")]
+        }),
+    )
+    .await;
+    df_emit(
+        &env,
+        json!({
+            "action_id": "bad-root-only",
+            "kind": "library_refresh",
+            "root_id": b_id
+        }),
+    )
+    .await;
+    assert_eq!(
+        store
+            .get_action_receipt(PLUGIN_ID, "bad-both")
+            .unwrap()
+            .unwrap()
+            .outcome,
+        store::plugins::PluginActionOutcome::Rejected
+    );
+    assert_eq!(
+        store
+            .get_action_receipt(PLUGIN_ID, "bad-root-only")
+            .unwrap()
+            .unwrap()
+            .outcome,
+        store::plugins::PluginActionOutcome::Rejected
+    );
+
+    // 2. Replaying same action_id while an active scan exists preserves dirty_rev.
+    df_emit(
+        &env,
+        json!({
+            "action_id": "replay-active",
+            "kind": "library_refresh",
+            "library_id": lib.id,
+            "root_id": b_id
+        }),
+    )
+    .await;
+    let first = store.scan_operations_for_library(&lib.id).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].targets, vec![b.clone()]);
+    let replay_res = env
+        .state
+        .scan_coordinator
+        .enqueue_plugin_refresh_once(
+            &env.state,
+            PLUGIN_ID,
+            "replay-active",
+            &lib.id,
+            vec![b.clone()],
+        )
+        .unwrap();
+    assert!(matches!(
+        replay_res,
+        store::PluginScanAcceptanceResult::Replayed(_)
+    ));
+    let after_replay = store.scan_operations_for_library(&lib.id).unwrap();
+    assert_eq!(after_replay.len(), 1);
+    assert_eq!(after_replay[0].dirty_rev, first[0].dirty_rev);
+
+    // 3. Same action_id with different target digest returns Conflict.
+    let conflict_res = env
+        .state
+        .scan_coordinator
+        .enqueue_plugin_refresh_once(
+            &env.state,
+            PLUGIN_ID,
+            "replay-active",
+            &lib.id,
+            vec![a.clone()],
+        )
+        .unwrap();
+    assert!(matches!(
+        conflict_res,
+        store::PluginScanAcceptanceResult::Conflict
+    ));
+
+    // 4. Offline selected root_id must remain unacked instead of widening to full scan.
+    let moved_b = env.dir.path().join("root-b-moved");
+    std::fs::rename(&b, &moved_b).unwrap();
+    df_emit(
+        &env,
+        json!({
+            "action_id": "offline-root-only",
+            "kind": "library_refresh",
+            "library_id": lib.id,
+            "root_id": b_id
+        }),
+    )
+    .await;
+    assert!(
+        store
+            .get_action_receipt(PLUGIN_ID, "offline-root-only")
+            .unwrap()
+            .is_none()
+    );
+    std::fs::rename(&moved_b, &b).unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+}
+
+#[tokio::test]
+async fn rescanned_upload_action_missing_identity_rejected() {
+    let env = ProxyEnv::new().await;
+    let root = env.dir.path().join("movies");
+    std::fs::create_dir_all(&root).unwrap();
+    let lib = env
+        .state
+        .store()
+        .create_library(
+            MediaKind::Movie,
+            "Movies",
+            &[root.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    env.install_with_refresh_grant(true).await;
+    // Note: proxy fixture install grants replace-with-strm? Only grant check or missing-identity check matters.
+    df_emit(
+        &env,
+        json!({
+            "action_id": "missing-ident",
+            "kind": "replace_with_strm",
+            "library_id": lib.id,
+            "relative_path": "Movie.mkv",
+            "strm_url": "https://example.invalid/play",
+            "delete_local": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        env.state
+            .store()
+            .get_action_receipt(PLUGIN_ID, "missing-ident")
+            .unwrap()
+            .unwrap()
+            .outcome,
+        store::plugins::PluginActionOutcome::Rejected
+    );
     env.state.plugins().process_supervisor().stop_all().await;
 }

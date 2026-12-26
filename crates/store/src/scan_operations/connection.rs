@@ -19,6 +19,55 @@ impl crate::LibraryConnection<'_> {
         Ok(op)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_plugin_refresh_once(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+        library_id: &str,
+        target_digest: &str,
+        signature: &str,
+        targets: &[PathBuf],
+        now_ms: i64,
+    ) -> Result<PluginScanAcceptanceResult, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT target_digest, scan_operation_id
+                 FROM plugin_scan_acceptances
+                 WHERE plugin_id = ?1 AND action_id = ?2 AND library_id = ?3",
+                params![plugin_id, action_id, library_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((saved_digest, op_id)) = existing {
+            return Ok(if saved_digest == target_digest {
+                PluginScanAcceptanceResult::Replayed(op_id)
+            } else {
+                PluginScanAcceptanceResult::Conflict
+            });
+        }
+        let op = match active_scan_operation(&tx, library_id)? {
+            Some(existing_op) => merge_scan_intent(&tx, existing_op, targets)?,
+            None => create_scan_operation(&tx, library_id, signature, targets, now_ms)?,
+        };
+        tx.execute(
+            "INSERT INTO plugin_scan_acceptances(
+                plugin_id, action_id, library_id, target_digest, scan_operation_id, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                plugin_id,
+                action_id,
+                library_id,
+                target_digest,
+                op.id,
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        Ok(PluginScanAcceptanceResult::Accepted(op))
+    }
+
     pub fn scan_operation(&self, id: &str) -> Result<Option<ScanOperation>, StoreError> {
         self.library
             .query_row(

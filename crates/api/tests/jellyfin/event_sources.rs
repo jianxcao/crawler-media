@@ -723,6 +723,8 @@ async fn review_f462_playing_across_strm() {
                     .id,
             ),
             relative_path: "matrix.mkv".into(),
+            expected_file_id: entry.file.file_id,
+            expected_version: entry.file.version.clone(),
             strm_url: "https://example.invalid/play/review".into(),
             delete_local: true,
             expected_size_bytes: Some(16),
@@ -770,4 +772,151 @@ async fn review_f462_playing_across_strm() {
         (StatusCode::PARTIAL_CONTENT, 3_000, true, 5_000, 1)
     );
     assert_eq!(bytes.as_ref(), b"0123");
+}
+
+#[tokio::test]
+async fn review_df_implicit_session() {
+    let f = Fixture::new();
+    let info = f.info("").await;
+    let source = info["MediaSources"][0]["Id"].as_str().unwrap();
+    f.event("", "/Sessions/Playing", Some(source), None, 10_000_000)
+        .await;
+    assert_eq!(f.state().0.unwrap().position_ms, 1_000);
+    let path = f._tmp.path().join("matrix.mkv");
+    let entry = f
+        .store
+        .file_coverage_by_path(&path.display().to_string())
+        .unwrap()
+        .unwrap();
+    let state = ApiState::new(
+        Store::open(f._tmp.path().join("data")).unwrap(),
+        "admin-token".into(),
+        RegistrySnapshot::builtin().unwrap(),
+        Arc::new(NoFetch),
+        Arc::new(MemoryDownloader::new(f._tmp.path().join("stage"))),
+    )
+    .unwrap();
+    let outcome = api::strm_transition::replace_with_strm(
+        &state,
+        api::strm_transition::ReplaceWithStrmRequest {
+            library_id: entry.file.library_id,
+            root_id: Some(
+                f.store
+                    .list_library_roots()
+                    .unwrap()
+                    .into_iter()
+                    .find(|root| root.path == f._tmp.path())
+                    .unwrap()
+                    .id,
+            ),
+            relative_path: "matrix.mkv".into(),
+            expected_file_id: entry.file.file_id,
+            expected_version: entry.file.version.clone(),
+            strm_url: "https://example.invalid/play/review".into(),
+            delete_local: true,
+            expected_size_bytes: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        api::strm_transition::ReplaceWithStrmOutcome::Applied {
+            deferred_local_deletion: true,
+            ..
+        }
+    ));
+    assert!(path.exists());
+    f.event(
+        "",
+        "/Sessions/Playing/Progress",
+        Some(source),
+        None,
+        30_000_000,
+    )
+    .await;
+    let progress = f.state().1.unwrap().position_ms;
+    f.event(
+        "",
+        "/Sessions/Playing/Stopped",
+        Some(source),
+        None,
+        50_000_000,
+    )
+    .await;
+    let (active, unit, logs) = f.state();
+    assert_eq!(
+        (
+            progress,
+            active.is_none(),
+            unit.unwrap().position_ms,
+            logs.len()
+        ),
+        (3_000, true, 5_000, 1)
+    );
+}
+
+#[tokio::test]
+async fn implicit_stop_never_borrows_another_session() {
+    let f = Fixture::new();
+    let info = f.info("").await;
+    let source = info["MediaSources"][0]["Id"].as_str().unwrap();
+    f.event("", "/Sessions/Playing", Some(source), None, 10_000_000)
+        .await;
+    let path = f._tmp.path().join("matrix.mkv");
+    let entry = f
+        .store
+        .file_coverage_by_path(&path.display().to_string())
+        .unwrap()
+        .unwrap();
+    let state = ApiState::new(
+        Store::open(f._tmp.path().join("data")).unwrap(),
+        "admin-token".into(),
+        RegistrySnapshot::builtin().unwrap(),
+        Arc::new(NoFetch),
+        Arc::new(MemoryDownloader::new(f._tmp.path().join("stage"))),
+    )
+    .unwrap();
+    let _ = api::strm_transition::replace_with_strm(
+        &state,
+        api::strm_transition::ReplaceWithStrmRequest {
+            library_id: entry.file.library_id,
+            root_id: Some(
+                f.store
+                    .list_library_roots()
+                    .unwrap()
+                    .into_iter()
+                    .find(|root| root.path == f._tmp.path())
+                    .unwrap()
+                    .id,
+            ),
+            relative_path: "matrix.mkv".into(),
+            expected_file_id: entry.file.file_id,
+            expected_version: entry.file.version.clone(),
+            strm_url: "https://example.invalid/play/review".into(),
+            delete_local: true,
+            expected_size_bytes: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Explicit wrong PlaySessionId must NOT fall back to the active session.
+    f.event(
+        "",
+        "/Sessions/Playing/Stopped",
+        Some(source),
+        Some("wrong-session-id"),
+        50_000_000,
+    )
+    .await;
+    assert!(
+        f.state().0.is_some(),
+        "wrong explicit session must not stop active session"
+    );
+
+    // Implicit Playing (start) without a valid target must also be ignored.
+    f.event("", "/Sessions/Playing", Some(source), None, 20_000_000)
+        .await;
+    assert_eq!(f.state().0.unwrap().position_ms, 1_000);
 }

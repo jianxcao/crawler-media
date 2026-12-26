@@ -43,6 +43,7 @@ async fn main() {
         .route("/debug/roots", get(debug_roots))
         .route("/debug/events", get(debug_events))
         .route("/debug/enqueue-action", post(debug_enqueue_action))
+        .route("/debug/exit", post(debug_exit))
         .route("/admin/echo", any(admin_echo))
         .route("/admin/only", get(admin_only))
         .route("/admin/set-cookie", get(bad_set_cookie))
@@ -91,6 +92,14 @@ async fn debug_enqueue_action(
     StatusCode::ACCEPTED
 }
 
+async fn debug_exit() -> StatusCode {
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        std::process::exit(1);
+    });
+    StatusCode::ACCEPTED
+}
+
 async fn admin_only(identity: HostIdentity) -> Response {
     Json(serde_json::json!({ "user_id": identity.user_id, "role": identity.role })).into_response()
 }
@@ -126,6 +135,9 @@ async fn receive_event(
                 action_id: format!("act-{}", ev.event_id),
                 library_id: ev.library_id,
                 root_id: ev.root_id,
+                file_id: ev.file_id,
+                file_revision: ev.file_revision,
+                source_version: ev.source_version,
                 relative_path: ev.relative_path,
                 strm_url: "http://127.0.0.1:18765/api/v1/plugins/cm.fixture/public/play/redirect"
                     .into(),

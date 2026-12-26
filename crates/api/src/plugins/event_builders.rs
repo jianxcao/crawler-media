@@ -1,46 +1,51 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use domain::{LibraryId, MediaId, SiteId, SubscribeId};
+use domain::{LedgerId, LibraryId, MediaId, SiteId, SubscribeId};
 use plugin_api::{DownloadAfterEvent, SiteCheckinAfterEvent, TransferCompletedEvent};
 use store::plugin_events::EmitOutboxEventInput;
 use store::{DownloadOperationRecord, DownloadOperationState, Store};
 use uuid::Uuid;
 
-pub(crate) fn compute_relative_path(
-    store: &Store,
-    library_id: LibraryId,
-    dest_path: &Path,
-) -> String {
-    let roots: Vec<PathBuf> = store
-        .get_library(&library_id.to_string())
-        .ok()
-        .flatten()
-        .map(|lib| lib.root_paths)
-        .unwrap_or_default();
-    strip_library_root_rel(&roots, dest_path)
+#[derive(Clone, Debug)]
+pub(crate) struct TransferSource {
+    pub file_id: LedgerId,
+    pub file_revision: i64,
+    pub source_version: String,
+    pub root_id: String,
 }
 
-pub(crate) fn strip_library_root_rel(roots: &[PathBuf], dest_path: &Path) -> String {
-    let mut best: Option<String> = None;
-    let canonical_dest = std::fs::canonicalize(dest_path).ok();
-    for root in roots {
-        let rel = dest_path.strip_prefix(root).ok().or_else(|| {
-            let canon_root = std::fs::canonicalize(root).ok()?;
-            canonical_dest.as_deref()?.strip_prefix(&canon_root).ok()
-        });
-        if let Some(rel) = rel {
-            let candidate = rel.to_string_lossy().into_owned();
-            if best.as_ref().is_none_or(|b| candidate.len() < b.len()) {
-                best = Some(candidate);
-            }
+/// Strip `full_path` strictly against the single root path that published it.
+/// Returns `None` if the path escapes `root_path` or resolves to an empty relative path.
+pub(crate) fn strip_single_root_rel(root_path: &Path, full_path: &Path) -> Option<String> {
+    let text = match full_path.strip_prefix(root_path) {
+        Ok(rel) => rel.to_string_lossy().into_owned(),
+        Err(_) => {
+            let canon_root = std::fs::canonicalize(root_path).ok()?;
+            let canon_dest = std::fs::canonicalize(full_path).ok()?;
+            canon_dest
+                .strip_prefix(&canon_root)
+                .ok()?
+                .to_string_lossy()
+                .into_owned()
         }
-    }
-    best.unwrap_or_else(|| {
-        dest_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| dest_path.to_string_lossy().into_owned())
-    })
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// Look up an enabled root belonging to `library_id` and strip `full_path` against it.
+pub(crate) fn resolve_root_relative_path(
+    store: &Store,
+    library_id: LibraryId,
+    root_id: &str,
+    full_path: &Path,
+) -> Option<String> {
+    let lib_str = library_id.to_string();
+    let root = store
+        .list_library_roots()
+        .ok()?
+        .into_iter()
+        .find(|r| r.enabled && r.library_id == lib_str && r.id == root_id)?;
+    strip_single_root_rel(&root.path, full_path)
 }
 
 pub(crate) fn build_site_checkin_after_event(
@@ -136,6 +141,7 @@ pub(crate) fn build_transfer_completed_event(
     media_id: MediaId,
     library_id: LibraryId,
     subscribe_id: Option<SubscribeId>,
+    source: TransferSource,
     relative_path: String,
     file_count: u64,
     total_bytes: u64,
@@ -153,6 +159,19 @@ pub(crate) fn build_transfer_completed_event(
     };
     let mut payload_val = serde_json::to_value(&payload).ok()?;
     if let Some(obj) = payload_val.as_object_mut() {
+        obj.insert(
+            "file_id".into(),
+            serde_json::Value::String(source.file_id.to_string()),
+        );
+        obj.insert(
+            "file_revision".into(),
+            serde_json::Value::Number(source.file_revision.into()),
+        );
+        obj.insert(
+            "source_version".into(),
+            serde_json::Value::String(source.source_version),
+        );
+        obj.insert("root_id".into(), serde_json::Value::String(source.root_id));
         obj.insert(
             "is_strm".into(),
             serde_json::Value::Bool(relative_path.to_ascii_lowercase().ends_with(".strm")),

@@ -126,11 +126,12 @@ fn enrich_transfer_completed(
     if lib_roots.is_empty() {
         return;
     }
-    let matched = match rel_path.as_deref() {
-        Some(rel) => lib_roots
-            .iter()
-            .find(|r| r.path.join(rel).exists())
-            .or_else(|| (lib_roots.len() == 1).then(|| &lib_roots[0])),
+    let requested_root_id = envelope
+        .get("root_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let matched = match requested_root_id {
+        Some(rid) => lib_roots.iter().find(|r| r.id == rid),
         None => (lib_roots.len() == 1).then(|| &lib_roots[0]),
     };
     if let Some(root) = matched {

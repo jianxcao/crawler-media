@@ -396,14 +396,15 @@ impl ObservedScanFiles {
             }
         }
         let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
-        let roots_by_lib: HashMap<String, Vec<PathBuf>> = if self.rows.is_empty() {
+        let roots_by_key: HashMap<(String, String), PathBuf> = if self.rows.is_empty() {
             HashMap::new()
         } else {
             store
-                .list_libraries()
+                .list_library_roots()
                 .unwrap_or_default()
                 .into_iter()
-                .map(|lib| (lib.id, lib.root_paths))
+                .filter(|r| r.enabled)
+                .map(|r| ((r.library_id, r.id), r.path))
                 .collect()
         };
         for ((batch, contexts), watch_proofs) in self
@@ -416,18 +417,39 @@ impl ObservedScanFiles {
                 .iter()
                 .zip(contexts.iter())
                 .filter_map(|(row, ctx)| {
-                    let roots = roots_by_lib
-                        .get(&ctx.library_id.to_string())
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let rel_path = crate::plugins::events::strip_library_root_rel(
-                        roots,
+                    let lib_key = ctx.library_id.to_string();
+                    let Some(root_path) = roots_by_key.get(&(lib_key, ctx.root_id.clone())) else {
+                        tracing::warn!(
+                            file_id = %row.file_id,
+                            library_id = %ctx.library_id,
+                            root_id = %ctx.root_id,
+                            "跳过 transfer.completed：发布根缺失或已禁用"
+                        );
+                        return None;
+                    };
+                    let Some(rel_path) = crate::plugins::events::strip_single_root_rel(
+                        root_path,
                         std::path::Path::new(&row.path),
-                    );
+                    ) else {
+                        tracing::warn!(
+                            file_id = %row.file_id,
+                            library_id = %ctx.library_id,
+                            root_id = %ctx.root_id,
+                            path = %row.path,
+                            "跳过 transfer.completed：文件路径不在发布根内"
+                        );
+                        return None;
+                    };
                     crate::plugins::events::build_transfer_completed_event(
                         row.media_id,
                         ctx.library_id,
                         None,
+                        crate::plugins::events::TransferSource {
+                            file_id: row.file_id,
+                            file_revision: 1,
+                            source_version: row.source_version.clone(),
+                            root_id: ctx.root_id.clone(),
+                        },
                         rel_path,
                         1,
                         row.size_bytes

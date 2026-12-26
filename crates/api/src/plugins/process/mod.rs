@@ -1,6 +1,7 @@
 //! Managed child-process plugin runtime (`runtime = "process"` over Unix Domain Socket).
 
 pub mod action_consumer;
+pub(crate) mod directory_lease;
 pub(crate) mod env;
 pub mod event_delivery;
 pub mod lifecycle;
@@ -14,8 +15,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use directory_lease::plugin_lock_path;
 pub(crate) use log_pipe::read_recent_logs;
-pub use supervisor::ProcessSupervisor;
+pub use supervisor::{ProcessPreflight, ProcessSupervisor};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProcessError {
@@ -101,6 +103,7 @@ pub struct ProcessPluginSpec {
     pub binary_path: PathBuf,
     pub binary_sha256: String,
     pub platform: String,
+    pub host_data_dir: PathBuf,
     pub plugin_data_dir: PathBuf,
     pub socket_path: PathBuf,
     pub config_json: String,

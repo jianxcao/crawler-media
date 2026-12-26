@@ -103,22 +103,40 @@ impl PublicationRecorder<'_> {
         // retained by the recorder that actually published this reservation.
         let source = library::observe_source(&candidate.file.path)
             .map_err(|error| fail(error.to_string()))?;
-        let rel_path = crate::plugins::events::compute_relative_path(
+        let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
+        let outbox = match crate::plugins::events::resolve_root_relative_path(
             self.state.store.as_ref(),
             candidate.file.library_id,
+            &candidate.file.root_id,
             &candidate.file.path,
-        );
-        let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
-        let outbox = crate::plugins::events::build_transfer_completed_event(
-            candidate.file.media_id,
-            candidate.file.library_id,
-            Some(self.subscribe.id),
-            rel_path,
-            1,
-            source.size_bytes.unwrap_or(0),
-            format!("transfer:subscribe:{}", self.subscribe.id),
-            now_ms,
-        );
+        ) {
+            Some(rel_path) => crate::plugins::events::build_transfer_completed_event(
+                candidate.file.media_id,
+                candidate.file.library_id,
+                Some(self.subscribe.id),
+                crate::plugins::events::TransferSource {
+                    file_id: candidate.file.file_id,
+                    file_revision: candidate.file.version.revision,
+                    source_version: candidate.file.version.source_version.clone(),
+                    root_id: candidate.file.root_id.clone(),
+                },
+                rel_path,
+                1,
+                source.size_bytes.unwrap_or(0),
+                format!("transfer:subscribe:{}", self.subscribe.id),
+                now_ms,
+            ),
+            None => {
+                tracing::warn!(
+                    file_id = %candidate.file.file_id,
+                    library_id = %candidate.file.library_id,
+                    root_id = %candidate.file.root_id,
+                    path = %candidate.file.path.display(),
+                    "跳过 transfer.completed：转移文件路径不在发布根内或根已禁用"
+                );
+                None
+            }
+        };
         {
             let guard = self.state.subscribe_guard(self.subscribe.id);
             let _guard = guard.lock();

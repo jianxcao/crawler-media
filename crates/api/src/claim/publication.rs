@@ -264,22 +264,42 @@ fn publish_claim(
             probe_required: false,
         };
         let outbox = if source.is_some() {
-            let rel_path = crate::plugins::events::compute_relative_path(
+            match crate::plugins::events::resolve_root_relative_path(
                 access.shared,
                 prepared.scope.library_id,
+                &prepared.file.root_id,
                 &path,
-            );
-            let now_ms = store::unix_now().saturating_mul(1_000);
-            crate::plugins::events::build_transfer_completed_event(
-                media.id,
-                prepared.scope.library_id,
-                None,
-                rel_path,
-                1,
-                observed.size_bytes.unwrap_or(0),
-                format!("claim:{}", prepared.file.file_id),
-                now_ms,
-            )
+            ) {
+                Some(rel_path) => {
+                    let now_ms = store::unix_now().saturating_mul(1_000);
+                    crate::plugins::events::build_transfer_completed_event(
+                        media.id,
+                        prepared.scope.library_id,
+                        None,
+                        crate::plugins::events::TransferSource {
+                            file_id: prepared.file.file_id,
+                            file_revision: prepared.file.version.revision,
+                            source_version: prepared.file.version.source_version.clone(),
+                            root_id: prepared.file.root_id.clone(),
+                        },
+                        rel_path,
+                        1,
+                        observed.size_bytes.unwrap_or(0),
+                        format!("claim:{}", prepared.file.file_id),
+                        now_ms,
+                    )
+                }
+                None => {
+                    tracing::warn!(
+                        file_id = %prepared.file.file_id,
+                        library_id = %prepared.scope.library_id,
+                        root_id = %prepared.file.root_id,
+                        path = %path.display(),
+                        "跳过 transfer.completed：认领文件路径不在发布根内或根已禁用"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };

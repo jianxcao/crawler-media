@@ -27,6 +27,8 @@ pub struct StrmTransitionLookup {
     pub root_path: PathBuf,
     pub config_revision: i64,
     pub is_strm: bool,
+    pub strm_from_revision: Option<i64>,
+    pub strm_from_source_version: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -194,12 +196,21 @@ impl LibraryConnection<'_> {
             }
         };
         let is_strm = is_strm_path(&file.path);
+        let (strm_from_revision, strm_from_source_version): (Option<i64>, Option<String>) = self
+            .library
+            .query_row(
+                "SELECT strm_from_revision, strm_from_source_version FROM library_files WHERE file_id = ?1",
+                [file.file_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
         Ok(StrmTransitionLookup {
             file,
             root_id: chosen_root_id,
             root_path,
             config_revision,
             is_strm,
+            strm_from_revision,
+            strm_from_source_version,
         })
     }
 
@@ -322,7 +333,9 @@ fn apply_strm_transition_updates(
              source_digest = ?6,
              size_bytes = COALESCE(?7, size_bytes),
              mtime_ns = COALESCE(?8, mtime_ns),
-             stat_known = 1
+             stat_known = 1,
+             strm_from_revision = ?9,
+             strm_from_source_version = ?10
          WHERE file_id = ?1 AND file_revision = ?9 AND source_version = ?10",
         params![
             file_id_str,

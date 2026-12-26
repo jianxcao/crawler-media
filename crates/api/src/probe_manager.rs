@@ -172,6 +172,7 @@ pub struct ProbeManager {
     shutdown_drain: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     wake: Notify,
+    before_retire_covered: Mutex<Option<Arc<dyn Fn(&store::ProbeStageKey) + Send + Sync>>>,
 }
 
 impl ProbeManager {
@@ -360,6 +361,7 @@ impl ProbeManager {
             shutdown_drain: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
             wake: Notify::new(),
+            before_retire_covered: Mutex::new(None),
         };
         if recover_now && !store_lease::recover_if_idle(&manager) {
             manager.recovery_deferred.store(true, Ordering::SeqCst);
@@ -384,6 +386,15 @@ impl ProbeManager {
     /// Explicit capture selection; the existing source-versioned inventory validates it.
     pub fn select_capture_audio(&self, path: std::path::PathBuf, global_index: u32) {
         self.audio_selections.lock().insert(path, global_index);
+    }
+
+    /// Test seam invoked outside DB locks right before retiring a covered stage claim.
+    #[doc(hidden)]
+    pub fn set_before_retire_covered_hook(
+        &self,
+        hook: Option<Arc<dyn Fn(&store::ProbeStageKey) + Send + Sync>>,
+    ) {
+        *self.before_retire_covered.lock() = hook;
     }
 
     pub(super) fn selected_audio(&self, path: &std::path::Path) -> Option<u32> {

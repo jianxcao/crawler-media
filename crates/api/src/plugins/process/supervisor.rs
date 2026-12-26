@@ -74,8 +74,11 @@ struct FileIdentity {
     ino: u64,
 }
 
+pub type ProcessPreflight = Arc<dyn Fn() -> Result<(), ProcessError> + Send + Sync>;
+
 struct ManagedProcess {
     spec: ProcessPluginSpec,
+    preflight: ProcessPreflight,
     owner: ProcessOwner,
     stop: Arc<AtomicBool>,
     stop_tx: watch::Sender<StopPhase>,
@@ -229,6 +232,7 @@ impl ProcessSupervisor {
         spec: ProcessPluginSpec,
         instance_writable: bool,
         trust_verified: bool,
+        preflight: ProcessPreflight,
     ) -> Result<(), ProcessError> {
         if !instance_writable {
             return Err(ProcessError::ReadOnlyInstance);
@@ -266,6 +270,7 @@ impl ProcessSupervisor {
         let (stop_tx, _) = watch::channel(StopPhase::Running);
         let managed = Arc::new(ManagedProcess {
             spec,
+            preflight,
             owner,
             stop: Arc::new(AtomicBool::new(false)),
             stop_tx,

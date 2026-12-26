@@ -471,6 +471,7 @@ async fn process_plugin_refuses_spawn_on_readonly_instance() {
         binary_path: fixture_binary_path(),
         binary_sha256: bin_sha,
         platform: platform.into(),
+        host_data_dir: data_dir.to_path_buf(),
         plugin_data_dir: plugin_data_dir(data_dir, PLUGIN_ID),
         socket_path: compute_socket_path(data_dir, PLUGIN_ID),
         config_json: "{}".into(),
@@ -487,7 +488,7 @@ async fn process_plugin_refuses_spawn_on_readonly_instance() {
         .state
         .plugins()
         .process_supervisor()
-        .start_plugin(spec, false, true)
+        .start_plugin(spec, false, true, std::sync::Arc::new(|| Ok(())))
         .await
         .expect_err("read-only instance must refuse spawn");
     assert!(matches!(err, ProcessError::ReadOnlyInstance), "got {err:?}");
@@ -998,4 +999,273 @@ async fn cancelled_stop_waiter_does_not_strand_reaper() {
     owner.stop_plugin(PLUGIN_ID).await.unwrap();
     assert!(!socket.exists());
     assert_eq!(owner.status(PLUGIN_ID).state, ProcessPluginState::Stopped);
+}
+
+#[tokio::test]
+async fn review_df_uninstall_retry() {
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package();
+    let installed = env.install_fixture(&pkg).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::write(&dir, b"purge failure").unwrap();
+    let url = format!("/api/v1/plugins/{PLUGIN_ID}/uninstall");
+    let version = format!("\"{rev}\"");
+    let request = json!({"remove_private_data":true});
+    let send = || {
+        env.send(
+            Request::post(&url)
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", &version)
+                .header("idempotency-key", "df-uninstall-repeat")
+                .header("content-type", "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+        )
+    };
+    let (first, err) = send().await;
+    assert_eq!(first, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "plugin.private_purge_failed", "{err}");
+    let ops = env
+        .state
+        .store()
+        .list_plugin_operations_admin(Some(PLUGIN_ID), None, None, Some(20))
+        .unwrap();
+    let uninstall = ops.items.iter().find(|op| op.kind == "uninstall").unwrap();
+    let (status, replay) = send().await;
+    assert!(dir.exists());
+    assert_ne!(
+        uninstall.state,
+        store::plugins::PluginOperationState::Succeeded,
+        "unexpected replay {status} {replay}"
+    );
+}
+
+#[tokio::test]
+async fn review_df_reset_busy_directory() {
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package();
+    let installed = env.install_fixture(&pkg).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("state.db");
+    std::fs::write(&sentinel, b"owned").unwrap();
+    let lock_path =
+        api::plugins::process::plugin_lock_path(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let owner = std::fs::File::create(&lock_path).unwrap();
+    owner.try_lock().unwrap();
+    let url = format!("/api/v1/plugins/{PLUGIN_ID}/state/reset");
+    let mut request = json!({"security_scopes":[],"remove_private_data":true});
+    let (st, prep) = env
+        .post_json(
+            &format!("{url}/prepare"),
+            "\"0\"",
+            "df-prepare",
+            request.clone(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{prep}");
+    request["reauth_token"] = json!(env.reauth("plugin:state-reset").await);
+    request["consent_token"] = prep["data"]["consent_token"].clone();
+    let (status, body) = env
+        .post_json(&url, &format!("\"{rev}\""), "df-reset", request)
+        .await;
+    let remains = sentinel.exists();
+    drop(owner);
+    assert!(remains, "deleted while locked {status} {body}");
+}
+
+#[tokio::test]
+async fn two_supervisors_cannot_purge_active_directory() {
+    let env_a = ready_for_review().await;
+    let data_dir = env_a.state.store().data_dir().to_path_buf();
+    let pdata = plugin_data_dir(&data_dir, PLUGIN_ID);
+    std::fs::create_dir_all(&pdata).unwrap();
+    let sentinel = pdata.join("state.db");
+    std::fs::write(&sentinel, b"active-owner").unwrap();
+
+    // A second supervisor sharing the same host_data_dir must not purge while env_a holds the lease.
+    let env_b_state = env_a.state.clone();
+    let sup_b = api::plugins::process::ProcessSupervisor::new();
+    assert_eq!(sup_b.status(PLUGIN_ID).state, ProcessPluginState::Stopped);
+    let err = tokio::task::spawn_blocking(move || {
+        // Simulating a second host instance trying to purge after its own local supervisor reports Stopped.
+        let _ = env_b_state;
+        let lock_path = api::plugins::process::plugin_lock_path(&data_dir, PLUGIN_ID);
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .unwrap();
+        f.try_lock()
+            .expect_err("active plugin lease must remain locked")
+    })
+    .await
+    .unwrap();
+    assert!(matches!(err, std::fs::TryLockError::WouldBlock));
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"active-owner");
+
+    env_a.state.plugins().process_supervisor().stop_all().await;
+    // After env_a stops, the stable lock file is acquirable again.
+    let lock_path =
+        api::plugins::process::plugin_lock_path(env_a.state.store().data_dir(), PLUGIN_ID);
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    f.try_lock().expect("lease must be released after stop");
+}
+
+#[tokio::test]
+async fn uninstall_recovers_after_each_purge_boundary() {
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package();
+    let installed = env.install_fixture(&pkg).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::write(&dir, b"obstacle").unwrap();
+
+    let url = format!("/api/v1/plugins/{PLUGIN_ID}/uninstall");
+    let (first, err) = env
+        .send(
+            Request::post(&url)
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", format!("\"{rev}\""))
+                .header("idempotency-key", "uninstall-recover-1")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"remove_private_data": true}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(first, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "plugin.private_purge_failed", "{err}");
+    assert!(env.state.store().get_plugin(PLUGIN_ID).unwrap().is_some());
+
+    // Replaying while obstacle remains must not report Succeeded/private_data_removed=true.
+    let (replay_status, replay_body) = env
+        .send(
+            Request::post(&url)
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", format!("\"{rev}\""))
+                .header("idempotency-key", "uninstall-recover-1")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"remove_private_data": true}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_ne!(
+        replay_body["data"]["state"], "succeeded",
+        "{replay_status} {replay_body}"
+    );
+    assert!(env.state.store().get_plugin(PLUGIN_ID).unwrap().is_some());
+
+    // Replace obstacle with real private dir and run recovery.
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("private.db"), b"to-delete").unwrap();
+    api::plugins::recover_startup(&env.state).unwrap();
+    assert!(!dir.exists(), "recovery must delete private dir");
+    assert!(
+        env.state.store().get_plugin(PLUGIN_ID).unwrap().is_none(),
+        "recovery must remove plugin row after purge"
+    );
+    let ops = env
+        .state
+        .store()
+        .list_plugin_operations_admin(Some(PLUGIN_ID), None, None, Some(20))
+        .unwrap();
+    let op = ops.items.iter().find(|o| o.kind == "uninstall").unwrap();
+    assert_eq!(op.state, store::plugins::PluginOperationState::Succeeded);
+    let admin = env
+        .state
+        .store()
+        .get_plugin_operation_admin(op.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        admin
+            .result_json
+            .as_ref()
+            .and_then(|v| v.get("private_data_removed")),
+        Some(&json!(true))
+    );
+}
+
+#[tokio::test]
+async fn review_df_restart_digest() {
+    let env = ready_for_review().await;
+    let sup = env.state.plugins().process_supervisor().clone();
+    let pid_before = sup.status(PLUGIN_ID).pid.expect("running pid");
+    let plugin = env.state.store().get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let version = env
+        .state
+        .store()
+        .get_plugin_version(PLUGIN_ID, &plugin.package_hash)
+        .unwrap()
+        .unwrap();
+    let manifest: plugin_package::PluginManifest =
+        serde_json::from_str(&version.manifest_json).unwrap();
+    let platform = current_host_platform().unwrap();
+    let rel_bin = &manifest.process.as_ref().unwrap().binaries[platform].path;
+    let bin_path = env
+        .state
+        .store()
+        .data_dir()
+        .join(&version.artifact_path)
+        .join(rel_bin);
+    // Tamper the installed binary after startup.
+    let mut bytes = std::fs::read(&bin_path).unwrap();
+    bytes.push(0xAA);
+    std::fs::write(&bin_path, &bytes).unwrap();
+
+    // Ask the fixture to exit cleanly/abnormally so supervisor attempts restart.
+    let socket = compute_socket_path(env.state.store().data_dir(), PLUGIN_ID);
+    let _ = req_uds_post(&socket, "/debug/exit").await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = sup.status(PLUGIN_ID);
+        if st.state == ProcessPluginState::Degraded {
+            assert_eq!(st.pid, None);
+            assert!(
+                st.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("sha256 mismatch")),
+                "unexpected error: {:?}",
+                st.last_error
+            );
+            assert_ne!(st.pid, Some(pid_before));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "supervisor did not stop on tampered binary restart: {st:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sup.stop_all().await;
+}
+
+async fn req_uds_post(socket: &std::path::Path, path: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut buf)).await;
+    let resp = String::from_utf8_lossy(&buf);
+    assert!(
+        resp.starts_with("HTTP/1.1 202"),
+        "expected 202 from {path}, got: {resp:?}"
+    );
 }

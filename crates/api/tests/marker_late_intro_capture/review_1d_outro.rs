@@ -437,16 +437,224 @@ async fn corrected_tail_budget_or_busy() {
             Some(2_500_000),
         )
         .unwrap();
-    // Inject a busy/abort failure on reading the fingerprint cache so retry keeps stage intact.
-    let db = rusqlite::Connection::open(s.store.data_dir().join("library.db")).unwrap();
-    let prev_busy = s.store.get_probe_stage(&tail.key).unwrap();
-    assert!(prev_busy.is_some());
-    drop(db);
+    // Inject a genuine SQLite abort fault on probe_job_units insert so retry keeps stage intact.
+    reopen_with_late(&mut s, &engine).await;
+    let raw = rusqlite::Connection::open(s.store.data_dir().join("library.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER fail_tail_busy BEFORE INSERT ON probe_job_units
+         BEGIN SELECT RAISE(ABORT, 'inject_busy'); END;",
+    )
+    .unwrap();
+    s.set_time_ms(due + 1_000);
+    let n_busy = s.dispatch_due();
+    assert_eq!(
+        n_busy, 0,
+        "busy/abort insert must not dispatch or retire stage"
+    );
+    let still_failed = s.store.get_probe_stage(&tail.key).unwrap().unwrap();
+    assert_eq!(still_failed.status, store::ProbeStageStatus::Failed);
+    assert!(
+        still_failed.dispatch_claim_token.is_none(),
+        "claim token must be released after failed insert: {still_failed:?}"
+    );
+    raw.execute_batch("DROP TRIGGER fail_tail_busy;").unwrap();
+    drop(raw);
 
     *engine.fault.lock().unwrap() = None;
     engine.requests.lock().unwrap().clear();
+    let n = s.dispatch_due();
+    wait_ledgers_idle(&s, &tail.key).await;
+    let reads: Vec<_> = engine
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, w)| (w.start_ms, w.end_ms))
+        .collect();
+    s.manager.shutdown_workers().await.unwrap();
+    assert_eq!((n, reads), (1, vec![(2_320_000, 2_500_000)]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_df_tail_budget() {
+    let mut results = Vec::new();
+    for duration in [2_500_000, 2_600_000] {
+        let (mut s, engine) = scenario(1, -1, 0, None).await;
+        *engine.fault.lock().unwrap() = Some("outro_io");
+        let _ = run(&s).await;
+        let due = s.clock.now_ms() + 60_000;
+        let failures = s.store.claim_due_probe_stages(due, 1, 20).unwrap();
+        let tail = failures
+            .iter()
+            .find(|x| x.key.stage == store::ProbeStage::Outro)
+            .unwrap();
+        let row = &s.ledgers[0];
+        let id = row.file.file_id.to_string();
+        let source = row.file.version.source_version.clone();
+        let tracks = s.store.get_file_meta(&id).unwrap().unwrap();
+        s.store
+            .put_file_meta_versioned(&id, &tracks, Some(&source), Some(2_450_000))
+            .unwrap();
+        engine.requests.lock().unwrap().clear();
+        reopen_with_late(&mut s, &engine).await;
+        s.set_time_ms(due + 1_000);
+        let first_n = s.dispatch_due();
+        let st_after = s.store.get_probe_stage(&tail.key).unwrap();
+        assert_eq!(
+            first_n, 1,
+            "expected repeat retry dispatch, stage={st_after:?}"
+        );
+        wait_ledgers_idle(&s, &tail.key).await;
+        let reads: Vec<_> = engine
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, w)| (w.start_ms, w.end_ms))
+            .collect();
+        assert_eq!(reads, vec![(2_270_000, 2_450_000)]);
+        let retry = s.store.get_probe_stage(&tail.key).unwrap().unwrap();
+        let due2 = retry.next_retry_at_ms.unwrap();
+        s.store
+            .put_file_meta_versioned(&id, &tracks, Some(&source), Some(duration))
+            .unwrap();
+        engine.requests.lock().unwrap().clear();
+        reopen_with_late(&mut s, &engine).await;
+        s.set_time_ms(due2 + 1_000);
+        let n = s.dispatch_due();
+        wait_ledgers_idle(&s, &tail.key).await;
+        let end = s.store.get_probe_stage(&tail.key).unwrap().unwrap();
+        s.manager.shutdown_workers().await.unwrap();
+        results.push((
+            n,
+            engine.requests.lock().unwrap().len(),
+            end.error_kind,
+            end.next_retry_at_ms,
+        ));
+    }
+    assert_eq!(
+        results,
+        vec![(0, 0, Some("sampling_limit".into()), None); 2]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_df_covered_duration_race() {
+    let (mut s, engine) = scenario(1, -1, 0, None).await;
+    *engine.fault.lock().unwrap() = Some("outro_io");
+    let _ = run(&s).await;
+    let due = s.clock.now_ms() + 60_000;
+    let failures = s.store.claim_due_probe_stages(due, 1, 20).unwrap();
+    let tail = failures
+        .iter()
+        .find(|x| x.key.stage == store::ProbeStage::Outro)
+        .unwrap();
+    let row = &s.ledgers[0];
+    let id = row.file.file_id.to_string();
+    let source = row.file.version.source_version.clone();
+    let tracks = s.store.get_file_meta(&id).unwrap().unwrap();
+    // Seed a valid outro sample covering the failed target window so retry enters DueStageDecision::Covered.
+    seed_full_window_sample(
+        &s.store,
+        &s.ledgers[0],
+        0,
+        "seed-outro",
+        "outro",
+        2_220_000,
+        2_400_000,
+    );
+    // Reopen first so the test hook attaches to the active manager instance.
+    reopen_with_late(&mut s, &engine).await;
+    // Inject hook right before finish_covered_due_probe_stage_claim to race duration back to 2500s.
+    let race_store = s.store.clone();
+    let race_id = id.clone();
+    let race_tracks = tracks.clone();
+    let race_source = source.clone();
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_c = fired.clone();
+    s.manager
+        .set_before_retire_covered_hook(Some(std::sync::Arc::new(move |_| {
+            if !fired_c.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                race_store
+                    .put_file_meta_versioned(
+                        &race_id,
+                        &race_tracks,
+                        Some(&race_source),
+                        Some(2_500_000),
+                    )
+                    .unwrap();
+            }
+        })));
+    s.set_time_ms(due + 1_000);
+    let n = s.dispatch_due();
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "covered race hook must fire"
+    );
+    assert_eq!(n, 0, "stale covered retirement must be skipped");
+    let kept = s.store.get_probe_stage(&tail.key).unwrap();
+    assert!(
+        kept.is_some(),
+        "failed outro stage must survive concurrent duration change"
+    );
+    let kept = kept.unwrap();
+    assert_eq!(kept.status, store::ProbeStageStatus::Failed);
+    assert!(
+        kept.dispatch_claim_token.is_none(),
+        "claim token must be released on mismatch"
+    );
+
+    // Without racing, unchanged duration (2400s) with valid outro sample retires the covered stage cleanly.
+    s.manager.set_before_retire_covered_hook(None);
+    s.store
+        .put_file_meta_versioned(&id, &tracks, Some(&source), Some(2_400_000))
+        .unwrap();
+    s.set_time_ms(due + 2_000);
+    let _ = s.dispatch_due();
+    assert!(
+        s.store.get_probe_stage(&tail.key).unwrap().is_none(),
+        "unchanged covered duration should retire stage"
+    );
+    s.manager.shutdown_workers().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tail_budget_repeated_window_counts_once() {
+    let (mut s, engine) = scenario(1, -1, 0, None).await;
+    s.missing_outro(1);
+    *engine.fault.lock().unwrap() = Some("outro_io");
+    let _ = run(&s).await;
+    let due = s.clock.now_ms() + 60_000;
+    let failures = s.store.claim_due_probe_stages(due, 1, 20).unwrap();
+    let tail = failures
+        .iter()
+        .find(|x| x.key.stage == store::ProbeStage::Outro)
+        .unwrap();
+    let row = &s.ledgers[0];
+    let id = row.file.file_id.to_string();
+    let source = row.file.version.source_version.clone();
+    let tracks = s.store.get_file_meta(&id).unwrap().unwrap();
+    // Retry with the exact same duration (2_400_000): repeats the same window [2_220_000, 2_400_000].
+    engine.requests.lock().unwrap().clear();
     reopen_with_late(&mut s, &engine).await;
     s.set_time_ms(due + 1_000);
+    let first_n = s.dispatch_due();
+    let st_after = s.store.get_probe_stage(&tail.key).unwrap();
+    assert_eq!(
+        first_n, 1,
+        "expected repeat retry dispatch, stage={st_after:?}"
+    );
+    wait_ledgers_idle(&s, &tail.key).await;
+    let retry = s.store.get_probe_stage(&tail.key).unwrap().unwrap();
+    let due2 = retry.next_retry_at_ms.unwrap();
+    // Now move duration to 2_500_000: only 1 distinct window was used so far, so 1 new window is allowed.
+    s.store
+        .put_file_meta_versioned(&id, &tracks, Some(&source), Some(2_500_000))
+        .unwrap();
+    *engine.fault.lock().unwrap() = None;
+    engine.requests.lock().unwrap().clear();
+    reopen_with_late(&mut s, &engine).await;
+    s.set_time_ms(due2 + 1_000);
     let n = s.dispatch_due();
     wait_ledgers_idle(&s, &tail.key).await;
     let reads: Vec<_> = engine

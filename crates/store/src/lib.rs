@@ -151,7 +151,7 @@ mod scan_seen;
 pub use scan_context::ScanWriteContext;
 mod scanned_ledger;
 pub mod schema;
-pub use scan_operations::{ScanOperation, ScanOperationStatus};
+pub use scan_operations::{PluginScanAcceptanceResult, ScanOperation, ScanOperationStatus};
 mod auto_fingerprint;
 pub use auto_fingerprint::{AutoFingerprintBackfill, AutoFingerprintObligation};
 pub use scan_probe_obligations::ScannedLedger;
@@ -226,9 +226,9 @@ pub use playback::{
     WatchMember, WatchReport, WatchTotals, WatchWindow,
 };
 pub use probe_state::{
-    CaptureStageClaim, PlanSyncOutcome, ProbeRetryCursor, ProbeRetryTarget, ProbeStage,
-    ProbeStageCompletion, ProbeStageKey, ProbeStageState, ProbeStageStatus, UnitRetryLease,
-    retry_delay_ms,
+    CaptureStageClaim, CoveredStageEvidence, PlanSyncOutcome, ProbeRetryCursor, ProbeRetryTarget,
+    ProbeStage, ProbeStageCompletion, ProbeStageKey, ProbeStageState, ProbeStageStatus,
+    UnitRetryLease, retry_delay_ms,
 };
 pub use probe_tasks::{
     BatchMarkerDiagnostics, DIAGNOSTICS_BATCH_CHUNK, FingerprintCancelScope,

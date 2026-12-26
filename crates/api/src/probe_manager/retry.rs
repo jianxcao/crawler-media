@@ -299,6 +299,7 @@ impl ProbeManager {
         if queue_paused || (!need.metadata_valid && self.background_is_paused()) {
             return RetryDispatch::Skipped;
         }
+        let media_duration_ms = need.media_duration_ms;
         match self.handoff_retry_siblings(
             row,
             stage,
@@ -321,22 +322,39 @@ impl ProbeManager {
             Ok(super::admission::ExhaustedHandoff::Terminated) => RetryDispatch::Retired,
             Ok(super::admission::ExhaustedHandoff::Skipped) => RetryDispatch::Skipped,
             Ok(super::admission::ExhaustedHandoff::NoWork) => {
+                let hook = self.before_retire_covered.lock().clone();
+                if let Some(hook) = hook {
+                    hook(key);
+                }
+                let evidence = store::CoveredStageEvidence {
+                    file_revision: row.file.version.revision,
+                    source_version: row.file.version.source_version.clone(),
+                    media_duration_ms,
+                };
                 match self.store.library_write(|store| {
-                    store.finish_due_probe_stage_claim(
+                    store.finish_covered_due_probe_stage_claim(
                         key,
                         lease_until,
                         stage.retry_fingerprint,
                         token,
-                        true,
+                        &evidence,
                     )
                 }) {
-                    Ok(_) => {
+                    Ok(true) => {
                         tracing::info!(
                             ledger_id = %key.ledger_id,
                             reason = "no_longer_needed",
                             "【媒体探测】退役到期阶段"
                         );
                         RetryDispatch::Retired
+                    }
+                    Ok(false) => {
+                        tracing::info!(
+                            ledger_id = %key.ledger_id,
+                            reason = "covered_evidence_changed",
+                            "【媒体探测】覆盖证据已变更，保留到期阶段并释放认领"
+                        );
+                        RetryDispatch::Skipped
                     }
                     Err(error) => {
                         tracing::error!(
@@ -504,6 +522,7 @@ impl ProbeManager {
                 row,
                 &target.sampling_plan_json,
                 need.media_duration_ms,
+                target.origin_job_id.as_deref(),
             ) {
                 Ok(reconciled) if reconciled.changed => {
                     let encoded = match serde_json::to_string(&reconciled.plan) {

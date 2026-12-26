@@ -1,3 +1,4 @@
+mod covered;
 pub mod retry;
 
 use super::{Store, StoreError};
@@ -70,6 +71,14 @@ impl ProbeStageStatus {
             _ => None,
         }
     }
+}
+
+/// Snapshot of file identity and metadata duration that justified retiring a covered stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoveredStageEvidence {
+    pub file_revision: i64,
+    pub source_version: String,
+    pub media_duration_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
