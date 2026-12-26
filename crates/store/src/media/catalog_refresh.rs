@@ -98,128 +98,16 @@ impl Store {
         );
 
         self.with_library_read(|conn| {
-            // Eligible Media: non-retired, movie/tv, with at least one tmdb alias.
-            let mut eligible: HashMap<MediaId, MediaKind> = HashMap::new();
-            {
-                let mut stmt = conn.library.prepare(
-                    "SELECT m.media_id, m.kind
-                     FROM media m
-                     WHERE m.identity_state <> 'retired'
-                       AND m.kind IN ('movie', 'tv')
-                       AND EXISTS (
-                           SELECT 1 FROM media_aliases a
-                           WHERE a.media_id = m.media_id
-                             AND a.source = 'tmdb'
-                             AND a.kind = m.kind
-                       )",
-                )?;
-                let rows =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-                for row in rows {
-                    let (id_str, kind_str) = row?;
-                    let Ok(media_id) = id_str.parse::<MediaId>() else {
-                        continue;
-                    };
-                    let Ok(kind) = kind_str.parse::<MediaKind>() else {
-                        continue;
-                    };
-                    eligible.insert(media_id, kind);
-                }
-            }
+            let eligible = load_eligible_tmdb_media(conn.library)?;
             if eligible.is_empty() {
                 return Ok(Vec::new());
             }
-
-            // Library items in ready Libraries.
-            let mut in_lib: HashMap<MediaId, LibraryAgg> = HashMap::new();
-            {
-                let mut stmt = conn.library.prepare(
-                    "SELECT i.media_id, i.kind, i.added_at_sort
-                     FROM library_items i
-                     JOIN libraries l ON l.library_id = i.library_id
-                     WHERE l.lifecycle_state = 'ready'
-                       AND i.kind IN ('movie', 'tv')",
-                )?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (id_str, kind_str, added_ns) = row?;
-                    let Ok(media_id) = id_str.parse::<MediaId>() else {
-                        continue;
-                    };
-                    if !eligible.contains_key(&media_id) {
-                        continue;
-                    }
-                    let Ok(kind) = kind_str.parse::<MediaKind>() else {
-                        continue;
-                    };
-                    let entry = in_lib.entry(media_id).or_default();
-                    entry.kind = Some(kind);
-                    entry.max_added_ns = Some(
-                        entry
-                            .max_added_ns
-                            .map_or(added_ns, |prev| prev.max(added_ns)),
-                    );
-                }
-            }
-
-            // Work status / end_date for TV items (latest revision per media_id).
-            let mut tv_meta: HashMap<MediaId, (Option<String>, Option<String>, i64)> =
-                HashMap::new();
-            let mut ep_air_dates: HashMap<MediaId, Option<String>> = HashMap::new();
-            if include_ongoing_tv {
-                let mut stmt = conn.library.prepare(
-                    "SELECT mm.media_id, mm.details_json, mm.revision
-                     FROM media_metadata mm
-                     JOIN media m ON m.media_id = mm.media_id
-                     WHERE m.kind = 'tv' AND m.identity_state <> 'retired'",
-                )?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (id_str, details_json, rev) = row?;
-                    let Ok(media_id) = id_str.parse::<MediaId>() else {
-                        continue;
-                    };
-                    if !in_lib.contains_key(&media_id) {
-                        continue;
-                    }
-                    let (status, end_date) = extract_status_and_end_date(&details_json);
-                    let replace = tv_meta
-                        .get(&media_id)
-                        .is_none_or(|(_, _, prev_rev)| rev >= *prev_rev);
-                    if replace {
-                        tv_meta.insert(media_id, (status, end_date, rev));
-                    }
-                }
-
-                let mut ep_stmt = conn.library.prepare(
-                    "SELECT media_id, MAX(NULLIF(substr(trim(air_date), 1, 10), ''))
-                     FROM media_episodes
-                     WHERE air_date IS NOT NULL AND trim(air_date) <> ''
-                     GROUP BY media_id",
-                )?;
-                let ep_rows = ep_stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-                })?;
-                for row in ep_rows {
-                    let (id_str, max_date) = row?;
-                    if let Ok(media_id) = id_str.parse::<MediaId>() {
-                        ep_air_dates.insert(media_id, max_date);
-                    }
-                }
-            }
-
+            let in_lib = load_ready_library_items(conn.library, &eligible)?;
+            let (tv_meta, ep_air_dates) = if include_ongoing_tv {
+                load_tv_refresh_metadata(conn.library, &in_lib)?
+            } else {
+                (HashMap::new(), HashMap::new())
+            };
             let mut out = Vec::new();
             for (media_id, kind) in eligible {
                 let lib = in_lib.get(&media_id);
@@ -229,32 +117,18 @@ impl Store {
                 let recent = recent_cutoff_ns
                     .zip(max_added_ns)
                     .is_some_and(|(cutoff, added)| added >= cutoff);
-                let ongoing_tv = if include_ongoing_tv && in_library && kind == MediaKind::Tv {
-                    let (status, end_date) = tv_meta
-                        .get(&media_id)
-                        .map(|(s, e, _)| (s.as_deref(), e.as_deref()))
-                        .unwrap_or((None, None));
-                    let not_ended = status
-                        .filter(|s| !s.trim().is_empty())
-                        .is_none_or(|s| !is_ended_status(s));
-                    if not_ended {
-                        let recent_add = max_added_ns.is_some_and(|a| a >= activity_cutoff_ns);
-                        let recent_end_date = end_date
-                            .and_then(date_prefix)
-                            .is_some_and(|d| d >= activity_cutoff_date.as_str());
-                        let ep_active = match ep_air_dates.get(&media_id).and_then(|d| d.as_deref())
-                        {
-                            Some(max_ep_date) => max_ep_date >= activity_cutoff_date.as_str(),
-                            None => true,
-                        };
-                        active_subscribe || recent_add || recent_end_date || ep_active
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
+                let ongoing_tv = include_ongoing_tv
+                    && in_library
+                    && kind == MediaKind::Tv
+                    && is_ongoing_tv_candidate(
+                        media_id,
+                        active_subscribe,
+                        max_added_ns,
+                        activity_cutoff_ns,
+                        &activity_cutoff_date,
+                        &tv_meta,
+                        &ep_air_dates,
+                    );
                 if recent || ongoing_tv || active_subscribe {
                     out.push(CatalogRefreshCandidate {
                         media_id,
@@ -275,4 +149,159 @@ impl Store {
             Ok(out)
         })
     }
+}
+
+type TvMetaMap = HashMap<MediaId, (Option<String>, Option<String>, i64)>;
+
+fn load_eligible_tmdb_media(
+    conn: &rusqlite::Connection,
+) -> Result<HashMap<MediaId, MediaKind>, StoreError> {
+    let mut eligible = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT m.media_id, m.kind
+         FROM media m
+         WHERE m.identity_state <> 'retired'
+           AND m.kind IN ('movie', 'tv')
+           AND EXISTS (
+               SELECT 1 FROM media_aliases a
+               WHERE a.media_id = m.media_id
+                 AND a.source = 'tmdb'
+                 AND a.kind = m.kind
+           )",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (id_str, kind_str) = row?;
+        let (Ok(media_id), Ok(kind)) = (id_str.parse::<MediaId>(), kind_str.parse::<MediaKind>())
+        else {
+            continue;
+        };
+        eligible.insert(media_id, kind);
+    }
+    Ok(eligible)
+}
+
+fn load_ready_library_items(
+    conn: &rusqlite::Connection,
+    eligible: &HashMap<MediaId, MediaKind>,
+) -> Result<HashMap<MediaId, LibraryAgg>, StoreError> {
+    let mut in_lib: HashMap<MediaId, LibraryAgg> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT i.media_id, i.kind, i.added_at_sort
+         FROM library_items i
+         JOIN libraries l ON l.library_id = i.library_id
+         WHERE l.lifecycle_state = 'ready'
+           AND i.kind IN ('movie', 'tv')",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id_str, kind_str, added_ns) = row?;
+        let Ok(media_id) = id_str.parse::<MediaId>() else {
+            continue;
+        };
+        if !eligible.contains_key(&media_id) {
+            continue;
+        }
+        let Ok(kind) = kind_str.parse::<MediaKind>() else {
+            continue;
+        };
+        let entry = in_lib.entry(media_id).or_default();
+        entry.kind = Some(kind);
+        entry.max_added_ns = Some(
+            entry
+                .max_added_ns
+                .map_or(added_ns, |prev| prev.max(added_ns)),
+        );
+    }
+    Ok(in_lib)
+}
+
+fn load_tv_refresh_metadata(
+    conn: &rusqlite::Connection,
+    in_lib: &HashMap<MediaId, LibraryAgg>,
+) -> Result<(TvMetaMap, HashMap<MediaId, Option<String>>), StoreError> {
+    let mut tv_meta: TvMetaMap = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT mm.media_id, mm.details_json, mm.revision
+         FROM media_metadata mm
+         JOIN media m ON m.media_id = mm.media_id
+         WHERE m.kind = 'tv' AND m.identity_state <> 'retired'",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id_str, details_json, rev) = row?;
+        let Ok(media_id) = id_str.parse::<MediaId>() else {
+            continue;
+        };
+        if !in_lib.contains_key(&media_id) {
+            continue;
+        }
+        let (status, end_date) = extract_status_and_end_date(&details_json);
+        let replace = tv_meta
+            .get(&media_id)
+            .is_none_or(|(_, _, prev_rev)| rev >= *prev_rev);
+        if replace {
+            tv_meta.insert(media_id, (status, end_date, rev));
+        }
+    }
+
+    let mut ep_air_dates = HashMap::new();
+    let mut ep_stmt = conn.prepare(
+        "SELECT media_id, MAX(NULLIF(substr(trim(air_date), 1, 10), ''))
+         FROM media_episodes
+         WHERE air_date IS NOT NULL AND trim(air_date) <> ''
+         GROUP BY media_id",
+    )?;
+    let ep_rows = ep_stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    for row in ep_rows {
+        let (id_str, max_date) = row?;
+        if let Ok(media_id) = id_str.parse::<MediaId>() {
+            ep_air_dates.insert(media_id, max_date);
+        }
+    }
+    Ok((tv_meta, ep_air_dates))
+}
+
+fn is_ongoing_tv_candidate(
+    media_id: MediaId,
+    active_subscribe: bool,
+    max_added_ns: Option<i64>,
+    activity_cutoff_ns: i64,
+    activity_cutoff_date: &str,
+    tv_meta: &TvMetaMap,
+    ep_air_dates: &HashMap<MediaId, Option<String>>,
+) -> bool {
+    let (status, end_date) = tv_meta
+        .get(&media_id)
+        .map(|(s, e, _)| (s.as_deref(), e.as_deref()))
+        .unwrap_or((None, None));
+    let not_ended = status
+        .filter(|s| !s.trim().is_empty())
+        .is_none_or(|s| !is_ended_status(s));
+    if !not_ended {
+        return false;
+    }
+    let recent_add = max_added_ns.is_some_and(|a| a >= activity_cutoff_ns);
+    let recent_end_date = end_date
+        .and_then(date_prefix)
+        .is_some_and(|d| d >= activity_cutoff_date);
+    let ep_active = match ep_air_dates.get(&media_id).and_then(|d| d.as_deref()) {
+        Some(max_ep_date) => max_ep_date >= activity_cutoff_date,
+        None => true,
+    };
+    active_subscribe || recent_add || recent_end_date || ep_active
 }

@@ -192,6 +192,15 @@ pub(crate) async fn forward_streaming(
     let resp = tokio::time::timeout(header_timeout, sender.send_request(req))
         .await
         .map_err(|_| ProcessError::Timeout)?
-        .map_err(|e| ProcessError::Io(format!("uds proxy send failed: {e}")))?;
+        .map_err(|e| {
+            let mut src: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+            while let Some(err) = src {
+                if err.is::<http_body_util::LengthLimitError>() {
+                    return ProcessError::PayloadTooLarge;
+                }
+                src = err.source();
+            }
+            ProcessError::Io(format!("uds proxy send failed: {e}"))
+        })?;
     Ok(resp.map(|incoming| wrap_idle_timeout_body(incoming, PROXY_STREAM_IDLE_TIMEOUT)))
 }

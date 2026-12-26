@@ -857,6 +857,107 @@ async fn review_df_implicit_session() {
 }
 
 #[tokio::test]
+async fn review_implicit_session_without_source_id_after_strm_transition() {
+    let f = Fixture::new();
+    f.event("", "/Sessions/Playing", None, None, 10_000_000)
+        .await;
+    assert_eq!(f.state().0.unwrap().position_ms, 1_000);
+    let path = f._tmp.path().join("matrix.mkv");
+    let entry = f
+        .store
+        .file_coverage_by_path(&path.display().to_string())
+        .unwrap()
+        .unwrap();
+    let state = ApiState::new(
+        Store::open(f._tmp.path().join("data")).unwrap(),
+        "admin-token".into(),
+        RegistrySnapshot::builtin().unwrap(),
+        Arc::new(NoFetch),
+        Arc::new(MemoryDownloader::new(f._tmp.path().join("stage"))),
+    )
+    .unwrap();
+    let outcome = api::strm_transition::replace_with_strm(
+        &state,
+        api::strm_transition::ReplaceWithStrmRequest {
+            library_id: entry.file.library_id,
+            root_id: Some(
+                f.store
+                    .list_library_roots()
+                    .unwrap()
+                    .into_iter()
+                    .find(|root| root.path == f._tmp.path())
+                    .unwrap()
+                    .id,
+            ),
+            relative_path: "matrix.mkv".into(),
+            expected_file_id: entry.file.file_id,
+            expected_version: entry.file.version.clone(),
+            strm_url: "https://example.invalid/play/implicit-none".into(),
+            delete_local: true,
+            expected_size_bytes: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        api::strm_transition::ReplaceWithStrmOutcome::Applied {
+            deferred_local_deletion: true,
+            ..
+        }
+    ));
+    assert!(path.exists());
+
+    // Negative check: (None, None) Progress/Stopped for a different item id must NOT close the session.
+    let other_id = domain::TypedItemId::Work(domain::MediaId::new()).to_wire_string();
+    let other_req = Request::builder()
+        .method("POST")
+        .uri("/Sessions/Playing/Stopped")
+        .header("X-Emby-Token", &f.token)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "ItemId": other_id,
+                "PositionTicks": 99_000_000,
+                "IsPaused": false,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        f.app.clone().oneshot(other_req).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(f.state().0.is_some());
+
+    // Now send Progress and Stopped with both MediaSourceId=None and PlaySessionId=None.
+    f.event("", "/Sessions/Playing/Progress", None, None, 30_000_000)
+        .await;
+    let progress = f.state().1.unwrap().position_ms;
+    f.event("", "/Sessions/Playing/Stopped", None, None, 50_000_000)
+        .await;
+    let (active, unit, logs) = f.state();
+    assert_eq!(
+        (
+            progress,
+            active.is_none(),
+            unit.unwrap().position_ms,
+            logs.len()
+        ),
+        (3_000, true, 5_000, 1)
+    );
+    let pending_path = path.to_string_lossy().into_owned();
+    assert!(
+        f.store
+            .list_due_file_deletions(i64::MAX)
+            .unwrap()
+            .iter()
+            .any(|e| e.path == pending_path),
+        "deferred deletion intent should exist"
+    );
+}
+
+#[tokio::test]
 async fn implicit_stop_never_borrows_another_session() {
     let f = Fixture::new();
     let info = f.info("").await;

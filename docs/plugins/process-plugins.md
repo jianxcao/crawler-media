@@ -454,7 +454,7 @@ title = "115 网盘"
 
 | 外部路径 | 挂载位置（`crates/api/src/http/routes/mod.rs` & `http/mod.rs`） | Body 限制 | 鉴权 | 外部 `Location` |
 |---|---|---|---|---|
-| `/api/v1/plugins/{id}/endpoints/{*endpoint_path}` | 从 `admin_routes` 的静态 `require_admin` 中拆出为 `authenticated_plugin_endpoint_routes()`（挂在 `auth::authenticate` 之内；若某实例选择仅允许 admin，也可继续只保留 admin），**按 Manifest `auth` 字段在 handler 内精确校验 `admin` 或 `user`** | **移除**路由级 1 MiB 静态限制：`wasm` 分支在 `endpoints.rs` 内继续强制 `1 MiB` 上限；`process` 分支走流式透传（按配置/端点控制上限） | 必须登录；再按 Manifest 校验 `admin` / `user` | 默认禁止；仅当 `allow_external_redirect = true` 且已授权 `endpoints:external-redirect` 时放行 |
+| `/api/v1/plugins/{id}/endpoints/{*endpoint_path}` | 从 `admin_routes` 的静态 `require_admin` 中拆出为 `authenticated_plugin_endpoint_routes()`（挂在 `auth::authenticate` 之内；若某实例选择仅允许 admin，也可继续只保留 admin），**按 Manifest `auth` 字段在 handler 内精确校验 `admin` 或 `user`** | **移除**路由级 1 MiB 静态限制：`wasm` 分支在 `endpoints.rs` 内继续强制 `1 MiB` 上限；`process` 分支走流式透传并限制最大请求体 `64 MiB` | 必须登录；再按 Manifest 校验 `admin` / `user` 及 `ep.capabilities` 授权 | 默认禁止；仅当 `allow_external_redirect = true` 且已授权 `endpoints:external-redirect` 时放行 |
 | `/api/v1/plugins/{id}/public/{*endpoint_path}` | `public_routes()`（与 `/images/proxy`、`/notifications/webhooks/wecom/{channel_id}` 并列） | 无请求体（仅 `GET`/`HEAD`） | 跳过宿主登录，但必须：① 插件为 `process` 且 `enabled`；② 路径匹配 Manifest 中 `auth = "public"` 条目；③ 插件持有 `endpoints:public` 授权；④ 仅允许 `GET`/`HEAD` | 仅当条目同时声明 `allow_external_redirect = true` 且已授权 `endpoints:external-redirect` 时放行 `302`/`307` |
 
 > 既有 WASM 插件的 `endpoints.rs` 行为保持 100% 不变（仍强制登录、1 MiB 限制、禁止外部 `Location`）。<br>

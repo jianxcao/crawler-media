@@ -108,10 +108,8 @@ impl PluginService {
             }
         };
 
-        let s = state.clone();
-        let pid = plugin_id.to_string();
-        let actor = req_in.actor_user_id;
-        let grants_exec = req_in.grants;
+        let is_full_reset = req_in.state_policy == "reset"
+            && consent.reset_scopes.as_deref().is_none_or(<[_]>::is_empty);
         let state_policy_exec = if req_in.state_policy == "reset" {
             PluginStatePolicy::Reset {
                 scopes: consent.reset_scopes,
@@ -119,15 +117,18 @@ impl PluginService {
         } else {
             PluginStatePolicy::Preserve
         };
-        let op_id = claim.operation_id();
-        let reset_data = req_in.state_policy == "reset";
         let fail_phase = if req_in.op_kind == StagedPluginOpKind::Rollback {
             "rollback-failed"
         } else {
             "upgrade-failed"
         };
+        let s = state.clone();
+        let pid = plugin_id.to_string();
+        let actor = req_in.actor_user_id;
+        let grants_exec = req_in.grants;
+        let op_id = claim.operation_id();
 
-        let res = run_blocking(move || {
+        run_blocking(move || {
             let _guard = _active_op_guard;
             let res = execute_package_switch_sync(
                 &s,
@@ -140,14 +141,21 @@ impl PluginService {
                 &consent.package_hash,
                 &consent.version,
                 state_policy_exec,
+                is_full_reset,
                 consent.target_config,
                 grants_exec,
             );
             drop(pin);
-            if res
-                .as_ref()
-                .is_err_and(|e| !super::recovery::is_transient_or_admission_err(e))
-            {
+            if res.as_ref().is_err_and(|e| {
+                !super::recovery::is_transient_or_admission_err(e)
+                    && !matches!(
+                        e,
+                        PluginServiceError::Conflict {
+                            code: "plugin.private_purge_failed",
+                            ..
+                        }
+                    )
+            }) {
                 let _ = super::op_settlement::settle_failed_staged_operation_mode(
                     &s, op_id, fail_phase, true,
                 );
@@ -155,19 +163,7 @@ impl PluginService {
             }
             res
         })
-        .await;
-        if res.is_ok()
-            && reset_data
-            && let Err(err) =
-                super::process::lifecycle::purge_process_plugin_data_dir(state, plugin_id).await
-        {
-            tracing::warn!(plugin_id, error = %err, "failed to purge process plugin data dir after reset upgrade");
-            return Err(PluginServiceError::conflict(
-                "plugin.private_purge_failed",
-                format!("failed to purge process plugin data dir: {err}"),
-            ));
-        }
-        res
+        .await
     }
 
     async fn peek_switch_tokens<'a>(
@@ -506,7 +502,7 @@ async fn ensure_drained_for_switch(
                 .in_flight()
                 .close_dispatch(plugin_id, draining.generation);
         }
-        let _ = service.process_supervisor().stop_plugin(plugin_id).await;
+        super::process::lifecycle::stop_process_plugin_strict(service, plugin_id).await?;
         service.consent().mark_upgrade_pre_drained(
             req_in.actor_user_id,
             req_in.preparation_id,

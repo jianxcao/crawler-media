@@ -439,6 +439,23 @@ pub async fn start_enabled_process_plugins_on_startup(state: &ApiState) {
     }
 }
 
+pub(crate) async fn stop_process_plugin_strict(
+    service: &crate::plugins::PluginService,
+    plugin_id: &str,
+) -> Result<(), PluginServiceError> {
+    service
+        .process_supervisor()
+        .stop_plugin(plugin_id)
+        .await
+        .map_err(|err| {
+            tracing::error!(plugin_id, error = %err, "停止进程插件失败，拒绝推进排空状态");
+            PluginServiceError::conflict(
+                "plugin.process_stop_failed",
+                format!("failed to stop process plugin `{plugin_id}`: {err}"),
+            )
+        })
+}
+
 pub(crate) async fn purge_process_plugin_data_dir(
     state: &ApiState,
     plugin_id: &str,
@@ -577,15 +594,7 @@ pub async fn revoke_process_trust(
         code: "runtime.busy",
         message: format!("store write unavailable ({})", resp.status()),
     })??;
-    let _ = state
-        .plugins
-        .process_supervisor()
-        .stop_plugin(plugin_id)
-        .await
-        .map_err(|err| {
-            tracing::warn!(plugin_id, error = %err, "撤销进程信任后停止子进程失败");
-            err
-        });
+    stop_process_plugin_strict(state.plugins(), plugin_id).await?;
     if plugin.lifecycle == PluginLifecycle::Enabled {
         let disable_res = state
             .plugins()

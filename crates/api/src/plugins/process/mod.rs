@@ -37,6 +37,8 @@ pub enum ProcessError {
     Io(String),
     #[error("process plugin protocol error: {0}")]
     Protocol(String),
+    #[error("process plugin request body exceeds limit")]
+    PayloadTooLarge,
     #[error("process plugin request timed out")]
     Timeout,
 }

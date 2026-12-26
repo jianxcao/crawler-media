@@ -383,6 +383,75 @@ type StateResetTxOutcome = (
     Option<(store::plugins::PluginCommandClaim, serde_json::Value)>,
 );
 
+fn verify_and_consume_reset_tokens(
+    app: &store::App<'_>,
+    p: &StateResetTxParams,
+) -> Result<(), PluginServiceError> {
+    p.consent.peek(p.actor, None, &p.consent_tok, |payload| {
+        match_state_reset_consent(
+            payload,
+            &p.pid,
+            p.expected_rev,
+            p.scopes_digest,
+            p.remove_private_data,
+        )
+        .map(|_| ())
+    })?;
+    p.reauth
+        .consume_in_app_tx(app, p.actor, ReauthPurpose::PluginStateReset, &p.reauth_tok)?;
+    let _ = p
+        .consent
+        .peek_consume(p.actor, None, &p.consent_tok, |payload| {
+            match_state_reset_consent(
+                payload,
+                &p.pid,
+                p.expected_rev,
+                p.scopes_digest,
+                p.remove_private_data,
+            )
+            .map(|_| ())
+        })?;
+    Ok(())
+}
+
+fn finalize_state_reset_in_app(
+    app: &store::App<'_>,
+    claim: &mut store::plugins::PluginCommandClaim,
+    op_id: Uuid,
+    pid: &str,
+    generation: i64,
+    reset: store::plugins::PluginStateResetResult,
+    extent: ResetExtent,
+) -> Result<StateResetTxOutcome, PluginServiceError> {
+    let result = serde_json::json!({
+        "plugin_id": pid,
+        "deleted_kv_rows": reset.deleted_kv_rows,
+        "deleted_blob_rows": reset.deleted_blob_rows,
+        "plugin_generation": generation,
+        "remove_private_data": extent == ResetExtent::AllIncludingProcessData,
+    });
+    if extent == ResetExtent::AllIncludingProcessData {
+        let result_str = serde_json::to_string(&result)
+            .map_err(|e| PluginServiceError::invalid("plugin.invalid_state", e.to_string()))?;
+        app.put_setting(&format!("plugin_op.result.{op_id}"), &result_str)?;
+        app.advance_staged_plugin_phase(claim, "purging_private_data", None, now_unix())?;
+        Ok((
+            load_app_operation_admin_view(app, op_id)?,
+            Some((claim.clone(), result)),
+        ))
+    } else {
+        app.complete_staged_plugin_operation(
+            claim,
+            PluginOperationState::Succeeded,
+            "reset",
+            Some(&result),
+            None,
+            now_unix(),
+        )?;
+        Ok((load_app_operation_admin_view(app, op_id)?, None))
+    }
+}
+
 fn commit_state_reset_in_app(
     app: &store::App<'_>,
     p: StateResetTxParams,
@@ -421,8 +490,8 @@ fn commit_state_reset_in_app(
     };
     let accepted = app.begin_staged_plugin_operation(&AcceptStagedPluginOperation {
         subject: PluginSubject::User(p.actor),
-        idempotency_key: p.idem,
-        request: p.req,
+        idempotency_key: p.idem.clone(),
+        request: p.req.clone(),
         op_kind: StagedPluginOpKind::StateReset,
         expected_revision: p.expected_rev,
         intent: StagedPluginIntent {
@@ -453,60 +522,17 @@ fn commit_state_reset_in_app(
     let mut claim =
         app.claim_staged_plugin_operation(op_id, accepted.operation.revision, 0, now_unix())?;
     let reset = app.reset_plugin_state(&p.pid, p.expected_rev, Some(op_id), scope_opt)?;
-    p.consent.peek(p.actor, None, &p.consent_tok, |payload| {
-        match_state_reset_consent(
-            payload,
-            &p.pid,
-            p.expected_rev,
-            p.scopes_digest,
-            p.remove_private_data,
-        )
-        .map(|_| ())
-    })?;
-    p.reauth
-        .consume_in_app_tx(app, p.actor, ReauthPurpose::PluginStateReset, &p.reauth_tok)?;
-    let _ = p
-        .consent
-        .peek_consume(p.actor, None, &p.consent_tok, |payload| {
-            match_state_reset_consent(
-                payload,
-                &p.pid,
-                p.expected_rev,
-                p.scopes_digest,
-                p.remove_private_data,
-            )
-            .map(|_| ())
-        })?;
-    let result = serde_json::json!({
-        "plugin_id": p.pid,
-        "deleted_kv_rows": reset.deleted_kv_rows,
-        "deleted_blob_rows": reset.deleted_blob_rows,
-        "plugin_generation": plugin.generation,
-        "remove_private_data": extent == ResetExtent::AllIncludingProcessData,
-    });
-    if extent == ResetExtent::AllIncludingProcessData {
-        let result_str = serde_json::to_string(&result)
-            .map_err(|e| PluginServiceError::invalid("plugin.invalid_state", e.to_string()))?;
-        app.put_setting(&format!("plugin_op.result.{op_id}"), &result_str)?;
-        app.advance_staged_plugin_phase(&mut claim, "purging_private_data", None, now_unix())?;
-        Ok(OpBegin::Proceed((
-            load_app_operation_admin_view(app, op_id)?,
-            Some((claim, result)),
-        )))
-    } else {
-        app.complete_staged_plugin_operation(
-            &claim,
-            PluginOperationState::Succeeded,
-            "reset",
-            Some(&result),
-            None,
-            now_unix(),
-        )?;
-        Ok(OpBegin::Proceed((
-            load_app_operation_admin_view(app, op_id)?,
-            None,
-        )))
-    }
+    verify_and_consume_reset_tokens(app, &p)?;
+    finalize_state_reset_in_app(
+        app,
+        &mut claim,
+        op_id,
+        &p.pid,
+        plugin.generation,
+        reset,
+        extent,
+    )
+    .map(OpBegin::Proceed)
 }
 
 fn is_replayable_state_reset_err(err: &PluginServiceError) -> bool {
@@ -557,29 +583,7 @@ pub(super) fn recover_staged_state_reset_purge(
             Ok(())
         });
     }
-    let host_data_dir = state.store.data_dir();
-    let dir = super::process::plugin_data_dir(host_data_dir, &intent.target_plugin_id);
-    let purge_res = (|| -> Result<(), String> {
-        let status = state
-            .plugins
-            .process_supervisor()
-            .status(&intent.target_plugin_id)
-            .state;
-        if status != super::process::ProcessPluginState::Stopped {
-            return Err(format!(
-                "process plugin `{}` is still {status:?}",
-                intent.target_plugin_id
-            ));
-        }
-        let _lease = super::process::directory_lease::try_claim_directory(
-            host_data_dir,
-            &intent.target_plugin_id,
-        )
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "plugin data dir locked by another instance".to_string())?;
-        super::process::directory_lease::remove_dir_strict(&dir).map_err(|e| e.to_string())
-    })();
-    if let Err(err) = purge_res {
+    if let Err(err) = super::uninstall_purge::purge_dir_sync(state, &intent.target_plugin_id) {
         tracing::error!(plugin_id = %intent.target_plugin_id, %op_id, error = %err, "恢复清理进程插件私有目录失败，保持操作未完成");
         return Err(PluginServiceError::conflict(
             "plugin.private_purge_failed",

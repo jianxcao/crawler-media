@@ -235,7 +235,7 @@ pub(super) fn is_transient_or_admission_err(err: &PluginServiceError) -> bool {
     )
 }
 
-fn best_effort_seed_tasks_for_plugin_in_app(
+pub(super) fn best_effort_seed_tasks_for_plugin_in_app(
     app: &store::App<'_>,
     plugin: &store::plugins::PluginRecord,
 ) -> Result<(), PluginServiceError> {
@@ -605,32 +605,9 @@ fn recover_staged_upgrade_or_rollback(
             PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
         )
     {
-        let op_id = claim.operation_id();
-        let result = serde_json::json!({
-            "plugin_id": plugin.plugin_id,
-            "package_hash": plugin.package_hash,
-            "recovered": true,
-        });
-        run_foreground_app_tx(state, foreground, |app| {
-            let _ = best_effort_seed_tasks_for_plugin_in_app(app, &plugin);
-            app.complete_staged_plugin_operation(
-                claim,
-                PluginOperationState::Succeeded,
-                "switched",
-                Some(&result),
-                None,
-                now,
-            )?;
-            settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
-            Ok(())
-        })?;
-        state.plugins.cache().evict_plugin(&plugin.plugin_id);
-        state
-            .plugins
-            .in_flight()
-            .close_dispatch(&plugin.plugin_id, plugin.generation.saturating_add(1));
-        let _ = super::registry_sync::sync_registry_snapshot(state, true);
-        return Ok(());
+        return super::uninstall_purge::finalize_recovered_switch_purge(
+            state, claim, &plugin, now, foreground, resume_ctx,
+        );
     }
     let roll_actor = actor.unwrap_or_default();
     if intent.state_policy.as_deref() == Some("preserve")

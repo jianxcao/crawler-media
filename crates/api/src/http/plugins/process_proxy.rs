@@ -25,11 +25,16 @@ use crate::plugins::process::uds_client::forward_streaming;
 
 const PROXY_ADMIN_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const PROXY_PUBLIC_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PROCESS_PROXY_REQ_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 const STRIPPED_REQ_HEADERS: &[&str] = &[
     "cookie",
     "authorization",
     "proxy-authorization",
+    "x-api-key",
+    "x-emby-token",
+    "x-mediabrowser-token",
+    "x-emby-authorization",
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -176,6 +181,12 @@ fn find_matching_endpoint<'a>(
         .find(|ep| endpoint_matches(ep, method, path))
 }
 
+fn endpoint_capabilities_granted(ep: &EndpointManifest, grants: &[PluginGrant]) -> bool {
+    ep.capabilities
+        .iter()
+        .all(|cap| grants.iter().any(|g| g.capability == *cap))
+}
+
 fn sanitize_forward_headers(
     incoming: &HeaderMap,
     plugin_id: &str,
@@ -190,22 +201,22 @@ fn sanitize_forward_headers(
         }
         out.append(name.clone(), value.clone());
     }
-    if let Ok(v) = HeaderValue::from_str(plugin_id) {
-        out.insert(HeaderName::from_static("x-cm-plugin-id"), v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&generation.max(0).to_string()) {
-        out.insert(HeaderName::from_static("x-cm-plugin-generation"), v);
-    }
     if let Some((uid, role)) = user_ctx {
+        if let Ok(v) = HeaderValue::from_str(plugin_id) {
+            out.insert(HeaderName::from_static("x-cm-plugin-id"), v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&generation.max(0).to_string()) {
+            out.insert(HeaderName::from_static("x-cm-plugin-generation"), v);
+        }
         if let Ok(v) = HeaderValue::from_str(&uid.to_string()) {
             out.insert(HeaderName::from_static("x-cm-user-id"), v);
         }
         if let Ok(v) = HeaderValue::from_str(role) {
             out.insert(HeaderName::from_static("x-cm-role"), v);
         }
-    }
-    if let Ok(v) = HeaderValue::from_str(&Uuid::new_v4().to_string()) {
-        out.insert(HeaderName::from_static("x-cm-request-id"), v);
+        if let Ok(v) = HeaderValue::from_str(&Uuid::new_v4().to_string()) {
+            out.insert(HeaderName::from_static("x-cm-request-id"), v);
+        }
     }
     if let Some(host) = incoming.get(header::HOST) {
         out.insert(HeaderName::from_static("x-forwarded-host"), host.clone());
@@ -232,33 +243,41 @@ fn guard_upstream_response(
         );
     }
     let status = resp.status();
-    if status.is_redirection()
-        && let Some(loc) = resp.headers().get(header::LOCATION)
-    {
-        let Ok(loc_str) = loc.to_str() else {
-            return crate::http::err(
-                StatusCode::BAD_GATEWAY,
-                "plugin.invalid_redirect",
-                "invalid Location header from plugin",
-            );
-        };
-        if loc_str.chars().any(char::is_control) {
-            return crate::http::err(
-                StatusCode::BAD_GATEWAY,
-                "plugin.invalid_redirect",
-                "invalid Location header from plugin",
-            );
-        }
-        if !is_safe_relative_location(loc_str) {
-            let scheme_ok = url::Url::parse(loc_str)
-                .ok()
-                .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
-            if !(allow_external_redirect && has_external_redirect_grant && scheme_ok) {
+    if status.is_redirection() {
+        let mut locs = resp.headers().get_all(header::LOCATION).iter();
+        if let Some(loc) = locs.next() {
+            if locs.next().is_some() {
                 return crate::http::err(
                     StatusCode::BAD_GATEWAY,
-                    "plugin.redirect_forbidden",
-                    "external redirect is not authorized for this plugin endpoint",
+                    "plugin.invalid_redirect",
+                    "multiple Location headers from plugin",
                 );
+            }
+            let Ok(loc_str) = loc.to_str() else {
+                return crate::http::err(
+                    StatusCode::BAD_GATEWAY,
+                    "plugin.invalid_redirect",
+                    "invalid Location header from plugin",
+                );
+            };
+            if loc_str.chars().any(char::is_control) {
+                return crate::http::err(
+                    StatusCode::BAD_GATEWAY,
+                    "plugin.invalid_redirect",
+                    "invalid Location header from plugin",
+                );
+            }
+            if !is_safe_relative_location(loc_str) {
+                let scheme_ok = url::Url::parse(loc_str)
+                    .ok()
+                    .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
+                if !(allow_external_redirect && has_external_redirect_grant && scheme_ok) {
+                    return crate::http::err(
+                        StatusCode::BAD_GATEWAY,
+                        "plugin.redirect_forbidden",
+                        "external redirect is not authorized for this plugin endpoint",
+                    );
+                }
             }
         }
     }
@@ -299,6 +318,64 @@ fn build_upstream_request(
     })
 }
 
+fn authorize_authenticated_process_request(
+    state: &ApiState,
+    snap: &ProcessProxySnapshot,
+    user_role: &str,
+    method: &Method,
+    path: &str,
+    incoming_headers: &HeaderMap,
+) -> Result<bool, Response<Body>> {
+    if !snap.caller_enabled {
+        return Err(crate::http::err(
+            StatusCode::UNAUTHORIZED,
+            "auth.invalid",
+            "user account is disabled",
+        ));
+    }
+    let Some(ep) =
+        find_matching_endpoint(&snap.manifest, method, path).filter(|e| e.auth != "public")
+    else {
+        return Err(crate::http::err(
+            StatusCode::NOT_FOUND,
+            "plugin.endpoint_not_found",
+            "no matching plugin endpoint route",
+        ));
+    };
+    if ep.auth == "admin" && user_role != "admin" {
+        return Err(crate::http::err(
+            StatusCode::FORBIDDEN,
+            "auth.forbidden",
+            "只有管理员可以访问该插件端点",
+        ));
+    }
+    if !endpoint_capabilities_granted(ep, &snap.grants) {
+        return Err(crate::http::err(
+            StatusCode::FORBIDDEN,
+            "plugin.permission_denied",
+            "missing required capability grant for plugin endpoint",
+        ));
+    }
+    if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        state.require_writable()?;
+        state.require_write_admitted()?;
+    }
+    if incoming_headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|len| len > MAX_PROCESS_PROXY_REQ_BODY_BYTES)
+    {
+        return Err(service_error_response(
+            PluginServiceError::PayloadTooLarge {
+                code: "plugin.payload_too_large",
+                message: "process plugin request body exceeds 64 MiB limit".into(),
+            },
+        ));
+    }
+    Ok(ep.allow_external_redirect)
+}
+
 pub(super) async fn try_proxy_authenticated_process_endpoint(
     state: &ApiState,
     plugin_id: &str,
@@ -315,41 +392,22 @@ pub(super) async fn try_proxy_authenticated_process_endpoint(
         Ok(None) => return None,
         Err(err) => return Some(service_error_response(err)),
     };
-    if !snap.caller_enabled {
-        return Some(crate::http::err(
-            StatusCode::UNAUTHORIZED,
-            "auth.invalid",
-            "user account is disabled",
-        ));
-    }
     let path = match normalize_path(raw_path) {
         Ok(p) => p,
         Err(err) => return Some(service_error_response(err)),
     };
-    let Some(ep) =
-        find_matching_endpoint(&snap.manifest, &method, &path).filter(|e| e.auth != "public")
-    else {
-        return Some(crate::http::err(
-            StatusCode::NOT_FOUND,
-            "plugin.endpoint_not_found",
-            "no matching plugin endpoint route",
-        ));
+    let allow_external_redirect = match authorize_authenticated_process_request(
+        state,
+        &snap,
+        user_role,
+        &method,
+        &path,
+        &incoming_headers,
+    ) {
+        Ok(allow) => allow,
+        Err(resp) => return Some(resp),
     };
-    if ep.auth == "admin" && user_role != "admin" {
-        return Some(crate::http::err(
-            StatusCode::FORBIDDEN,
-            "auth.forbidden",
-            "只有管理员可以访问该插件端点",
-        ));
-    }
-    if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) && !state.instance_writable()
-    {
-        return Some(service_error_response(PluginServiceError::conflict(
-            "instance.read_only",
-            "read-only instance refuses mutating plugin requests",
-        )));
-    }
-    let has_redirect_grant = ep.allow_external_redirect
+    let has_redirect_grant = allow_external_redirect
         && snap
             .grants
             .iter()
@@ -375,16 +433,26 @@ pub(super) async fn try_proxy_authenticated_process_endpoint(
         snap.plugin.generation,
         Some((user_id, user_role)),
     );
-    let req = match build_upstream_request(method, target_uri, fwd_headers, body) {
+    let limited_body = Body::new(http_body_util::Limited::new(
+        body,
+        MAX_PROCESS_PROXY_REQ_BODY_BYTES as usize,
+    ));
+    let req = match build_upstream_request(method, target_uri, fwd_headers, limited_body) {
         Ok(r) => r,
         Err(resp) => return Some(resp),
     };
     match forward_streaming(&sock, req, PROXY_ADMIN_HEADER_TIMEOUT).await {
         Ok(resp) => Some(guard_upstream_response(
             resp,
-            ep.allow_external_redirect,
+            allow_external_redirect,
             has_redirect_grant,
         )),
+        Err(crate::plugins::process::ProcessError::PayloadTooLarge) => Some(
+            service_error_response(PluginServiceError::PayloadTooLarge {
+                code: "plugin.payload_too_large",
+                message: "process plugin request body exceeds 64 MiB limit".into(),
+            }),
+        ),
         Err(err) => {
             tracing::warn!(plugin_id, error = %err, "process plugin proxy failed");
             Some(crate::http::err(
@@ -438,11 +506,12 @@ pub(super) async fn proxy_public_endpoint(
         .grants
         .iter()
         .any(|g| g.capability == "endpoints:public")
+        || !endpoint_capabilities_granted(ep, &snap.grants)
     {
         return crate::http::err(
             StatusCode::FORBIDDEN,
             "plugin.permission_denied",
-            "missing `endpoints:public` grant",
+            "missing required capability grant for public plugin endpoint",
         );
     }
     let has_redirect_grant = ep.allow_external_redirect
@@ -481,5 +550,79 @@ pub(super) async fn proxy_public_endpoint(
             )
             .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_forward_headers_strips_api_keys_and_omits_cm_on_public() {
+        let mut incoming = HeaderMap::new();
+        incoming.insert("x-api-key", HeaderValue::from_static("secret-key"));
+        incoming.insert("x-emby-token", HeaderValue::from_static("emby-tok"));
+        incoming.insert("x-mediabrowser-token", HeaderValue::from_static("mb-tok"));
+        incoming.insert(
+            "x-emby-authorization",
+            HeaderValue::from_static("MediaBrowser"),
+        );
+        incoming.insert("x-cm-role", HeaderValue::from_static("admin"));
+        incoming.insert(header::USER_AGENT, HeaderValue::from_static("Infuse/8.0"));
+
+        let pub_headers = sanitize_forward_headers(&incoming, "cm.demo", 3, None);
+        for stripped in [
+            "x-api-key",
+            "x-emby-token",
+            "x-mediabrowser-token",
+            "x-emby-authorization",
+            "x-cm-plugin-id",
+            "x-cm-plugin-generation",
+            "x-cm-user-id",
+            "x-cm-role",
+            "x-cm-request-id",
+        ] {
+            assert!(
+                !pub_headers.contains_key(stripped),
+                "public forward headers must not contain `{stripped}`"
+            );
+        }
+        assert_eq!(
+            pub_headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("Infuse/8.0")
+        );
+
+        let uid = UserId::new();
+        let auth_headers = sanitize_forward_headers(&incoming, "cm.demo", 3, Some((uid, "member")));
+        assert!(!auth_headers.contains_key("x-api-key"));
+        assert_eq!(
+            auth_headers.get("x-cm-role").and_then(|v| v.to_str().ok()),
+            Some("member")
+        );
+        assert_eq!(
+            auth_headers
+                .get("x-cm-plugin-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("cm.demo")
+        );
+        assert!(auth_headers.contains_key("x-cm-request-id"));
+    }
+
+    #[test]
+    fn guard_upstream_response_rejects_multiple_location_headers() {
+        let mut resp = Response::builder()
+            .status(StatusCode::FOUND)
+            .body(Body::empty())
+            .unwrap();
+        resp.headers_mut()
+            .append(header::LOCATION, HeaderValue::from_static("/safe"));
+        resp.headers_mut().append(
+            header::LOCATION,
+            HeaderValue::from_static("https://evil.example/"),
+        );
+        let guarded = guard_upstream_response(resp, false, false);
+        assert_eq!(guarded.status(), StatusCode::BAD_GATEWAY);
     }
 }

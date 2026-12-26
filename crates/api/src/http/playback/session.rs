@@ -439,6 +439,80 @@ async fn strm_redirect_url(path: std::path::PathBuf) -> Result<Option<String>, S
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+async fn verify_strm_local_version(
+    path: std::path::PathBuf,
+    expected_version: String,
+) -> Result<(), StatusCode> {
+    let ok = tokio::task::spawn_blocking(move || {
+        crate::media_server_provider::verify_local_file_version_pub(&path, &expected_version)
+    })
+    .await
+    .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+fn media_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "ts" => "video/mp2t",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_range_stream(
+    mut file: tokio::fs::File,
+    file_size: u64,
+    content_type: &'static str,
+    header_value: &str,
+) -> Result<Response, StatusCode> {
+    let Some(spec) = playback::parse_range(header_value, file_size) else {
+        return Ok((
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [
+                (
+                    axum::http::header::CONTENT_RANGE,
+                    format!("bytes */{file_size}"),
+                ),
+                (axum::http::header::ACCEPT_RANGES, "bytes".into()),
+            ],
+            axum::body::Body::empty(),
+        )
+            .into_response());
+    };
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    file.seek(tokio::io::SeekFrom::Start(spec.start))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let stream = tokio_util::io::ReaderStream::new(file.take(spec.len()));
+    let content_range = format!("bytes {}-{}/{file_size}", spec.start, spec.end);
+    let content_length = spec.len().to_string();
+    Ok((
+        StatusCode::PARTIAL_CONTENT,
+        [
+            (axum::http::header::CONTENT_TYPE, content_type.to_string()),
+            (axum::http::header::CONTENT_RANGE, content_range),
+            (axum::http::header::CONTENT_LENGTH, content_length),
+            (axum::http::header::ACCEPT_RANGES, "bytes".to_string()),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
+}
+
 pub(crate) async fn session_stream(
     State(state): State<ApiState>,
     axum::Extension(user_id): axum::Extension<domain::UserId>,
@@ -462,100 +536,34 @@ pub(crate) async fn session_stream(
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
     };
-
     if is_strm {
-        if let Some(direct_url) = strm_redirect_url(path).await? {
-            return Ok((
+        return match strm_redirect_url(path).await? {
+            Some(direct_url) => Ok((
                 StatusCode::FOUND,
                 [(axum::http::header::LOCATION, direct_url)],
             )
-                .into_response());
-        } else {
-            return Err(StatusCode::NOT_FOUND);
-        }
+                .into_response()),
+            None => Err(StatusCode::NOT_FOUND),
+        };
     }
-
     if let Some(expected_version) = expected_local_version {
-        let verify_path = path.clone();
-        let ok = tokio::task::spawn_blocking(move || {
-            crate::media_server_provider::verify_local_file_version_pub(
-                &verify_path,
-                &expected_version,
-            )
-        })
-        .await
-        .unwrap_or(false);
-        if !ok {
-            return Err(StatusCode::NOT_FOUND);
-        }
+        verify_strm_local_version(path.clone(), expected_version).await?;
     }
-
-    let mut file = tokio::fs::File::open(&path)
+    let file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let content_type = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase()
-        .as_str()
-    {
-        "mp4" | "m4v" => "video/mp4",
-        "mkv" => "video/x-matroska",
-        "webm" => "video/webm",
-        "avi" => "video/x-msvideo",
-        "mov" => "video/quicktime",
-        "ts" => "video/mp2t",
-        _ => "application/octet-stream",
-    };
-
+    let content_type = media_content_type(&path);
     let file_size = file
         .metadata()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .len();
-
-    let range_header = headers
+    if let Some(header_value) = headers
         .get(axum::http::header::RANGE)
-        .and_then(|value| value.to_str().ok());
-
-    if let Some(header_value) = range_header {
-        let Some(spec) = playback::parse_range(header_value, file_size) else {
-            return Ok((
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [
-                    (
-                        axum::http::header::CONTENT_RANGE,
-                        format!("bytes */{file_size}"),
-                    ),
-                    (axum::http::header::ACCEPT_RANGES, "bytes".into()),
-                ],
-                axum::body::Body::empty(),
-            )
-                .into_response());
-        };
-
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        file.seek(tokio::io::SeekFrom::Start(spec.start))
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let stream = tokio_util::io::ReaderStream::new(file.take(spec.len()));
-        let content_range = format!("bytes {}-{}/{file_size}", spec.start, spec.end);
-        let content_length = spec.len().to_string();
-
-        return Ok((
-            StatusCode::PARTIAL_CONTENT,
-            [
-                (axum::http::header::CONTENT_TYPE, content_type.to_string()),
-                (axum::http::header::CONTENT_RANGE, content_range),
-                (axum::http::header::CONTENT_LENGTH, content_length),
-                (axum::http::header::ACCEPT_RANGES, "bytes".to_string()),
-            ],
-            axum::body::Body::from_stream(stream),
-        )
-            .into_response());
+        .and_then(|value| value.to_str().ok())
+    {
+        return serve_range_stream(file, file_size, content_type, header_value).await;
     }
-
     let stream = tokio_util::io::ReaderStream::new(file);
     Ok((
         StatusCode::OK,

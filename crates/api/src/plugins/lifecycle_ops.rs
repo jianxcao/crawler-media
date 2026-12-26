@@ -515,7 +515,7 @@ impl PluginService {
             self.in_flight()
                 .close_dispatch(plugin_id, draining.generation);
         }
-        let _ = self.process_supervisor().stop_plugin(plugin_id).await;
+        super::process::lifecycle::stop_process_plugin_strict(self, plugin_id).await?;
 
         let s = state.clone();
         let reason = input.reason.clone();

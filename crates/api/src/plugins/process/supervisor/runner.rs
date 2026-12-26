@@ -111,81 +111,141 @@ fn is_fatal_preflight_error(err: &ProcessError) -> bool {
     )
 }
 
+async fn acquire_directory_lease_or_wait(
+    managed: &ManagedProcess,
+) -> Option<super::super::directory_lease::DirectoryLease> {
+    match try_claim_directory(&managed.spec.host_data_dir, &managed.spec.plugin_id) {
+        Ok(Some(lease)) => Some(lease),
+        Ok(None) => {
+            managed.set_status(|s| {
+                s.state = ProcessPluginState::Backoff;
+                s.last_error = Some("plugin data dir locked by another instance".into());
+            });
+            let lost = managed.owner.lost_notify();
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {},
+                _ = managed.restart_notify.notified() => {},
+                _ = wait_for_lease_loss(&lost) => {},
+            }
+            None
+        }
+        Err(err) => {
+            managed.set_status(|s| {
+                s.state = ProcessPluginState::Backoff;
+                s.last_error = Some(err.to_string());
+            });
+            let lost = managed.owner.lost_notify();
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {},
+                _ = managed.restart_notify.notified() => {},
+                _ = wait_for_lease_loss(&lost) => {},
+            }
+            None
+        }
+    }
+}
+
+async fn run_preflight_step(
+    managed: &ManagedProcess,
+    crash_times: &mut VecDeque<Instant>,
+    backoff_idx: &mut usize,
+) -> Result<bool, ()> {
+    let bin_path = managed.spec.binary_path.clone();
+    let expected_sha = managed.spec.binary_sha256.clone();
+    let data_dir = managed.spec.plugin_data_dir.clone();
+    let preflight = Arc::clone(&managed.preflight);
+    let preflight_res = tokio::task::spawn_blocking(move || {
+        verify_and_prepare_binary(&bin_path, &expected_sha)?;
+        preflight()?;
+        prepare_private_dir(&data_dir)?;
+        Ok::<(), ProcessError>(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(ProcessError::Io(format!("preflight join failed: {e}"))));
+    let Err(err) = preflight_res else {
+        return Ok(true);
+    };
+    let fatal = is_fatal_preflight_error(&err);
+    managed.set_status(|s| {
+        s.last_error = Some(err.to_string());
+        s.pid = None;
+        s.state = if fatal {
+            ProcessPluginState::Degraded
+        } else {
+            ProcessPluginState::Backoff
+        };
+    });
+    managed.ready_notify.notify_waiters();
+    if fatal {
+        tracing::error!(
+            plugin_id = %managed.spec.plugin_id,
+            error = %err,
+            "进程插件重启前校验失败，停止重试"
+        );
+        return Err(());
+    }
+    if !record_crash_or_degrade(managed, crash_times, backoff_idx).await {
+        return Err(());
+    }
+    Ok(false)
+}
+
+fn spawn_child_with_pipes(
+    managed: &ManagedProcess,
+) -> Result<
+    (
+        Child,
+        Option<tokio::task::JoinHandle<()>>,
+        Option<tokio::task::JoinHandle<()>>,
+    ),
+    ProcessError,
+> {
+    let mut child = build_command(&managed.spec).and_then(|mut c| {
+        c.spawn()
+            .map_err(|e| ProcessError::Io(format!("spawn failed: {e}")))
+    })?;
+    let log_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let stdout_task = child.stdout.take().map(|out| {
+        spawn_log_pipe(
+            out,
+            managed.spec.log_dir.clone(),
+            managed.spec.plugin_id.clone(),
+            "stdout",
+            log_lock.clone(),
+        )
+    });
+    let stderr_task = child.stderr.take().map(|err| {
+        spawn_log_pipe(
+            err,
+            managed.spec.log_dir.clone(),
+            managed.spec.plugin_id.clone(),
+            "stderr",
+            log_lock,
+        )
+    });
+    managed.set_status(|s| {
+        s.pid = child.id();
+        s.started_at = Some(store::unix_now());
+        s.last_error = None;
+    });
+    Ok((child, stdout_task, stderr_task))
+}
+
 pub(super) async fn supervise_loop(managed: Arc<ManagedProcess>) -> Result<(), String> {
     let mut crash_times: VecDeque<Instant> = VecDeque::new();
     let mut backoff_idx: usize = 0;
 
     while !managed.stop.load(Ordering::SeqCst) && managed.owner.is_current() {
-        let dir_lock =
-            match try_claim_directory(&managed.spec.host_data_dir, &managed.spec.plugin_id) {
-                Ok(Some(lease)) => lease,
-                Ok(None) => {
-                    managed.set_status(|s| {
-                        s.state = ProcessPluginState::Backoff;
-                        s.last_error = Some("plugin data dir locked by another instance".into());
-                    });
-                    let lost = managed.owner.lost_notify();
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(200)) => {},
-                        _ = managed.restart_notify.notified() => {},
-                        _ = wait_for_lease_loss(&lost) => {},
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    managed.set_status(|s| {
-                        s.state = ProcessPluginState::Backoff;
-                        s.last_error = Some(err.to_string());
-                    });
-                    let lost = managed.owner.lost_notify();
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(200)) => {},
-                        _ = managed.restart_notify.notified() => {},
-                        _ = wait_for_lease_loss(&lost) => {},
-                    }
-                    continue;
-                }
-            };
-        let _dir_lock = dir_lock;
+        let Some(_dir_lock) = acquire_directory_lease_or_wait(&managed).await else {
+            continue;
+        };
         if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
             break;
         }
-        let bin_path = managed.spec.binary_path.clone();
-        let expected_sha = managed.spec.binary_sha256.clone();
-        let data_dir = managed.spec.plugin_data_dir.clone();
-        let preflight = Arc::clone(&managed.preflight);
-        let preflight_res = tokio::task::spawn_blocking(move || {
-            verify_and_prepare_binary(&bin_path, &expected_sha)?;
-            preflight()?;
-            prepare_private_dir(&data_dir)?;
-            Ok::<(), ProcessError>(())
-        })
-        .await
-        .unwrap_or_else(|e| Err(ProcessError::Io(format!("preflight join failed: {e}"))));
-        if let Err(err) = preflight_res {
-            let fatal = is_fatal_preflight_error(&err);
-            managed.set_status(|s| {
-                s.last_error = Some(err.to_string());
-                s.pid = None;
-                s.state = if fatal {
-                    ProcessPluginState::Degraded
-                } else {
-                    ProcessPluginState::Backoff
-                };
-            });
-            managed.ready_notify.notify_waiters();
-            if fatal {
-                tracing::error!(
-                    plugin_id = %managed.spec.plugin_id,
-                    error = %err,
-                    "进程插件重启前校验失败，停止重试"
-                );
-                break;
-            }
-            if !record_crash_or_degrade(&managed, &mut crash_times, &mut backoff_idx).await {
-                break;
-            }
-            continue;
+        match run_preflight_step(&managed, &mut crash_times, &mut backoff_idx).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(()) => break,
         }
         if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
             break;
@@ -198,12 +258,8 @@ pub(super) async fn supervise_loop(managed: Arc<ManagedProcess>) -> Result<(), S
             s.state = ProcessPluginState::Starting;
             s.pid = None;
         });
-
-        let mut child = match build_command(&managed.spec).and_then(|mut c| {
-            c.spawn()
-                .map_err(|e| ProcessError::Io(format!("spawn failed: {e}")))
-        }) {
-            Ok(c) => c,
+        let (mut child, stdout_task, stderr_task) = match spawn_child_with_pipes(&managed) {
+            Ok(parts) => parts,
             Err(err) => {
                 managed.set_status(|s| {
                     s.last_error = Some(err.to_string());
@@ -216,33 +272,6 @@ pub(super) async fn supervise_loop(managed: Arc<ManagedProcess>) -> Result<(), S
                 continue;
             }
         };
-
-        let log_lock = Arc::new(tokio::sync::Mutex::new(()));
-        let stdout_task = child.stdout.take().map(|out| {
-            spawn_log_pipe(
-                out,
-                managed.spec.log_dir.clone(),
-                managed.spec.plugin_id.clone(),
-                "stdout",
-                log_lock.clone(),
-            )
-        });
-        let stderr_task = child.stderr.take().map(|err| {
-            spawn_log_pipe(
-                err,
-                managed.spec.log_dir.clone(),
-                managed.spec.plugin_id.clone(),
-                "stderr",
-                log_lock,
-            )
-        });
-
-        managed.set_status(|s| {
-            s.pid = child.id();
-            s.started_at = Some(store::unix_now());
-            s.last_error = None;
-        });
-
         // Re-check owner immediately after spawn so a lost owner kills right away.
         let exit_code = if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
             terminate_child(&mut child, managed.spec.graceful_shutdown_timeout).await
@@ -256,13 +285,11 @@ pub(super) async fn supervise_loop(managed: Arc<ManagedProcess>) -> Result<(), S
             let _ = tokio::time::timeout(Duration::from_secs(1), t).await;
         }
         remove_socket_if_owned(&managed);
-
         managed.set_status(|s| {
             s.pid = None;
             s.last_exit_code = exit_code;
             s.active_jobs = 0;
         });
-
         if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
             break;
         }

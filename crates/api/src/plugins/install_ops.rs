@@ -43,9 +43,15 @@ pub(crate) fn manifest_required_capabilities(manifest: &PluginManifest) -> Vec<S
 }
 
 pub(super) fn grant_is_sensitive(capability: &str) -> bool {
-    capability == "command:downloader.delete-files"
-        || capability.starts_with("hooks:")
+    matches!(
+        capability,
+        "command:downloader.delete-files"
+            | "command:library.replace-with-strm"
+            | "endpoints:public"
+            | "endpoints:external-redirect"
+    ) || capability.starts_with("hooks:")
         || capability.starts_with("http")
+        || capability.starts_with("browser:")
 }
 
 pub(crate) fn validate_grants_within_manifest(
@@ -729,6 +735,33 @@ fn execute_staged_install_sync(
         Err(err) => {
             *claim = saved_claim;
             Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grant_is_sensitive;
+
+    #[test]
+    fn sensitive_grants_cover_high_risk_capabilities() {
+        for cap in [
+            "command:downloader.delete-files",
+            "command:library.replace-with-strm",
+            "endpoints:public",
+            "endpoints:external-redirect",
+            "browser:search",
+            "browser:maintenance",
+            "hooks:media.imported",
+            "http:site-auth",
+        ] {
+            assert!(grant_is_sensitive(cap), "expected `{cap}` to be sensitive");
+        }
+        for cap in ["read:library", "task:run:demo"] {
+            assert!(
+                !grant_is_sensitive(cap),
+                "expected `{cap}` not to be sensitive"
+            );
         }
     }
 }

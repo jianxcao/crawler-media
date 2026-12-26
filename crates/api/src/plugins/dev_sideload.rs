@@ -57,10 +57,13 @@ impl PluginService {
                     .await?;
             let grants: Vec<PluginGrant> = manifest_required_capabilities(&validated.manifest)
                 .into_iter()
-                .map(|capability| PluginGrant {
-                    capability,
-                    scope: PluginGrantScope::Global,
-                    sensitive: false,
+                .map(|capability| {
+                    let sensitive = super::install_ops::grant_is_sensitive(&capability);
+                    PluginGrant {
+                        capability,
+                        scope: PluginGrantScope::Global,
+                        sensitive,
+                    }
                 })
                 .collect();
             match existing {

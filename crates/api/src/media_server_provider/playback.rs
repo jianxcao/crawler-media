@@ -74,6 +74,101 @@ pub(super) fn resolve_target(
     }))
 }
 
+fn lookup_active_session_id(
+    provider: &ApiServerProvider,
+    user_id: UserId,
+    device_id: &str,
+) -> Result<Option<String>, String> {
+    provider.bounded_reader(&[store::Db::Library], |store| {
+        Ok(store
+            .get_session(user_id, device_id)
+            .map_err(|e| e.to_string())?
+            .and_then(|s| s.play_session_id))
+    })
+}
+
+fn resolve_strm_local_target(
+    provider: &ApiServerProvider,
+    user_id: UserId,
+    device_id: &str,
+    session_id: &str,
+    id: &str,
+    source: Option<&domain::PhysicalSourceId>,
+) -> Result<Option<PlaybackTarget>, String> {
+    let Some(entry) =
+        provider.resolve_active_strm_local_entry(user_id, device_id, session_id, id, source)?
+    else {
+        return Ok(None);
+    };
+    let duration_ms = entry.file.duration_ms.filter(|d| *d > 0);
+    Ok(Some(PlaybackTarget {
+        media: entry.media,
+        ledger_id: entry.file.file_id.to_string(),
+        season: entry.unit.0,
+        episode: entry.unit.1,
+        file: entry.file,
+        duration_ms,
+    }))
+}
+
+fn resolve_implicit_strm_local_target(
+    provider: &ApiServerProvider,
+    user_id: UserId,
+    device_id: &str,
+    id: &str,
+) -> Result<Option<PlaybackTarget>, String> {
+    let Some(session_id) = lookup_active_session_id(provider, user_id, device_id)? else {
+        return Ok(None);
+    };
+    resolve_strm_local_target(provider, user_id, device_id, &session_id, id, None)
+}
+
+fn resolve_event_target(
+    provider: &ApiServerProvider,
+    user_id: UserId,
+    id: &str,
+    client: &PlaybackClientInfo,
+    event: PlaybackEvent,
+    identity: &media_server::provider::PlaybackEventIdentity,
+    source: Option<&domain::PhysicalSourceId>,
+) -> Result<Option<PlaybackTarget>, String> {
+    if identity.play_session_id.is_none()
+        && identity.media_source_id.is_none()
+        && matches!(event, PlaybackEvent::Progress | PlaybackEvent::Stopped)
+    {
+        if provider.is_device_revoked_sync(user_id, &client.device_id)? {
+            return Ok(None);
+        }
+        if let Some(target) =
+            resolve_implicit_strm_local_target(provider, user_id, &client.device_id, id)?
+        {
+            return Ok(Some(target));
+        }
+    }
+    if let Some(target) = resolve_target(provider, user_id, id, source)? {
+        return Ok(Some(target));
+    }
+    let active_sid = match identity.play_session_id.as_deref() {
+        Some(sid) => Some(sid.to_string()),
+        None if matches!(event, PlaybackEvent::Progress | PlaybackEvent::Stopped) => {
+            if provider.is_device_revoked_sync(user_id, &client.device_id)? {
+                return Ok(None);
+            }
+            lookup_active_session_id(provider, user_id, &client.device_id)?
+        }
+        None => None,
+    };
+    let Some(session_id) = active_sid.as_deref() else {
+        return Ok(None);
+    };
+    if identity.play_session_id.is_some()
+        && provider.is_device_revoked_sync(user_id, &client.device_id)?
+    {
+        return Ok(None);
+    }
+    resolve_strm_local_target(provider, user_id, &client.device_id, session_id, id, source)
+}
+
 pub(super) fn report_event(
     provider: &ApiServerProvider,
     user_id: UserId,
@@ -99,52 +194,10 @@ pub(super) fn report_event(
         None
     };
     let source = identity.media_source_id.as_ref().or(bound_source.as_ref());
-    let target = match resolve_target(provider, user_id, id, source)? {
-        Some(target) => target,
-        None => {
-            let active_sid = match identity.play_session_id.as_deref() {
-                Some(sid) => Some(sid.to_string()),
-                None if matches!(event, PlaybackEvent::Progress | PlaybackEvent::Stopped) => {
-                    if provider.is_device_revoked_sync(user_id, &client.device_id)? {
-                        return Ok(());
-                    }
-                    provider
-                        .state
-                        .store
-                        .get_session(user_id, &client.device_id)
-                        .map_err(|e| e.to_string())?
-                        .and_then(|s| s.play_session_id)
-                }
-                None => None,
-            };
-            let Some(session_id) = active_sid.as_deref() else {
-                return Ok(());
-            };
-            if identity.play_session_id.is_some()
-                && provider.is_device_revoked_sync(user_id, &client.device_id)?
-            {
-                return Ok(());
-            }
-            let Some(entry) = provider.resolve_active_strm_local_entry(
-                user_id,
-                &client.device_id,
-                session_id,
-                id,
-                source,
-            )?
-            else {
-                return Ok(());
-            };
-            let duration_ms = entry.file.duration_ms.filter(|d| *d > 0);
-            PlaybackTarget {
-                media: entry.media,
-                ledger_id: entry.file.file_id.to_string(),
-                season: entry.unit.0,
-                episode: entry.unit.1,
-                file: entry.file,
-                duration_ms,
-            }
-        }
+    let Some(target) =
+        resolve_event_target(provider, user_id, id, &client, event, &identity, source)?
+    else {
+        return Ok(());
     };
     let now_ms = provider.state.playback_clock.now_ms();
     let committed = provider.bounded_write_store(|store| {

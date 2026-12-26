@@ -26,8 +26,13 @@ pub(in crate::probe_manager) fn prepare_plan(
             };
             let meta_duration = metadata_duration(manager, &unit.row)?;
             let duration = meta_duration.or(work.media_duration_ms);
-            let reconciled =
-                reconcile_plan_for_duration(&manager.store, &unit.row, &plan_json, duration, None)?;
+            let reconciled = reconcile_plan_for_duration(
+                &manager.store,
+                &unit.row,
+                &plan_json,
+                duration,
+                Some(job_id.as_str()),
+            )?;
             if !reconciled.changed {
                 return Ok(reconciled.plan);
             }

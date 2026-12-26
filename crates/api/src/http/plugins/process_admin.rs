@@ -119,33 +119,41 @@ pub(super) async fn get_process_status(
 ) -> Response {
     let status = state.plugins().process_supervisor().status(&id);
     let pid = id.clone();
-    let trust = crate::http::store_wait::store_read(&state, &[store::Db::App], move |store| {
+    let trust = match crate::http::store_wait::store_read(&state, &[store::Db::App], move |store| {
         let Some(p) = store.get_plugin(&pid)? else {
             return Ok(None);
         };
         let Some(ver) = store.get_plugin_version(&pid, &p.package_hash)? else {
-            return Ok(None);
+            return Ok(Some(None));
         };
         let Ok(manifest) = parse_manifest(&ver) else {
-            return Ok(None);
+            return Ok(Some(None));
         };
         let Ok((plat, bin_path, bin_sha)) = host_binary_info(&manifest) else {
-            return Ok(None);
+            return Ok(Some(None));
         };
         let active = store.get_process_trust(&pid, &p.package_hash)?;
-        Ok::<_, store::StoreError>(Some(serde_json::json!({
+        Ok::<_, store::StoreError>(Some(Some(serde_json::json!({
             "platform": plat,
             "binary_path": bin_path,
             "binary_sha256": bin_sha,
             "package_sha256": p.package_hash,
             "trusted": active.as_ref().is_some_and(|t| t.revoked_at.is_none() && t.binary_sha256 == bin_sha && t.platform == plat),
             "trust_revision": active.as_ref().map_or(0, |t| t.revision),
-        })))
+        }))))
     })
     .await
-    .ok()
-    .and_then(|r| r.ok())
-    .flatten();
+    {
+        Ok(Ok(Some(trust))) => trust,
+        Ok(Ok(None)) => {
+            return service_error_response(crate::plugins::PluginServiceError::not_found(
+                "plugin.missing",
+                "plugin not found",
+            ));
+        }
+        Ok(Err(err)) => return service_error_response(err.into()),
+        Err(busy) => return busy.response(),
+    };
     ok_json(
         StatusCode::OK,
         &serde_json::json!({

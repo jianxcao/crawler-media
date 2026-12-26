@@ -31,6 +31,7 @@ pub(super) fn execute_package_switch_sync(
     package_hash: &str,
     version: &str,
     state_policy_exec: PluginStatePolicy,
+    is_full_reset: bool,
     target_config: Option<PluginUpgradeConfig>,
     grants_exec: Vec<PluginGrant>,
 ) -> Result<OperationAdminView, PluginServiceError> {
@@ -106,12 +107,13 @@ pub(super) fn execute_package_switch_sync(
             &target_ver,
             &validated,
             state_policy_exec,
+            is_full_reset,
             target_config,
             grants_exec,
         )
     });
-    let (view, switched_gen) = match commit_res {
-        Ok(pair) => pair,
+    let (view, switched_gen, pending_purge) = match commit_res {
+        Ok(triple) => triple,
         Err(err) => {
             *claim = saved_claim;
             return Err(err);
@@ -119,7 +121,47 @@ pub(super) fn execute_package_switch_sync(
     };
 
     finalize_switched_operation(s, pid, &cur.package_hash, switched_gen)?;
+    if let Some(result) = pending_purge {
+        return purge_and_complete_switched_op(s, claim, pid, op_id, result);
+    }
     Ok(view)
+}
+
+fn purge_and_complete_switched_op(
+    s: &ApiState,
+    claim: &store::plugins::PluginCommandClaim,
+    pid: &str,
+    op_id: Uuid,
+    result: serde_json::Value,
+) -> Result<OperationAdminView, PluginServiceError> {
+    if let Err(err) = super::uninstall_purge::purge_dir_sync(s, pid) {
+        tracing::error!(
+            plugin_id = pid,
+            %op_id,
+            error = %err,
+            "升级重置后清理进程插件私有目录失败，保持操作未完成"
+        );
+        return Err(PluginServiceError::conflict(
+            "plugin.private_purge_failed",
+            format!("failed to purge process plugin data dir: {err}"),
+        ));
+    }
+    run_foreground_app_tx(s, true, |app| {
+        app.complete_staged_plugin_operation(
+            claim,
+            PluginOperationState::Succeeded,
+            "switched",
+            Some(&result),
+            None,
+            now_unix(),
+        )?;
+        load_app_operation_admin_view(app, op_id)
+    })
+}
+
+fn version_is_process(ver: Option<&store::plugins::PluginVersionMetadata>) -> bool {
+    ver.and_then(|v| super::process::lifecycle::parse_manifest(v).ok())
+        .is_some_and(|m| m.runtime == plugin_package::PluginRuntime::Process)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -135,13 +177,20 @@ fn commit_package_switch_in_app(
     target_ver: &store::plugins::PluginVersionMetadata,
     validated: &plugin_package::ValidatedPackage,
     state_policy_exec: PluginStatePolicy,
+    is_full_reset: bool,
     target_config: Option<PluginUpgradeConfig>,
     grants_exec: Vec<PluginGrant>,
-) -> Result<(OperationAdminView, i64), PluginServiceError> {
+) -> Result<(OperationAdminView, i64, Option<serde_json::Value>), PluginServiceError> {
     check_package_source_enabled(
         PackageSource::from_label(&target_ver.package_source)?,
         app.plugin_developer_mode()?.enabled,
     )?;
+    let cur_is_process = app
+        .get_plugin(pid)?
+        .and_then(|p| app.get_plugin_version(pid, &p.package_hash).ok().flatten())
+        .is_some_and(|v| version_is_process(Some(&v)));
+    let purge_private_dir = is_full_reset
+        && (cur_is_process || validated.manifest.runtime == plugin_package::PluginRuntime::Process);
     revalidate_switch_config_in_app(app, &validated.config_schema, target_config.as_ref())?;
     validate_grant_targets(app, &grants_exec)?;
     let now = now_unix();
@@ -165,17 +214,28 @@ fn commit_package_switch_in_app(
         "version": version,
         "revision": switched.revision,
         "generation": switched.generation,
+        "plugin_generation": switched.generation,
+        "private_data_removed": purge_private_dir,
     });
-    app.complete_staged_plugin_operation(
-        claim,
-        PluginOperationState::Succeeded,
-        "switched",
-        Some(&result),
-        None,
-        now,
-    )?;
-    let view = load_app_operation_admin_view(app, op_id)?;
-    Ok((view, switched.generation))
+    if purge_private_dir {
+        let result_str = serde_json::to_string(&result)
+            .map_err(|e| PluginServiceError::invalid("plugin.invalid_state", e.to_string()))?;
+        app.put_setting(&format!("plugin_op.result.{op_id}"), &result_str)?;
+        app.advance_staged_plugin_phase(claim, "purging_private_data", None, now)?;
+        let view = load_app_operation_admin_view(app, op_id)?;
+        Ok((view, switched.generation, Some(result)))
+    } else {
+        app.complete_staged_plugin_operation(
+            claim,
+            PluginOperationState::Succeeded,
+            "switched",
+            Some(&result),
+            None,
+            now,
+        )?;
+        let view = load_app_operation_admin_view(app, op_id)?;
+        Ok((view, switched.generation, None))
+    }
 }
 
 fn finalize_switched_operation(

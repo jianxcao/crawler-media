@@ -22,7 +22,7 @@ use crate::management::ApiState;
 
 pub(super) const UNINSTALL_PURGE_PHASE: &str = "uninstall-purge-pending";
 
-fn purge_dir_sync(state: &ApiState, plugin_id: &str) -> Result<(), String> {
+pub(super) fn purge_dir_sync(state: &ApiState, plugin_id: &str) -> Result<(), String> {
     let status = state.plugins.process_supervisor().status(plugin_id).state;
     if status != ProcessPluginState::Stopped {
         return Err(format!(
@@ -208,6 +208,82 @@ pub(super) fn execute_staged_uninstall_with_purge(
         ));
     }
     view.ok_or_else(|| PluginServiceError::Io("missing uninstall operation view".into()))
+}
+
+pub(super) fn finalize_recovered_switch_purge(
+    state: &ApiState,
+    claim: &mut PluginCommandClaim,
+    plugin: &store::plugins::PluginRecord,
+    now: i64,
+    foreground: bool,
+    resume_ctx: Option<&ResumeIdempotencyCtx>,
+) -> Result<(), PluginServiceError> {
+    let op_id = claim.operation_id();
+    let admin = state.store.get_plugin_operation_admin(op_id)?;
+    let recorded_result = admin.as_ref().and_then(|a| a.result_json.clone());
+    let needs_private_purge = admin.as_ref().is_some_and(|a| {
+        a.operation.phase == "purging_private_data"
+            || a.result_json
+                .as_ref()
+                .and_then(|r| r.get("private_data_removed"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+    });
+    if needs_private_purge {
+        let recorded_gen = recorded_result
+            .as_ref()
+            .and_then(|r| r.get("plugin_generation"))
+            .and_then(serde_json::Value::as_i64);
+        if recorded_gen.is_some_and(|g| g != plugin.generation) || plugin.desired_enabled {
+            return run_foreground_app_tx(state, foreground, |app| {
+                app.complete_staged_plugin_operation(
+                    claim,
+                    PluginOperationState::Failed,
+                    "recovery-aborted",
+                    recorded_result.as_ref(),
+                    Some("plugin generation changed before private data purge"),
+                    now,
+                )?;
+                settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
+                Ok(())
+            });
+        }
+        if let Err(err) = purge_dir_sync(state, &plugin.plugin_id) {
+            tracing::error!(plugin_id = %plugin.plugin_id, %op_id, error = %err,
+                "恢复升级重置清理进程插件私有目录失败，保持操作未完成");
+            return Err(PluginServiceError::conflict(
+                "plugin.private_purge_failed",
+                err,
+            ));
+        }
+    }
+    let result = recorded_result.unwrap_or_else(|| {
+        serde_json::json!({
+            "plugin_id": plugin.plugin_id,
+            "package_hash": plugin.package_hash,
+            "recovered": true,
+        })
+    });
+    run_foreground_app_tx(state, foreground, |app| {
+        let _ = super::recovery::best_effort_seed_tasks_for_plugin_in_app(app, plugin);
+        app.complete_staged_plugin_operation(
+            claim,
+            PluginOperationState::Succeeded,
+            "switched",
+            Some(&result),
+            None,
+            now,
+        )?;
+        settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
+        Ok(())
+    })?;
+    state.plugins.cache().evict_plugin(&plugin.plugin_id);
+    state
+        .plugins
+        .in_flight()
+        .close_dispatch(&plugin.plugin_id, plugin.generation.saturating_add(1));
+    let _ = super::registry_sync::sync_registry_snapshot(state, true);
+    Ok(())
 }
 
 /// Recovery path for staged uninstall operations with `remove_private_data == true`

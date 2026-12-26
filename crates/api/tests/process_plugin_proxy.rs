@@ -2053,3 +2053,271 @@ async fn rescanned_upload_action_missing_identity_rejected() {
     );
     env.state.plugins().process_supervisor().stop_all().await;
 }
+
+#[tokio::test]
+async fn process_proxy_write_gate_body_limit_and_missing_status() {
+    let env = ProxyEnv::new().await;
+
+    // Missing plugin status must return 404 plugin.missing instead of 200 OK.
+    let (st_missing, _, body_missing) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/plugins/nonexistent.plugin/process/status")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        st_missing,
+        StatusCode::NOT_FOUND,
+        "{}",
+        String::from_utf8_lossy(&body_missing)
+    );
+    let miss_json: Value = serde_json::from_slice(&body_missing).unwrap();
+    assert_eq!(miss_json["error"]["code"], "plugin.missing");
+
+    env.install_grant_and_enable().await;
+
+    // Oversized Content-Length (> 64 MiB) must be rejected with 413 before reaching UDS.
+    let (st_big, _, body_big) = env
+        .send_raw(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}/endpoints/admin/echo"))
+                .header("authorization", format!("Bearer {}", env.member_token))
+                .header(header::CONTENT_LENGTH, (64 * 1024 * 1024 + 1).to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        st_big,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        String::from_utf8_lossy(&body_big)
+    );
+
+    // Closed maintenance write gate returns 503 for mutating POST while GET stays allowed.
+    let write_gate = env.state.write_gate();
+    let _gate = write_gate.close();
+    let (st_post, _, body_post) = env
+        .send_raw(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}/endpoints/admin/echo"))
+                .header("authorization", format!("Bearer {}", env.member_token))
+                .body(Body::from("x"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        st_post,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        String::from_utf8_lossy(&body_post)
+    );
+    let (st_get, _, _) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}/endpoints/admin/echo"))
+                .header("authorization", format!("Bearer {}", env.member_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_get, StatusCode::OK);
+    drop(_gate);
+
+    env.state.plugins().process_supervisor().stop_all().await;
+}
+
+#[tokio::test]
+async fn process_proxy_enforces_endpoint_capabilities() {
+    let env = ProxyEnv::new().await;
+    let platform = current_host_platform().expect("supported platform");
+    let bin_bytes = std::fs::read(fixture_binary_path()).unwrap();
+    let bin_sha = sha256_hex(&bin_bytes);
+    let bin_entry = format!("bin/process-fixture-{platform}");
+    let manifest = format!(
+        r#"manifest_version = 1
+id = "{PLUGIN_ID}"
+name = "Process Proxy Cap Fixture"
+version = "0.1.0"
+api = "1.0.0"
+runtime = "process"
+license = "MIT"
+authors = ["Test"]
+description = "Fixture"
+config_schema = "schemas/config.schema.json"
+state_schema = 1
+
+[process]
+health_path = "/healthz"
+startup_timeout_secs = 15
+drain_timeout_secs = 5
+max_restart_attempts = 5
+
+[process.binaries.{platform}]
+path = "{bin_entry}"
+sha256 = "{bin_sha}"
+
+[[components]]
+id = "main"
+entry = "process"
+world = "process-plugin"
+permissions = ["read:library", "endpoints"]
+
+[[components.endpoints]]
+id = "echo"
+method = "GET"
+path = "/admin/*"
+auth = "user"
+input_schema = "{{}}"
+capabilities = ["read:library"]
+"#
+    );
+    let cfg_schema = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"properties":{}}"#;
+    let entries = BTreeMap::from([
+        ("plugin.toml".into(), manifest.into_bytes()),
+        (
+            "schemas/config.schema.json".into(),
+            cfg_schema.as_bytes().to_vec(),
+        ),
+        (bin_entry, bin_bytes),
+    ]);
+    let pkg = build_deterministic_cmplugin_zip(&entries).unwrap();
+    let (sr, br) = env
+        .post_json(
+            "/api/v1/plugin-reauth",
+            "\"0\"",
+            json!({ "password": ADMIN_PASS, "purpose": "plugin:upload" }),
+        )
+        .await;
+    assert_eq!(sr, StatusCode::OK, "{br:?}");
+    let tok = br["data"]["reauth_token"].as_str().unwrap();
+    let uid = Uuid::new_v4().to_string();
+    let bd = "----CapBoundary";
+    let mut raw = Vec::new();
+    for (name, fname, data) in [
+        ("upload_id", None, uid.as_bytes()),
+        ("file", Some("cap.cmplugin"), pkg.as_slice()),
+        ("reauth_token", None, tok.as_bytes()),
+    ] {
+        raw.extend_from_slice(format!("--{bd}\r\n").as_bytes());
+        let hdr = match fname {
+            Some(f) => format!(
+                "Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            ),
+            None => format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n"),
+        };
+        raw.extend_from_slice(hdr.as_bytes());
+        raw.extend_from_slice(data);
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(format!("--{bd}--\r\n").as_bytes());
+    let (su, _, bu) = env
+        .send_raw(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/plugin-uploads")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", "\"0\"")
+                .header("idempotency-key", format!("up-{uid}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={bd}"),
+                )
+                .body(Body::from(raw))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(su, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bu));
+    let (_, bp) = env
+        .post_json(
+            "/api/v1/plugin-installations/prepare",
+            "\"0\"",
+            json!({ "upload_id": uid }),
+        )
+        .await;
+    let p = &bp["data"]["result"];
+    // Deliberately omit `read:library` grant (not granting it).
+    let (si, bi) = env
+        .post_json(
+            "/api/v1/plugin-installations",
+            "\"0\"",
+            json!({
+                "preparation_id": p["preparation_id"],
+                "consent_token": p["consent_token"],
+                "grants": [{ "capability": "endpoints", "scope": "Global", "sensitive": false }],
+            }),
+        )
+        .await;
+    assert_eq!(si, StatusCode::ACCEPTED, "{bi:?}");
+    let (_, _, det_bytes) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let det: Value = serde_json::from_slice(&det_bytes).unwrap();
+    let rev = det["data"]["revision"].as_i64().unwrap();
+    let pkg_hash = det["data"]["package_hash"].as_str().unwrap();
+    let rtok = env
+        .post_json(
+            "/api/v1/plugin-reauth",
+            "\"0\"",
+            json!({ "password": ADMIN_PASS, "purpose": "plugin-process-trust" }),
+        )
+        .await
+        .1["data"]["reauth_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (sg, bg) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"),
+            "\"0\"",
+            json!({
+                "expected_revision": 0,
+                "reauth_token": rtok,
+                "package_sha256": pkg_hash,
+                "binary_sha256": bin_sha,
+            }),
+        )
+        .await;
+    assert_eq!(sg, StatusCode::OK, "{bg:?}");
+    let (se, be) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/enable"),
+            &format!("\"{rev}\""),
+            json!({}),
+        )
+        .await;
+    assert_eq!(se, StatusCode::ACCEPTED, "{be:?}");
+    let (st_ep, _, body_ep) = env
+        .send_raw(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/plugins/{PLUGIN_ID}/endpoints/admin/echo"))
+                .header("authorization", format!("Bearer {}", env.member_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        st_ep,
+        StatusCode::FORBIDDEN,
+        "{}",
+        String::from_utf8_lossy(&body_ep)
+    );
+    let ej: Value = serde_json::from_slice(&body_ep).unwrap();
+    assert_eq!(ej["error"]["code"], "plugin.permission_denied");
+    env.state.plugins().process_supervisor().stop_all().await;
+}
