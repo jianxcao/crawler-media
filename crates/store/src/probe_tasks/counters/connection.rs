@@ -99,6 +99,9 @@ impl crate::LibraryConnection<'_> {
             if status == "cancelled" {
                 crate::probe_analysis::fail_incomplete_marker_refresh_in_tx(&tx, job_id, now_ms())?;
             }
+            if kind == "marker_refresh" {
+                super::aggregate_marker_refresh_terminal_in_tx(&tx, job_id, now_ms())?;
+            }
         }
         let accepted = changed == 1;
         if accepted {

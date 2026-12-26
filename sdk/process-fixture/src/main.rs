@@ -90,6 +90,7 @@ async fn debug_enqueue_action(
 ) -> Response {
     match state.hub.try_enqueue(action) {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(msg) if msg.starts_with("conflicting") => (StatusCode::CONFLICT, msg).into_response(),
         Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
     }
 }
@@ -130,22 +131,25 @@ async fn receive_event(
     state.events.lock().await.push(raw.clone());
     if let Ok(HostEvent::TransferCompleted(ev)) = serde_json::from_value::<HostEvent>(raw)
         && !ev.is_strm
+        && let Err(err) =
+            state
+                .hub
+                .try_enqueue(PluginAction::ReplaceWithStrm(ReplaceWithStrmAction {
+                    action_id: format!("act-{}", ev.event_id),
+                    library_id: ev.library_id,
+                    root_id: ev.root_id,
+                    file_id: ev.file_id,
+                    file_revision: ev.file_revision,
+                    source_version: ev.source_version,
+                    relative_path: ev.relative_path,
+                    strm_url:
+                        "http://127.0.0.1:18765/api/v1/plugins/cm.fixture/public/play/redirect"
+                            .into(),
+                    delete_local: true,
+                    expected_size_bytes: Some(ev.total_bytes),
+                }))
     {
-        state
-            .hub
-            .enqueue(PluginAction::ReplaceWithStrm(ReplaceWithStrmAction {
-                action_id: format!("act-{}", ev.event_id),
-                library_id: ev.library_id,
-                root_id: ev.root_id,
-                file_id: ev.file_id,
-                file_revision: ev.file_revision,
-                source_version: ev.source_version,
-                relative_path: ev.relative_path,
-                strm_url: "http://127.0.0.1:18765/api/v1/plugins/cm.fixture/public/play/redirect"
-                    .into(),
-                delete_local: true,
-                expected_size_bytes: Some(ev.total_bytes),
-            }));
+        eprintln!("process-fixture failed to enqueue replace_with_strm action: {err}");
     }
     StatusCode::ACCEPTED
 }

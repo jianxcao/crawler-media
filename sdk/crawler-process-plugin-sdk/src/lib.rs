@@ -11,7 +11,7 @@ pub mod extractors;
 pub mod protocol;
 pub mod server;
 
-pub use actions::{ActionHub, ActionStore, MemoryActionStore, PendingActionsPage};
+pub use actions::{ActionHub, ActionStore, EnqueueOutcome, MemoryActionStore, PendingActionsPage};
 pub use env::{LibraryRootEntry, LibraryRoots, ListenTarget, PluginRuntimeEnv, SdkEnvError};
 pub use extractors::HostIdentity;
 pub use protocol::{

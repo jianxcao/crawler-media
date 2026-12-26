@@ -245,7 +245,7 @@ pub(super) fn has_pending_initial_season_captures_in_conn(
              JOIN library_roots r ON r.root_id = f.root_id AND r.enabled = 1
              WHERE lfu.media_id = ?1
                AND lfu.season = ?2
-               AND lfu.episode > 0
+               AND lfu.episode >= 0
                AND (SELECT COUNT(*) FROM library_file_units c WHERE c.file_id = f.file_id) = 1
                AND u.stage IN ('metadata', 'fingerprint')
                AND NOT (u.stage = 'metadata' AND COALESCE(u.error, '') LIKE 'fingerprint_handoff_cancelled:%')

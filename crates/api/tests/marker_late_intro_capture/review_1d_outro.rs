@@ -897,3 +897,160 @@ async fn review_5ea_silent_mixed_season_and_recovery() {
         "restoring valid audio tracks must allow auto backfill to re-enqueue"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_fcd_silent_recovery() {
+    // Seed the pre-fix interrupted state: unit succeeded with no_audio_track, job still running 1/1.
+    let mut s = silent_review_scenario("adaptive").await;
+    assert_eq!(
+        s.manager
+            .enqueue_marker_refresh(s.ledgers.iter().map(unit).collect()),
+        1
+    );
+    let job = s
+        .store
+        .latest_marker_refresh_for_season(&s.media_id.to_string(), 1)
+        .unwrap()
+        .unwrap();
+    let db = rusqlite::Connection::open(s.store.data_dir().join("library.db")).unwrap();
+    db.execute(
+        "UPDATE probe_job_units
+         SET status = 'succeeded', stage = 'fingerprint', error = 'no_audio_track'
+         WHERE job_id = ?1",
+        [&job.id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE probe_jobs
+         SET status = 'running', completed = 1, succeeded = 1, failed = 0, partial = 0, finished_at_ms = NULL
+         WHERE id = ?1",
+        [&job.id],
+    )
+    .unwrap();
+    drop(db);
+    s.manager.shutdown_workers().await.unwrap();
+    s.reopen().await;
+    let after = s.store.get_probe_job(&job.id).unwrap().unwrap();
+    assert_eq!(after.status, "succeeded");
+    let finished_at = after.finished_at_ms;
+    // Double recovery is idempotent.
+    let recovered_again = s.store.reconcile_terminal_marker_refresh_jobs(64).unwrap();
+    assert!(recovered_again.is_empty());
+    let after2 = s.store.get_probe_job(&job.id).unwrap().unwrap();
+    assert_eq!(after2.finished_at_ms, finished_at);
+    let queued = s
+        .manager
+        .enqueue_marker_refresh(s.ledgers.iter().map(unit).collect());
+    s.manager.shutdown_workers().await.unwrap();
+    assert_eq!(queued, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_fcd_silent_atomic_write_failure_and_controls() {
+    // 1. Live trigger on probe_jobs status update rolls back unit + job atomically.
+    let mut s = silent_review_scenario("adaptive").await;
+    let db = rusqlite::Connection::open(s.store.data_dir().join("library.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER block_finish BEFORE UPDATE OF status ON probe_jobs
+         WHEN NEW.kind='marker_refresh' AND NEW.status='succeeded'
+         BEGIN SELECT RAISE(ABORT,'final write unavailable'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        s.manager
+            .enqueue_marker_refresh(s.ledgers.iter().map(unit).collect()),
+        1
+    );
+    let job = s
+        .store
+        .latest_marker_refresh_for_season(&s.media_id.to_string(), 1)
+        .unwrap()
+        .unwrap();
+    assert!(s.manager.try_start_workers());
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            let units = s.store.probe_job_units(&job.id).unwrap();
+            if units[0].status == "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Wait briefly for the worker to attempt finishing against the trigger, then stop workers.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    s.manager.shutdown_workers().await.unwrap();
+    let rolled_back_units = s.store.probe_job_units(&job.id).unwrap();
+    let rolled_back_job = s.store.get_probe_job(&job.id).unwrap().unwrap();
+    assert_ne!(
+        rolled_back_units[0].status, "succeeded",
+        "atomic rollback must not persist completed silent unit while job update failed"
+    );
+    assert_eq!(rolled_back_job.completed, 0);
+    db.execute_batch("DROP TRIGGER block_finish").unwrap();
+    drop(db);
+    s.reopen().await;
+    assert!(s.manager.try_start_workers());
+    s.drain().await;
+    s.manager.shutdown_workers().await.unwrap();
+    let after = s.store.get_probe_job(&job.id).unwrap().unwrap();
+    assert_eq!(after.status, "succeeded");
+    assert_eq!(after.completed, 1);
+
+    // 2. Priority controls: failed+cancelled -> failed; zero units -> cancelled; all cancelled -> cancelled.
+    let db = rusqlite::Connection::open(s.store.data_dir().join("library.db")).unwrap();
+    let media_s = s.media_id.to_string();
+    let lid0 = s.ledgers[0].file.file_id.to_string();
+    for jid in ["ctl-zero", "ctl-fail-cancel", "ctl-all-cancel"] {
+        db.execute(
+            "INSERT INTO probe_jobs(id, kind, media_id, season, scope_key, status, total, completed, succeeded, failed, partial, created_at_ms)
+             VALUES (?1, 'marker_refresh', ?2, 1, ?3, 'running', 0, 0, 0, 0, 0, 1000)",
+            rusqlite::params![jid, media_s, format!("scope:{jid}")],
+        )
+        .unwrap();
+        if jid == "ctl-fail-cancel" {
+            db.execute(
+                "INSERT INTO probe_job_units(job_id, file_id, kind, stage, status)
+                 VALUES (?1, ?2, 'tv', 'fingerprint', 'failed')",
+                rusqlite::params![jid, lid0],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO probe_job_units(job_id, file_id, kind, stage, status)
+                 VALUES (?1, 'other-cancelled', 'tv', 'fingerprint', 'cancelled')",
+                rusqlite::params![jid],
+            )
+            .unwrap();
+        } else if jid == "ctl-all-cancel" {
+            db.execute(
+                "INSERT INTO probe_job_units(job_id, file_id, kind, stage, status)
+                 VALUES (?1, ?2, 'tv', 'fingerprint', 'cancelled')",
+                rusqlite::params![jid, lid0],
+            )
+            .unwrap();
+        }
+    }
+    drop(db);
+    let _ = s.store.reconcile_terminal_marker_refresh_jobs(64).unwrap();
+    assert_eq!(
+        s.store.get_probe_job("ctl-zero").unwrap().unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(
+        s.store
+            .get_probe_job("ctl-fail-cancel")
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+    assert_eq!(
+        s.store
+            .get_probe_job("ctl-all-cancel")
+            .unwrap()
+            .unwrap()
+            .status,
+        "cancelled"
+    );
+}

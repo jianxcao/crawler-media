@@ -350,105 +350,197 @@ impl App<'_> {
         remove_private_data: bool,
     ) -> Result<UninstalledPlugin, StoreError> {
         let tx = crate::write_tx(self.app)?;
-        let p = super::config::current(self, id, revision)?;
-        if !matches!(
-            p.lifecycle,
-            PluginLifecycle::InstalledDisabled | PluginLifecycle::Disabled
-        ) || p.desired_enabled
+        let out = uninstall_plugin_in_tx(self, &tx, id, revision, operation, remove_private_data)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Atomically verify uninstall ownership, deletion authorization, and plugin state,
+    /// record the pending private purge, persist operation result metadata, and advance
+    /// the staged operation phase in a single App transaction.
+    pub fn begin_uninstall_private_purge(
+        &self,
+        claim: &mut PluginCommandClaim,
+        plugin_id: &str,
+        drain_rev: i64,
+        phase: &str,
+        now: i64,
+    ) -> Result<(i64, String), StoreError> {
+        if !super::commands::valid_phase(phase) {
+            return Err(PluginError::Invalid("invalid phase").into());
+        }
+        let tx = crate::write_tx(self.app)?;
+        let (op, cmd) = super::commands::claimed_unchecked(self, claim)?;
+        if cmd.class != "management"
+            || op.phase == "cancel-requested"
+            || op.revision == i64::MAX
+            || cmd.revision == i64::MAX
+        {
+            return Err(PluginError::Conflict.into());
+        }
+        let intent = super::staged_operations::load_intent(self, op.operation_id)?
+            .ok_or(PluginError::Conflict)?;
+        if intent.target_plugin_id != plugin_id || intent.state_policy.as_deref() != Some("remove")
+        {
+            return Err(PluginError::Conflict.into());
+        }
+        let plugin = self.get_plugin(plugin_id)?.ok_or(PluginError::NotFound)?;
+        if plugin.revision != drain_rev {
+            return Err(PluginError::Conflict.into());
+        }
+        if plugin.active_operation_id != Some(op.operation_id)
+            || !matches!(
+                plugin.lifecycle,
+                PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
+            )
+            || plugin.desired_enabled
         {
             return Err(PluginError::NotDrained.into());
         }
-        if let Some(active) = p.active_operation_id {
-            if operation != Some(active) {
-                return Err(if operation.is_some() {
-                    PluginError::OperationActive(active).into()
-                } else {
-                    PluginError::NotDrained.into()
-                });
-            }
-        } else if operation.is_some() {
-            return Err(PluginError::Conflict.into());
-        }
-        if super::operations::has_unresolved(self, id)? {
-            return Err(PluginError::NotDrained.into());
-        }
-        let mut stmt = tx.prepare(&format!(
-            "SELECT {} FROM plugin_task_bindings WHERE plugin_id=?1 ORDER BY binding_id",
-            super::tasks::COLUMNS
-        ))?;
-        let removed_task_bindings = stmt
-            .query_map([id], super::tasks::row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-
-        let mut hstmt =
-            tx.prepare("SELECT package_hash FROM plugin_versions WHERE plugin_id=?1")?;
-        let mut candidates: std::collections::BTreeSet<String> = hstmt
-            .query_map([id], |r| r.get::<_, String>(0))?
-            .collect::<Result<_, _>>()?;
-        drop(hstmt);
-        candidates.insert(p.package_hash);
-
-        // The App transaction owns uninstall; Jobs cleanup is acknowledged
-        // only after the exact binding's definition has been removed there.
-        tx.execute(
-            "INSERT INTO plugin_task_cleanup(binding_id)
-             SELECT binding_id FROM plugin_task_bindings WHERE plugin_id=?1",
-            [id],
+        let meta = serde_json::json!({
+            "plugin_id": plugin_id,
+            "plugin_generation": plugin.generation,
+            "package_hash": plugin.package_hash,
+            "remove_private_data": true,
+        });
+        let meta_str = serde_json::to_string(&meta)?;
+        self.put_setting(
+            &super::staged_operations::result_key(op.operation_id),
+            &meta_str,
         )?;
-        for table in [
-            "plugin_grants",
-            "plugin_task_bindings",
-            "plugin_configs",
-            "plugin_ui_trust",
-            "plugin_process_trust",
-            "plugin_action_receipts",
-            "plugin_versions",
-        ] {
+        let op_id_str = op.operation_id.to_string();
+        tx.execute(
+            "INSERT INTO plugin_pending_private_purges
+               (operation_id, plugin_id, op_kind, generation, package_hash, dir_purged, needs_registry_sync)
+             VALUES (?1, ?2, 'uninstall', ?3, ?4, 0, 1)
+             ON CONFLICT(operation_id) DO UPDATE SET
+               plugin_id = excluded.plugin_id,
+               op_kind = excluded.op_kind,
+               generation = excluded.generation,
+               package_hash = excluded.package_hash,
+               dir_purged = excluded.dir_purged,
+               needs_registry_sync = excluded.needs_registry_sync",
+            params![op_id_str, plugin_id, plugin.generation, plugin.package_hash],
+        )?;
+        tx.execute(
+            "UPDATE plugin_operations SET phase=?2, revision=revision+1, updated_at=?3 WHERE operation_id=?1",
+            params![op_id_str, phase, now],
+        )?;
+        tx.execute(
+            "UPDATE plugin_commands SET revision=revision+1 WHERE operation_id=?1",
+            [&op_id_str],
+        )?;
+        tx.commit()?;
+        claim.revision += 1;
+        claim.command_revision += 1;
+        Ok((plugin.generation, plugin.package_hash))
+    }
+}
+
+pub(super) fn uninstall_plugin_in_tx(
+    app: &App<'_>,
+    tx: &rusqlite::Connection,
+    id: &str,
+    revision: i64,
+    operation: Option<uuid::Uuid>,
+    remove_private_data: bool,
+) -> Result<UninstalledPlugin, StoreError> {
+    let p = super::config::current(app, id, revision)?;
+    if !matches!(
+        p.lifecycle,
+        PluginLifecycle::InstalledDisabled | PluginLifecycle::Disabled
+    ) || p.desired_enabled
+    {
+        return Err(PluginError::NotDrained.into());
+    }
+    if let Some(active) = p.active_operation_id {
+        if operation != Some(active) {
+            return Err(if operation.is_some() {
+                PluginError::OperationActive(active).into()
+            } else {
+                PluginError::NotDrained.into()
+            });
+        }
+    } else if operation.is_some() {
+        return Err(PluginError::Conflict.into());
+    }
+    if super::operations::has_unresolved(app, id)? {
+        return Err(PluginError::NotDrained.into());
+    }
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {} FROM plugin_task_bindings WHERE plugin_id=?1 ORDER BY binding_id",
+        super::tasks::COLUMNS
+    ))?;
+    let removed_task_bindings = stmt
+        .query_map([id], super::tasks::row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut hstmt = tx.prepare("SELECT package_hash FROM plugin_versions WHERE plugin_id=?1")?;
+    let mut candidates: std::collections::BTreeSet<String> = hstmt
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    drop(hstmt);
+    candidates.insert(p.package_hash);
+
+    // The App transaction owns uninstall; Jobs cleanup is acknowledged
+    // only after the exact binding's definition has been removed there.
+    tx.execute(
+        "INSERT INTO plugin_task_cleanup(binding_id)
+         SELECT binding_id FROM plugin_task_bindings WHERE plugin_id=?1",
+        [id],
+    )?;
+    for table in [
+        "plugin_grants",
+        "plugin_task_bindings",
+        "plugin_configs",
+        "plugin_ui_trust",
+        "plugin_process_trust",
+        "plugin_action_receipts",
+        "plugin_versions",
+    ] {
+        tx.execute(&format!("DELETE FROM {table} WHERE plugin_id=?1"), [id])?;
+    }
+    if remove_private_data {
+        for table in ["plugin_kv", "plugin_blobs", "plugin_quota"] {
             tx.execute(&format!("DELETE FROM {table} WHERE plugin_id=?1"), [id])?;
         }
-        if remove_private_data {
-            for table in ["plugin_kv", "plugin_blobs", "plugin_quota"] {
-                tx.execute(&format!("DELETE FROM {table} WHERE plugin_id=?1"), [id])?;
-            }
-            let plugin_scope = serde_json::to_string(&Some(id))?;
-            for table in [
-                "plugin_command_payloads",
-                "plugin_operation_results",
-                "plugin_schedule_bindings",
-            ] {
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE operation_id IN \
-                         (SELECT operation_id FROM plugin_operations WHERE plugin_id=?1 OR plugin_scope=?2)"
-                    ),
-                    params![id, plugin_scope],
-                )?;
-            }
+        let plugin_scope = serde_json::to_string(&Some(id))?;
+        for table in [
+            "plugin_command_payloads",
+            "plugin_operation_results",
+            "plugin_schedule_bindings",
+        ] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE operation_id IN \
+                     (SELECT operation_id FROM plugin_operations WHERE plugin_id=?1 OR plugin_scope=?2)"
+                ),
+                params![id, plugin_scope],
+            )?;
         }
-        tx.execute(
-            "UPDATE plugin_operations SET plugin_id=NULL WHERE plugin_id=?1",
-            [id],
-        )?;
-        let floor_key = super::records::generation_floor_key(id);
-        let prev_floor = super::records::load_generation_floor(self, id)?;
-        let next_floor = prev_floor.max(p.generation.saturating_add(1));
-        self.put_setting(&floor_key, &next_floor.to_string())?;
-        tx.execute("DELETE FROM plugins WHERE plugin_id=?1", [id])?;
-
-        let referenced = self.referenced_plugin_package_hashes()?;
-        let unreferenced_package_hashes = candidates
-            .into_iter()
-            .filter(|h| !referenced.contains(h))
-            .collect();
-        tx.commit()?;
-        Ok(UninstalledPlugin {
-            plugin_id: id.into(),
-            removed_task_bindings,
-            unreferenced_package_hashes,
-            private_data_removed: remove_private_data,
-        })
     }
+    tx.execute(
+        "UPDATE plugin_operations SET plugin_id=NULL WHERE plugin_id=?1",
+        [id],
+    )?;
+    let floor_key = super::records::generation_floor_key(id);
+    let prev_floor = super::records::load_generation_floor(app, id)?;
+    let next_floor = prev_floor.max(p.generation.saturating_add(1));
+    app.put_setting(&floor_key, &next_floor.to_string())?;
+    tx.execute("DELETE FROM plugins WHERE plugin_id=?1", [id])?;
+
+    let referenced = app.referenced_plugin_package_hashes()?;
+    let unreferenced_package_hashes = candidates
+        .into_iter()
+        .filter(|h| !referenced.contains(h))
+        .collect();
+    Ok(UninstalledPlugin {
+        plugin_id: id.into(),
+        removed_task_bindings,
+        unreferenced_package_hashes,
+        private_data_removed: remove_private_data,
+    })
 }
 impl Store {
     pub fn begin_plugin_lifecycle(

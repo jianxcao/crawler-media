@@ -168,11 +168,11 @@ fn collect_library_seasons(
                 continue;
             }
             let unit = row.units[0];
-            if unit.season < 0 || unit.episode <= 0 {
+            let Some((season, _episode)) = unit.episode_coordinates() else {
                 continue;
-            }
+            };
             seasons
-                .entry((row.file.media_id.to_string(), unit.season as u32))
+                .entry((row.file.media_id.to_string(), season))
                 .or_default()
                 .push(row);
         }

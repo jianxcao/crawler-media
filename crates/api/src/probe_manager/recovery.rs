@@ -231,6 +231,18 @@ impl ProbeManager {
                 self.recovery_deferred.store(true, Ordering::SeqCst);
             }
         }
+        match self.store.reconcile_terminal_marker_refresh_jobs(64) {
+            Ok(jobs) => {
+                for job in jobs {
+                    self.unmark_job_paused_exempt(&job.id);
+                    super::timings::log_terminal_job(&self.store_access(), &self.timings, &job);
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "恢复无音轨片头片尾刷新终态失败");
+                self.recovery_deferred.store(true, Ordering::SeqCst);
+            }
+        }
         let jobs = match self.store.active_completed_probe_jobs(64) {
             Ok(jobs) => jobs,
             Err(error) => {

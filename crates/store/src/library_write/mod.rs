@@ -29,8 +29,8 @@ pub mod transfer;
 
 pub use artwork::*;
 pub use strm_transition::{
-    DeferredLocalDeletion, PendingStrmPhase, PendingStrmTransition, RegisterPendingStrmTransition,
-    StrmTransitionLookup, StrmTransitionResult,
+    DeferredLocalDeletion, PendingStrmFactRewrite, PendingStrmPhase, PendingStrmTransition,
+    RegisterPendingStrmTransition, StrmTransitionLookup, StrmTransitionResult,
 };
 
 #[cfg(feature = "test-support")]

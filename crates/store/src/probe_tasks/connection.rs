@@ -256,6 +256,7 @@ impl crate::LibraryConnection<'_> {
             };
             for id in &ids {
                 counters::reconcile_counts_in_transaction(&tx, id)?;
+                counters::aggregate_marker_refresh_terminal_in_tx(&tx, id, now_ms())?;
             }
             tx.commit()?;
         }

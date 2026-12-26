@@ -128,7 +128,7 @@ fn current(conn: &Connection, file: &str) -> Result<Option<Pending>, StoreError>
              WHERE u2.file_id=f.file_id AND u2.file_revision=f.file_revision AND u2.source_version=f.source_version
                AND NOT (j2.kind='media_probe' AND u2.force_fingerprint=0 AND u2.overwrite_markers=0)
              ORDER BY u2.rowid DESC LIMIT 1)
-         WHERE f.file_id=?1 AND lfu.episode>0
+         WHERE f.file_id=?1 AND lfu.season>=0 AND lfu.episode>=0
            AND (SELECT COUNT(*) FROM library_file_units c WHERE c.file_id=f.file_id)=1
            AND u.stage='analysis' AND u.status IN ('succeeded','partial')
            AND u.analysis_context_json IS NOT NULL AND u.sampling_plan_json IS NOT NULL
@@ -302,7 +302,7 @@ impl Store {
         let page = self.with_library_read(|db| {
             let conn = db.library;
             let mut stmt = conn.prepare_cached(
-                "SELECT file_id FROM library_file_units WHERE media_id=?1 AND season=?2 AND episode>0
+                "SELECT file_id FROM library_file_units WHERE media_id=?1 AND season=?2 AND episode>=0
                  AND (?3 OR EXISTS(SELECT 1 FROM reference_recovery_cursors
                      WHERE kind='probe.deferred:'||library_file_units.file_id))",
             )?;

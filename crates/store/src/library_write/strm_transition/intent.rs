@@ -53,6 +53,7 @@ pub struct RegisterPendingStrmTransition {
     pub old_device: u64,
     pub old_inode: u64,
     pub old_mtime_ns: i64,
+    pub temp_path: PathBuf,
     pub strm_path: PathBuf,
     pub strm_size: u64,
     pub strm_device: u64,
@@ -77,6 +78,7 @@ pub struct PendingStrmTransition {
     pub old_device: u64,
     pub old_inode: u64,
     pub old_mtime_ns: i64,
+    pub temp_path: PathBuf,
     pub strm_path: PathBuf,
     pub strm_size: u64,
     pub strm_device: u64,
@@ -92,14 +94,14 @@ pub struct PendingStrmTransition {
 
 const COLS: &str = "transition_id, library_id, config_revision, file_id, expected_revision,
     expected_source_version, old_path, old_source_digest, old_size, old_device, old_inode,
-    old_mtime_ns, strm_path, strm_size, strm_device, strm_inode, strm_mtime_ns,
+    old_mtime_ns, temp_path, strm_path, strm_size, strm_device, strm_inode, strm_mtime_ns,
     strm_source_version, strm_content_digest, delete_local, phase, committed_revision,
     created_at_ms";
 
 fn map_pending(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingStrmTransition> {
     let lib_raw: String = r.get(1)?;
     let fid_raw: String = r.get(3)?;
-    let phase_raw: String = r.get(20)?;
+    let phase_raw: String = r.get(21)?;
     let parse_err = |col, e: Box<dyn std::error::Error + Send + Sync>| {
         rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, e)
     };
@@ -118,17 +120,18 @@ fn map_pending(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingStrmTransition>
         old_device: r.get::<_, i64>(9)? as u64,
         old_inode: r.get::<_, i64>(10)? as u64,
         old_mtime_ns: r.get(11)?,
-        strm_path: PathBuf::from(r.get::<_, String>(12)?),
-        strm_size: r.get::<_, i64>(13)? as u64,
-        strm_device: r.get::<_, i64>(14)? as u64,
-        strm_inode: r.get::<_, i64>(15)? as u64,
-        strm_mtime_ns: r.get(16)?,
-        strm_source_version: r.get(17)?,
-        strm_content_digest: r.get(18)?,
-        delete_local: r.get::<_, i64>(19)? != 0,
+        temp_path: PathBuf::from(r.get::<_, String>(12)?),
+        strm_path: PathBuf::from(r.get::<_, String>(13)?),
+        strm_size: r.get::<_, i64>(14)? as u64,
+        strm_device: r.get::<_, i64>(15)? as u64,
+        strm_inode: r.get::<_, i64>(16)? as u64,
+        strm_mtime_ns: r.get(17)?,
+        strm_source_version: r.get(18)?,
+        strm_content_digest: r.get(19)?,
+        delete_local: r.get::<_, i64>(20)? != 0,
         phase: PendingStrmPhase::from_db(&phase_raw)?,
-        committed_revision: r.get(21)?,
-        created_at_ms: r.get(22)?,
+        committed_revision: r.get(22)?,
+        created_at_ms: r.get(23)?,
     })
 }
 
@@ -190,8 +193,16 @@ impl Store {
     pub fn confirm_committed_strm_transition(
         &self,
         transition_id: &str,
+        enqueue_local_deletion: bool,
+        review_old_path: bool,
     ) -> Result<StrmTransitionResult, StoreError> {
-        self.with_library_write(|db| db.confirm_committed_strm_transition(transition_id))
+        self.with_library_write(|db| {
+            db.confirm_committed_strm_transition(
+                transition_id,
+                enqueue_local_deletion,
+                review_old_path,
+            )
+        })
     }
 
     pub fn revert_committed_strm_transition(
@@ -246,10 +257,10 @@ impl LibraryConnection<'_> {
                 transition_id, library_id, config_revision, file_id,
                 expected_revision, expected_source_version,
                 old_path, old_source_digest, old_size, old_device, old_inode, old_mtime_ns,
-                strm_path, strm_size, strm_device, strm_inode, strm_mtime_ns,
+                temp_path, strm_path, strm_size, strm_device, strm_inode, strm_mtime_ns,
                 strm_source_version, strm_content_digest,
                 delete_local, phase, committed_revision, created_at_ms
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,NULL,?22)",
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,NULL,?23)",
             params![
                 req.transition_id,
                 lib_str,
@@ -263,6 +274,7 @@ impl LibraryConnection<'_> {
                 req.old_device as i64,
                 req.old_inode as i64,
                 req.old_mtime_ns,
+                req.temp_path.to_string_lossy(),
                 req.strm_path.to_string_lossy(),
                 req.strm_size as i64,
                 req.strm_device as i64,
@@ -353,6 +365,8 @@ impl LibraryConnection<'_> {
     pub fn confirm_committed_strm_transition(
         &self,
         transition_id: &str,
+        enqueue_local_deletion: bool,
+        review_old_path: bool,
     ) -> Result<StrmTransitionResult, StoreError> {
         let tx = crate::write_tx(self.library)?;
         let pending = load_pending(&tx, transition_id)?
@@ -366,14 +380,19 @@ impl LibraryConnection<'_> {
             .committed_revision
             .ok_or_else(|| StoreError::Invalid("committed_revision missing".into()))?;
         let fid_str = pending.file_id.to_string();
-        let current: Option<(i64, String)> = tx
+        let current: Option<(String, i64, String)> = tx
             .query_row(
-                "SELECT file_revision, source_version FROM library_files WHERE file_id = ?1",
+                "SELECT media_id, file_revision, source_version FROM library_files WHERE file_id = ?1",
                 [&fid_str],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if current != Some((committed_rev, pending.strm_source_version.clone())) {
+        let Some((media_id, cur_rev, cur_ver)) = current else {
+            return Err(StoreError::Protected(
+                "file changed before STRM transition confirmation".into(),
+            ));
+        };
+        if (cur_rev, cur_ver) != (committed_rev, pending.strm_source_version.clone()) {
             return Err(StoreError::Protected(
                 "file changed before STRM transition confirmation".into(),
             ));
@@ -382,7 +401,7 @@ impl LibraryConnection<'_> {
             revision: committed_rev,
             source_version: pending.strm_source_version.clone(),
         };
-        let deferred_local_deletion = if pending.delete_local {
+        let deferred_local_deletion = if enqueue_local_deletion && pending.delete_local {
             let target = pending.deferred_local_deletion(version.clone());
             enqueue_deferred_strm_local_deletion_in_tx(
                 &tx,
@@ -395,6 +414,21 @@ impl LibraryConnection<'_> {
         } else {
             false
         };
+        let old_path_str = pending.old_path.to_string_lossy();
+        let strm_path_str = pending.strm_path.to_string_lossy();
+        if review_old_path {
+            crate::path_registration_reviews::record_in_tx(&tx, &old_path_str, None)?;
+        }
+        super::fact_rewrites::record_in_tx(
+            &tx,
+            transition_id,
+            &media_id,
+            &fid_str,
+            &version,
+            &old_path_str,
+            &strm_path_str,
+            pending.created_at_ms,
+        )?;
         tx.execute(
             "DELETE FROM pending_strm_transitions WHERE transition_id = ?1",
             [transition_id],

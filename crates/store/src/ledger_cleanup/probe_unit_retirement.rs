@@ -91,6 +91,16 @@ pub(crate) fn resync_probe_job(conn: &Connection, job_id: &str) -> Result<(), St
         )?;
         return Ok(());
     }
+    if kind == "marker_refresh"
+        && crate::probe_tasks::counters::aggregate_marker_refresh_terminal_in_tx(
+            conn,
+            job_id,
+            crate::unix_now() * 1000,
+        )?
+        .is_some()
+    {
+        return Ok(());
+    }
     if crate::probe_analysis::fail_incomplete_marker_refresh_in_tx(
         conn,
         job_id,

@@ -467,6 +467,101 @@ impl App<'_> {
         Ok(updated)
     }
 
+    /// Atomically finalize an uninstall operation that registered a `uninstall` pending private purge.
+    /// When `state == Succeeded` and the plugin row still exists, validates exact ownership/generation/hash
+    /// and deletes the plugin row in the same transaction as consuming the pending purge record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_pending_uninstall_purge_operation(
+        &self,
+        claim: &PluginCommandClaim,
+        expected_plugin_id: &str,
+        expected_generation: i64,
+        expected_package_hash: &str,
+        state: PluginOperationState,
+        phase: &str,
+        failure_reason: Option<&str>,
+        now: i64,
+    ) -> Result<(PluginOperation, Vec<super::PluginTaskBinding>), StoreError> {
+        if !state.is_terminal() || !super::commands::valid_phase(phase) {
+            return Err(PluginError::Invalid("invalid staged completion outcome").into());
+        }
+        let tx = crate::write_tx(self.app)?;
+        let (op, cmd) = super::commands::claimed_unchecked(self, claim)?;
+        if cmd.class != "management" || op.revision == i64::MAX || cmd.revision == i64::MAX {
+            return Err(PluginError::Conflict.into());
+        }
+        let pending = self
+            .get_pending_private_purge(op.operation_id)?
+            .ok_or(PluginError::Conflict)?;
+        if pending.op_kind != "uninstall"
+            || pending.plugin_id != expected_plugin_id
+            || pending.generation != expected_generation
+            || pending.package_hash != expected_package_hash
+        {
+            return Err(PluginError::Conflict.into());
+        }
+        let mut removed_bindings = Vec::new();
+        if state == PluginOperationState::Succeeded {
+            if let Some(plugin) = self.get_plugin(expected_plugin_id)? {
+                if plugin.generation != expected_generation
+                    || plugin.package_hash != expected_package_hash
+                    || !matches!(
+                        plugin.lifecycle,
+                        PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
+                    )
+                    || plugin.desired_enabled
+                    || plugin.active_operation_id != Some(op.operation_id)
+                {
+                    return Err(PluginError::Conflict.into());
+                }
+                let res = super::lifecycle::uninstall_plugin_in_tx(
+                    self,
+                    &tx,
+                    expected_plugin_id,
+                    plugin.revision,
+                    Some(op.operation_id),
+                    true,
+                )?;
+                removed_bindings = res.removed_task_bindings;
+            }
+            let result = serde_json::json!({
+                "plugin_id": expected_plugin_id,
+                "private_data_removed": true,
+                "removed_tasks": removed_bindings.len(),
+            });
+            self.put_setting(
+                &result_key(op.operation_id),
+                &serde_json::to_string(&result)?,
+            )?;
+        } else if let Some(reason) = failure_reason {
+            tx.execute(
+                "UPDATE plugins SET failure_reason=?2 WHERE active_operation_id=?1",
+                params![op.operation_id.to_string(), reason],
+            )?;
+        }
+        tx.execute(
+            "UPDATE plugin_operations SET state=?2,phase=?3,revision=revision+1,next_run_at=NULL,updated_at=?4 WHERE operation_id=?1",
+            params![
+                op.operation_id.to_string(),
+                operation_rows::state_name(state),
+                phase,
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE plugin_commands SET revision=revision+1,claim_nonce=NULL WHERE operation_id=?1",
+            [op.operation_id.to_string()],
+        )?;
+        tx.execute(
+            "DELETE FROM plugin_pending_private_purges WHERE operation_id=?1",
+            [op.operation_id.to_string()],
+        )?;
+        release_locks(self, op.operation_id)?;
+        let updated = operation_rows::get(self, op.operation_id)?.ok_or(PluginError::NotFound)?;
+        tx.commit()?;
+        Ok((updated, removed_bindings))
+    }
+
     pub fn record_pending_private_purge(
         &self,
         pending: &PendingPrivatePurge,

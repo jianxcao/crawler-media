@@ -566,3 +566,154 @@ fn assert_locale_interruption_outcome(disable_automation: bool) {
             }
         });
 }
+
+#[test]
+fn review_fcd_episode_zero() {
+    let mut results = vec![];
+    for mode in ["force", "missing"] {
+        let fixture = Fixture::new();
+        let file = fixture.file(0);
+        let row = fixture
+            .state
+            .store()
+            .file_coverage_by_id(file.file_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.units, vec![domain::UnitKey::new(1, 0)]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let resp = runtime
+            .block_on(router(fixture.state.clone()).oneshot(request(
+                "POST",
+                &format!("/api/v1/libraries/{}/markers/refresh", fixture.library),
+                Some("management-secret"),
+                json!({"mode":mode}),
+            )))
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = runtime.block_on(json_body(resp));
+        let data = &body["data"];
+        results.push((
+            data["seasons_total"].as_u64().unwrap(),
+            data["files_queued"].as_u64().unwrap(),
+        ));
+    }
+    assert_eq!(results, vec![(1, 1), (1, 1)]);
+}
+
+#[test]
+fn review_fcd_episode_zero_controls() {
+    let fixture = Fixture::new();
+    let store = fixture.state.store();
+    let lib = store.get_library(&fixture.library).unwrap().unwrap();
+    let root = &lib.root_paths[0];
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let call_refresh = |mode: &str| {
+        let resp = runtime
+            .block_on(router(fixture.state.clone()).oneshot(request(
+                "POST",
+                &format!("/api/v1/libraries/{}/markers/refresh", fixture.library),
+                Some("management-secret"),
+                json!({"mode": mode}),
+            )))
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = runtime.block_on(json_body(resp));
+        (
+            body["data"]["seasons_total"].as_u64().unwrap(),
+            body["data"]["files_queued"].as_u64().unwrap(),
+        )
+    };
+
+    // 1. S00E00 + S01E00 + S01E01 coexist; multi-episode file is excluded.
+    let s0e0_path = root.join("S00E00.mkv");
+    std::fs::write(&s0e0_path, b"video-s0e0").unwrap();
+    publish_fixture_file(
+        &store,
+        &FixtureFile {
+            media_id: fixture.media,
+            path: s0e0_path.display().to_string(),
+            season: Some(0),
+            episode: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ep0 = fixture.file(0);
+    let _ep1 = fixture.file(1);
+    let multi_path = root.join("S01E02E03.mkv");
+    std::fs::write(&multi_path, b"video-multi").unwrap();
+    let multi = publish_fixture_file(
+        &store,
+        &FixtureFile {
+            media_id: fixture.media,
+            path: multi_path.display().to_string(),
+            season: Some(1),
+            episode: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(store.data_dir().join("library.db")).unwrap();
+    db.execute(
+        "INSERT INTO library_file_units(file_id, library_id, media_id, season, episode)
+         VALUES (?1, ?2, ?3, 1, 3)",
+        rusqlite::params![
+            multi.file_id.to_string(),
+            fixture.library,
+            fixture.media.to_string()
+        ],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(call_refresh("force"), (2, 3));
+
+    // 2. Deferred analysis capture check sees queued episode 0 (S01E00).
+    assert!(
+        store
+            .has_pending_initial_season_captures(fixture.media, 1)
+            .unwrap()
+    );
+
+    // 3. On a fresh fixture where season 0 (S00E00) already has markers, missing skips season 0
+    //    and queues season 1 (S01E00 + S01E01) with seasons_total=2, files_queued=2.
+    let fixture2 = Fixture::new();
+    let store2 = fixture2.state.store();
+    let lib2 = store2.get_library(&fixture2.library).unwrap().unwrap();
+    let s0e0_2 = lib2.root_paths[0].join("S00E00.mkv");
+    std::fs::write(&s0e0_2, b"video-s0e0").unwrap();
+    publish_fixture_file(
+        &store2,
+        &FixtureFile {
+            media_id: fixture2.media,
+            path: s0e0_2.display().to_string(),
+            season: Some(0),
+            episode: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ep0_2 = fixture2.file(0);
+    let _ep1_2 = fixture2.file(1);
+    let mut marker =
+        store::test_support::fixture_marker(&store2, fixture2.media, domain::UnitKey::new(0, 0));
+    marker.intro_start_ms = Some(0);
+    marker.intro_end_ms = Some(30_000);
+    store2.put_fixture_marker(&marker).unwrap();
+    let resp = runtime
+        .block_on(router(fixture2.state.clone()).oneshot(request(
+            "POST",
+            &format!("/api/v1/libraries/{}/markers/refresh", fixture2.library),
+            Some("management-secret"),
+            json!({"mode": "missing"}),
+        )))
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = runtime.block_on(json_body(resp));
+    assert_eq!(
+        (
+            body["data"]["seasons_total"].as_u64().unwrap(),
+            body["data"]["files_queued"].as_u64().unwrap(),
+        ),
+        (2, 2)
+    );
+}

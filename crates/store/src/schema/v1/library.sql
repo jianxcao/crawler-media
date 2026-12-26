@@ -532,6 +532,7 @@ CREATE TABLE pending_strm_transitions (
  old_device INTEGER NOT NULL,
  old_inode INTEGER NOT NULL,
  old_mtime_ns INTEGER NOT NULL,
+ temp_path TEXT NOT NULL DEFAULT '',
  strm_path TEXT NOT NULL,
  strm_size INTEGER NOT NULL,
  strm_device INTEGER NOT NULL,
@@ -542,6 +543,16 @@ CREATE TABLE pending_strm_transitions (
  delete_local INTEGER NOT NULL CHECK(delete_local IN (0,1)),
  phase TEXT NOT NULL CHECK(phase IN ('staged','committed')),
  committed_revision INTEGER,
+ created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE pending_strm_fact_rewrites (
+ transition_id TEXT PRIMARY KEY NOT NULL,
+ media_id TEXT NOT NULL,
+ file_id TEXT NOT NULL,
+ target_revision INTEGER NOT NULL,
+ target_source_version TEXT NOT NULL,
+ old_path TEXT NOT NULL,
+ strm_path TEXT NOT NULL,
  created_at_ms INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX pending_deletions_path_key ON pending_file_deletions(path_key);

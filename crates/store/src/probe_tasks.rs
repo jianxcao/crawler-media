@@ -1,4 +1,4 @@
-mod counters;
+pub(crate) mod counters;
 #[path = "probe_tasks/diagnostics_batch.rs"]
 mod diagnostics_batch;
 #[path = "probe_tasks/fingerprint_control.rs"]
@@ -331,6 +331,43 @@ impl Store {
 
     pub fn reconcile_probe_job_counts(&self, job_id: &str) -> Result<ProbeJob, StoreError> {
         self.with_library_write(|db| db.reconcile_probe_job_counts(job_id))
+    }
+
+    /// Re-aggregate active `marker_refresh` jobs whose units all reached terminal states
+    /// (e.g. silent `no_audio_track` jobs interrupted before terminalization).
+    pub fn reconcile_terminal_marker_refresh_jobs(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ProbeJob>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_library_write(|db| {
+            let tx = crate::write_tx(db.library)?;
+            let ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM probe_jobs
+                     WHERE kind = 'marker_refresh'
+                       AND status IN ('queued', 'running')
+                       AND completed >= total
+                     ORDER BY created_at_ms, id LIMIT ?1",
+                )?;
+                stmt.query_map([limit as i64], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let now = now_ms();
+            let mut finalized = Vec::new();
+            for id in ids {
+                counters::reconcile_counts_in_transaction(&tx, &id)?;
+                if counters::aggregate_marker_refresh_terminal_in_tx(&tx, &id, now)?.is_some()
+                    && let Some(job) = db.get_probe_job(&id)?
+                {
+                    finalized.push(job);
+                }
+            }
+            tx.commit()?;
+            Ok(finalized)
+        })
     }
 
     pub fn finish_probe_job(

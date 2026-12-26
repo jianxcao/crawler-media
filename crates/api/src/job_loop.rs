@@ -337,8 +337,16 @@ async fn owner_round(
             next_removal_retry = now.saturating_add(USER_REMOVAL_RETRY_SECS);
             let retry_state = state.clone();
             let retried = tokio::task::spawn_blocking(move || {
-                crate::user_removal::UserRemovalService::new(std::sync::Arc::new(retry_state))
-                    .recover_pending_removals()
+                let removal_res = crate::user_removal::UserRemovalService::new(
+                    std::sync::Arc::new(retry_state.clone()),
+                )
+                .recover_pending_removals();
+                if let Err(error) =
+                    crate::strm_transition::recover_pending_strm_transitions(&retry_state)
+                {
+                    tracing::error!(%error, "重试未完成的 STRM 转换与订阅路径更新失败");
+                }
+                removal_res
             })
             .await;
             if let Ok(Err(error)) = retried {

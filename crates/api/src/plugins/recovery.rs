@@ -304,7 +304,8 @@ fn evaluate_cancel_requested_staged_op(
                         plugin = refreshed;
                     }
                 }
-                if intent.package_hash.as_deref() == Some(plugin.package_hash.as_str())
+                if intent.state_policy.as_deref() != Some("reset")
+                    && intent.package_hash.as_deref() == Some(plugin.package_hash.as_str())
                     && matches!(
                         plugin.lifecycle,
                         PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
@@ -653,7 +654,8 @@ fn recover_staged_upgrade_or_rollback(
             state, claim, &plugin, now, foreground, resume_ctx,
         );
     }
-    if let Some(target_hash) = &intent.package_hash
+    if intent.state_policy.as_deref() != Some("reset")
+        && let Some(target_hash) = &intent.package_hash
         && &plugin.package_hash == target_hash
         && matches!(
             plugin.lifecycle,

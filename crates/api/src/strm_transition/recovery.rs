@@ -1,0 +1,312 @@
+//! Shared inspection, settlement, recovery, and cross-DB subscription path rewrite
+//! draining for two-phase `.strm` transitions.
+
+use std::path::Path;
+
+use domain::FileVersion;
+use store::library_write::PendingStrmPhase;
+
+use super::staged_file::{StagedStrm, cleanup_owned_temp, rollback_if_owned, verify_staged_target};
+use super::{LocalFileIdentity, ReplaceWithStrmError, file_identity_from_meta, map_store_error};
+use crate::http::store_wait::with_foreground_store;
+use crate::management::ApiState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalSourceState {
+    Matches,
+    Missing,
+    Changed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StagedTargetState {
+    Matches,
+    InvalidOrMissing,
+}
+
+pub(super) fn inspect_local_source(
+    path: &Path,
+    expected: &FileVersion,
+    expected_id: Option<&LocalFileIdentity>,
+    expected_size: Option<u64>,
+) -> Result<LocalSourceState, ReplaceWithStrmError> {
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LocalSourceState::Missing);
+        }
+        Err(e) => {
+            return Err(ReplaceWithStrmError::Io(format!(
+                "stat local file failed: {e}"
+            )));
+        }
+    };
+    if !lmeta.is_file() {
+        return Ok(LocalSourceState::Changed);
+    }
+    let path_id = file_identity_from_meta(&lmeta);
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LocalSourceState::Missing);
+        }
+        Err(e) => {
+            return Err(ReplaceWithStrmError::Io(format!(
+                "open local file failed: {e}"
+            )));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| ReplaceWithStrmError::Io(format!("fstat local file failed: {e}")))?;
+    if !meta.is_file() {
+        return Ok(LocalSourceState::Changed);
+    }
+    let fd_id = file_identity_from_meta(&meta);
+    if fd_id.device != path_id.device || fd_id.inode != path_id.inode {
+        return Ok(LocalSourceState::Changed);
+    }
+    if let Some(exp) = expected_id
+        && (fd_id.device != exp.device
+            || fd_id.inode != exp.inode
+            || fd_id.size_bytes != exp.size_bytes
+            || fd_id.mtime_ns != exp.mtime_ns)
+    {
+        return Ok(LocalSourceState::Changed);
+    }
+    let observed = match library::observe_open_source(path, &file, &meta) {
+        Ok(obs) => obs,
+        Err(library::LibraryError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LocalSourceState::Missing);
+        }
+        Err(e) => {
+            return Err(ReplaceWithStrmError::Io(format!(
+                "observe local source failed: {e}"
+            )));
+        }
+    };
+    if observed.source_version != expected.source_version
+        || expected_size.is_some_and(|size| size != meta.len())
+    {
+        return Ok(LocalSourceState::Changed);
+    }
+    Ok(LocalSourceState::Matches)
+}
+
+pub(super) fn inspect_staged_target(
+    staged: &StagedStrm,
+    path: &Path,
+) -> Result<StagedTargetState, ReplaceWithStrmError> {
+    match verify_staged_target(staged, path) {
+        Ok(()) => Ok(StagedTargetState::Matches),
+        Err(ReplaceWithStrmError::Conflict(_)) => Ok(StagedTargetState::InvalidOrMissing),
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settle_committed_transition(
+    state: &ApiState,
+    foreground: bool,
+    transition_id: &str,
+    old_path: &Path,
+    expected: &FileVersion,
+    old_id: &LocalFileIdentity,
+    delete_local: bool,
+    strm_path: &Path,
+    staged: &StagedStrm,
+) -> Result<store::library_write::StrmTransitionResult, ReplaceWithStrmError> {
+    let target_state = inspect_staged_target(staged, strm_path)?;
+    let source_state =
+        inspect_local_source(old_path, expected, Some(old_id), Some(old_id.size_bytes))?;
+    let run_confirm = |enqueue_delete: bool, review_old: bool| {
+        let f = |store: &store::Store| {
+            store.confirm_committed_strm_transition(transition_id, enqueue_delete, review_old)
+        };
+        if foreground {
+            with_foreground_store(state, f)
+                .map_err(|resp| {
+                    ReplaceWithStrmError::Busy(format!(
+                        "store write unavailable ({})",
+                        resp.status()
+                    ))
+                })?
+                .map_err(map_store_error)
+        } else {
+            f(&state.store).map_err(map_store_error)
+        }
+    };
+    let run_revert = || {
+        let f = |store: &store::Store| store.revert_committed_strm_transition(transition_id);
+        if foreground {
+            with_foreground_store(state, f)
+                .map_err(|resp| {
+                    ReplaceWithStrmError::Busy(format!(
+                        "store write unavailable ({})",
+                        resp.status()
+                    ))
+                })?
+                .map_err(map_store_error)
+        } else {
+            f(&state.store).map_err(map_store_error)
+        }
+    };
+    match (target_state, source_state) {
+        (StagedTargetState::Matches, LocalSourceState::Matches) => run_confirm(delete_local, false),
+        (StagedTargetState::Matches, LocalSourceState::Missing) => {
+            tracing::warn!(
+                transition_id,
+                old_path = %old_path.display(),
+                strm_path = %strm_path.display(),
+                "原片已缺失但目标 STRM 有效，确认保留唯一播放入口并跳过旧文件删除"
+            );
+            run_confirm(false, false)
+        }
+        (StagedTargetState::Matches, LocalSourceState::Changed) => {
+            tracing::warn!(
+                transition_id,
+                old_path = %old_path.display(),
+                strm_path = %strm_path.display(),
+                "目标 STRM 有效且原路径文件已变更，保留两者并登记路径复核"
+            );
+            run_confirm(false, true)
+        }
+        (StagedTargetState::InvalidOrMissing, LocalSourceState::Matches) => {
+            let reverted = run_revert()?;
+            if reverted {
+                let _ = rollback_if_owned(&state.store, staged);
+            }
+            Err(ReplaceWithStrmError::Conflict(
+                "staged STRM invalid after commit; reverted to local source".into(),
+            ))
+        }
+        (
+            StagedTargetState::InvalidOrMissing,
+            LocalSourceState::Missing | LocalSourceState::Changed,
+        ) => {
+            tracing::error!(
+                transition_id,
+                old_path = %old_path.display(),
+                strm_path = %strm_path.display(),
+                ?source_state,
+                "STRM 目标失效且原片缺失或已变更，保留待恢复记录且不删除任何文件"
+            );
+            Err(ReplaceWithStrmError::Conflict(
+                "both STRM target and local source are unavailable or changed".into(),
+            ))
+        }
+    }
+}
+
+/// Drain durable Library-side `pending_strm_fact_rewrites` obligations by rewriting
+/// `subscribe_facts` path/path_key conditionally on the old path, then clearing each
+/// completed Library record in a separate transaction.
+pub fn drain_strm_fact_rewrites(state: &ApiState) -> Result<usize, store::StoreError> {
+    let items = state.store.list_pending_strm_fact_rewrites(64)?;
+    let mut drained = 0;
+    for item in items {
+        let old_str = item.old_path.to_string_lossy().into_owned();
+        let strm_str = item.strm_path.to_string_lossy().into_owned();
+        let strm_key = state.store.recorded_path_key(&strm_str);
+        let cov = state.store.file_coverage_by_id(item.file_id)?;
+        let target_matches = cov.as_ref().is_some_and(|c| {
+            c.file.version == item.target_version
+                && state
+                    .store
+                    .recorded_path_key(&c.file.path.to_string_lossy())
+                    == strm_key
+        });
+        let old_reused = state
+            .store
+            .file_coverage_by_path(&old_str)?
+            .is_some_and(|other| other.file.file_id != item.file_id);
+        if target_matches && !old_reused {
+            state
+                .store
+                .rewrite_fact_paths(item.media_id, &old_str, &strm_str)?;
+        }
+        state
+            .store
+            .complete_pending_strm_fact_rewrite(&item.transition_id)?;
+        drained += 1;
+    }
+    Ok(drained)
+}
+
+/// Recover any pending two-phase STRM transitions left across a restart and drain
+/// any pending cross-database `subscribe_facts` path rewrites.
+pub fn recover_pending_strm_transitions(state: &ApiState) -> Result<(), store::StoreError> {
+    let pending = state.store.list_pending_strm_transitions()?;
+    for item in pending {
+        let staged = StagedStrm {
+            identity: store::RequiredDeletionTarget {
+                path: item.strm_path.to_string_lossy().into_owned(),
+                size_bytes: item.strm_size,
+                device: item.strm_device,
+                inode: item.strm_inode,
+                mtime_ns: item.strm_mtime_ns,
+                expected_version: None,
+            },
+            observation: library::SourceObservation {
+                source_version: item.strm_source_version.clone(),
+                content_digest: item.strm_content_digest.clone(),
+                size_bytes: Some(item.strm_size),
+                created_ns: None,
+                modified_ns: Some(item.strm_mtime_ns),
+            },
+        };
+        let old_id = LocalFileIdentity {
+            size_bytes: item.old_size,
+            device: item.old_device,
+            inode: item.old_inode,
+            mtime_ns: item.old_mtime_ns,
+        };
+        match item.phase {
+            PendingStrmPhase::Staged => {
+                let tmp_res = cleanup_owned_temp(&item.temp_path, &staged);
+                let dst_res = rollback_if_owned(&state.store, &staged);
+                let retryable = matches!(
+                    &tmp_res,
+                    Err(ReplaceWithStrmError::Io(_) | ReplaceWithStrmError::Busy(_))
+                ) || matches!(
+                    &dst_res,
+                    Err(ReplaceWithStrmError::Io(_) | ReplaceWithStrmError::Busy(_))
+                );
+                if retryable {
+                    tracing::warn!(
+                        transition_id = %item.transition_id,
+                        tmp_res = ?tmp_res,
+                        dst_res = ?dst_res,
+                        "STRM staged 恢复清理遇暂时错误，保留意图待重试"
+                    );
+                    continue;
+                }
+                let _ = state
+                    .store
+                    .abort_staged_strm_transition(&item.transition_id)?;
+            }
+            PendingStrmPhase::Committed => {
+                let _ = cleanup_owned_temp(&item.temp_path, &staged);
+                if let Err(err) = settle_committed_transition(
+                    state,
+                    false,
+                    &item.transition_id,
+                    &item.old_path,
+                    &item.expected,
+                    &old_id,
+                    item.delete_local,
+                    &item.strm_path,
+                    &staged,
+                ) {
+                    tracing::warn!(
+                        transition_id = %item.transition_id,
+                        %err,
+                        "STRM committed 恢复未能确认终态"
+                    );
+                }
+            }
+        }
+    }
+    drain_strm_fact_rewrites(state)?;
+    Ok(())
+}

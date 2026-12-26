@@ -41,78 +41,68 @@ fn finalize_uninstall_after_purge(
     state: &ApiState,
     claim: &PluginCommandClaim,
     pid: &str,
-    expected_generation: Option<i64>,
+    expected_generation: i64,
+    expected_package_hash: &str,
     now: i64,
     foreground: bool,
     resume_ctx: Option<&ResumeIdempotencyCtx>,
 ) -> Result<(bool, Option<OperationAdminView>), PluginServiceError> {
     let op_id = claim.operation_id();
     let tx_out = run_foreground_app_tx(state, foreground, |app| {
-        let mut removed = Vec::new();
-        let mut prev_gen = 0i64;
-        if let Some(plugin) = app.get_plugin(pid)? {
-            if let Some(gen_expected) = expected_generation
-                && plugin.generation != gen_expected
-            {
-                app.complete_staged_plugin_operation(
+        let current = app.get_plugin(pid)?;
+        if let Some(plugin) = current.as_ref()
+            && (plugin.generation != expected_generation
+                || plugin.package_hash != expected_package_hash
+                || !matches!(
+                    plugin.lifecycle,
+                    PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
+                )
+                || plugin.desired_enabled
+                || plugin.active_operation_id != Some(op_id))
+        {
+            app.complete_pending_uninstall_purge_operation(
+                claim,
+                pid,
+                expected_generation,
+                expected_package_hash,
+                PluginOperationState::Failed,
+                "recovery-aborted",
+                Some("plugin state or generation changed before private data purge"),
+                now,
+            )?;
+            settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
+            return Ok(None);
+        }
+        let prev_gen = current
+            .as_ref()
+            .map_or(expected_generation, |p| p.generation);
+        let (_, removed) = match app.complete_pending_uninstall_purge_operation(
+            claim,
+            pid,
+            expected_generation,
+            expected_package_hash,
+            PluginOperationState::Succeeded,
+            "uninstalled",
+            None,
+            now,
+        ) {
+            Ok(out) => out,
+            Err(StoreError::Plugin(PluginError::NotDrained)) => {
+                app.complete_pending_uninstall_purge_operation(
                     claim,
+                    pid,
+                    expected_generation,
+                    expected_package_hash,
                     PluginOperationState::Failed,
                     "recovery-aborted",
-                    None,
-                    Some("plugin generation changed before private data purge"),
-                    now,
-                )?;
-                settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
-                return Ok(None);
-            }
-            if !matches!(
-                plugin.lifecycle,
-                PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
-            ) || plugin.desired_enabled
-            {
-                app.complete_staged_plugin_operation(
-                    claim,
-                    PluginOperationState::Failed,
-                    "recovery-aborted",
-                    None,
                     Some("not-drained"),
                     now,
                 )?;
                 settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
                 return Ok(None);
             }
-            prev_gen = plugin.generation;
-            let res = match app.uninstall_plugin(pid, plugin.revision, Some(op_id), true) {
-                Ok(r) => r,
-                Err(StoreError::Plugin(PluginError::NotDrained)) => {
-                    app.complete_staged_plugin_operation(
-                        claim,
-                        PluginOperationState::Failed,
-                        "recovery-aborted",
-                        None,
-                        Some("not-drained"),
-                        now,
-                    )?;
-                    settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
-                    return Ok(None);
-                }
-                Err(err) => return Err(err.into()),
-            };
-            removed = res.removed_task_bindings;
-        }
-        let result = serde_json::json!({
-            "plugin_id": pid,
-            "private_data_removed": true,
-            "removed_tasks": removed.len(),
-        });
-        app.complete_staged_plugin_operation(
-            claim,
-            PluginOperationState::Succeeded,
-            "uninstalled",
-            Some(&result),
-            None,
-            now,
-        )?;
+            Err(err) => return Err(err.into()),
+        };
         settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
         let view = if foreground {
             Some(load_app_operation_admin_view(app, op_id)?)
@@ -147,36 +137,22 @@ pub(super) fn execute_staged_uninstall_with_purge(
     drain_rev: i64,
 ) -> Result<OperationAdminView, PluginServiceError> {
     let op_id = claim.operation_id();
-    let expected_generation = run_foreground_app_tx(state, true, |app| {
-        let plugin = app
-            .get_plugin(pid)?
-            .ok_or_else(|| PluginServiceError::not_found("plugin.missing", "plugin not found"))?;
-        if plugin.revision != drain_rev {
-            return Err(PluginServiceError::conflict(
-                "plugin.revision_conflict",
-                "plugin revision mismatch",
-            ));
-        }
-        if !matches!(
-            plugin.lifecycle,
-            PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
-        ) || plugin.desired_enabled
-        {
-            return Err(PluginServiceError::conflict(
-                "plugin.not_drained",
-                "plugin is currently enabling or draining",
-            ));
-        }
-        let pending_meta = serde_json::json!({
-            "plugin_id": pid,
-            "plugin_generation": plugin.generation,
-            "remove_private_data": true,
-        });
-        let meta_str = serde_json::to_string(&pending_meta)
-            .map_err(|e| PluginServiceError::invalid("plugin.invalid_state", e.to_string()))?;
-        app.put_setting(&format!("plugin_op.result.{op_id}"), &meta_str)?;
-        app.advance_staged_plugin_phase(claim, UNINSTALL_PURGE_PHASE, None, now_unix())?;
-        Ok(plugin.generation)
+    let (expected_generation, expected_package_hash) = run_foreground_app_tx(state, true, |app| {
+        app.begin_uninstall_private_purge(claim, pid, drain_rev, UNINSTALL_PURGE_PHASE, now_unix())
+            .map_err(|err| match err {
+                StoreError::Plugin(PluginError::NotFound) => {
+                    PluginServiceError::not_found("plugin.missing", "plugin not found")
+                }
+                StoreError::Plugin(PluginError::NotDrained) => PluginServiceError::conflict(
+                    "plugin.not_drained",
+                    "plugin is currently enabling or draining",
+                ),
+                StoreError::Plugin(PluginError::Conflict) => PluginServiceError::conflict(
+                    "plugin.conflict",
+                    "uninstall operation conflict or cancelled",
+                ),
+                other => PluginServiceError::from(other),
+            })
     })?;
 
     if let Err(err) = purge_dir_sync(state, pid) {
@@ -191,12 +167,22 @@ pub(super) fn execute_staged_uninstall_with_purge(
             format!("failed to purge process plugin data dir: {err}"),
         ));
     }
+    run_foreground_app_tx(state, true, |app| {
+        app.mark_pending_private_purge_dir_purged(
+            op_id,
+            pid,
+            expected_generation,
+            &expected_package_hash,
+        )?;
+        Ok(())
+    })?;
 
     let (committed, view) = finalize_uninstall_after_purge(
         state,
         claim,
         pid,
-        Some(expected_generation),
+        expected_generation,
+        &expected_package_hash,
         now_unix(),
         true,
         None,
@@ -241,7 +227,8 @@ fn switch_purge_matches(
     pending: &store::plugins::PendingPrivatePurge,
     op_id: uuid::Uuid,
 ) -> bool {
-    plugin.plugin_id == pending.plugin_id
+    matches!(pending.op_kind.as_str(), "upgrade" | "rollback")
+        && plugin.plugin_id == pending.plugin_id
         && plugin.generation == pending.generation
         && plugin.package_hash == pending.package_hash
         && !plugin.desired_enabled
@@ -346,6 +333,74 @@ pub(super) fn finalize_recovered_switch_purge(
     Ok(())
 }
 
+fn ensure_pending_uninstall_purge(
+    state: &ApiState,
+    claim: &mut PluginCommandClaim,
+    pid: &str,
+    now: i64,
+    foreground: bool,
+    resume_ctx: Option<&ResumeIdempotencyCtx>,
+) -> Result<Option<store::plugins::PendingPrivatePurge>, PluginServiceError> {
+    let op_id = claim.operation_id();
+    if let Some(pending) = state.store.get_pending_private_purge(op_id)? {
+        return Ok(Some(pending));
+    }
+    let Some(plugin) = state.store.get_plugin(pid)? else {
+        let result = serde_json::json!({
+            "plugin_id": pid,
+            "private_data_removed": true,
+            "removed_tasks": 0,
+        });
+        run_foreground_app_tx(state, foreground, |app| {
+            app.complete_staged_plugin_operation(
+                claim,
+                PluginOperationState::Succeeded,
+                "uninstalled",
+                Some(&result),
+                None,
+                now,
+            )?;
+            settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
+            Ok(())
+        })?;
+        return Ok(None);
+    };
+    let can_begin = plugin.active_operation_id == Some(op_id)
+        && matches!(
+            plugin.lifecycle,
+            PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
+        )
+        && !plugin.desired_enabled;
+    if !can_begin {
+        run_foreground_app_tx(state, foreground, |app| {
+            app.complete_staged_plugin_operation(
+                claim,
+                PluginOperationState::Failed,
+                "recovery-aborted",
+                None,
+                Some("plugin state changed before private data purge"),
+                now,
+            )?;
+            settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
+            Ok(())
+        })?;
+        return Ok(None);
+    }
+    let (generation, package_hash) = run_foreground_app_tx(state, foreground, |app| {
+        app.begin_uninstall_private_purge(claim, pid, plugin.revision, UNINSTALL_PURGE_PHASE, now)
+            .map_err(PluginServiceError::from)
+    })?;
+    Ok(Some(store::plugins::PendingPrivatePurge {
+        operation_id: op_id,
+        plugin_id: pid.to_string(),
+        op_kind: "uninstall".into(),
+        generation,
+        package_hash,
+        dir_purged: false,
+        needs_registry_sync: true,
+    }))
+}
+
 /// Recovery path for staged uninstall operations with `remove_private_data == true`
 /// or phase `uninstall-purge-pending`.
 pub(super) fn recover_staged_uninstall_with_purge(
@@ -358,37 +413,36 @@ pub(super) fn recover_staged_uninstall_with_purge(
 ) -> Result<(), PluginServiceError> {
     let op_id = claim.operation_id();
     let pid = &intent.target_plugin_id;
-    let admin = state.store.get_plugin_operation_admin(op_id)?;
-    let recorded_gen = admin
-        .as_ref()
-        .and_then(|a| a.result_json.as_ref())
-        .and_then(|r| r.get("plugin_generation"))
-        .and_then(serde_json::Value::as_i64);
-    let current = state.store.get_plugin(pid)?;
-    let matches_current = match (current.as_ref(), recorded_gen) {
-        (Some(plugin), Some(expected_gen)) => {
-            plugin.generation == expected_gen
-                && matches!(
-                    plugin.lifecycle,
-                    PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
-                )
-                && !plugin.desired_enabled
-        }
-        (Some(plugin), None) => {
-            matches!(
-                plugin.lifecycle,
-                PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
-            ) && !plugin.desired_enabled
-        }
-        (None, _) => true,
+    let Some(pending) =
+        ensure_pending_uninstall_purge(state, claim, pid, now, foreground, resume_ctx)?
+    else {
+        return Ok(());
     };
+    let current = state.store.get_plugin(pid)?;
+    let matches_current = pending.op_kind == "uninstall"
+        && pending.plugin_id == *pid
+        && match current.as_ref() {
+            Some(plugin) => {
+                plugin.generation == pending.generation
+                    && plugin.package_hash == pending.package_hash
+                    && matches!(
+                        plugin.lifecycle,
+                        PluginLifecycle::Disabled | PluginLifecycle::InstalledDisabled
+                    )
+                    && !plugin.desired_enabled
+                    && plugin.active_operation_id == Some(op_id)
+            }
+            None => true,
+        };
     if !matches_current {
         return run_foreground_app_tx(state, foreground, |app| {
-            app.complete_staged_plugin_operation(
+            app.complete_pending_uninstall_purge_operation(
                 claim,
+                &pending.plugin_id,
+                pending.generation,
+                &pending.package_hash,
                 PluginOperationState::Failed,
                 "recovery-aborted",
-                None,
                 Some("plugin state or generation changed before private data purge"),
                 now,
             )?;
@@ -396,24 +450,35 @@ pub(super) fn recover_staged_uninstall_with_purge(
             Ok(())
         });
     }
-    let expected_gen = recorded_gen.or_else(|| current.as_ref().map(|p| p.generation));
-    if let Err(err) = purge_dir_sync(state, pid) {
-        tracing::error!(
-            plugin_id = %pid,
-            %op_id,
-            error = %err,
-            "恢复卸载时清理进程插件私有目录失败，保持操作未完成"
-        );
-        return Err(PluginServiceError::conflict(
-            "plugin.private_purge_failed",
-            format!("failed to purge process plugin data dir: {err}"),
-        ));
+    if !pending.dir_purged {
+        if let Err(err) = purge_dir_sync(state, pid) {
+            tracing::error!(
+                plugin_id = %pid,
+                %op_id,
+                error = %err,
+                "恢复卸载时清理进程插件私有目录失败，保持操作未完成"
+            );
+            return Err(PluginServiceError::conflict(
+                "plugin.private_purge_failed",
+                format!("failed to purge process plugin data dir: {err}"),
+            ));
+        }
+        run_foreground_app_tx(state, foreground, |app| {
+            app.mark_pending_private_purge_dir_purged(
+                op_id,
+                &pending.plugin_id,
+                pending.generation,
+                &pending.package_hash,
+            )?;
+            Ok(())
+        })?;
     }
     let _ = finalize_uninstall_after_purge(
         state,
         claim,
-        pid,
-        expected_gen,
+        &pending.plugin_id,
+        pending.generation,
+        &pending.package_hash,
         now,
         foreground,
         resume_ctx,

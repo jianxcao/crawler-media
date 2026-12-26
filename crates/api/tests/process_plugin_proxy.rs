@@ -2783,3 +2783,87 @@ async fn review_5ea_refresh_write_retry_controls() {
     );
     env.state.plugins().process_supervisor().stop_all().await;
 }
+
+#[tokio::test]
+async fn review_fcd_proxy_conflicting_action_id_interleave() {
+    let env = ProxyEnv::new().await;
+    let store = env.state.store();
+    let root_a = env.dir.path().join("lib-a");
+    let root_b = env.dir.path().join("lib-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let lib_a = store
+        .create_library(
+            MediaKind::Tv,
+            "A",
+            &[root_a.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    let lib_b = store
+        .create_library(
+            MediaKind::Tv,
+            "B",
+            &[root_b.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    env.install_with_refresh_grant(true).await;
+    let post = |payload: Value| {
+        let req = Request::post(format!(
+            "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+        ))
+        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+        env.send_raw(req)
+    };
+    let a_payload = json!({
+        "action_id": "conflict-id-1", "kind": "library_refresh", "paths": [root_a.join("ep1.strm")]
+    });
+    let b_payload = json!({
+        "action_id": "conflict-id-1", "kind": "library_refresh", "paths": [root_b.join("ep2.strm")]
+    });
+    let (s1, _, _) = post(a_payload.clone()).await;
+    assert!(s1.is_success(), "first enqueue status={s1}");
+    let (s2, _, _) = post(b_payload).await;
+    assert_eq!(s2, StatusCode::CONFLICT, "conflict enqueue status={s2}");
+    let drained =
+        api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+            .await
+            .unwrap();
+    assert_eq!(drained, 1);
+    assert_eq!(
+        store.scan_operations_for_library(&lib_a.id).unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .scan_operations_for_library(&lib_b.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .get_action_receipt(PLUGIN_ID, "conflict-id-1")
+            .unwrap()
+            .map(|r| r.outcome),
+        Some(store::plugins::PluginActionOutcome::Applied)
+    );
+    // Replaying the exact same payload after ack must not create a second scan on lib_a.
+    let (s3, _, _) = post(a_payload).await;
+    assert!(s3.is_success(), "replay enqueue status={s3}");
+    api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.scan_operations_for_library(&lib_a.id).unwrap().len(),
+        1
+    );
+    env.state.plugins().process_supervisor().stop_all().await;
+}

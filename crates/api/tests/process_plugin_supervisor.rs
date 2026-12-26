@@ -2248,3 +2248,401 @@ async fn review_5ea_registry_failure_controls() {
         "preserve upgrade must keep private dir"
     );
 }
+
+#[tokio::test]
+async fn review_fcd_uninstall_after_purge() {
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package();
+    let installed = env.install_fixture(&pkg).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("private.db");
+    std::fs::write(&sentinel, b"old").unwrap();
+    let store = env.state.store();
+    let db = rusqlite::Connection::open(store.data_dir().join("app.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_uninstall BEFORE DELETE ON plugins BEGIN SELECT RAISE(ABORT,'temporary failure'); END;").unwrap();
+
+    let url = format!("/api/v1/plugins/{PLUGIN_ID}/uninstall");
+    let (first, err) = env
+        .send(
+            Request::post(&url)
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", format!("\"{rev}\""))
+                .header("idempotency-key", "uninstall-recover-1")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"remove_private_data": true}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert!(!first.is_success(), "{err}");
+    assert!(!sentinel.exists());
+    assert!(store.get_plugin(PLUGIN_ID).unwrap().is_some());
+    db.execute_batch("DROP TRIGGER fail_uninstall").unwrap();
+    api::plugins::recover_startup(&env.state).unwrap();
+    let ops = store
+        .list_plugin_operations_admin(Some(PLUGIN_ID), None, None, Some(20))
+        .unwrap();
+    let op = ops.items.iter().find(|op| op.kind == "uninstall").unwrap();
+    assert_eq!(
+        (store.get_plugin(PLUGIN_ID).unwrap().is_none(), op.state),
+        (true, store::plugins::PluginOperationState::Succeeded),
+        "initial={first}, phase={}",
+        op.phase
+    );
+}
+#[tokio::test]
+async fn review_fcd_same_hash_reset() {
+    use store::plugins::{
+        AcceptStagedPluginOperation, CanonicalPluginRequest, PluginCommandCause,
+        PluginOperationState, PluginSubject, StagedPluginIntent, StagedPluginOpKind,
+    };
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package_version("0.1.0");
+    env.install_fixture(&pkg).await;
+    let store = env.state.store();
+    let cur = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let dir = plugin_data_dir(store.data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("private.db");
+    std::fs::write(&sentinel, b"old").unwrap();
+    let uid = env.upload_package(&pkg).await;
+    let (status,body)=env.post_json(&format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+    &format!("\"{}\"",cur.revision),"same-prepare",json!({
+        "upload_id":uid,"version":"0.1.0","state_policy":"reset","target_config":{"use_schema_defaults":true}
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let result = &body["data"]["result"];
+    assert_eq!(result["package_hash"], cur.package_hash);
+    let acc = store
+        .begin_staged_plugin_operation(&AcceptStagedPluginOperation {
+            subject: PluginSubject::User(domain::UserId::default()),
+            idempotency_key: "same-claim".into(),
+            request: CanonicalPluginRequest {
+                method: "POST".into(),
+                path: format!("/plugins/{PLUGIN_ID}/upgrade"),
+                body_digest: [8; 32],
+            },
+            op_kind: StagedPluginOpKind::Upgrade,
+            expected_revision: cur.revision,
+            intent: StagedPluginIntent {
+                target_plugin_id: PLUGIN_ID.into(),
+                package_hash: Some(cur.package_hash.clone()),
+                version: Some("0.1.0".into()),
+                artifact_path: Some(format!("plugins/uploads/{uid}/package.cmplugin")),
+                state_policy: Some("reset".into()),
+                target_config_digest: Some(result["target_config_digest"].as_str().unwrap().into()),
+                grants: vec![],
+            },
+            cause: PluginCommandCause::root("same-claim".to_owned()),
+        })
+        .unwrap();
+    let id = acc.operation.operation_id;
+    store
+        .claim_staged_plugin_operation(id, acc.operation.revision, 0, 1_700_000_000)
+        .unwrap();
+    api::plugins::recover_startup(&env.state).unwrap();
+    let after = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let op = store
+        .get_plugin_operation_admin(id)
+        .unwrap()
+        .unwrap()
+        .operation;
+    assert!(
+        !(op.state == PluginOperationState::Succeeded
+            && sentinel.exists()
+            && after.generation == cur.generation),
+        "state={:?}, phase={}, generation={}, unchanged private file",
+        op.state,
+        op.phase,
+        after.generation
+    );
+}
+
+#[tokio::test]
+async fn review_fcd_uninstall_after_purge_controls() {
+    use store::plugins::{
+        AcceptStagedPluginOperation, CanonicalPluginRequest, PluginCommandCause,
+        PluginOperationState, PluginSubject, StagedPluginIntent, StagedPluginOpKind,
+    };
+
+    // 1a. Cancel requested before pending purge registration keeps private dir and plugin intact.
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package();
+    env.install_fixture(&pkg).await;
+    let store = env.state.store();
+    let cur = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let dir = plugin_data_dir(store.data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("keep.db");
+    std::fs::write(&sentinel, b"keep").unwrap();
+    let acc = store
+        .begin_staged_plugin_operation(&AcceptStagedPluginOperation {
+            subject: PluginSubject::User(domain::UserId::default()),
+            idempotency_key: "uninst-pre-reg-cancel".into(),
+            request: CanonicalPluginRequest {
+                method: "POST".into(),
+                path: format!("/plugins/{PLUGIN_ID}/uninstall"),
+                body_digest: [1; 32],
+            },
+            op_kind: StagedPluginOpKind::Uninstall,
+            expected_revision: cur.revision,
+            intent: StagedPluginIntent {
+                target_plugin_id: PLUGIN_ID.into(),
+                package_hash: None,
+                version: None,
+                artifact_path: None,
+                state_policy: Some("remove".into()),
+                target_config_digest: None,
+                grants: vec![],
+            },
+            cause: PluginCommandCause::root("uninst-pre-reg-cancel"),
+        })
+        .unwrap();
+    let op_id = acc.operation.operation_id;
+    let _claim = store
+        .claim_staged_plugin_operation(op_id, acc.operation.revision, 0, 1_700_000_000)
+        .unwrap();
+    let db_c = rusqlite::Connection::open(store.data_dir().join("app.db")).unwrap();
+    db_c.execute(
+        "UPDATE plugin_operations SET state='unknown', phase='cancel-requested' WHERE operation_id=?1",
+        [op_id.to_string()],
+    )
+    .unwrap();
+    drop(db_c);
+    api::plugins::recover_startup(&env.state).unwrap();
+    assert!(sentinel.exists(), "cancel before purge must keep dir");
+    assert!(store.get_plugin(PLUGIN_ID).unwrap().is_some());
+    assert!(store.get_pending_private_purge(op_id).unwrap().is_none());
+
+    // 1b. Un-cancelled crash before pending purge registration registers purge on recovery,
+    //     removes private dir + plugin once, and double recovery is idempotent.
+    let env_pre = TestEnv::new().await;
+    env_pre.install_fixture(&pkg).await;
+    let store_pre = env_pre.state.store();
+    let cur_pre = store_pre.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let dir_pre = plugin_data_dir(store_pre.data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir_pre).unwrap();
+    let sentinel_pre = dir_pre.join("gone.db");
+    std::fs::write(&sentinel_pre, b"old").unwrap();
+    let acc_pre = store_pre
+        .begin_staged_plugin_operation(&AcceptStagedPluginOperation {
+            subject: PluginSubject::User(domain::UserId::default()),
+            idempotency_key: "uninst-pre-reg-crash".into(),
+            request: CanonicalPluginRequest {
+                method: "POST".into(),
+                path: format!("/plugins/{PLUGIN_ID}/uninstall"),
+                body_digest: [3; 32],
+            },
+            op_kind: StagedPluginOpKind::Uninstall,
+            expected_revision: cur_pre.revision,
+            intent: StagedPluginIntent {
+                target_plugin_id: PLUGIN_ID.into(),
+                package_hash: None,
+                version: None,
+                artifact_path: None,
+                state_policy: Some("remove".into()),
+                target_config_digest: None,
+                grants: vec![],
+            },
+            cause: PluginCommandCause::root("uninst-pre-reg-crash"),
+        })
+        .unwrap();
+    let op_pre = acc_pre.operation.operation_id;
+    let _claim_pre = store_pre
+        .claim_staged_plugin_operation(op_pre, acc_pre.operation.revision, 0, 1_700_000_000)
+        .unwrap();
+    api::plugins::recover_startup(&env_pre.state).unwrap();
+    api::plugins::recover_startup(&env_pre.state).unwrap();
+    assert!(!sentinel_pre.exists(), "crash before reg must purge dir");
+    assert!(store_pre.get_plugin(PLUGIN_ID).unwrap().is_none());
+    assert_eq!(
+        store_pre
+            .get_plugin_operation_admin(op_pre)
+            .unwrap()
+            .unwrap()
+            .operation
+            .state,
+        PluginOperationState::Succeeded
+    );
+    assert!(
+        store_pre
+            .get_pending_private_purge(op_pre)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Cancel after pending private purge is registered returns Conflict.
+    //    Also test generation mismatch preserves new dir.
+    let env = TestEnv::new().await;
+    env.install_fixture(&pkg).await;
+    let store = env.state.store();
+    let dir = plugin_data_dir(store.data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("keep.db");
+    std::fs::write(&sentinel, b"keep").unwrap();
+    let cur2 = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let acc2 = store
+        .begin_staged_plugin_operation(&AcceptStagedPluginOperation {
+            subject: PluginSubject::User(domain::UserId::default()),
+            idempotency_key: "uninst-cancel-blocked".into(),
+            request: CanonicalPluginRequest {
+                method: "POST".into(),
+                path: format!("/plugins/{PLUGIN_ID}/uninstall"),
+                body_digest: [2; 32],
+            },
+            op_kind: StagedPluginOpKind::Uninstall,
+            expected_revision: cur2.revision,
+            intent: StagedPluginIntent {
+                target_plugin_id: PLUGIN_ID.into(),
+                package_hash: None,
+                version: None,
+                artifact_path: None,
+                state_policy: Some("remove".into()),
+                target_config_digest: None,
+                grants: vec![],
+            },
+            cause: PluginCommandCause::root("uninst-cancel-blocked"),
+        })
+        .unwrap();
+    let op2 = acc2.operation.operation_id;
+    let _claim2 = store
+        .claim_staged_plugin_operation(op2, acc2.operation.revision, 0, 1_700_000_001)
+        .unwrap();
+    let app_db = rusqlite::Connection::open(store.data_dir().join("app.db")).unwrap();
+    app_db
+        .execute(
+            "INSERT INTO plugin_pending_private_purges
+               (operation_id, plugin_id, op_kind, generation, package_hash, dir_purged, needs_registry_sync)
+             VALUES (?1, ?2, 'uninstall', ?3, ?4, 0, 1)",
+            rusqlite::params![
+                op2.to_string(),
+                PLUGIN_ID,
+                cur2.generation + 99,
+                cur2.package_hash,
+            ],
+        )
+        .unwrap();
+    drop(app_db);
+    let op2_rev = store
+        .get_plugin_operation_admin(op2)
+        .unwrap()
+        .unwrap()
+        .operation
+        .revision;
+    assert!(
+        store
+            .cancel_plugin_operation_admin(op2, op2_rev, 1_700_000_003)
+            .is_err()
+    );
+    api::plugins::recover_startup(&env.state).unwrap();
+    assert!(sentinel.exists(), "generation mismatch must preserve dir");
+    assert!(store.get_plugin(PLUGIN_ID).unwrap().is_some());
+    assert!(store.get_pending_private_purge(op2).unwrap().is_none());
+
+    // 3. remove_private_data = false keeps private dir; double recover_startup is idempotent.
+    let cur3 = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let (st3, body3) = env
+        .send(
+            Request::post(format!("/api/v1/plugins/{PLUGIN_ID}/uninstall"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", format!("\"{}\"", cur3.revision))
+                .header("idempotency-key", "uninst-keep-data")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"remove_private_data": false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert!(st3.is_success(), "{body3}");
+    assert!(sentinel.exists(), "remove_private_data=false must keep dir");
+    assert!(store.get_plugin(PLUGIN_ID).unwrap().is_none());
+    api::plugins::recover_startup(&env.state).unwrap();
+    api::plugins::recover_startup(&env.state).unwrap();
+}
+
+#[tokio::test]
+async fn review_fcd_same_hash_reset_controls() {
+    use store::plugins::{
+        AcceptStagedPluginOperation, CanonicalPluginRequest, PluginCommandCause,
+        PluginOperationState, PluginSubject, StagedPluginIntent, StagedPluginOpKind,
+    };
+
+    // 1. Committed same-hash reset interrupted before purge completes purge once;
+    //    double recovery does not bump generation again or delete a recreated file.
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package_version("0.1.0");
+    env.install_fixture(&pkg).await;
+    let store = env.state.store();
+    let cur = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let dir = plugin_data_dir(store.data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("private.db");
+    std::fs::write(&sentinel, b"old").unwrap();
+    let uid = env.upload_package(&pkg).await;
+    let acc = store
+        .begin_staged_plugin_operation(&AcceptStagedPluginOperation {
+            subject: PluginSubject::User(domain::UserId::default()),
+            idempotency_key: "reset-committed-purge".into(),
+            request: CanonicalPluginRequest {
+                method: "POST".into(),
+                path: format!("/plugins/{PLUGIN_ID}/upgrade"),
+                body_digest: [9; 32],
+            },
+            op_kind: StagedPluginOpKind::Upgrade,
+            expected_revision: cur.revision,
+            intent: StagedPluginIntent {
+                target_plugin_id: PLUGIN_ID.into(),
+                package_hash: Some(cur.package_hash.clone()),
+                version: Some("0.1.0".into()),
+                artifact_path: Some(format!("plugins/uploads/{uid}/package.cmplugin")),
+                state_policy: Some("reset".into()),
+                target_config_digest: None,
+                grants: vec![],
+            },
+            cause: PluginCommandCause::root("reset-committed-purge"),
+        })
+        .unwrap();
+    let op_id = acc.operation.operation_id;
+    store
+        .claim_staged_plugin_operation(op_id, acc.operation.revision, 0, 1_700_000_000)
+        .unwrap();
+    let app_db = rusqlite::Connection::open(store.data_dir().join("app.db")).unwrap();
+    app_db
+        .execute(
+            "INSERT INTO plugin_pending_private_purges
+               (operation_id, plugin_id, op_kind, generation, package_hash, dir_purged, needs_registry_sync)
+             VALUES (?1, ?2, 'upgrade', ?3, ?4, 0, 0)",
+            rusqlite::params![op_id.to_string(), PLUGIN_ID, cur.generation, cur.package_hash],
+        )
+        .unwrap();
+    drop(app_db);
+    let op_after = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    assert_eq!(op_after.active_operation_id, Some(op_id));
+    api::plugins::recover_startup(&env.state).unwrap();
+    assert!(
+        !sentinel.exists(),
+        "committed reset recovery must purge dir"
+    );
+    assert_eq!(
+        store
+            .get_plugin_operation_admin(op_id)
+            .unwrap()
+            .unwrap()
+            .operation
+            .state,
+        PluginOperationState::Succeeded
+    );
+    let gen_after = store.get_plugin(PLUGIN_ID).unwrap().unwrap().generation;
+    std::fs::create_dir_all(&dir).unwrap();
+    let recreated = dir.join("private.db");
+    std::fs::write(&recreated, b"new").unwrap();
+    api::plugins::recover_startup(&env.state).unwrap();
+    assert!(recreated.exists(), "second recovery must not wipe new dir");
+    assert_eq!(
+        store.get_plugin(PLUGIN_ID).unwrap().unwrap().generation,
+        gen_after
+    );
+}

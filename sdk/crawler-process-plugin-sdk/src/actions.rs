@@ -25,14 +25,24 @@ pub struct PendingActionsPage {
     pub next_cursor: Option<String>,
 }
 
+/// Outcome returned by [`ActionStore::try_push`] inside a single atomic check-and-insert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum EnqueueOutcome {
+    /// Stored as a brand-new pending action; `ActionHub` should broadcast this value.
+    Inserted(PluginAction),
+    /// Identical pending action already existed; idempotent success with no broadcast.
+    Duplicate,
+}
+
 /// Persistent or in-memory backing store for outbound host actions.
 pub trait ActionStore: Send + Sync + 'static {
-    fn try_push(&self, action: PluginAction) -> Result<(), String> {
-        validate_action_id(action.action_id())?;
-        self.push(action);
-        Ok(())
-    }
-    fn push(&self, action: PluginAction);
+    /// Atomically validate/deduplicate/insert `action` in one critical section or transaction.
+    ///
+    /// Returns [`EnqueueOutcome::Inserted`] only when a new pending row was actually written,
+    /// [`EnqueueOutcome::Duplicate`] when an identical pending action already exists, or an
+    /// error when the ID is invalid, conflicts with a different pending action, or storage fails.
+    fn try_push(&self, action: PluginAction) -> Result<EnqueueOutcome, String>;
     fn pending_page(&self, after_cursor: Option<&str>, limit: usize) -> PendingActionsPage;
     fn ack(&self, action_id: &str, ack: &ActionAckRequest) -> bool;
 }
@@ -55,26 +65,30 @@ pub struct MemoryActionStore {
 }
 
 impl ActionStore for MemoryActionStore {
-    fn try_push(&self, action: PluginAction) -> Result<(), String> {
+    fn try_push(&self, action: PluginAction) -> Result<EnqueueOutcome, String> {
         validate_action_id(action.action_id())?;
-        self.push(action);
-        Ok(())
-    }
-
-    fn push(&self, action: PluginAction) {
-        if validate_action_id(action.action_id()).is_err() {
-            return;
-        }
         let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if !q
+        if let Some(existing) = q
             .entries
             .iter()
-            .any(|e| e.action.action_id() == action.action_id())
+            .find(|e| e.action.action_id() == action.action_id())
         {
-            q.next_seq = q.next_seq.saturating_add(1);
-            let seq = q.next_seq;
-            q.entries.push_back(StoredAction { seq, action });
+            return if existing.action == action {
+                Ok(EnqueueOutcome::Duplicate)
+            } else {
+                Err(format!(
+                    "conflicting pending action for id {:?}",
+                    action.action_id()
+                ))
+            };
         }
+        q.next_seq = q.next_seq.saturating_add(1);
+        let seq = q.next_seq;
+        q.entries.push_back(StoredAction {
+            seq,
+            action: action.clone(),
+        });
+        Ok(EnqueueOutcome::Inserted(action))
     }
 
     fn pending_page(&self, after_cursor: Option<&str>, limit: usize) -> PendingActionsPage {
@@ -144,17 +158,16 @@ impl ActionHub {
         Self { store, tx }
     }
 
-    /// Validate, persist, and publish an action to any connected SSE subscriber.
+    /// Validate, persist, and broadcast only newly inserted actions to SSE subscribers.
     pub fn try_enqueue(&self, action: PluginAction) -> Result<(), String> {
         validate_action_id(action.action_id())?;
-        self.store.try_push(action.clone())?;
-        let _ = self.tx.send(action);
-        Ok(())
-    }
-
-    /// Persist and publish an action to any connected SSE subscriber.
-    pub fn enqueue(&self, action: PluginAction) {
-        let _ = self.try_enqueue(action);
+        match self.store.try_push(action)? {
+            EnqueueOutcome::Inserted(stored) => {
+                let _ = self.tx.send(stored);
+                Ok(())
+            }
+            EnqueueOutcome::Duplicate => Ok(()),
+        }
     }
 
     pub fn pending(&self, limit: usize) -> Vec<PluginAction> {
@@ -245,7 +258,7 @@ mod tests {
     fn memory_action_store_paginates_by_monotonic_seq_even_after_ack() {
         let store = MemoryActionStore::default();
         for i in 1..=5 {
-            store.push(refresh_action(&format!("act-{i}")));
+            store.try_push(refresh_action(&format!("act-{i}"))).unwrap();
         }
         let p1 = store.pending_page(None, 2);
         assert_eq!(

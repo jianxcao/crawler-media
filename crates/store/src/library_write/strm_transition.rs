@@ -20,7 +20,9 @@ use crate::pending_file_deletions::{
 };
 use crate::{LibraryConnection, Store, StoreError};
 
+mod fact_rewrites;
 mod intent;
+pub use fact_rewrites::PendingStrmFactRewrite;
 pub use intent::{PendingStrmPhase, PendingStrmTransition, RegisterPendingStrmTransition};
 
 #[derive(Clone, Debug)]

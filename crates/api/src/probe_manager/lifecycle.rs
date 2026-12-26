@@ -283,17 +283,17 @@ impl ProbeManager {
             return;
         }
         let persisted = self.finish_persisted_unit_with_status(unit, status, error_kind, error);
-        if let Some(job_id) = unit.job_id.as_deref() {
-            self.unmark_unit_paused_exempt(job_id, &ledger_id);
-            self.unmark_unit_promoted(job_id, &ledger_id);
-            self.remove_seen_if_job(&ledger_id, job_id);
-        } else {
-            self.remove_seen_any(&ledger_id);
-        }
-        if persisted && status == "failed" {
-            self.mark_failed(&ledger_id);
-        }
         if persisted {
+            if let Some(job_id) = unit.job_id.as_deref() {
+                self.unmark_unit_paused_exempt(job_id, &ledger_id);
+                self.unmark_unit_promoted(job_id, &ledger_id);
+                self.remove_seen_if_job(&ledger_id, job_id);
+            } else {
+                self.remove_seen_any(&ledger_id);
+            }
+            if status == "failed" {
+                self.mark_failed(&ledger_id);
+            }
             self.maybe_wake_deferred_season_analysis(unit);
         }
     }
@@ -558,6 +558,10 @@ impl ProbeManager {
             if job.partial > 0 && self.fail_refresh_if_capture_failed(&job.id) {
                 return;
             }
+            if !job.is_active() {
+                self.unmark_job_paused_exempt(&job.id);
+                timings::log_terminal_job(&self.store_access(), &self.timings, job);
+            }
             self.wake.notify_waiters();
         } else {
             self.unmark_job_paused_exempt(&job.id);
@@ -610,27 +614,9 @@ impl ProbeManager {
         } else if units
             .iter()
             .any(|u| matches!(u.status.as_str(), "queued" | "running"))
+            && let Err(error) = self.reconcile_marker_refresh_after_retirement(job_id)
         {
-            if let Err(error) = self.reconcile_marker_refresh_after_retirement(job_id) {
-                tracing::warn!(%error, job_id, "完成不适用单元后同步分析唤醒失败");
-            }
-        } else if units.iter().any(|u| u.status == "succeeded") {
-            if let Err(error) = self
-                .store
-                .library_write(|store| store.finish_probe_job(job_id, true, None))
-            {
-                tracing::error!(%error, job_id, "持久化不适用刷新任务终态失败");
-                return;
-            }
-            let terminal_job = self
-                .store
-                .get_probe_job(job_id)
-                .ok()
-                .flatten()
-                .unwrap_or(job);
-            self.unmark_job_paused_exempt(job_id);
-            timings::log_terminal_job(&self.store_access(), &self.timings, &terminal_job);
-            self.wake.notify_waiters();
+            tracing::warn!(%error, job_id, "完成不适用单元后同步分析唤醒失败");
         }
     }
 

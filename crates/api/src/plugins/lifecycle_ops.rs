@@ -621,7 +621,8 @@ impl PluginService {
                             ..
                         }
                     )
-            }) {
+            }) && !s.store.has_pending_private_purge(op_id).unwrap_or(false)
+            {
                 let _ = super::op_settlement::settle_failed_staged_operation_mode(
                     &s,
                     op_id,
