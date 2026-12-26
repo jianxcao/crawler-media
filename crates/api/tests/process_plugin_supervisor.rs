@@ -1799,3 +1799,452 @@ async fn review_976_switch_purge_generation_mismatch_preserves_new_dir() {
     let upg = ops.items.iter().find(|o| o.kind == "upgrade").unwrap();
     assert_eq!(upg.state, store::plugins::PluginOperationState::Failed);
 }
+
+#[tokio::test]
+async fn review_5ea_cancel_reset() {
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package();
+    let installed = env.install_fixture(&pkg).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("state.db");
+    std::fs::write(&sentinel, b"owned").unwrap();
+    {
+        let db = rusqlite::Connection::open(env.state.store().data_dir().join("app.db")).unwrap();
+        db.execute(
+            "INSERT INTO plugin_kv (plugin_id, security_scope, key, revision, value) VALUES (?1, ?2, 'k1', 1, ?3)",
+            rusqlite::params![PLUGIN_ID, r#""Global""#, b"v1".as_slice()],
+        ).unwrap();
+    }
+    assert_eq!(
+        env.state
+            .store()
+            .preview_plugin_state_reset(PLUGIN_ID, None)
+            .unwrap()
+            .kv_entries,
+        1
+    );
+    let lock_path =
+        api::plugins::process::plugin_lock_path(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let owner = std::fs::File::create(&lock_path).unwrap();
+    owner.try_lock().unwrap();
+    let url = format!("/api/v1/plugins/{PLUGIN_ID}/state/reset");
+    let mut request = json!({"security_scopes":[],"remove_private_data":true});
+    let (st, prep) = env
+        .post_json(
+            &format!("{url}/prepare"),
+            "\"0\"",
+            "df-prepare",
+            request.clone(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{prep}");
+    request["reauth_token"] = json!(env.reauth("plugin:state-reset").await);
+    request["consent_token"] = prep["data"]["consent_token"].clone();
+    let (status, body) = env
+        .post_json(&url, &format!("\"{rev}\""), "df-reset", request)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(sentinel.exists());
+    assert_eq!(
+        env.state
+            .store()
+            .preview_plugin_state_reset(PLUGIN_ID, None)
+            .unwrap()
+            .kv_entries,
+        0
+    );
+    let store = env.state.store();
+    let id = store
+        .get_plugin(PLUGIN_ID)
+        .unwrap()
+        .unwrap()
+        .active_operation_id
+        .unwrap();
+    let op_path = format!("/api/v1/plugin-operations/{id}");
+    let (st, view) = env.get_json(&op_path).await;
+    assert_eq!(st, StatusCode::OK, "{view}");
+    let current_rev = view["data"]["revision"].as_i64().unwrap();
+    let (cancel_st, cancel) = env
+        .post_json(
+            &format!("{op_path}/cancel"),
+            &format!("\"{current_rev}\""),
+            "cancel-after-reset",
+            json!({"reason":"stop"}),
+        )
+        .await;
+    drop(owner);
+    api::plugins::recover_startup(&env.state).unwrap();
+    let (_, after) = env.get_json(&op_path).await;
+    assert_eq!(
+        (
+            cancel_st,
+            sentinel.exists(),
+            after["data"]["state"].as_str()
+        ),
+        (StatusCode::CONFLICT, false, Some("succeeded")),
+        "cancel={cancel}, after={after}"
+    );
+}
+
+#[tokio::test]
+async fn review_5ea_registry_failure() {
+    let mut env = TestEnv::new().await;
+    let overlay_dir = env._dir.path().join("overlay");
+    std::fs::create_dir_all(&overlay_dir).unwrap();
+    std::fs::write(
+        overlay_dir.join("overlay-startup.yaml"),
+        "id: overlay-startup\nframework: nexusphp\nrender: false\nsearch:\n  path: /torrents.php\n  query_param: search\nlist:\n  item: tr.torrent\nfields:\n  title:\n    selector: a.name\n  enclosure:\n    selector: a.download\n    attr: href\n  detail:\n    selector: a.name\n    attr: href\n  size:\n    selector: td.size\n  seeders:\n    selector: td.seeders\n  leechers:\n    selector: td.leechers\n  snatched:\n    selector: td.snatched\n  upload_time:\n    selector: td.time\n  category:\n    selector: td.cat\n  free:\n    selector: img.free\n  hr:\n    selector: img.hr\n",
+    )
+    .unwrap();
+    env.state = env.state.clone().with_indexer_overlay_dir(&overlay_dir);
+    env.app = router(env.state.clone());
+    let (pkg_v1, _, _) = build_process_fixture_package_version("0.1.0");
+    let (pkg_v2, _, _) = build_process_fixture_package_version("0.2.0");
+    let installed = env.install_fixture(&pkg_v1).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("state.db");
+    std::fs::write(&sentinel, b"old").unwrap();
+
+    let uid = env.upload_package(&pkg_v2).await;
+    let (sp, bp) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{rev}\""),
+            "upg-reset-prep",
+            json!({
+                "upload_id": uid,
+                "version": "0.2.0",
+                "state_policy": "reset",
+                "target_config": { "use_schema_defaults": true },
+            }),
+        )
+        .await;
+    assert_eq!(sp, StatusCode::ACCEPTED, "{bp}");
+    let prep = &bp["data"]["result"];
+    let reauth = env.reauth("plugin:upgrade").await;
+    let exec_body = json!({
+        "preparation_id": prep["preparation_id"],
+        "consent_token": prep["consent_token"],
+        "grants": [],
+        "state_policy": "reset",
+        "target_config_digest": prep["target_config_digest"],
+        "reauth_token": reauth,
+    });
+    let url = format!("/api/v1/plugins/{PLUGIN_ID}/upgrade");
+    let send = || {
+        env.send(
+            Request::post(&url)
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("if-match", format!("\"{rev}\""))
+                .header("idempotency-key", "upg-reset-idem-1")
+                .header("content-type", "application/json")
+                .body(Body::from(exec_body.to_string()))
+                .unwrap(),
+        )
+    };
+    let extra = overlay_dir.join("duplicate.yaml");
+    std::fs::copy(overlay_dir.join("overlay-startup.yaml"), &extra).unwrap();
+    let (first, err) = send().await;
+    let store = env.state.store();
+    let before = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let ops = store
+        .list_plugin_operations_admin(Some(PLUGIN_ID), None, None, Some(20))
+        .unwrap();
+    let op = ops.items.iter().find(|o| o.kind == "upgrade").unwrap();
+    let ver = store
+        .get_plugin_version(PLUGIN_ID, &before.package_hash)
+        .unwrap()
+        .unwrap();
+    eprintln!(
+        "http={first}, api_code={}, version={}, state={:?}, phase={}, active={:?}",
+        err["error"]["code"], ver.version, op.state, op.phase, before.active_operation_id
+    );
+    std::fs::remove_file(extra).unwrap();
+    api::plugins::recover_startup(&env.state).unwrap();
+    let plugin = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let version = store
+        .get_plugin_version(PLUGIN_ID, &plugin.package_hash)
+        .unwrap()
+        .unwrap();
+    if version.version == "0.2.0" {
+        assert!(
+            !sentinel.exists(),
+            "package switched but old private data survived recovery"
+        );
+    } else {
+        assert_eq!(version.version, "0.1.0");
+        assert!(sentinel.exists());
+    }
+}
+
+#[tokio::test]
+async fn review_5ea_reset_recovery_controls() {
+    // 1. State-reset recovery when dir_purged=true (already deleted before completion tx) completes idempotently.
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package();
+    let installed = env.install_fixture(&pkg).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("state.db"), b"owned").unwrap();
+    let lock_path =
+        api::plugins::process::plugin_lock_path(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let owner = std::fs::File::create(&lock_path).unwrap();
+    owner.try_lock().unwrap();
+    let url = format!("/api/v1/plugins/{PLUGIN_ID}/state/reset");
+    let mut request = json!({"security_scopes":[],"remove_private_data":true});
+    let (st, prep) = env
+        .post_json(
+            &format!("{url}/prepare"),
+            "\"0\"",
+            "ctrl-prep-1",
+            request.clone(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{prep}");
+    request["reauth_token"] = json!(env.reauth("plugin:state-reset").await);
+    request["consent_token"] = prep["data"]["consent_token"].clone();
+    let (status, body) = env
+        .post_json(&url, &format!("\"{rev}\""), "ctrl-reset-1", request)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let op_id = env
+        .state
+        .store()
+        .get_plugin(PLUGIN_ID)
+        .unwrap()
+        .unwrap()
+        .active_operation_id
+        .unwrap();
+    drop(owner);
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("post-purge.db"), b"keep-if-purged").unwrap();
+    {
+        let db = rusqlite::Connection::open(env.state.store().data_dir().join("app.db")).unwrap();
+        db.execute(
+            "UPDATE plugin_pending_private_purges SET dir_purged = 1 WHERE operation_id = ?1",
+            [op_id.to_string()],
+        )
+        .unwrap();
+    }
+    api::plugins::recover_startup(&env.state).unwrap();
+    let (_, after) = env
+        .get_json(&format!("/api/v1/plugin-operations/{op_id}"))
+        .await;
+    assert_eq!(
+        after["data"]["state"].as_str(),
+        Some("succeeded"),
+        "{after}"
+    );
+    assert!(
+        dir.join("post-purge.db").exists(),
+        "idempotent recovery with dir_purged=1 must not re-wipe directory"
+    );
+
+    // 2. Generation mismatch during state-reset recovery aborts and preserves new dir.
+    let env2 = TestEnv::new().await;
+    let installed2 = env2.install_fixture(&pkg).await;
+    let rev2 = installed2["revision"].as_i64().unwrap();
+    let dir2 = plugin_data_dir(env2.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir2).unwrap();
+    std::fs::write(dir2.join("new-gen.db"), b"preserve").unwrap();
+    let lock_path2 =
+        api::plugins::process::plugin_lock_path(env2.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(lock_path2.parent().unwrap()).unwrap();
+    let owner2 = std::fs::File::create(&lock_path2).unwrap();
+    owner2.try_lock().unwrap();
+    let mut req2 = json!({"security_scopes":[],"remove_private_data":true});
+    let (st2, prep2) = env2
+        .post_json(
+            &format!("{url}/prepare"),
+            "\"0\"",
+            "ctrl-prep-2",
+            req2.clone(),
+        )
+        .await;
+    assert_eq!(st2, StatusCode::OK, "{prep2}");
+    req2["reauth_token"] = json!(env2.reauth("plugin:state-reset").await);
+    req2["consent_token"] = prep2["data"]["consent_token"].clone();
+    let (status2, body2) = env2
+        .post_json(&url, &format!("\"{rev2}\""), "ctrl-reset-2", req2)
+        .await;
+    assert_eq!(status2, StatusCode::CONFLICT, "{body2}");
+    let op_id2 = env2
+        .state
+        .store()
+        .get_plugin(PLUGIN_ID)
+        .unwrap()
+        .unwrap()
+        .active_operation_id
+        .unwrap();
+    {
+        let db = rusqlite::Connection::open(env2.state.store().data_dir().join("app.db")).unwrap();
+        db.execute(
+            "UPDATE plugins SET generation = generation + 1 WHERE plugin_id = ?1",
+            [PLUGIN_ID],
+        )
+        .unwrap();
+    }
+    drop(owner2);
+    api::plugins::recover_startup(&env2.state).unwrap();
+    let (_, after2) = env2
+        .get_json(&format!("/api/v1/plugin-operations/{op_id2}"))
+        .await;
+    assert_eq!(after2["data"]["state"].as_str(), Some("failed"), "{after2}");
+    assert_eq!(
+        after2["data"]["phase"].as_str(),
+        Some("recovery-aborted"),
+        "{after2}"
+    );
+    assert!(
+        dir2.join("new-gen.db").exists(),
+        "generation mismatch must preserve private dir"
+    );
+}
+
+#[tokio::test]
+async fn review_5ea_registry_failure_controls() {
+    let mut env = TestEnv::new().await;
+    let overlay_dir = env._dir.path().join("overlay");
+    std::fs::create_dir_all(&overlay_dir).unwrap();
+    let base_yaml = overlay_dir.join("overlay-startup.yaml");
+    std::fs::write(
+        &base_yaml,
+        "id: overlay-startup\nframework: nexusphp\nrender: false\nsearch:\n  path: /torrents.php\n  query_param: search\nlist:\n  item: tr.torrent\nfields:\n  title:\n    selector: a.name\n  enclosure:\n    selector: a.download\n    attr: href\n  detail:\n    selector: a.name\n    attr: href\n  size:\n    selector: td.size\n  seeders:\n    selector: td.seeders\n  leechers:\n    selector: td.leechers\n  snatched:\n    selector: td.snatched\n  upload_time:\n    selector: td.time\n  category:\n    selector: td.cat\n  free:\n    selector: img.free\n  hr:\n    selector: img.hr\n",
+    )
+    .unwrap();
+    env.state = env.state.clone().with_indexer_overlay_dir(&overlay_dir);
+    env.app = router(env.state.clone());
+    let (pkg_v1, _, _) = build_process_fixture_package_version("0.1.0");
+    let (pkg_v2, _, _) = build_process_fixture_package_version("0.2.0");
+    let installed = env.install_fixture(&pkg_v1).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let old_sentinel = dir.join("old.db");
+    std::fs::write(&old_sentinel, b"old").unwrap();
+
+    let uid = env.upload_package(&pkg_v2).await;
+    let (sp, bp) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{rev}\""),
+            "upg-twice-prep",
+            json!({
+                "upload_id": uid,
+                "version": "0.2.0",
+                "state_policy": "reset",
+                "target_config": { "use_schema_defaults": true },
+            }),
+        )
+        .await;
+    assert_eq!(sp, StatusCode::ACCEPTED, "{bp}");
+    let prep = &bp["data"]["result"];
+    let reauth = env.reauth("plugin:upgrade").await;
+    let extra = overlay_dir.join("duplicate.yaml");
+    std::fs::copy(&base_yaml, &extra).unwrap();
+    let (first, _) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrade"),
+            &format!("\"{rev}\""),
+            "upg-twice-exec",
+            json!({
+                "preparation_id": prep["preparation_id"],
+                "consent_token": prep["consent_token"],
+                "grants": [],
+                "state_policy": "reset",
+                "target_config_digest": prep["target_config_digest"],
+                "reauth_token": reauth,
+            }),
+        )
+        .await;
+    assert_eq!(first, StatusCode::CONFLICT);
+    let plugin = env.state.store().get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let version = env
+        .state
+        .store()
+        .get_plugin_version(PLUGIN_ID, &plugin.package_hash)
+        .unwrap()
+        .unwrap();
+    if version.version == "0.2.0" {
+        assert!(
+            !old_sentinel.exists(),
+            "old dir should be purged before registry sync"
+        );
+        let new_sentinel = dir.join("new-after-purge.db");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&new_sentinel, b"keep-me").unwrap();
+        // Fail recovery twice while duplicate YAML remains.
+        assert!(api::plugins::recover_startup(&env.state).is_err());
+        assert!(api::plugins::recover_startup(&env.state).is_err());
+        let mid = env.state.store().get_plugin(PLUGIN_ID).unwrap().unwrap();
+        assert!(
+            mid.active_operation_id.is_some(),
+            "must remain unsettled while registry sync fails"
+        );
+        assert!(
+            new_sentinel.exists(),
+            "must not re-wipe dir once dir_purged=1"
+        );
+        std::fs::remove_file(&extra).unwrap();
+        api::plugins::recover_startup(&env.state).unwrap();
+        let done = env.state.store().get_plugin(PLUGIN_ID).unwrap().unwrap();
+        assert!(done.active_operation_id.is_none());
+        assert!(new_sentinel.exists());
+    } else {
+        assert_eq!(version.version, "0.1.0");
+        assert!(old_sentinel.exists());
+    }
+
+    // Control: preserve upgrade keeps private directory intact.
+    let (pkg_v3, _, _) = build_process_fixture_package_version("0.3.0");
+    let cur = env.state.store().get_plugin(PLUGIN_ID).unwrap().unwrap();
+    let preserve_sentinel = dir.join("preserve.db");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&preserve_sentinel, b"keep-preserve").unwrap();
+    let uid3 = env.upload_package(&pkg_v3).await;
+    let (sp3, bp3) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrades/prepare"),
+            &format!("\"{}\"", cur.revision),
+            "upg-pres-prep",
+            json!({
+                "upload_id": uid3,
+                "version": "0.3.0",
+                "state_policy": "preserve",
+                "target_config": { "use_schema_defaults": true },
+            }),
+        )
+        .await;
+    assert_eq!(sp3, StatusCode::ACCEPTED, "{bp3}");
+    let prep3 = &bp3["data"]["result"];
+    let reauth3 = env.reauth("plugin:upgrade").await;
+    let (se3, be3) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/upgrade"),
+            &format!("\"{}\"", cur.revision),
+            "upg-pres-exec",
+            json!({
+                "preparation_id": prep3["preparation_id"],
+                "consent_token": prep3["consent_token"],
+                "grants": [],
+                "state_policy": "preserve",
+                "target_config_digest": prep3["target_config_digest"],
+                "reauth_token": reauth3,
+            }),
+        )
+        .await;
+    assert_eq!(se3, StatusCode::ACCEPTED, "{be3}");
+    assert!(
+        preserve_sentinel.exists(),
+        "preserve upgrade must keep private dir"
+    );
+}

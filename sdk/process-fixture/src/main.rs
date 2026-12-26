@@ -87,9 +87,11 @@ async fn debug_events(State(state): State<FixtureState>) -> Json<Vec<serde_json:
 async fn debug_enqueue_action(
     State(state): State<FixtureState>,
     Json(action): Json<PluginAction>,
-) -> StatusCode {
-    state.hub.enqueue(action);
-    StatusCode::ACCEPTED
+) -> Response {
+    match state.hub.try_enqueue(action) {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
 }
 
 async fn debug_exit() -> StatusCode {

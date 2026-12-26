@@ -183,7 +183,9 @@ impl crate::LibraryConnection<'_> {
         if let Some(job_id) = &commit.refresh_job_id {
             let surviving: i64 = self.library.query_row(
                 "SELECT COUNT(*) FROM probe_job_units
-                WHERE job_id=?1 AND status<>'cancelled'",
+                WHERE job_id=?1
+                  AND status<>'cancelled'
+                  AND NOT (stage='fingerprint' AND status='succeeded' AND error='no_audio_track')",
                 [job_id],
                 |row| row.get(0),
             )?;

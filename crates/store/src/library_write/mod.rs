@@ -28,7 +28,10 @@ pub mod strm_transition;
 pub mod transfer;
 
 pub use artwork::*;
-pub use strm_transition::{DeferredLocalDeletion, StrmTransitionLookup, StrmTransitionResult};
+pub use strm_transition::{
+    DeferredLocalDeletion, PendingStrmPhase, PendingStrmTransition, RegisterPendingStrmTransition,
+    StrmTransitionLookup, StrmTransitionResult,
+};
 
 #[cfg(feature = "test-support")]
 pub use publish::PublishStats;

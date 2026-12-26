@@ -111,7 +111,13 @@ async fn unix_socket_server_sets_0600_and_serves_health_events_and_actions() {
         detail: None,
     })
     .unwrap();
-    let _ = uds_request(&sock_path, "POST", "/actions/act-1/ack", Some(ack_json.clone())).await;
+    let _ = uds_request(
+        &sock_path,
+        "POST",
+        "/actions/act-1/ack",
+        Some(ack_json.clone()),
+    )
+    .await;
     let _ = uds_request(&sock_path, "POST", "/actions/act-2/ack", Some(ack_json)).await;
     assert!(hub.pending(10).is_empty());
 

@@ -106,6 +106,16 @@ pub(super) fn log_fingerprint_outcome(
                 "【声纹】低优先级声纹处理完成"
             );
         }
+        FingerprintRunOutcome::NotApplicable { reason } => {
+            tracing::info!(
+                job_id = ?job_id,
+                media_id = %unit.row.file.media_id,
+                ledger_id = %unit.row.file.file_id,
+                reason = %reason,
+                elapsed_ms = started_at.elapsed().as_millis() as u64,
+                "【声纹】媒体文件确认无音轨，跳过声纹采集与分析"
+            );
+        }
         FingerprintRunOutcome::Partial { .. } => {
             tracing::info!(
                 job_id = ?job_id,
@@ -338,6 +348,7 @@ pub(super) fn classify_fingerprint_error(error: &str) -> &'static str {
 #[derive(Clone, Debug)]
 pub enum FingerprintRunOutcome {
     Complete,
+    NotApplicable { reason: String },
     Uncertain { reason: String },
     Retry,
     Partial { error_kind: String, error: String },
@@ -352,6 +363,10 @@ pub fn stage_completion_from_outcome(
     Some(match outcome {
         FingerprintRunOutcome::Retry | FingerprintRunOutcome::Uncertain { .. } => return None,
         FingerprintRunOutcome::Complete => ProbeStageCompletion::Succeeded,
+        FingerprintRunOutcome::NotApplicable { reason } => ProbeStageCompletion::NotApplicable {
+            error_kind: Some("no_audio_track".into()),
+            error: Some(reason.clone()),
+        },
         FingerprintRunOutcome::Cancelled { reason } => ProbeStageCompletion::Cancelled {
             reason: reason.clone(),
         },

@@ -751,3 +751,149 @@ async fn review_976_temp_unavailable_audio_defers_due_stage() {
     assert_eq!(deferred.failure_count, 1);
     assert!(deferred.retry_target.is_some());
 }
+
+async fn silent_review_scenario(mode: &str) -> support::ProbeScenario {
+    use api::probe_manager::ProbeManager;
+    use std::sync::Arc;
+    let (mut s, engine) = scenario(1, -1, 0, None).await;
+    s.manager.shutdown_workers().await.unwrap();
+    use api::ScrapeStoreExt;
+    let mut cfg = s.store.get_scrape_config().unwrap().setting;
+    cfg.fingerprint_sampling_mode = Some(mode.to_string());
+    s.store.save_scrape_config(&cfg).unwrap();
+    let file = &s.ledgers[0].file;
+    let id = file.file_id.to_string();
+    let mut tracks = s.store.get_file_meta(&id).unwrap().unwrap();
+    tracks.audio.clear();
+    s.store
+        .put_file_meta_versioned(
+            &id,
+            &tracks,
+            Some(&file.version.source_version),
+            Some(2_400_000),
+        )
+        .unwrap();
+    s.store.delete_fingerprint_cache(&id).unwrap();
+    s.manager = Arc::new(
+        ProbeManager::with_engines(s.store.clone(), engine, Arc::new(marker::ChromaprintEngine))
+            .unwrap(),
+    );
+    s.manager.set_clock(s.clock.clone());
+    assert!(s.manager.try_start_workers());
+    s
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_5ea_silent_outcome() {
+    let mut outcomes = Vec::new();
+    for mode in ["adaptive", "full_window"] {
+        let s = silent_review_scenario(mode).await;
+        let job = run(&s).await;
+        s.manager.shutdown_workers().await.unwrap();
+        let units = s.store.probe_job_units(&job.id).unwrap();
+        eprintln!("{mode}: {units:?}");
+        outcomes.push(job.status);
+    }
+    assert_eq!(outcomes, ["succeeded", "succeeded"]);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_5ea_silent_backfill() {
+    use api::probe_manager::AutoFingerprintAdmission;
+    let s = silent_review_scenario("adaptive").await;
+    s.set_intro_settings(true, true);
+    let first = s
+        .manager
+        .enqueue_auto_fingerprint_for_file(&s.ledgers[0])
+        .unwrap();
+    s.drain().await;
+    let again = s
+        .manager
+        .enqueue_auto_fingerprint_for_file(&s.ledgers[0])
+        .unwrap();
+    s.drain().await;
+    s.manager.shutdown_workers().await.unwrap();
+    assert_eq!(
+        (first, again),
+        (
+            AutoFingerprintAdmission::Covered,
+            AutoFingerprintAdmission::Covered
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_5ea_silent_mixed_season_and_recovery() {
+    use api::probe_manager::{AutoFingerprintAdmission, ProbeManager};
+    use std::sync::Arc;
+
+    // 1. Mixed season: ep1 silent, ep2 & ep3 have audio -> job succeeds, ep1 has no_audio_track & no capture, ep2/ep3 analyzed.
+    let (mut s, engine) = scenario(3, 30_000, 110_000, None).await;
+    s.manager.shutdown_workers().await.unwrap();
+    let ep1 = &s.ledgers[0].file;
+    let ep1_id = ep1.file_id.to_string();
+    let orig_tracks = s.store.get_file_meta(&ep1_id).unwrap().unwrap();
+    let mut silent_tracks = orig_tracks.clone();
+    silent_tracks.audio.clear();
+    s.store
+        .put_file_meta_versioned(
+            &ep1_id,
+            &silent_tracks,
+            Some(&ep1.version.source_version),
+            Some(2_400_000),
+        )
+        .unwrap();
+    s.store.delete_fingerprint_cache(&ep1_id).unwrap();
+    s.manager = Arc::new(
+        ProbeManager::with_engines(s.store.clone(), engine.clone(), engine.clone()).unwrap(),
+    );
+    s.manager.set_clock(s.clock.clone());
+    assert!(s.manager.try_start_workers());
+    let job = run(&s).await;
+    assert_eq!(job.status, "succeeded");
+    let units = s.store.probe_job_units(&job.id).unwrap();
+    let u1 = units.iter().find(|u| u.ledger_id == ep1_id).unwrap();
+    assert_eq!(u1.status, "succeeded");
+    assert_eq!(u1.error.as_deref(), Some("no_audio_track"));
+    let ep1_reqs = engine
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p.ends_with(&ep1.path.to_string_lossy().as_ref()))
+        .count();
+    assert_eq!(ep1_reqs, 0, "silent ep1 must not issue capture requests");
+    for row in &s.ledgers[1..] {
+        let ep_id = row.file.file_id.to_string();
+        let u = units.iter().find(|u| u.ledger_id == ep_id).unwrap();
+        assert_eq!(u.status, "succeeded");
+        assert_ne!(u.error.as_deref(), Some("no_audio_track"));
+    }
+
+    // 2. Backfill recovery: silent ep1 is Covered, then once audio track is restored it becomes Queued.
+    s.set_intro_settings(true, true);
+    assert_eq!(
+        s.manager
+            .enqueue_auto_fingerprint_for_file(&s.ledgers[0])
+            .unwrap(),
+        AutoFingerprintAdmission::Covered
+    );
+    s.store
+        .put_file_meta_versioned(
+            &ep1_id,
+            &orig_tracks,
+            Some(&ep1.version.source_version),
+            Some(2_400_000),
+        )
+        .unwrap();
+    let recovered = s
+        .manager
+        .enqueue_auto_fingerprint_for_file(&s.ledgers[0])
+        .unwrap();
+    assert!(s.manager.try_start_workers());
+    s.drain().await;
+    s.manager.shutdown_workers().await.unwrap();
+    assert_eq!(
+        recovered,
+        AutoFingerprintAdmission::Queued,
+        "restoring valid audio tracks must allow auto backfill to re-enqueue"
+    );
+}

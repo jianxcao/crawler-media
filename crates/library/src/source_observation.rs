@@ -103,6 +103,39 @@ fn hash_strm_reader(mut reader: impl Read) -> Result<(String, Option<String>), L
     Ok((format!("strm:{digest}"), Some(digest)))
 }
 
+/// Observe an open `.strm` handle strictly requiring a playable HTTP(S) target URL.
+///
+/// Returns `Ok(None)` if the file is unreadable or does not contain a valid,
+/// normalizable HTTP(S) URL (never falling back to the `raw\0` content hash).
+pub fn observe_playable_strm_open_source(
+    path: &Path,
+    mut file: &fs::File,
+    metadata: &fs::Metadata,
+) -> Result<Option<SourceObservation>, LibraryError> {
+    if !is_strm(path) {
+        return Ok(None);
+    }
+    let mut prefix = Vec::new();
+    file.by_ref()
+        .take((MAX_STRM_PARSE_BYTES + 1) as u64)
+        .read_to_end(&mut prefix)?;
+    let Some(target) = parse_strm_url(&prefix).and_then(|url| normalize_strm_target(&url)) else {
+        return Ok(None);
+    };
+    let digest = format!("{:x}", Sha256::digest(target.as_bytes()));
+    Ok(Some(SourceObservation {
+        source_version: format!("strm:{digest}"),
+        content_digest: Some(digest),
+        size_bytes: Some(metadata.len()),
+        created_ns: metadata.created().ok().and_then(|time| {
+            time.duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|dur| dur.as_nanos() as i64)
+        }),
+        modified_ns: Some(modified_ns(metadata)),
+    }))
+}
+
 /// Compute the canonical content digest for a `.strm` file (matching
 /// [`observe_source`]'s `content_digest`). Returns `None` for non-`.strm` paths
 /// or unreadable files.

@@ -157,6 +157,82 @@ async fn resolve_path_refresh_targets(
     }
 }
 
+fn map_refresh_enqueue_outcome(
+    plugin_id: &str,
+    action_id: &str,
+    primary_lib: String,
+    root_id: Option<String>,
+    first_path: Option<String>,
+    enqueue_res: Result<
+        Result<store::PluginRefreshActionOutcome, crate::scan_operations::ScanEnqueueError>,
+        tokio::task::JoinError,
+    >,
+) -> Option<ActionDecision> {
+    use crate::scan_operations::ScanEnqueueError as E;
+    match enqueue_res {
+        Ok(Ok(store::PluginRefreshActionOutcome::Accepted(_))) => Some(ActionDecision {
+            outcome: PluginActionOutcome::Applied,
+            detail: None,
+            action_kind: "library_refresh",
+            library_id: Some(primary_lib),
+            root_id,
+            relative_path: first_path,
+        }),
+        Ok(Ok(store::PluginRefreshActionOutcome::Replayed(rec))) => Some(ActionDecision {
+            outcome: PluginActionOutcome::Applied,
+            detail: rec.detail,
+            action_kind: "library_refresh",
+            library_id: rec.primary_library_id.or(Some(primary_lib)),
+            root_id,
+            relative_path: first_path,
+        }),
+        Ok(Ok(store::PluginRefreshActionOutcome::Conflict)) => Some(rejected_refresh(
+            "conflicting library_refresh replay targets",
+            Some(primary_lib),
+            root_id,
+            first_path,
+        )),
+        Ok(Err(err @ (E::Busy | E::Reconfiguring | E::StorageUnavailable(_) | E::Internal(_)))) => {
+            tracing::warn!(
+                plugin_id,
+                action_id,
+                library_id = %primary_lib,
+                ?err,
+                "library_refresh transient enqueue failure; keeping action pending for retry"
+            );
+            None
+        }
+        Ok(Err(E::NotFound(err))) => {
+            tracing::warn!(plugin_id, action_id, library_id = %primary_lib, %err, "library_refresh target missing");
+            Some(rejected_refresh(
+                "target library not found",
+                Some(primary_lib),
+                root_id,
+                first_path,
+            ))
+        }
+        Ok(Err(E::Conflict(err))) => {
+            tracing::warn!(plugin_id, action_id, library_id = %primary_lib, %err, "library_refresh target conflict");
+            Some(rejected_refresh(
+                "library_refresh target conflict",
+                Some(primary_lib),
+                root_id,
+                first_path,
+            ))
+        }
+        Err(err) => {
+            tracing::warn!(
+                plugin_id,
+                action_id,
+                library_id = %primary_lib,
+                error = %err,
+                "library_refresh scan enqueue interrupted; retrying"
+            );
+            None
+        }
+    }
+}
+
 async fn enqueue_multi_library_refresh(
     state: &ApiState,
     plugin_id: &str,
@@ -186,44 +262,14 @@ async fn enqueue_multi_library_refresh(
             .enqueue_plugin_refresh_action(&enqueue_state, &pid_enq, &aid_enq, &digest_enq, items)
     })
     .await;
-    match enqueue_res {
-        Ok(Ok(store::PluginRefreshActionOutcome::Accepted(_))) => Some(ActionDecision {
-            outcome: PluginActionOutcome::Applied,
-            detail: None,
-            action_kind: "library_refresh",
-            library_id: Some(first_lib),
-            root_id: None,
-            relative_path: first_path,
-        }),
-        Ok(Ok(store::PluginRefreshActionOutcome::Replayed(rec))) => Some(ActionDecision {
-            outcome: PluginActionOutcome::Applied,
-            detail: rec.detail,
-            action_kind: "library_refresh",
-            library_id: rec.primary_library_id.or(Some(first_lib)),
-            root_id: None,
-            relative_path: first_path,
-        }),
-        Ok(Ok(store::PluginRefreshActionOutcome::Conflict)) => Some(rejected_refresh(
-            "conflicting library_refresh replay targets",
-            Some(first_lib),
-            None,
-            first_path,
-        )),
-        Ok(Err(crate::scan_operations::ScanEnqueueError::Busy)) => {
-            tracing::debug!(library_id = %first_lib, "library_refresh scan queue busy; retrying");
-            None
-        }
-        Ok(Err(err)) => Some(rejected_refresh(
-            format!("enqueue scan failed: {err:?}"),
-            Some(first_lib),
-            None,
-            first_path,
-        )),
-        Err(err) => {
-            tracing::warn!(error = %err, "library_refresh scan enqueue interrupted; retrying");
-            None
-        }
-    }
+    map_refresh_enqueue_outcome(
+        plugin_id,
+        action_id,
+        first_lib,
+        None,
+        first_path,
+        enqueue_res,
+    )
 }
 
 pub(super) async fn execute_path_based_refresh(
@@ -434,42 +480,14 @@ async fn enqueue_explicit_refresh(
             .enqueue_plugin_refresh_action(&enqueue_state, &pid_enq, &aid_enq, &digest_enq, items)
     })
     .await;
-    let (outcome, detail, out_lib) = match enqueue_res {
-        Ok(Ok(store::PluginRefreshActionOutcome::Accepted(_))) => {
-            (PluginActionOutcome::Applied, None, Some(library_id))
-        }
-        Ok(Ok(store::PluginRefreshActionOutcome::Replayed(rec))) => (
-            PluginActionOutcome::Applied,
-            rec.detail,
-            rec.primary_library_id.or(Some(library_id)),
-        ),
-        Ok(Ok(store::PluginRefreshActionOutcome::Conflict)) => (
-            PluginActionOutcome::Rejected,
-            Some("conflicting library_refresh replay targets".into()),
-            Some(library_id),
-        ),
-        Ok(Err(crate::scan_operations::ScanEnqueueError::Busy)) => {
-            tracing::debug!(library_id, "library_refresh scan queue busy; retrying");
-            return None;
-        }
-        Ok(Err(err)) => (
-            PluginActionOutcome::Rejected,
-            Some(format!("enqueue scan failed: {err:?}")),
-            Some(library_id),
-        ),
-        Err(err) => {
-            tracing::warn!(library_id, error = %err, "library_refresh scan enqueue interrupted");
-            return None;
-        }
-    };
-    Some(ActionDecision {
-        outcome,
-        detail,
-        action_kind: "library_refresh",
-        library_id: out_lib,
+    map_refresh_enqueue_outcome(
+        plugin_id,
+        action_id,
+        library_id,
         root_id,
-        relative_path: first_rel,
-    })
+        first_rel,
+        enqueue_res,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -328,6 +328,9 @@ fn finish_fingerprint_outcome(
 ) {
     match outcome {
         stages::FingerprintRunOutcome::Retry => {}
+        stages::FingerprintRunOutcome::NotApplicable { reason } => {
+            manager.finish_not_applicable_unit(unit, "no_audio_track", &reason);
+        }
         stages::FingerprintRunOutcome::Uncertain { reason } => {
             manager.finish_with_status(
                 unit,

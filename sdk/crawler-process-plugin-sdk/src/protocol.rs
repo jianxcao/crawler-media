@@ -126,6 +126,20 @@ impl PluginAction {
     }
 }
 
+/// Validate that an outbound plugin action ID can be represented safely as a
+/// single percent-encoded URL path segment.
+pub fn validate_action_id(action_id: &str) -> Result<(), String> {
+    if action_id.is_empty()
+        || matches!(action_id, "." | "..")
+        || action_id.chars().any(char::is_control)
+    {
+        return Err(
+            "action_id must be non-empty, not '.' or '..', and free of control characters".into(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingActionsResponse {
     pub items: Vec<PluginAction>,

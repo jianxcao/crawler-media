@@ -474,10 +474,11 @@ pub fn handle_fs_events(
                 target_dir = %target_dir.display(),
                 "增量扫描目标已并入扫描 operation"
             ),
-            Err(crate::scan_operations::ScanEnqueueError::Busy) => {
-                retry_library_scan(state, tracker, library_id);
-            }
-            Err(crate::scan_operations::ScanEnqueueError::Reconfiguring) => {
+            Err(
+                crate::scan_operations::ScanEnqueueError::Busy
+                | crate::scan_operations::ScanEnqueueError::Reconfiguring
+                | crate::scan_operations::ScanEnqueueError::StorageUnavailable(_),
+            ) => {
                 retry_library_scan(state, tracker, library_id);
             }
             Err(error) => tracing::error!(
@@ -546,12 +547,11 @@ pub(crate) fn retry_library_scan(
                     .enqueue(&worker_state, &library_id, vec![])
                 {
                     Ok(_) => {}
-                    Err(crate::scan_operations::ScanEnqueueError::Busy) => {
-                        tracker.scan_retry.lock().push(library_id);
-                        drop(tracker);
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    Err(crate::scan_operations::ScanEnqueueError::Reconfiguring) => {
+                    Err(
+                        crate::scan_operations::ScanEnqueueError::Busy
+                        | crate::scan_operations::ScanEnqueueError::Reconfiguring
+                        | crate::scan_operations::ScanEnqueueError::StorageUnavailable(_),
+                    ) => {
                         tracker.scan_retry.lock().push(library_id);
                         drop(tracker);
                         std::thread::sleep(Duration::from_millis(100));

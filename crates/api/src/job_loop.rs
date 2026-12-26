@@ -296,6 +296,14 @@ async fn recover_startup_work(state: &ApiState) {
     {
         tracing::error!(%error, "恢复未完成的用户删除操作失败");
     }
+    let strm_state = state.clone();
+    if let Some(Err(error)) = off_executor("recover_pending_strm_transitions", move || {
+        crate::strm_transition::recover_pending_strm_transitions(&strm_state)
+    })
+    .await
+    {
+        tracing::error!(%error, "恢复未完成的 STRM 转换操作失败");
+    }
     let plugin_state = state.clone();
     if let Some(Err(error)) = off_executor("recover_plugin_work", move || {
         crate::plugins::recover_startup(&plugin_state)

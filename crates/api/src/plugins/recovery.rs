@@ -59,7 +59,7 @@ pub(crate) fn recover_one_staged_operation(
     if op.state.is_terminal() {
         return Ok(());
     }
-    let has_pending_purge = state.store.has_pending_switch_purge(op.operation_id)?;
+    let has_pending_purge = state.store.has_pending_private_purge(op.operation_id)?;
     if !has_pending_purge && op.phase == "cancel-requested" {
         if op.state == PluginOperationState::Unknown {
             reconcile_cancel_requested_staged_op(state, admin_op)?;
@@ -359,7 +359,7 @@ pub(super) fn reconcile_cancel_requested_staged_op_mode(
     foreground: bool,
 ) -> Result<(), PluginServiceError> {
     let op = &admin_op.operation;
-    if let Some(pending) = state.store.get_pending_switch_purge(op.operation_id)? {
+    if let Some(pending) = state.store.get_pending_private_purge(op.operation_id)? {
         let now = now_unix();
         let mut claim = state.store.recover_staged_plugin_operation(
             op.operation_id,
@@ -368,18 +368,38 @@ pub(super) fn reconcile_cancel_requested_staged_op_mode(
             "purging_private_data",
             now,
         )?;
-        let Some(plugin) = state.store.get_plugin(&pending.plugin_id)? else {
-            return complete_staged_with_resume_tx(
-                state,
-                foreground,
-                &claim,
-                PluginOperationState::Failed,
-                "recovery-aborted",
-                None,
-                Some("plugin-missing"),
-                now,
-                None,
+        if pending.op_kind == "state-reset" {
+            let intent = admin_op
+                .intent
+                .clone()
+                .unwrap_or(store::plugins::StagedPluginIntent {
+                    target_plugin_id: pending.plugin_id.clone(),
+                    package_hash: None,
+                    version: None,
+                    artifact_path: None,
+                    state_policy: Some("reset-with-private-dir".into()),
+                    target_config_digest: None,
+                    grants: Vec::new(),
+                });
+            return super::state_reset_ops::recover_staged_state_reset_purge(
+                state, &mut claim, &intent, now, foreground, None,
             );
+        }
+        let Some(plugin) = state.store.get_plugin(&pending.plugin_id)? else {
+            return run_foreground_app_tx(state, foreground, |app| {
+                app.complete_pending_private_purge_operation(
+                    &claim,
+                    &pending.plugin_id,
+                    pending.generation,
+                    &pending.package_hash,
+                    PluginOperationState::Failed,
+                    "recovery-aborted",
+                    None,
+                    Some("plugin-missing"),
+                    now,
+                )?;
+                Ok(())
+            });
         };
         return super::uninstall_purge::finalize_recovered_switch_purge(
             state, &mut claim, &plugin, now, foreground, None,
@@ -625,7 +645,10 @@ fn recover_staged_upgrade_or_rollback(
             resume_ctx,
         );
     };
-    if state.store.has_pending_switch_purge(claim.operation_id())? {
+    if state
+        .store
+        .has_pending_private_purge(claim.operation_id())?
+    {
         return super::uninstall_purge::finalize_recovered_switch_purge(
             state, claim, &plugin, now, foreground, resume_ctx,
         );

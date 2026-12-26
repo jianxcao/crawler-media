@@ -227,10 +227,10 @@ impl PluginService {
             extent,
         )
         .await?;
-        let Some((claim, result_json)) = pending_purge else {
+        let Some((claim, expected_hash, result_json)) = pending_purge else {
             return Ok(view);
         };
-        finalize_private_data_purge(state, plugin_id, claim, result_json).await
+        finalize_private_data_purge(state, plugin_id, claim, expected_hash, result_json).await
     }
 }
 
@@ -238,9 +238,33 @@ pub(crate) async fn finalize_private_data_purge(
     state: &ApiState,
     plugin_id: &str,
     claim: store::plugins::PluginCommandClaim,
-    result_json: serde_json::Value,
+    expected_package_hash: String,
+    final_result: serde_json::Value,
 ) -> Result<OperationAdminView, PluginServiceError> {
     let op_id = claim.operation_id();
+    let expected_gen = final_result
+        .get("plugin_generation")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| {
+            PluginServiceError::invalid("plugin.invalid_state", "missing plugin_generation")
+        })?;
+    let pid_chk = plugin_id.to_string();
+    let hash_chk = expected_package_hash.clone();
+    let matches = run_app_read(state, move |store| {
+        Ok(store.get_plugin(&pid_chk)?.is_some_and(|p| {
+            p.generation == expected_gen
+                && p.package_hash == hash_chk
+                && !p.desired_enabled
+                && p.active_operation_id == Some(op_id)
+        }))
+    })
+    .await?;
+    if !matches {
+        return Err(PluginServiceError::conflict(
+            "plugin.conflict",
+            "plugin state changed before private data purge",
+        ));
+    }
     if let Err(err) =
         super::process::lifecycle::purge_process_plugin_data_dir(state, plugin_id).await
     {
@@ -250,12 +274,22 @@ pub(crate) async fn finalize_private_data_purge(
             format!("failed to purge process plugin data dir: {err}"),
         ));
     }
+    let pid_done = plugin_id.to_string();
     run_app_write_tx(state, move |app| {
-        app.complete_staged_plugin_operation(
+        app.mark_pending_private_purge_dir_purged(
+            op_id,
+            &pid_done,
+            expected_gen,
+            &expected_package_hash,
+        )?;
+        app.complete_pending_private_purge_operation(
             &claim,
+            &pid_done,
+            expected_gen,
+            &expected_package_hash,
             PluginOperationState::Succeeded,
             "reset",
-            Some(&result_json),
+            Some(&final_result),
             None,
             now_unix(),
         )?;
@@ -380,7 +414,11 @@ struct StateResetTxParams {
 
 type StateResetTxOutcome = (
     OperationAdminView,
-    Option<(store::plugins::PluginCommandClaim, serde_json::Value)>,
+    Option<(
+        store::plugins::PluginCommandClaim,
+        String,
+        serde_json::Value,
+    )>,
 );
 
 fn verify_and_consume_reset_tokens(
@@ -420,31 +458,51 @@ fn finalize_state_reset_in_app(
     op_id: Uuid,
     pid: &str,
     generation: i64,
+    package_hash: &str,
     reset: store::plugins::PluginStateResetResult,
     extent: ResetExtent,
 ) -> Result<StateResetTxOutcome, PluginServiceError> {
-    let result = serde_json::json!({
+    let final_result = serde_json::json!({
         "plugin_id": pid,
         "deleted_kv_rows": reset.deleted_kv_rows,
         "deleted_blob_rows": reset.deleted_blob_rows,
         "plugin_generation": generation,
         "remove_private_data": extent == ResetExtent::AllIncludingProcessData,
+        "private_data_removed": extent == ResetExtent::AllIncludingProcessData,
     });
     if extent == ResetExtent::AllIncludingProcessData {
-        let result_str = serde_json::to_string(&result)
+        let pending_result = serde_json::json!({
+            "plugin_id": pid,
+            "deleted_kv_rows": reset.deleted_kv_rows,
+            "deleted_blob_rows": reset.deleted_blob_rows,
+            "plugin_generation": generation,
+            "remove_private_data": true,
+            "private_data_removed": false,
+            "private_data_purge_pending": true,
+        });
+        let result_str = serde_json::to_string(&pending_result)
             .map_err(|e| PluginServiceError::invalid("plugin.invalid_state", e.to_string()))?;
         app.put_setting(&format!("plugin_op.result.{op_id}"), &result_str)?;
+        app.record_pending_private_purge(&store::plugins::PendingPrivatePurge {
+            operation_id: op_id,
+            plugin_id: pid.to_string(),
+            op_kind: "state-reset".to_string(),
+            generation,
+            package_hash: package_hash.to_string(),
+            dir_purged: false,
+            needs_registry_sync: false,
+        })?;
         app.advance_staged_plugin_phase(claim, "purging_private_data", None, now_unix())?;
         Ok((
             load_app_operation_admin_view(app, op_id)?,
-            Some((claim.clone(), result)),
+            Some((claim.clone(), package_hash.to_string(), final_result)),
         ))
     } else {
         app.complete_staged_plugin_operation(
             claim,
             PluginOperationState::Succeeded,
             "reset",
-            Some(&result),
+            Some(&final_result),
             None,
             now_unix(),
         )?;
@@ -529,6 +587,7 @@ fn commit_state_reset_in_app(
         op_id,
         &p.pid,
         plugin.generation,
+        &plugin.package_hash,
         reset,
         extent,
     )
@@ -549,10 +608,48 @@ fn is_replayable_state_reset_err(err: &PluginServiceError) -> bool {
         )
 }
 
+fn abort_state_reset_purge(
+    state: &ApiState,
+    claim: &mut store::plugins::PluginCommandClaim,
+    pending: Option<&store::plugins::PendingPrivatePurge>,
+    recorded_result: Option<&serde_json::Value>,
+    now: i64,
+    foreground: bool,
+    resume_ctx: Option<&super::idempotency::ResumeIdempotencyCtx>,
+) -> Result<(), PluginServiceError> {
+    let op_id = claim.operation_id();
+    super::service::run_foreground_app_tx(state, foreground, |app| {
+        if let Some(pending) = pending {
+            app.complete_pending_private_purge_operation(
+                claim,
+                &pending.plugin_id,
+                pending.generation,
+                &pending.package_hash,
+                PluginOperationState::Failed,
+                "recovery-aborted",
+                recorded_result,
+                Some("plugin state or generation changed before private data purge"),
+                now,
+            )?;
+        } else {
+            app.complete_staged_plugin_operation(
+                claim,
+                PluginOperationState::Failed,
+                "recovery-aborted",
+                recorded_result,
+                Some("plugin generation changed before private data purge"),
+                now,
+            )?;
+        }
+        super::idempotency::settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
+        Ok(())
+    })
+}
+
 pub(super) fn recover_staged_state_reset_purge(
     state: &ApiState,
     claim: &mut store::plugins::PluginCommandClaim,
-    intent: &store::plugins::StagedPluginIntent,
+    _intent: &store::plugins::StagedPluginIntent,
     now: i64,
     foreground: bool,
     resume_ctx: Option<&super::idempotency::ResumeIdempotencyCtx>,
@@ -560,42 +657,75 @@ pub(super) fn recover_staged_state_reset_purge(
     let op_id = claim.operation_id();
     let admin = state.store.get_plugin_operation_admin(op_id)?;
     let recorded_result = admin.as_ref().and_then(|a| a.result_json.clone());
-    let recorded_gen = recorded_result
-        .as_ref()
-        .and_then(|r| r.get("plugin_generation"))
-        .and_then(serde_json::Value::as_i64);
-    let current_plugin = state.store.get_plugin(&intent.target_plugin_id)?;
-    let matches_gen = match (current_plugin.as_ref(), recorded_gen) {
-        (Some(p), Some(expected_gen)) => p.generation == expected_gen && !p.desired_enabled,
-        _ => false,
+    let Some(pending) = state.store.get_pending_private_purge(op_id)? else {
+        tracing::error!(%op_id, "恢复独立状态重置时缺少待清理私有目录记录，中止操作");
+        return abort_state_reset_purge(
+            state,
+            claim,
+            None,
+            recorded_result.as_ref(),
+            now,
+            foreground,
+            resume_ctx,
+        );
     };
-    if !matches_gen {
-        return super::service::run_foreground_app_tx(state, foreground, |app| {
-            app.complete_staged_plugin_operation(
-                claim,
-                PluginOperationState::Failed,
-                "recovery-aborted",
-                recorded_result.as_ref(),
-                Some("plugin generation changed before private data purge"),
-                now,
-            )?;
-            super::idempotency::settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
-            Ok(())
-        });
+
+    let current_plugin = state.store.get_plugin(&pending.plugin_id)?;
+    let matches_target = current_plugin.as_ref().is_some_and(|p| {
+        p.generation == pending.generation
+            && p.package_hash == pending.package_hash
+            && !p.desired_enabled
+            && p.active_operation_id == Some(op_id)
+    });
+    if !matches_target {
+        return abort_state_reset_purge(
+            state,
+            claim,
+            Some(&pending),
+            recorded_result.as_ref(),
+            now,
+            foreground,
+            resume_ctx,
+        );
     }
-    if let Err(err) = super::uninstall_purge::purge_dir_sync(state, &intent.target_plugin_id) {
-        tracing::error!(plugin_id = %intent.target_plugin_id, %op_id, error = %err, "恢复清理进程插件私有目录失败，保持操作未完成");
-        return Err(PluginServiceError::conflict(
-            "plugin.private_purge_failed",
-            err,
-        ));
+    if !pending.dir_purged {
+        if let Err(err) = super::uninstall_purge::purge_dir_sync(state, &pending.plugin_id) {
+            tracing::error!(plugin_id = %pending.plugin_id, %op_id, error = %err, "恢复清理进程插件私有目录失败，保持操作未完成");
+            return Err(PluginServiceError::conflict(
+                "plugin.private_purge_failed",
+                err,
+            ));
+        }
+        super::service::run_foreground_app_tx(state, foreground, |app| {
+            app.mark_pending_private_purge_dir_purged(
+                op_id,
+                &pending.plugin_id,
+                pending.generation,
+                &pending.package_hash,
+            )?;
+            Ok(())
+        })?;
+    }
+    let mut final_result = recorded_result.unwrap_or_else(|| {
+        serde_json::json!({
+            "plugin_id": pending.plugin_id,
+            "plugin_generation": pending.generation,
+            "remove_private_data": true,
+        })
+    });
+    if let Some(obj) = final_result.as_object_mut() {
+        obj.insert("private_data_removed".into(), serde_json::Value::Bool(true));
+        obj.remove("private_data_purge_pending");
     }
     super::service::run_foreground_app_tx(state, foreground, |app| {
-        app.complete_staged_plugin_operation(
+        app.complete_pending_private_purge_operation(
             claim,
+            &pending.plugin_id,
+            pending.generation,
+            &pending.package_hash,
             PluginOperationState::Succeeded,
             "reset",
-            recorded_result.as_ref(),
+            Some(&final_result),
             None,
             now,
         )?;

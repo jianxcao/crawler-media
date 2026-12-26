@@ -320,9 +320,14 @@ impl ProbeManager {
                     },
                 ));
             }
-            let source_facts = match db.get_file_meta(ledger_id)? {
-                Some(tracks) => library::capture_source(&tracks, selected_audio).ok(),
-                None => None,
+            let tracks = db.get_file_meta(ledger_id)?;
+            let source_facts = match super::policy::classify_audio(tracks.as_ref(), selected_audio)
+            {
+                super::policy::AudioAvailability::ConfirmedSilent => {
+                    return Ok(AutoSnapshot::Done(Assessment::Covered));
+                }
+                super::policy::AudioAvailability::Ready(facts) => Some(facts),
+                super::policy::AudioAvailability::TemporarilyUnavailable => None,
             };
             let profile = crate::fingerprint_job::profile_for_source(source_facts.as_ref());
             let profile_key = crate::fingerprint_job::capture_profile_key(&profile);

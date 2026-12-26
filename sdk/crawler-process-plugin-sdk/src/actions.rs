@@ -16,7 +16,7 @@ use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::protocol::{ActionAckRequest, PendingActionsResponse, PluginAction};
+use crate::protocol::{ActionAckRequest, PendingActionsResponse, PluginAction, validate_action_id};
 
 /// Page returned by [`ActionStore::pending_page`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +27,11 @@ pub struct PendingActionsPage {
 
 /// Persistent or in-memory backing store for outbound host actions.
 pub trait ActionStore: Send + Sync + 'static {
+    fn try_push(&self, action: PluginAction) -> Result<(), String> {
+        validate_action_id(action.action_id())?;
+        self.push(action);
+        Ok(())
+    }
     fn push(&self, action: PluginAction);
     fn pending_page(&self, after_cursor: Option<&str>, limit: usize) -> PendingActionsPage;
     fn ack(&self, action_id: &str, ack: &ActionAckRequest) -> bool;
@@ -50,7 +55,16 @@ pub struct MemoryActionStore {
 }
 
 impl ActionStore for MemoryActionStore {
+    fn try_push(&self, action: PluginAction) -> Result<(), String> {
+        validate_action_id(action.action_id())?;
+        self.push(action);
+        Ok(())
+    }
+
     fn push(&self, action: PluginAction) {
+        if validate_action_id(action.action_id()).is_err() {
+            return;
+        }
         let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
         if !q
             .entries
@@ -64,7 +78,9 @@ impl ActionStore for MemoryActionStore {
     }
 
     fn pending_page(&self, after_cursor: Option<&str>, limit: usize) -> PendingActionsPage {
-        let after_seq = after_cursor.and_then(|c| c.parse::<u64>().ok()).unwrap_or(0);
+        let after_seq = after_cursor
+            .and_then(|c| c.parse::<u64>().ok())
+            .unwrap_or(0);
         let q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
         let mut matches = q
             .entries
@@ -128,10 +144,17 @@ impl ActionHub {
         Self { store, tx }
     }
 
+    /// Validate, persist, and publish an action to any connected SSE subscriber.
+    pub fn try_enqueue(&self, action: PluginAction) -> Result<(), String> {
+        validate_action_id(action.action_id())?;
+        self.store.try_push(action.clone())?;
+        let _ = self.tx.send(action);
+        Ok(())
+    }
+
     /// Persist and publish an action to any connected SSE subscriber.
     pub fn enqueue(&self, action: PluginAction) {
-        self.store.push(action.clone());
-        let _ = self.tx.send(action);
+        let _ = self.try_enqueue(action);
     }
 
     pub fn pending(&self, limit: usize) -> Vec<PluginAction> {
@@ -261,5 +284,99 @@ mod tests {
             vec!["act-5"]
         );
         assert!(p3.next_cursor.is_none());
+    }
+
+    #[test]
+    fn action_hub_validates_action_ids_before_enqueue() {
+        let hub = ActionHub::new(Arc::new(MemoryActionStore::default()));
+        for invalid in ["", ".", "..", "bad\nid", "bad\0id", "bad\tid"] {
+            assert!(
+                hub.try_enqueue(refresh_action(invalid)).is_err(),
+                "expected invalid action_id to be rejected: {invalid:?}"
+            );
+        }
+        assert!(hub.pending(10).is_empty());
+
+        for valid in ["batch 2", "中文动作", "a%20b", "a b", "100%", "dir/leaf"] {
+            assert!(
+                hub.try_enqueue(refresh_action(valid)).is_ok(),
+                "expected valid action_id to be accepted: {valid:?}"
+            );
+        }
+        assert_eq!(hub.pending(20).len(), 6);
+    }
+
+    #[tokio::test]
+    async fn router_acks_percent_encoded_action_ids_without_collision() {
+        use http_body_util::Full;
+        use hyper::body::Bytes;
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let hub = ActionHub::new(Arc::new(MemoryActionStore::default()));
+        let ids = ["batch 2", "中文动作", "a%20b", "a b", "100%", "dir/leaf"];
+        for id in ids {
+            hub.try_enqueue(refresh_action(id)).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = hub.router();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let cases = [
+            ("/actions/batch%202/ack", "batch 2"),
+            (
+                "/actions/%E4%B8%AD%E6%96%87%E5%8A%A8%E4%BD%9C/ack",
+                "中文动作",
+            ),
+            ("/actions/a%2520b/ack", "a%20b"),
+            ("/actions/100%25/ack", "100%"),
+            ("/actions/dir%2Fleaf/ack", "dir/leaf"),
+        ];
+        for (uri, target) in cases {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+            let conn_task = tokio::spawn(conn);
+            let body = serde_json::to_vec(&ActionAckRequest {
+                outcome: crate::protocol::ActionAckOutcome::Applied,
+                detail: None,
+            })
+            .unwrap();
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", addr.to_string())
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "uri={uri} target={target}");
+            drop(sender);
+            let _ = conn_task.await;
+            let remaining: Vec<String> = hub
+                .pending(20)
+                .into_iter()
+                .map(|a| a.action_id().to_string())
+                .collect();
+            assert!(
+                !remaining.iter().any(|id| id == target),
+                "target still pending: {target} remaining={remaining:?}"
+            );
+            if target == "a%20b" {
+                assert!(
+                    remaining.iter().any(|id| id == "a b"),
+                    "decoding must not collide with raw 'a b': remaining={remaining:?}"
+                );
+            }
+        }
+        server.abort();
+        let remaining: Vec<String> = hub
+            .pending(20)
+            .into_iter()
+            .map(|a| a.action_id().to_string())
+            .collect();
+        assert_eq!(remaining, vec!["a b"]);
     }
 }

@@ -40,7 +40,9 @@ fn map_write_admission_err(response: axum::response::Response) -> ScanEnqueueErr
         axum::http::StatusCode::CONFLICT => {
             ScanEnqueueError::Conflict("instance is read-only or under maintenance".into())
         }
-        status => ScanEnqueueError::Internal(format!("scan write admission failed: {status}")),
+        status => {
+            ScanEnqueueError::StorageUnavailable(format!("scan write admission failed: {status}"))
+        }
     }
 }
 

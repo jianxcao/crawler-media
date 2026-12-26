@@ -133,7 +133,9 @@ fn maybe_finish_silent_full_window(
             ) {
                 return Some(map_stage_store_error(ledger_id, error, false));
             }
-            Some(FingerprintRunOutcome::Complete)
+            Some(FingerprintRunOutcome::NotApplicable {
+                reason: "no_audio_track".into(),
+            })
         }
         Err(error) => Some(map_stage_store_error(ledger_id, error, false)),
         _ => None,

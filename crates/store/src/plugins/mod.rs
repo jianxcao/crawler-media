@@ -35,7 +35,7 @@ pub use idempotency::{PluginIdempotencyEnvelope, validate_idempotency_input};
 pub use lifecycle::UninstalledPlugin;
 pub use process_trust::{GrantPluginProcessTrust, PluginProcessTrustRecord};
 pub use staged_operations::{
-    AcceptStagedPluginOperation, AcceptedStagedPluginOperation, PendingSwitchPurge,
+    AcceptStagedPluginOperation, AcceptedStagedPluginOperation, PendingPrivatePurge,
     PluginAdminOperation, StagedPluginIntent, StagedPluginOpKind,
 };
 pub use state_types::*;

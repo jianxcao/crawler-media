@@ -81,12 +81,85 @@ pub(super) fn publish_exclusive(
                 device: id.device,
                 inode: id.inode,
                 mtime_ns: id.mtime_ns,
+                expected_version: None,
             },
             observation,
         })
     })();
     let _ = std::fs::remove_file(&tmp_path);
     res
+}
+
+/// Read-only verification that `path` still refers to the exact regular file
+/// identity and playable STRM content observed when staging `staged`.
+pub(super) fn verify_staged_target(
+    staged: &StagedStrm,
+    path: &Path,
+) -> Result<(), ReplaceWithStrmError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ReplaceWithStrmError::Conflict(
+                "staged STRM disappeared before publish".into(),
+            ));
+        }
+        Err(err) => return Err(ReplaceWithStrmError::Io(err.to_string())),
+    };
+    if !meta.is_file()
+        || !matches_required_target(&file_identity_from_meta(&meta), &staged.identity)
+    {
+        return Err(ReplaceWithStrmError::Conflict(
+            "staged STRM identity changed".into(),
+        ));
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ReplaceWithStrmError::Conflict(
+                "staged STRM disappeared during verification".into(),
+            ));
+        }
+        Err(err) => return Err(ReplaceWithStrmError::Io(err.to_string())),
+    };
+    let fmeta = file
+        .metadata()
+        .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?;
+    if !fmeta.is_file()
+        || !matches_required_target(&file_identity_from_meta(&fmeta), &staged.identity)
+    {
+        return Err(ReplaceWithStrmError::Conflict(
+            "staged STRM replaced during verification".into(),
+        ));
+    }
+    let obs = library::observe_playable_strm_open_source(path, &file, &fmeta)
+        .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?;
+    let Some(obs) = obs else {
+        return Err(ReplaceWithStrmError::Conflict(
+            "staged STRM is no longer a readable HTTP(S) target".into(),
+        ));
+    };
+    if obs.source_version != staged.observation.source_version {
+        return Err(ReplaceWithStrmError::Conflict(
+            "staged STRM content changed".into(),
+        ));
+    }
+    let after = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ReplaceWithStrmError::Conflict(
+                "staged STRM disappeared after verification".into(),
+            ));
+        }
+        Err(err) => return Err(ReplaceWithStrmError::Io(err.to_string())),
+    };
+    if !after.is_file()
+        || !matches_required_target(&file_identity_from_meta(&after), &staged.identity)
+    {
+        return Err(ReplaceWithStrmError::Conflict(
+            "staged STRM identity changed after verification".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Remove the staged `.strm` ONLY if it still matches the exact file object and content
@@ -98,52 +171,13 @@ pub(super) fn rollback_if_owned(
     let key = store.recorded_path_key(&staged.identity.path);
     let _guard = transfer_claim(&key).lock();
     let dest = Path::new(&staged.identity.path);
-    let meta = match std::fs::symlink_metadata(dest) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            tracing::warn!(path = %dest.display(), error = %err, "无法读取待回滚 STRM 身份，保守保留文件");
-            return Err(ReplaceWithStrmError::Io(err.to_string()));
+    match verify_staged_target(staged, dest) {
+        Ok(()) => {}
+        Err(ReplaceWithStrmError::Conflict(_)) => {
+            tracing::warn!(path = %dest.display(), "待回滚 STRM 身份或内容已变更，跳过删除以保护新文件");
+            return Ok(false);
         }
-    };
-    if !meta.is_file() {
-        tracing::warn!(path = %dest.display(), "待回滚 STRM 已不是普通文件，保守保留");
-        return Ok(false);
-    }
-    let current = file_identity_from_meta(&meta);
-    if !matches_required_target(&current, &staged.identity) {
-        tracing::warn!(path = %dest.display(), "待回滚 STRM 身份已变更，跳过删除以保护新文件");
-        return Ok(false);
-    }
-    let file = match std::fs::File::open(dest) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            tracing::warn!(path = %dest.display(), error = %err, "无法打开待回滚 STRM 校验内容，保守保留");
-            return Err(ReplaceWithStrmError::Io(err.to_string()));
-        }
-    };
-    let fmeta = match file.metadata() {
-        Ok(m) => m,
-        Err(err) => {
-            tracing::warn!(path = %dest.display(), error = %err, "无法 fstat 待回滚 STRM，保守保留");
-            return Err(ReplaceWithStrmError::Io(err.to_string()));
-        }
-    };
-    if !matches_required_target(&file_identity_from_meta(&fmeta), &staged.identity) {
-        tracing::warn!(path = %dest.display(), "待回滚 STRM 打开期间被替换，跳过删除");
-        return Ok(false);
-    }
-    let obs = match library::observe_open_source(dest, &file, &fmeta) {
-        Ok(obs) => obs,
-        Err(err) => {
-            tracing::warn!(path = %dest.display(), error = %err, "待回滚 STRM 内容校验失败，保守保留");
-            return Err(ReplaceWithStrmError::Io(err.to_string()));
-        }
-    };
-    if obs.source_version != staged.observation.source_version {
-        tracing::warn!(path = %dest.display(), "待回滚 STRM 内容版本已变更，跳过删除以保护新文件");
-        return Ok(false);
+        Err(err) => return Err(err),
     }
     // Never remove if any ledger row now claims this destination path.
     match store.file_coverage_by_path(&staged.identity.path) {

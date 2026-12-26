@@ -67,6 +67,9 @@ pub(crate) async fn scan_library(
             "library.deleting",
             "Library 正在重建索引，暂时拒绝新的工作",
         ),
+        Err(crate::scan_operations::ScanEnqueueError::StorageUnavailable(e)) => {
+            err(StatusCode::SERVICE_UNAVAILABLE, "runtime.busy", &e)
+        }
         Err(crate::scan_operations::ScanEnqueueError::Internal(e)) => {
             err(StatusCode::INTERNAL_SERVER_ERROR, "library.scan", &e)
         }

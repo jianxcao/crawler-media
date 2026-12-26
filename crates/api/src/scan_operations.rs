@@ -15,6 +15,7 @@ use crate::management::ApiState;
 pub enum ScanEnqueueError {
     Busy,
     Reconfiguring,
+    StorageUnavailable(String),
     NotFound(String),
     Conflict(String),
     Internal(String),
@@ -261,8 +262,11 @@ fn scan_store_error(error: store::StoreError) -> ScanEnqueueError {
         | store::StoreError::ReadDeadline
         | store::StoreError::ReadCancelled
         | store::StoreError::WriteBusy => ScanEnqueueError::Busy,
-        store::StoreError::Protected(message) => ScanEnqueueError::Conflict(message),
-        error => ScanEnqueueError::Internal(error.to_string()),
+        store::StoreError::Missing(message) => ScanEnqueueError::NotFound(message),
+        store::StoreError::Protected(message) | store::StoreError::Invalid(message) => {
+            ScanEnqueueError::Conflict(message)
+        }
+        other => ScanEnqueueError::StorageUnavailable(other.to_string()),
     }
 }
 

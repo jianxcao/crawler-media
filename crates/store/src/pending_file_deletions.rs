@@ -71,6 +71,9 @@ pub struct RequiredDeletionTarget {
     pub device: u64,
     pub inode: u64,
     pub mtime_ns: i64,
+    /// Required ledger & playable content version for STRM transition targets.
+    /// `None` for generic sidecar deletions.
+    pub expected_version: Option<domain::FileVersion>,
 }
 
 /// Review M-3: a due deletion together with the identity recorded when it

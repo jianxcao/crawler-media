@@ -166,9 +166,26 @@ fn enabling_library_intro_and_fingerprint_auto_enqueues_existing_episodes() {
         .set_library_intro_settings(&fixture.library, false, false)
         .unwrap();
 
-    // Seed valid metadata on ep1; leave ep2 without metadata. Both must enter fingerprint queue.
+    // Seed valid metadata (with an audio track) on ep1; leave ep2 without metadata. Both must enter fingerprint queue.
     let tracks = library::Tracks {
         video: Some(library::VideoTrack::default()),
+        audio: vec![library::AudioTrack {
+            stream_index: Some(0),
+            codec: Some("aac".into()),
+            channels: Some(2),
+            is_default: true,
+            capture_source: Some(marker::CaptureSourceFacts {
+                audio_stream_index: 0,
+                format_start_time_us: Some(0),
+                stream_start_pts: Some(0),
+                stream_time_base: Some("1/16000".into()),
+                codec_name: Some("aac".into()),
+                native_sample_rate: Some(48_000),
+                audio_channels: Some(2),
+                provenance: "fixture".into(),
+            }),
+            ..Default::default()
+        }],
         ..Default::default()
     };
     store

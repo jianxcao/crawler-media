@@ -201,6 +201,18 @@ impl PresenceFixture {
         )
     }
 
+    pub fn reopen_state(&self) -> ApiState {
+        let store = store::Store::open(self.state.store().data_dir()).unwrap();
+        ApiState::new(
+            store,
+            self.admin_token.clone(),
+            RegistrySnapshot::builtin().unwrap(),
+            Arc::new(NoFetch),
+            Arc::new(MemoryDownloader(self.dir.path().join("stage"))),
+        )
+        .unwrap()
+    }
+
     /// 轮询 store 直到 operation 进入终态，返回落库的 operation（含 report）。
     pub async fn wait_scan_terminal_op(&self, op_id: &str) -> store::ScanOperation {
         for _ in 0..600 {

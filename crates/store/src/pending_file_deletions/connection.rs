@@ -1,10 +1,20 @@
 //! SQL on one explicitly borrowed database connection.
 use super::*;
 
-const QUEUED_DELETION_COLS: &str = "path, file_id, library_id, file_size, file_inode, path_key, deletion_id, scope, file_device, file_mtime_ns, require_target_path, require_target_size, require_target_device, require_target_inode, require_target_mtime_ns, companion_file_id, wait_for_playback_file_id";
+const QUEUED_DELETION_COLS: &str = "path, file_id, library_id, file_size, file_inode, path_key, deletion_id, scope, file_device, file_mtime_ns, require_target_path, require_target_size, require_target_device, require_target_inode, require_target_mtime_ns, companion_file_id, wait_for_playback_file_id, require_target_revision, require_target_source_version";
 
 fn read_queued_deletion(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedFileDeletion> {
     let scope_raw: String = row.get(7)?;
+    let expected_version = match (
+        row.get::<_, Option<i64>>(17)?,
+        row.get::<_, Option<String>>(18)?,
+    ) {
+        (Some(revision), Some(source_version)) => Some(domain::FileVersion {
+            revision,
+            source_version,
+        }),
+        _ => None,
+    };
     let require_target = match (
         row.get::<_, Option<String>>(10)?,
         row.get::<_, Option<i64>>(11)?,
@@ -19,6 +29,7 @@ fn read_queued_deletion(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedFileD
                 device: device as u64,
                 inode: inode as u64,
                 mtime_ns,
+                expected_version,
             })
         }
         _ => None,
@@ -65,6 +76,7 @@ pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
     library_id: domain::LibraryId,
     wait_for_playback_file_id: domain::LedgerId,
     target: &crate::library_write::DeferredLocalDeletion,
+    expected_target_version: &domain::FileVersion,
 ) -> Result<(), StoreError> {
     let path_str = target.path.to_string_lossy();
     let lib_str = library_id.to_string();
@@ -77,10 +89,11 @@ pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
             file_size, file_device, file_inode, file_mtime_ns,
             require_target_path, require_target_size, require_target_device,
             require_target_inode, require_target_mtime_ns,
+            require_target_revision, require_target_source_version,
             wait_for_playback_file_id
          )
          VALUES (?1, norm_path_key(?1), ?2, 'strm_transition_local_copy', 'exact_path',
-                 NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT DO NOTHING",
         params![
             path_str,
@@ -95,6 +108,8 @@ pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
             req.device as i64,
             req.inode as i64,
             req.mtime_ns,
+            expected_target_version.revision,
+            expected_target_version.source_version,
             wait_str,
         ],
     )?;
@@ -106,6 +121,8 @@ pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
         let existing = tx
             .query_row(&sql, params![path_str], read_queued_deletion)
             .optional()?;
+        let mut expected_req = req.clone();
+        expected_req.expected_version = Some(expected_target_version.clone());
         let equivalent = existing.is_some_and(|e| {
             e.file_id.is_none()
                 && e.library_id.as_deref() == Some(lib_str.as_str())
@@ -114,7 +131,7 @@ pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
                 && e.file_device == Some(target.device)
                 && e.file_inode == Some(target.inode)
                 && e.file_mtime_ns == Some(target.mtime_ns)
-                && e.require_target.as_ref() == Some(req)
+                && e.require_target.as_ref() == Some(&expected_req)
         });
         if !equivalent {
             return Err(StoreError::Protected(

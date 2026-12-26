@@ -271,9 +271,20 @@ impl Store {
         job_id: &str,
     ) -> Result<Option<Vec<ProbeAnalysisParticipant>>, StoreError> {
         let units = self.probe_job_units(job_id)?;
+        if units
+            .iter()
+            .any(|unit| matches!(unit.status.as_str(), "failed" | "partial"))
+        {
+            return Ok(None);
+        }
         let surviving = units
             .iter()
-            .filter(|unit| unit.status != "cancelled")
+            .filter(|unit| {
+                unit.status != "cancelled"
+                    && !(unit.stage == ProbeDispatchStage::Fingerprint
+                        && unit.status == "succeeded"
+                        && unit.error.as_deref() == Some("no_audio_track"))
+            })
             .collect::<Vec<_>>();
         if surviving.is_empty()
             || surviving

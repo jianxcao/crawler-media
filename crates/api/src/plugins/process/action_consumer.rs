@@ -9,13 +9,13 @@ use std::time::Duration;
 use axum::http::Method;
 use domain::{FileVersion, LedgerId, LibraryId};
 use http_body_util::BodyExt;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use store::plugins::{
-    PluginActionOutcome, PluginActionReceiptRecord, PluginGrant, RecordPluginActionReceipt,
-};
+use store::plugins::{PluginActionOutcome, PluginGrant, RecordPluginActionReceipt};
 
+mod ack;
 mod refresh_targets;
+use ack::ack_saved;
 use refresh_targets::{execute_explicit_library_refresh, execute_path_based_refresh};
 
 use super::uds_client::{open_sse_stream, send_json_request};
@@ -171,13 +171,6 @@ impl ProcessAction {
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Serialize)]
-struct AckPayload<'a> {
-    outcome: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<String>,
 }
 
 struct ActionDecision {
@@ -762,32 +755,4 @@ pub fn spawn_action_loop(state: ApiState) -> tokio::task::JoinHandle<()> {
             }
         }
     })
-}
-
-async fn ack_saved(sock: &Path, receipt: PluginActionReceiptRecord) -> Result<(), String> {
-    send_ack(
-        sock,
-        &receipt.action_id,
-        receipt.outcome.as_str(),
-        receipt.detail,
-    )
-    .await
-}
-
-async fn send_ack(
-    sock: &Path,
-    action_id: &str,
-    outcome: &str,
-    detail: Option<String>,
-) -> Result<(), String> {
-    let body = serde_json::to_vec(&AckPayload { outcome, detail }).map_err(|e| e.to_string())?;
-    let path = format!("/actions/{action_id}/ack");
-    let (status, _) =
-        send_json_request(sock, Method::POST, &path, Some(&body), ACTION_POLL_TIMEOUT)
-            .await
-            .map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        return Err(format!("POST {path} returned HTTP {}", status.as_u16()));
-    }
-    Ok(())
 }

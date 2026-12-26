@@ -25,6 +25,7 @@ pub(super) fn execute_package_switch_sync(
     host: &plugin_host::PluginHost,
     validation_host: &plugin_host::PluginHost,
     claim: &mut store::plugins::PluginCommandClaim,
+    op_kind: store::plugins::StagedPluginOpKind,
     pid: &str,
     actor_user_id: domain::UserId,
     upload_id: Option<Uuid>,
@@ -97,6 +98,7 @@ pub(super) fn execute_package_switch_sync(
         commit_package_switch_in_app(
             app,
             claim,
+            op_kind,
             pid,
             cur.revision,
             op_id,
@@ -118,7 +120,12 @@ pub(super) fn execute_package_switch_sync(
         }
     };
 
-    finalize_switched_operation(s, pid, &cur.package_hash, switched_gen)?;
+    s.plugins
+        .in_flight()
+        .close_dispatch(pid, switched_gen.saturating_add(1));
+    s.plugins.cache().evict_hash(pid, &cur.package_hash);
+    s.plugins.cache().evict_plugin(pid);
+    let _ = gc_unreferenced_artifacts_with_store(&s.store, s.plugins.staging_pins());
     if let Some((expected_hash, result)) = pending_purge {
         return purge_and_complete_switched_op(
             s,
@@ -130,6 +137,7 @@ pub(super) fn execute_package_switch_sync(
             result,
         );
     }
+    super::registry_sync::sync_registry_snapshot(s, true)?;
     Ok(view)
 }
 
@@ -176,15 +184,16 @@ fn purge_and_complete_switched_op(
         ));
     }
     run_foreground_app_tx(s, true, |app| {
-        let cur = app.get_plugin(pid)?;
-        if !switch_purge_target_matches(cur.as_ref(), expected_gen, expected_hash, op_id) {
-            return Err(PluginServiceError::conflict(
-                "plugin.conflict",
-                "plugin state changed before completing private data purge",
-            ));
-        }
-        app.complete_staged_plugin_operation(
+        app.mark_pending_private_purge_dir_purged(op_id, pid, expected_gen, expected_hash)?;
+        Ok(())
+    })?;
+    super::registry_sync::sync_registry_snapshot(s, true)?;
+    run_foreground_app_tx(s, true, |app| {
+        app.complete_pending_private_purge_operation(
             claim,
+            pid,
+            expected_gen,
+            expected_hash,
             PluginOperationState::Succeeded,
             "switched",
             Some(&result),
@@ -211,6 +220,7 @@ pub(super) fn version_is_process(
 fn commit_package_switch_in_app(
     app: &store::App<'_>,
     claim: &mut store::plugins::PluginCommandClaim,
+    op_kind: store::plugins::StagedPluginOpKind,
     pid: &str,
     expected_revision: i64,
     op_id: Uuid,
@@ -277,12 +287,15 @@ fn commit_package_switch_in_app(
         let result_str = serde_json::to_string(&pending_result)
             .map_err(|e| PluginServiceError::invalid("plugin.invalid_state", e.to_string()))?;
         app.put_setting(&format!("plugin_op.result.{op_id}"), &result_str)?;
-        app.record_pending_switch_purge(
-            op_id,
-            &switched.plugin_id,
-            switched.generation,
-            &switched.package_hash,
-        )?;
+        app.record_pending_private_purge(&store::plugins::PendingPrivatePurge {
+            operation_id: op_id,
+            plugin_id: switched.plugin_id.clone(),
+            op_kind: op_kind.as_str().to_string(),
+            generation: switched.generation,
+            package_hash: switched.package_hash.clone(),
+            dir_purged: false,
+            needs_registry_sync: true,
+        })?;
         app.advance_staged_plugin_phase(claim, "purging_private_data", None, now)?;
         let view = load_app_operation_admin_view(app, op_id)?;
         Ok((
@@ -302,22 +315,6 @@ fn commit_package_switch_in_app(
         let view = load_app_operation_admin_view(app, op_id)?;
         Ok((view, switched.generation, None))
     }
-}
-
-fn finalize_switched_operation(
-    s: &ApiState,
-    pid: &str,
-    old_hash: &str,
-    switched_gen: i64,
-) -> Result<(), PluginServiceError> {
-    s.plugins
-        .in_flight()
-        .close_dispatch(pid, switched_gen.saturating_add(1));
-    s.plugins.cache().evict_hash(pid, old_hash);
-    s.plugins.cache().evict_plugin(pid);
-    super::registry_sync::sync_registry_snapshot(s, true)?;
-    let _ = gc_unreferenced_artifacts_with_store(&s.store, s.plugins.staging_pins());
-    Ok(())
 }
 
 fn revalidate_switch_config_in_app(

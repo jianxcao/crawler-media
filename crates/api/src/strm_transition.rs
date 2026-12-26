@@ -6,10 +6,10 @@
 use std::path::{Path, PathBuf};
 
 use domain::{FileVersion, LedgerId, LibraryId};
-use store::library_write::{DeferredLocalDeletion, WriteScope};
+use store::library_write::{PendingStrmPhase, RegisterPendingStrmTransition};
 
 mod staged_file;
-use staged_file::{StagedStrm, publish_exclusive, rollback_if_owned};
+use staged_file::{StagedStrm, publish_exclusive, rollback_if_owned, verify_staged_target};
 
 use crate::http::file_delete::transfer_claim;
 use crate::http::store_wait::{store_read, store_write};
@@ -237,21 +237,15 @@ pub async fn replace_with_strm(
     )
     .await?;
 
-    let defer_target = DeferredLocalDeletion {
-        path: old_path.clone(),
-        size_bytes: local_id.size_bytes,
-        device: local_id.device,
-        inode: local_id.inode,
-        mtime_ns: local_id.mtime_ns,
-        require_target: staged.identity.clone(),
-    };
     let result = commit_strm_transition(
         state,
-        &req,
+        req.delete_local,
         &lookup,
+        &old_path,
+        &local_id,
         &strm_path,
         &staged,
-        req.delete_local.then_some(defer_target),
+        req.expected_size_bytes,
     )
     .await?;
 
@@ -360,55 +354,262 @@ async fn stage_strm_on_disk(
     .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?
 }
 
-async fn commit_strm_transition(
-    state: &ApiState,
-    req: &ReplaceWithStrmRequest,
-    lookup: &store::library_write::StrmTransitionLookup,
+async fn rollback_staged_on_disk(state: &ApiState, staged: &StagedStrm) {
+    let store_rb = state.store.clone();
+    let staged_rb = staged.clone();
+    let _ = tokio::task::spawn_blocking(move || rollback_if_owned(&store_rb, &staged_rb)).await;
+}
+
+async fn verify_files_off_lock(
+    old_path: &Path,
+    expected_version: &FileVersion,
+    expected_size: Option<u64>,
     strm_path: &Path,
     staged: &StagedStrm,
-    defer_for_db: Option<DeferredLocalDeletion>,
-) -> Result<store::library_write::StrmTransitionResult, ReplaceWithStrmError> {
-    let scope = WriteScope {
-        library_id: req.library_id,
+    verify_local: bool,
+) -> Result<(), ReplaceWithStrmError> {
+    let old_for_chk = old_path.to_path_buf();
+    let ver_for_chk = expected_version.clone();
+    let strm_for_chk = strm_path.to_path_buf();
+    let staged_for_chk = staged.clone();
+    tokio::task::spawn_blocking(move || {
+        verify_staged_target(&staged_for_chk, &strm_for_chk)?;
+        if verify_local {
+            verified_local_source(&old_for_chk, &ver_for_chk, expected_size)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?
+}
+
+fn map_write_err(err: axum::response::Response) -> ReplaceWithStrmError {
+    ReplaceWithStrmError::Busy(format!("store write unavailable ({})", err.status()))
+}
+
+fn build_register_pending_strm(
+    transition_id: String,
+    delete_local: bool,
+    lookup: &store::library_write::StrmTransitionLookup,
+    local_id: &LocalFileIdentity,
+    strm_path: &Path,
+    staged: &StagedStrm,
+) -> RegisterPendingStrmTransition {
+    RegisterPendingStrmTransition {
+        transition_id,
+        library_id: lookup.file.library_id,
         config_revision: lookup.config_revision,
-    };
-    let expected_ver = lookup.file.version.clone();
-    let file_id = lookup.file.file_id;
-    let strm_for_db = strm_path.to_path_buf();
-    let obs_for_db = staged.observation.clone();
-    let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
+        file_id: lookup.file.file_id,
+        expected: lookup.file.version.clone(),
+        old_size: local_id.size_bytes,
+        old_device: local_id.device,
+        old_inode: local_id.inode,
+        old_mtime_ns: local_id.mtime_ns,
+        strm_path: strm_path.to_path_buf(),
+        strm_size: staged.identity.size_bytes,
+        strm_device: staged.identity.device,
+        strm_inode: staged.identity.inode,
+        strm_mtime_ns: staged.identity.mtime_ns,
+        strm_source_version: staged.observation.source_version.clone(),
+        strm_content_digest: staged.observation.content_digest.clone(),
+        delete_local,
+        created_at_ms: crate::job_loop::unix_now().saturating_mul(1_000),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_strm_transition(
+    state: &ApiState,
+    delete_local: bool,
+    lookup: &store::library_write::StrmTransitionLookup,
+    old_path: &Path,
+    local_id: &LocalFileIdentity,
+    strm_path: &Path,
+    staged: &StagedStrm,
+    expected_size: Option<u64>,
+) -> Result<store::library_write::StrmTransitionResult, ReplaceWithStrmError> {
+    let transition_id = uuid::Uuid::new_v4().to_string();
+    let reg = build_register_pending_strm(
+        transition_id.clone(),
+        delete_local,
+        lookup,
+        local_id,
+        strm_path,
+        staged,
+    );
+    let reg_res = store_write(state, move |store| {
+        store.register_pending_strm_transition(&reg)
+    })
+    .await;
+    match reg_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            rollback_staged_on_disk(state, staged).await;
+            return Err(map_store_error(err));
+        }
+        Err(err) => {
+            rollback_staged_on_disk(state, staged).await;
+            return Err(map_write_err(err));
+        }
+    }
+
+    // Off-lock check #1 after waiting for the Library writer to register the intent.
+    if let Err(err) = verify_files_off_lock(
+        old_path,
+        &lookup.file.version,
+        expected_size,
+        strm_path,
+        staged,
+        true,
+    )
+    .await
+    {
+        let tid = transition_id.clone();
+        let _ = store_write(state, move |store| store.abort_staged_strm_transition(&tid)).await;
+        rollback_staged_on_disk(state, staged).await;
+        return Err(err);
+    }
+
+    let tid = transition_id.clone();
+    let commit_res = store_write(state, move |store| {
+        store.commit_pending_strm_transition(&tid)
+    })
+    .await;
+    match commit_res {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            let tid_ab = transition_id.clone();
+            let _ = store_write(state, move |store| {
+                store.abort_staged_strm_transition(&tid_ab)
+            })
+            .await;
+            rollback_staged_on_disk(state, staged).await;
+            return Err(map_store_error(err));
+        }
+        Err(err) => {
+            let tid_ab = transition_id.clone();
+            let _ = store_write(state, move |store| {
+                store.abort_staged_strm_transition(&tid_ab)
+            })
+            .await;
+            rollback_staged_on_disk(state, staged).await;
+            return Err(map_write_err(err));
+        }
+    }
+
+    // Off-lock check #2 after committing the ledger row and before enqueueing deletion.
+    if let Err(err) = verify_files_off_lock(
+        old_path,
+        &lookup.file.version,
+        expected_size,
+        strm_path,
+        staged,
+        delete_local,
+    )
+    .await
+    {
+        let tid_rv = transition_id.clone();
+        let _ = store_write(state, move |store| {
+            store.revert_committed_strm_transition(&tid_rv)
+        })
+        .await;
+        rollback_staged_on_disk(state, staged).await;
+        return Err(err);
+    }
+
+    let tid_cf = transition_id.clone();
     match store_write(state, move |store| {
-        store.transition_file_to_strm(
-            &scope,
-            file_id,
-            &expected_ver,
-            &strm_for_db,
-            &obs_for_db,
-            defer_for_db.as_ref(),
-            now_ms,
-        )
+        store.confirm_committed_strm_transition(&tid_cf)
     })
     .await
     {
         Ok(Ok(res)) => Ok(res),
         Ok(Err(err)) => {
-            let store_rb = state.store.clone();
-            let staged_rb = staged.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || rollback_if_owned(&store_rb, &staged_rb)).await;
+            revert_and_rollback_if_owned(state, transition_id, staged).await;
             Err(map_store_error(err))
         }
         Err(err) => {
-            let store_rb = state.store.clone();
-            let staged_rb = staged.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || rollback_if_owned(&store_rb, &staged_rb)).await;
-            Err(ReplaceWithStrmError::Busy(format!(
-                "store write unavailable ({})",
-                err.status()
-            )))
+            revert_and_rollback_if_owned(state, transition_id, staged).await;
+            Err(map_write_err(err))
         }
     }
+}
+
+async fn revert_and_rollback_if_owned(
+    state: &ApiState,
+    transition_id: String,
+    staged: &StagedStrm,
+) {
+    if matches!(
+        store_write(state, move |store| {
+            store.revert_committed_strm_transition(&transition_id)
+        })
+        .await,
+        Ok(Ok(true))
+    ) {
+        rollback_staged_on_disk(state, staged).await;
+    }
+}
+
+/// Recover any pending two-phase STRM transitions left across a restart.
+pub fn recover_pending_strm_transitions(state: &ApiState) -> Result<(), store::StoreError> {
+    let pending = state.store.list_pending_strm_transitions()?;
+    for item in pending {
+        let staged = StagedStrm {
+            identity: store::RequiredDeletionTarget {
+                path: item.strm_path.to_string_lossy().into_owned(),
+                size_bytes: item.strm_size,
+                device: item.strm_device,
+                inode: item.strm_inode,
+                mtime_ns: item.strm_mtime_ns,
+                expected_version: None,
+            },
+            observation: library::SourceObservation {
+                source_version: item.strm_source_version.clone(),
+                content_digest: item.strm_content_digest.clone(),
+                size_bytes: Some(item.strm_size),
+                created_ns: None,
+                modified_ns: Some(item.strm_mtime_ns),
+            },
+        };
+        match item.phase {
+            PendingStrmPhase::Staged => {
+                let _ = state
+                    .store
+                    .abort_staged_strm_transition(&item.transition_id)?;
+                let _ = rollback_if_owned(&state.store, &staged);
+            }
+            PendingStrmPhase::Committed => {
+                let target_ok = verify_staged_target(&staged, &item.strm_path).is_ok();
+                let source_ok = !item.delete_local
+                    || verified_local_source(&item.old_path, &item.expected, Some(item.old_size))
+                        .is_ok();
+                if target_ok && source_ok {
+                    if let Err(err) = state
+                        .store
+                        .confirm_committed_strm_transition(&item.transition_id)
+                    {
+                        tracing::warn!(transition_id = %item.transition_id, %err, "STRM 恢复确认失败，尝试按版本撤回");
+                        if matches!(
+                            state
+                                .store
+                                .revert_committed_strm_transition(&item.transition_id),
+                            Ok(true)
+                        ) {
+                            let _ = rollback_if_owned(&state.store, &staged);
+                        }
+                    }
+                } else {
+                    tracing::warn!(transition_id = %item.transition_id, "STRM 恢复校验未通过，按版本撤回");
+                    let _ = state
+                        .store
+                        .revert_committed_strm_transition(&item.transition_id)?;
+                    let _ = rollback_if_owned(&state.store, &staged);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn rewrite_subscribe_facts_best_effort(

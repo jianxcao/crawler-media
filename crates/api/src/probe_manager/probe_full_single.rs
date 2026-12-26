@@ -543,6 +543,7 @@ pub(super) fn merge_after_intro_failure(
     match outro {
         Outcome::Retry | Outcome::Cancelled { .. } => outro,
         Outcome::Complete
+        | Outcome::NotApplicable { .. }
         | Outcome::Failed { .. }
         | Outcome::Partial { .. }
         | Outcome::Uncertain { .. } => intro,

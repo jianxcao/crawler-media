@@ -513,8 +513,36 @@ CREATE TABLE pending_file_deletions (
  require_target_device INTEGER,
  require_target_inode INTEGER,
  require_target_mtime_ns INTEGER,
+ require_target_revision INTEGER,
+ require_target_source_version TEXT,
  companion_file_id TEXT,
- wait_for_playback_file_id TEXT
+ wait_for_playback_file_id TEXT,
+ CHECK((require_target_revision IS NULL) = (require_target_source_version IS NULL))
+);
+CREATE TABLE pending_strm_transitions (
+ transition_id TEXT PRIMARY KEY NOT NULL,
+ library_id TEXT NOT NULL,
+ config_revision INTEGER NOT NULL,
+ file_id TEXT NOT NULL UNIQUE,
+ expected_revision INTEGER NOT NULL,
+ expected_source_version TEXT NOT NULL,
+ old_path TEXT NOT NULL,
+ old_source_digest TEXT,
+ old_size INTEGER NOT NULL,
+ old_device INTEGER NOT NULL,
+ old_inode INTEGER NOT NULL,
+ old_mtime_ns INTEGER NOT NULL,
+ strm_path TEXT NOT NULL,
+ strm_size INTEGER NOT NULL,
+ strm_device INTEGER NOT NULL,
+ strm_inode INTEGER NOT NULL,
+ strm_mtime_ns INTEGER NOT NULL,
+ strm_source_version TEXT NOT NULL,
+ strm_content_digest TEXT,
+ delete_local INTEGER NOT NULL CHECK(delete_local IN (0,1)),
+ phase TEXT NOT NULL CHECK(phase IN ('staged','committed')),
+ committed_revision INTEGER,
+ created_at_ms INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX pending_deletions_path_key ON pending_file_deletions(path_key);
 CREATE INDEX pending_deletions_library ON pending_file_deletions(library_id,path_key);

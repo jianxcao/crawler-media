@@ -20,6 +20,9 @@ use crate::pending_file_deletions::{
 };
 use crate::{LibraryConnection, Store, StoreError};
 
+mod intent;
+pub use intent::{PendingStrmPhase, PendingStrmTransition, RegisterPendingStrmTransition};
+
 #[derive(Clone, Debug)]
 pub struct StrmTransitionLookup {
     pub file: LibraryFile,
@@ -135,11 +138,19 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.with_library_write(|db| {
             let tx = crate::write_tx(db.library)?;
+            let expected_target_version = target
+                .require_target
+                .expected_version
+                .clone()
+                .ok_or_else(|| {
+                    StoreError::Invalid("strm deferred deletion requires expected_version".into())
+                })?;
             enqueue_deferred_strm_local_deletion_in_tx(
                 &tx,
                 library_id,
                 wait_for_playback_file_id,
                 target,
+                &expected_target_version,
             )?;
             tx.commit()?;
             Ok(())
@@ -252,8 +263,16 @@ impl LibraryConnection<'_> {
         )?;
         reduce_library_media(&tx, scope.library_id, media_id)?;
 
-        let deferred_local_deletion =
-            record_local_deletion(&tx, scope.library_id, file_id, defer_delete)?;
+        let deferred_local_deletion = record_local_deletion(
+            &tx,
+            scope.library_id,
+            file_id,
+            defer_delete,
+            &FileVersion {
+                revision: new_revision,
+                source_version: new_source_version.clone(),
+            },
+        )?;
         tx.commit()?;
         Ok(StrmTransitionResult {
             file_id,
@@ -422,11 +441,18 @@ fn record_local_deletion(
     library_id: LibraryId,
     file_id: LedgerId,
     defer_delete: Option<&DeferredLocalDeletion>,
+    expected_target_version: &FileVersion,
 ) -> Result<bool, StoreError> {
     let Some(target) = defer_delete else {
         return Ok(false);
     };
-    enqueue_deferred_strm_local_deletion_in_tx(tx, library_id, file_id, target)?;
+    enqueue_deferred_strm_local_deletion_in_tx(
+        tx,
+        library_id,
+        file_id,
+        target,
+        expected_target_version,
+    )?;
     active_local_playback_in_tx(tx, file_id)
 }
 

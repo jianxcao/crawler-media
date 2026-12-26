@@ -381,8 +381,84 @@ impl App<'_> {
                 params![op.operation_id.to_string(), reason],
             )?;
         }
+        if self.has_pending_private_purge(op.operation_id)? {
+            return Err(PluginError::Conflict.into());
+        }
+        release_locks(self, op.operation_id)?;
+        let updated = operation_rows::get(self, op.operation_id)?.ok_or(PluginError::NotFound)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_pending_private_purge_operation(
+        &self,
+        claim: &PluginCommandClaim,
+        expected_plugin_id: &str,
+        expected_generation: i64,
+        expected_package_hash: &str,
+        state: PluginOperationState,
+        phase: &str,
+        result_json: Option<&serde_json::Value>,
+        failure_reason: Option<&str>,
+        now: i64,
+    ) -> Result<PluginOperation, StoreError> {
+        if !state.is_terminal() || !super::commands::valid_phase(phase) {
+            return Err(PluginError::Invalid("invalid staged completion outcome").into());
+        }
+        let tx = crate::write_tx(self.app)?;
+        let (op, cmd) = super::commands::claimed_unchecked(self, claim)?;
+        if cmd.class != "management" || op.revision == i64::MAX || cmd.revision == i64::MAX {
+            return Err(PluginError::Conflict.into());
+        }
+        if is_active_lifecycle_op(self, &op)? {
+            return Err(PluginError::NotDrained.into());
+        }
+        let pending = self
+            .get_pending_private_purge(op.operation_id)?
+            .ok_or(PluginError::Conflict)?;
+        if pending.plugin_id != expected_plugin_id
+            || pending.generation != expected_generation
+            || pending.package_hash != expected_package_hash
+        {
+            return Err(PluginError::Conflict.into());
+        }
+        if state == PluginOperationState::Succeeded {
+            let plugin = self
+                .get_plugin(expected_plugin_id)?
+                .ok_or(PluginError::Conflict)?;
+            if plugin.generation != expected_generation
+                || plugin.package_hash != expected_package_hash
+                || plugin.desired_enabled
+                || plugin.active_operation_id != Some(op.operation_id)
+            {
+                return Err(PluginError::Conflict.into());
+            }
+        }
+        if let Some(val) = result_json {
+            self.put_setting(&result_key(op.operation_id), &serde_json::to_string(val)?)?;
+        }
         tx.execute(
-            "DELETE FROM plugin_pending_switch_purges WHERE operation_id=?1",
+            "UPDATE plugin_operations SET state=?2,phase=?3,revision=revision+1,next_run_at=NULL,updated_at=?4 WHERE operation_id=?1",
+            params![
+                op.operation_id.to_string(),
+                operation_rows::state_name(state),
+                phase,
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE plugin_commands SET revision=revision+1,claim_nonce=NULL WHERE operation_id=?1",
+            [op.operation_id.to_string()],
+        )?;
+        if let Some(reason) = failure_reason {
+            tx.execute(
+                "UPDATE plugins SET failure_reason=?2 WHERE active_operation_id=?1",
+                params![op.operation_id.to_string(), reason],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM plugin_pending_private_purges WHERE operation_id=?1",
             [op.operation_id.to_string()],
         )?;
         release_locks(self, op.operation_id)?;
@@ -391,35 +467,70 @@ impl App<'_> {
         Ok(updated)
     }
 
-    pub fn record_pending_switch_purge(
+    pub fn record_pending_private_purge(
         &self,
-        operation_id: uuid::Uuid,
-        plugin_id: &str,
-        generation: i64,
-        package_hash: &str,
+        pending: &PendingPrivatePurge,
     ) -> Result<(), StoreError> {
         let tx = crate::write_tx(self.app)?;
         tx.execute(
-            "INSERT INTO plugin_pending_switch_purges (operation_id, plugin_id, generation, package_hash)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO plugin_pending_private_purges
+               (operation_id, plugin_id, op_kind, generation, package_hash, dir_purged, needs_registry_sync)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(operation_id) DO UPDATE SET
                plugin_id = excluded.plugin_id,
+               op_kind = excluded.op_kind,
                generation = excluded.generation,
-               package_hash = excluded.package_hash",
-            params![operation_id.to_string(), plugin_id, generation, package_hash],
+               package_hash = excluded.package_hash,
+               dir_purged = excluded.dir_purged,
+               needs_registry_sync = excluded.needs_registry_sync",
+            params![
+                pending.operation_id.to_string(),
+                pending.plugin_id,
+                pending.op_kind,
+                pending.generation,
+                pending.package_hash,
+                pending.dir_purged,
+                pending.needs_registry_sync,
+            ],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn get_pending_switch_purge(
+    pub fn mark_pending_private_purge_dir_purged(
         &self,
         operation_id: uuid::Uuid,
-    ) -> Result<Option<PendingSwitchPurge>, StoreError> {
+        expected_plugin_id: &str,
+        expected_generation: i64,
+        expected_package_hash: &str,
+    ) -> Result<bool, StoreError> {
+        let tx = crate::write_tx(self.app)?;
+        let updated = tx.execute(
+            "UPDATE plugin_pending_private_purges
+             SET dir_purged = 1
+             WHERE operation_id = ?1
+               AND plugin_id = ?2
+               AND generation = ?3
+               AND package_hash = ?4",
+            params![
+                operation_id.to_string(),
+                expected_plugin_id,
+                expected_generation,
+                expected_package_hash,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
+    pub fn get_pending_private_purge(
+        &self,
+        operation_id: uuid::Uuid,
+    ) -> Result<Option<PendingPrivatePurge>, StoreError> {
         self.app
             .query_row(
-                "SELECT operation_id, plugin_id, generation, package_hash
-                 FROM plugin_pending_switch_purges
+                "SELECT operation_id, plugin_id, op_kind, generation, package_hash, dir_purged, needs_registry_sync
+                 FROM plugin_pending_private_purges
                  WHERE operation_id = ?1",
                 [operation_id.to_string()],
                 |row| {
@@ -431,11 +542,14 @@ impl App<'_> {
                             Box::new(e),
                         )
                     })?;
-                    Ok(PendingSwitchPurge {
+                    Ok(PendingPrivatePurge {
                         operation_id: parsed,
                         plugin_id: row.get(1)?,
-                        generation: row.get(2)?,
-                        package_hash: row.get(3)?,
+                        op_kind: row.get(2)?,
+                        generation: row.get(3)?,
+                        package_hash: row.get(4)?,
+                        dir_purged: row.get::<_, i64>(5)? != 0,
+                        needs_registry_sync: row.get::<_, i64>(6)? != 0,
                     })
                 },
             )
@@ -443,9 +557,9 @@ impl App<'_> {
             .map_err(Into::into)
     }
 
-    pub fn has_pending_switch_purge(&self, operation_id: uuid::Uuid) -> Result<bool, StoreError> {
+    pub fn has_pending_private_purge(&self, operation_id: uuid::Uuid) -> Result<bool, StoreError> {
         let exists: i64 = self.app.query_row(
-            "SELECT EXISTS(SELECT 1 FROM plugin_pending_switch_purges WHERE operation_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM plugin_pending_private_purges WHERE operation_id = ?1)",
             [operation_id.to_string()],
             |row| row.get(0),
         )?;
@@ -463,7 +577,7 @@ impl App<'_> {
         if op.revision != revision || revision == i64::MAX || op.state.is_terminal() {
             return Err(PluginError::Conflict.into());
         }
-        if self.has_pending_switch_purge(id)? {
+        if self.has_pending_private_purge(id)? {
             return Err(PluginError::Conflict.into());
         }
         if op.state == PluginOperationState::Unknown {
@@ -562,22 +676,25 @@ impl Store {
         self.with_app(|app| app.cancel_plugin_operation_admin(id, revision, now))
     }
 
-    pub fn get_pending_switch_purge(
+    pub fn get_pending_private_purge(
         &self,
         operation_id: uuid::Uuid,
-    ) -> Result<Option<PendingSwitchPurge>, StoreError> {
-        self.with_app_read(|app| app.get_pending_switch_purge(operation_id))
+    ) -> Result<Option<PendingPrivatePurge>, StoreError> {
+        self.with_app_read(|app| app.get_pending_private_purge(operation_id))
     }
 
-    pub fn has_pending_switch_purge(&self, operation_id: uuid::Uuid) -> Result<bool, StoreError> {
-        self.with_app_read(|app| app.has_pending_switch_purge(operation_id))
+    pub fn has_pending_private_purge(&self, operation_id: uuid::Uuid) -> Result<bool, StoreError> {
+        self.with_app_read(|app| app.has_pending_private_purge(operation_id))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingSwitchPurge {
+pub struct PendingPrivatePurge {
     pub operation_id: uuid::Uuid,
     pub plugin_id: String,
+    pub op_kind: String,
     pub generation: i64,
     pub package_hash: String,
+    pub dir_purged: bool,
+    pub needs_registry_sync: bool,
 }

@@ -34,6 +34,22 @@ struct ObservedFileIdentity {
     mtime_ns: Option<i64>,
 }
 
+fn target_meta_matches(meta: &std::fs::Metadata, target: &store::RequiredDeletionTarget) -> bool {
+    if !meta.is_file() || meta.len() != target.size_bytes {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mtime_ns = meta.mtime().saturating_mul(1_000_000_000) + meta.mtime_nsec();
+        if meta.dev() != target.device || meta.ino() != target.inode || mtime_ns != target.mtime_ns
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn check_required_target(
     target: &store::RequiredDeletionTarget,
 ) -> Result<DeletionReuseCheck, store::StoreError> {
@@ -44,15 +60,43 @@ fn check_required_target(
         }
         Err(error) => return Err(error.into()),
     };
-    if !meta.is_file() || meta.len() != target.size_bytes {
+    if !target_meta_matches(&meta, target) {
         return Ok(DeletionReuseCheck::Reused);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let mtime_ns = meta.mtime().saturating_mul(1_000_000_000) + meta.mtime_nsec();
-        if meta.dev() != target.device || meta.ino() != target.inode || mtime_ns != target.mtime_ns
-        {
+    if let Some(expected_ver) = target.expected_version.as_ref() {
+        let file = match std::fs::File::open(&target.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DeletionReuseCheck::RequiredTargetVanished);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let fmeta = file.metadata()?;
+        if !target_meta_matches(&fmeta, target) {
+            return Ok(DeletionReuseCheck::Reused);
+        }
+        let obs = library::observe_playable_strm_open_source(
+            std::path::Path::new(&target.path),
+            &file,
+            &fmeta,
+        )
+        .map_err(|error| {
+            store::StoreError::Invalid(format!("strm target verification failed: {error}"))
+        })?;
+        let Some(obs) = obs else {
+            return Ok(DeletionReuseCheck::Reused);
+        };
+        if obs.source_version != expected_ver.source_version {
+            return Ok(DeletionReuseCheck::Reused);
+        }
+        let after = match std::fs::symlink_metadata(&target.path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DeletionReuseCheck::RequiredTargetVanished);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !target_meta_matches(&after, target) {
             return Ok(DeletionReuseCheck::Reused);
         }
     }
@@ -139,9 +183,13 @@ fn queued_path_was_reused(
             && let Some(wait_fid) = entry.wait_for_playback_file_id.as_deref()
         {
             let fid = wait_fid.parse::<domain::LedgerId>()?;
+            let Some(expected_ver) = target.expected_version.as_ref() else {
+                return Ok(DeletionReuseCheck::Reused);
+            };
             let ledger_ok = store.file_coverage_by_id(fid)?.is_some_and(|row| {
                 row.file.presence == domain::FilePresence::Present
                     && row.file.publication == domain::FilePublication::Published
+                    && row.file.version == *expected_ver
                     && store.recorded_path_key(&row.file.path.to_string_lossy())
                         == store.recorded_path_key(&target.path)
             });

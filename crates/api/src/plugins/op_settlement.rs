@@ -235,6 +235,9 @@ pub(crate) fn settle_failed_staged_operation_mode(
     if admin.operation.state.is_terminal() {
         return Ok(());
     }
+    if store.has_pending_private_purge(op_id)? {
+        return Ok(());
+    }
     if let Some(intent) = &admin.intent
         && let Some(p) = store.get_plugin(&intent.target_plugin_id)?
         && p.active_operation_id == Some(op_id)

@@ -583,6 +583,57 @@ impl ProbeManager {
         }
     }
 
+    pub(crate) fn finish_not_applicable_unit(
+        &self,
+        unit: &ProbeUnit,
+        error_kind: &str,
+        reason: &str,
+    ) {
+        self.finish_with_status(unit, "succeeded", Some(error_kind), Some(reason));
+        let Some(job_id) = unit.job_id.as_deref() else {
+            return;
+        };
+        let Ok(Some(job)) = self.store.get_probe_job(job_id) else {
+            return;
+        };
+        if !job.is_active() || job.kind != "marker_refresh" {
+            return;
+        }
+        let Ok(units) = self.store.probe_job_units(job_id) else {
+            return;
+        };
+        if units
+            .iter()
+            .any(|u| matches!(u.status.as_str(), "failed" | "partial"))
+        {
+            self.fail_refresh_if_capture_failed(job_id);
+        } else if units
+            .iter()
+            .any(|u| matches!(u.status.as_str(), "queued" | "running"))
+        {
+            if let Err(error) = self.reconcile_marker_refresh_after_retirement(job_id) {
+                tracing::warn!(%error, job_id, "完成不适用单元后同步分析唤醒失败");
+            }
+        } else if units.iter().any(|u| u.status == "succeeded") {
+            if let Err(error) = self
+                .store
+                .library_write(|store| store.finish_probe_job(job_id, true, None))
+            {
+                tracing::error!(%error, job_id, "持久化不适用刷新任务终态失败");
+                return;
+            }
+            let terminal_job = self
+                .store
+                .get_probe_job(job_id)
+                .ok()
+                .flatten()
+                .unwrap_or(job);
+            self.unmark_job_paused_exempt(job_id);
+            timings::log_terminal_job(&self.store_access(), &self.timings, &terminal_job);
+            self.wake.notify_waiters();
+        }
+    }
+
     pub(super) fn fail_refresh_if_capture_failed(&self, job_id: &str) -> bool {
         match self
             .store

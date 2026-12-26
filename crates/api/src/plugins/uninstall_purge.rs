@@ -238,7 +238,7 @@ fn finalize_switch_purge_result(
 
 fn switch_purge_matches(
     plugin: &store::plugins::PluginRecord,
-    pending: &store::plugins::PendingSwitchPurge,
+    pending: &store::plugins::PendingPrivatePurge,
     op_id: uuid::Uuid,
 ) -> bool {
     plugin.plugin_id == pending.plugin_id
@@ -257,14 +257,17 @@ pub(super) fn finalize_recovered_switch_purge(
     resume_ctx: Option<&ResumeIdempotencyCtx>,
 ) -> Result<(), PluginServiceError> {
     let op_id = claim.operation_id();
-    let pending = state.store.get_pending_switch_purge(op_id)?;
+    let pending = state.store.get_pending_private_purge(op_id)?;
     let admin = state.store.get_plugin_operation_admin(op_id)?;
     let recorded_result = admin.as_ref().and_then(|a| a.result_json.clone());
     if let Some(ref p) = pending {
         if !switch_purge_matches(plugin, p, op_id) {
             return run_foreground_app_tx(state, foreground, |app| {
-                app.complete_staged_plugin_operation(
+                app.complete_pending_private_purge_operation(
                     claim,
+                    &p.plugin_id,
+                    p.generation,
+                    &p.package_hash,
                     PluginOperationState::Failed,
                     "recovery-aborted",
                     recorded_result.as_ref(),
@@ -275,29 +278,53 @@ pub(super) fn finalize_recovered_switch_purge(
                 Ok(())
             });
         }
-        if let Err(err) = purge_dir_sync(state, &plugin.plugin_id) {
-            tracing::error!(plugin_id = %plugin.plugin_id, %op_id, error = %err,
-                "恢复升级重置清理进程插件私有目录失败，保持操作未完成");
-            return Err(PluginServiceError::conflict(
-                "plugin.private_purge_failed",
-                err,
-            ));
-        }
-    }
-    let result = finalize_switch_purge_result(recorded_result, plugin, pending.is_some());
-    run_foreground_app_tx(state, foreground, |app| {
-        if let Some(ref p) = pending {
-            let cur = app.get_plugin(&p.plugin_id)?;
-            if !cur
-                .as_ref()
-                .is_some_and(|c| switch_purge_matches(c, p, op_id))
-            {
+        if !p.dir_purged {
+            if let Err(err) = purge_dir_sync(state, &plugin.plugin_id) {
+                tracing::error!(plugin_id = %plugin.plugin_id, %op_id, error = %err,
+                    "恢复升级重置清理进程插件私有目录失败，保持操作未完成");
                 return Err(PluginServiceError::conflict(
-                    "plugin.conflict",
-                    "plugin state changed before completing private data purge",
+                    "plugin.private_purge_failed",
+                    err,
                 ));
             }
+            run_foreground_app_tx(state, foreground, |app| {
+                app.mark_pending_private_purge_dir_purged(
+                    op_id,
+                    &p.plugin_id,
+                    p.generation,
+                    &p.package_hash,
+                )?;
+                Ok(())
+            })?;
         }
+        state.plugins.cache().evict_plugin(&plugin.plugin_id);
+        state
+            .plugins
+            .in_flight()
+            .close_dispatch(&plugin.plugin_id, plugin.generation.saturating_add(1));
+        if p.needs_registry_sync {
+            super::registry_sync::sync_registry_snapshot(state, true)?;
+        }
+        let result = finalize_switch_purge_result(recorded_result, plugin, true);
+        return run_foreground_app_tx(state, foreground, |app| {
+            let _ = super::recovery::best_effort_seed_tasks_for_plugin_in_app(app, plugin);
+            app.complete_pending_private_purge_operation(
+                claim,
+                &p.plugin_id,
+                p.generation,
+                &p.package_hash,
+                PluginOperationState::Succeeded,
+                "switched",
+                Some(&result),
+                None,
+                now,
+            )?;
+            settle_resume_idempotency_in_app(app, op_id, resume_ctx)?;
+            Ok(())
+        });
+    }
+    let result = finalize_switch_purge_result(recorded_result, plugin, false);
+    run_foreground_app_tx(state, foreground, |app| {
         let _ = super::recovery::best_effort_seed_tasks_for_plugin_in_app(app, plugin);
         app.complete_staged_plugin_operation(
             claim,

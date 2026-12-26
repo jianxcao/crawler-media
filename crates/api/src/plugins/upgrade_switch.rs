@@ -145,6 +145,7 @@ impl PluginService {
         let grants_exec = req_in.grants;
         let op_id = claim.operation_id();
 
+        let op_kind_exec = req_in.op_kind;
         run_blocking(move || {
             let _guard = _active_op_guard;
             let res = execute_package_switch_sync(
@@ -152,6 +153,7 @@ impl PluginService {
                 &host,
                 &validation_host,
                 &mut claim,
+                op_kind_exec,
                 &pid,
                 actor,
                 consent.upload_id,
@@ -162,7 +164,8 @@ impl PluginService {
                 grants_exec,
             );
             drop(pin);
-            if res.as_ref().is_err_and(should_settle_failed_switch) {
+            let has_pending_purge = s.store.has_pending_private_purge(op_id).unwrap_or(false);
+            if !has_pending_purge && res.as_ref().is_err_and(should_settle_failed_switch) {
                 let _ = super::op_settlement::settle_failed_staged_operation_mode(
                     &s, op_id, fail_phase, true,
                 );

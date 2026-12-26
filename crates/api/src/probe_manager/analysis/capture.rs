@@ -69,6 +69,11 @@ fn from_adaptive_error(
     }
 }
 
+enum CaptureCompletion {
+    Captured,
+    ConfirmedSilent,
+}
+
 pub(in crate::probe_manager) async fn capture_target(
     manager: &ProbeManager,
     unit: &ProbeUnit,
@@ -76,7 +81,10 @@ pub(in crate::probe_manager) async fn capture_target(
     control: &marker::WorkControl,
 ) -> FingerprintRunOutcome {
     match capture(manager, unit, plan, control).await {
-        Ok(()) => FingerprintRunOutcome::Complete,
+        Ok(CaptureCompletion::Captured) => FingerprintRunOutcome::Complete,
+        Ok(CaptureCompletion::ConfirmedSilent) => FingerprintRunOutcome::NotApplicable {
+            reason: "no_audio_track".into(),
+        },
         Err(CaptureAbort::Deferred) => FingerprintRunOutcome::Cancelled {
             reason: "capture_stage_deferred: retry backoff active".into(),
         },
@@ -140,7 +148,7 @@ async fn capture(
     unit: &ProbeUnit,
     plan: &CapturePlan,
     control: &marker::WorkControl,
-) -> Result<(), CaptureAbort> {
+) -> Result<CaptureCompletion, CaptureAbort> {
     let job_id = unit.job_id.clone().ok_or("capture job missing")?;
     let policy = plan.policy.clone();
     let season = super::super::require_episode_coordinates(&unit.row)
@@ -198,7 +206,7 @@ async fn capture(
             now,
         )
         .map_err(store_abort)?;
-        return Ok(());
+        return Ok(CaptureCompletion::ConfirmedSilent);
     }
     let (gate, _leases) = super::super::progress::MetadataPriorityGate::for_rows(
         manager,
@@ -246,6 +254,7 @@ async fn capture(
         selected_audio,
     )
     .await
+    .map(|()| CaptureCompletion::Captured)
 }
 
 fn load_source_cost_summary(

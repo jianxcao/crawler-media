@@ -17,6 +17,6 @@ pub use extractors::HostIdentity;
 pub use protocol::{
     ActionAckOutcome, ActionAckRequest, HealthResponse, HealthStatus, HostEvent,
     HostLibrariesUpdatedEvent, LibraryRefreshAction, PendingActionsResponse, PluginAction,
-    ReplaceWithStrmAction, TransferCompletedEvent,
+    ReplaceWithStrmAction, TransferCompletedEvent, validate_action_id,
 };
 pub use server::{SdkServerError, serve, serve_with_shutdown};

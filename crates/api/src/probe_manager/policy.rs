@@ -246,6 +246,22 @@ pub(super) fn assess_probe_need_selected(
     }
 }
 
+pub(super) fn classify_audio(
+    tracks: Option<&library::Tracks>,
+    selected_audio: Option<u32>,
+) -> AudioAvailability {
+    let Some(tracks) = tracks else {
+        return AudioAvailability::TemporarilyUnavailable;
+    };
+    if tracks.video.is_some() && tracks.audio.is_empty() {
+        return AudioAvailability::ConfirmedSilent;
+    }
+    match library::capture_source(tracks, selected_audio) {
+        Ok(facts) => AudioAvailability::Ready(facts),
+        Err(_) => AudioAvailability::TemporarilyUnavailable,
+    }
+}
+
 pub(super) fn audio_availability_for_file(
     store: &Store,
     file: &domain::LibraryFile,
@@ -260,16 +276,8 @@ pub(super) fn audio_availability_for_file(
     {
         return Ok(AudioAvailability::TemporarilyUnavailable);
     }
-    let Some(tracks) = store.get_file_meta(&ledger_id)? else {
-        return Ok(AudioAvailability::TemporarilyUnavailable);
-    };
-    if tracks.video.is_some() && tracks.audio.is_empty() {
-        return Ok(AudioAvailability::ConfirmedSilent);
-    }
-    Ok(match library::capture_source(&tracks, selected_audio) {
-        Ok(facts) => AudioAvailability::Ready(facts),
-        Err(_) => AudioAvailability::TemporarilyUnavailable,
-    })
+    let tracks = store.get_file_meta(&ledger_id)?;
+    Ok(classify_audio(tracks.as_ref(), selected_audio))
 }
 
 fn resolve_audio_availability(
@@ -286,14 +294,7 @@ fn resolve_audio_availability(
         return (AudioAvailability::TemporarilyUnavailable, false);
     }
     match store.get_file_meta(ledger_id) {
-        Ok(Some(tracks)) if tracks.video.is_some() && tracks.audio.is_empty() => {
-            (AudioAvailability::ConfirmedSilent, false)
-        }
-        Ok(Some(tracks)) => match library::capture_source(&tracks, selected_audio) {
-            Ok(facts) => (AudioAvailability::Ready(facts), false),
-            Err(_) => (AudioAvailability::TemporarilyUnavailable, false),
-        },
-        Ok(None) => (AudioAvailability::TemporarilyUnavailable, false),
+        Ok(tracks) => (classify_audio(tracks.as_ref(), selected_audio), false),
         Err(error) => {
             tracing::warn!(%error, ledger_id, "读取音轨元数据失败，保留待办阶段");
             (AudioAvailability::TemporarilyUnavailable, true)

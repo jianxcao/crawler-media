@@ -2525,3 +2525,261 @@ async fn review_976_refresh_conflict_and_multi_lib_rollback_controls() {
     );
     env.state.plugins().process_supervisor().stop_all().await;
 }
+
+#[tokio::test]
+async fn review_5ea_ack_id() {
+    let env = ProxyEnv::new().await;
+    env.install_with_refresh_grant(true).await;
+    let id = "batch 2";
+    df_emit(
+        &env,
+        json!({"action_id":id,"kind":"library_refresh","paths":["/unmatched/series-a"]}),
+    )
+    .await;
+    let receipt = env
+        .state
+        .store()
+        .get_action_receipt(PLUGIN_ID, id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        receipt.outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+    let pending =
+        api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+            .await
+            .unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(pending, 0, "accepted action still pending after Ack");
+}
+
+#[tokio::test]
+async fn review_5ea_refresh_write_retry() {
+    let env = ProxyEnv::new().await;
+    let root = env.dir.path().join("library");
+    let show = root.join("Series");
+    std::fs::create_dir_all(&show).unwrap();
+    let store = env.state.store();
+    let lib = store
+        .create_library(
+            MediaKind::Tv,
+            "Test",
+            &[root.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    env.install_with_refresh_grant(true).await;
+    let db = rusqlite::Connection::open(store.data_dir().join("library.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_df BEFORE INSERT ON plugin_refresh_actions WHEN NEW.action_id='df-replay' BEGIN SELECT RAISE(ABORT,'injected IO failure'); END;").unwrap();
+    df_emit(
+        &env,
+        json!({"action_id":"df-replay","kind":"library_refresh","paths":[show.join("Movie.strm")]}),
+    )
+    .await;
+    let initial = store.get_action_receipt(PLUGIN_ID, "df-replay").unwrap();
+    assert!(
+        store
+            .scan_operations_for_library(&lib.id)
+            .unwrap()
+            .is_empty()
+    );
+    db.execute_batch("DROP TRIGGER fail_df").unwrap();
+    let _ = api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+        .await
+        .unwrap();
+    let receipt = store.get_action_receipt(PLUGIN_ID, "df-replay").unwrap();
+    let scans = store.scan_operations_for_library(&lib.id).unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(
+        (initial.is_none(), receipt.map(|r| r.outcome), scans.len()),
+        (true, Some(store::plugins::PluginActionOutcome::Applied), 1),
+        "initial={initial:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_5ea_ack_id_controls() {
+    let env = ProxyEnv::new().await;
+    env.install_with_refresh_grant(true).await;
+
+    // Invalid IDs are rejected before entering the pending queue.
+    for bad in ["", "..", "bad\nid"] {
+        let (st, _, _) = env
+            .send_raw(
+                Request::post(format!(
+                    "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+                ))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"action_id":bad,"kind":"library_refresh","paths":["/unmatched/x"]})
+                        .to_string(),
+                ))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad id={bad:?}");
+    }
+
+    // Valid tricky IDs including non-ASCII, `%`, `"a%20b"` alongside `"a b"`, and `/`.
+    let ids = ["批次 2", "100%", "a%20b", "a b", "dir/leaf"];
+    for id in ids {
+        let (st, _, _) = env
+            .send_raw(
+                Request::post(format!(
+                    "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+                ))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"action_id":id,"kind":"library_refresh","paths":["/unmatched/s"]})
+                        .to_string(),
+                ))
+                .unwrap(),
+            )
+            .await;
+        assert!(st.is_success(), "id={id:?} status={st}");
+    }
+    let drained =
+        api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+            .await
+            .unwrap();
+    assert_eq!(drained, ids.len());
+    for id in ids {
+        let receipt = env
+            .state
+            .store()
+            .get_action_receipt(PLUGIN_ID, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            receipt.outcome,
+            store::plugins::PluginActionOutcome::Applied,
+            "id={id:?}"
+        );
+    }
+    let second =
+        api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+            .await
+            .unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(second, 0, "all tricky IDs must be acked on first drain");
+}
+
+#[tokio::test]
+async fn review_5ea_refresh_write_retry_controls() {
+    let env = ProxyEnv::new().await;
+    let root_a = env.dir.path().join("lib-a");
+    let root_b = env.dir.path().join("lib-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let store = env.state.store();
+    let lib_a = store
+        .create_library(
+            MediaKind::Tv,
+            "A",
+            &[root_a.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    let lib_b = store
+        .create_library(
+            MediaKind::Tv,
+            "B",
+            &[root_b.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    env.install_with_refresh_grant(true).await;
+
+    let db = rusqlite::Connection::open(store.data_dir().join("library.db")).unwrap();
+    // 1. Explicit-library refresh fails on plugin_refresh_actions insert, then retries cleanly.
+    db.execute_batch("CREATE TRIGGER fail_exp BEFORE INSERT ON plugin_refresh_actions WHEN NEW.action_id='df-exp-retry' BEGIN SELECT RAISE(ABORT,'injected explicit failure'); END;").unwrap();
+    df_emit(
+        &env,
+        json!({"action_id":"df-exp-retry","kind":"library_refresh","library_id":lib_a.id.to_string()}),
+    )
+    .await;
+    assert!(
+        store
+            .get_action_receipt(PLUGIN_ID, "df-exp-retry")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .scan_operations_for_library(&lib_a.id)
+            .unwrap()
+            .is_empty()
+    );
+    db.execute_batch("DROP TRIGGER fail_exp").unwrap();
+    api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_action_receipt(PLUGIN_ID, "df-exp-retry")
+            .unwrap()
+            .map(|r| r.outcome),
+        Some(store::plugins::PluginActionOutcome::Applied)
+    );
+    assert_eq!(
+        store.scan_operations_for_library(&lib_a.id).unwrap().len(),
+        1
+    );
+
+    // 2. Multi-library refresh fails on second library scan insert: both roll back and retry once.
+    let lib_b_id = lib_b.id.to_string();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER fail_second_lib BEFORE INSERT ON scan_operations WHEN NEW.library_id='{lib_b_id}' BEGIN SELECT RAISE(ABORT,'injected second lib failure'); END;"
+    ))
+    .unwrap();
+    df_emit(
+        &env,
+        json!({"action_id":"df-multi-retry","kind":"library_refresh","paths":[root_a.join("ep1.strm"), root_b.join("ep2.strm")]}),
+    )
+    .await;
+    assert!(
+        store
+            .get_action_receipt(PLUGIN_ID, "df-multi-retry")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.scan_operations_for_library(&lib_a.id).unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .scan_operations_for_library(&lib_b.id)
+            .unwrap()
+            .is_empty()
+    );
+    db.execute_batch("DROP TRIGGER fail_second_lib").unwrap();
+    api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_action_receipt(PLUGIN_ID, "df-multi-retry")
+            .unwrap()
+            .map(|r| r.outcome),
+        Some(store::plugins::PluginActionOutcome::Applied)
+    );
+    assert_eq!(
+        store.scan_operations_for_library(&lib_a.id).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        store.scan_operations_for_library(&lib_b.id).unwrap().len(),
+        1
+    );
+    env.state.plugins().process_supervisor().stop_all().await;
+}
