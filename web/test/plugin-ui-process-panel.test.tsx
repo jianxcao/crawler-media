@@ -5,7 +5,7 @@ import test from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 
-import { PluginProcessPanel } from "../components/plugins/PluginProcessPanel";
+import { PluginProcessBanner, PluginProcessPanel } from "../components/plugins/PluginProcessPanel";
 
 const PLUGIN_ID = "cm.pan115";
 const PKG_SHA = "a".repeat(64);
@@ -138,4 +138,145 @@ test("PluginProcessPanel requires password reauth and hash confirmation before g
 
   fireEvent.click(view.getByRole("button", { name: "查看日志" }));
   await view.findByText(/1000 \[stdout\] ready/);
+});
+
+test("PluginProcessBanner stays hidden when trusted and ready, and exposes compact recovery/grant strips", async (t) => {
+  let state: "ready" | "stopped" = "ready";
+  let trusted = true;
+  let restartCalls = 0;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (url.endsWith(`/plugins/${PLUGIN_ID}/process/status`)) {
+      return okEnvelope({
+        status: {
+          plugin_id: PLUGIN_ID,
+          state,
+          pid: state === "ready" ? 1234 : null,
+          platform: "darwin-arm64",
+          socket_path: null,
+          restart_count: 0,
+          last_exit_code: null,
+          last_error: null,
+          active_jobs: 0,
+          started_at: null,
+        },
+        trust: {
+          platform: "darwin-arm64",
+          binary_path: "bin/pan115",
+          binary_sha256: BIN_SHA,
+          package_sha256: PKG_SHA,
+          trusted,
+          trust_revision: 1,
+        },
+      });
+    }
+    if (method === "POST" && url.endsWith(`/plugins/${PLUGIN_ID}/process/restart`)) {
+      restartCalls += 1;
+      state = "ready";
+      return okEnvelope({ restarted: true });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  };
+
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    cleanup();
+  });
+
+  // 1. Healthy & trusted -> banner renders nothing
+  const healthy = render(
+    <PluginProcessBanner pluginId={PLUGIN_ID} pluginEnabled onOpenAdvanced={() => {}} />,
+  );
+  await waitFor(() => {
+    assert.equal(healthy.container.textContent, "");
+  });
+  healthy.unmount();
+
+  // 2. Enabled but stopped -> compact recovery strip with 重新拉起 button
+  state = "stopped";
+  const down = render(
+    <PluginProcessBanner pluginId={PLUGIN_ID} pluginEnabled onOpenAdvanced={() => {}} />,
+  );
+  const recoverBtn = await down.findByRole("button", { name: "重新拉起" });
+  fireEvent.click(recoverBtn);
+  await waitFor(() => {
+    assert.equal(restartCalls, 1);
+    assert.equal(down.container.textContent, "");
+  });
+  down.unmount();
+
+  // 3. Untrusted -> compact grant strip
+  trusted = false;
+  const untrusted = render(
+    <PluginProcessBanner pluginId={PLUGIN_ID} pluginEnabled={false} onOpenAdvanced={() => {}} />,
+  );
+  await untrusted.findByRole("button", { name: "授予执行信任" });
+});
+
+test("PluginProcessPanel allows restarting a stopped enabled trusted process and refreshes on refreshKey", async (t) => {
+  let statusCalls = 0;
+  let state: "stopped" | "ready" = "stopped";
+  let restartCalls = 0;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (url.endsWith(`/plugins/${PLUGIN_ID}/process/status`)) {
+      statusCalls += 1;
+      return okEnvelope({
+        status: {
+          plugin_id: PLUGIN_ID,
+          state,
+          pid: state === "ready" ? 8888 : null,
+          platform: "darwin-arm64",
+          socket_path: null,
+          restart_count: 0,
+          last_exit_code: null,
+          last_error: null,
+          active_jobs: 0,
+          started_at: null,
+        },
+        trust: {
+          platform: "darwin-arm64",
+          binary_path: "bin/pan115",
+          binary_sha256: BIN_SHA,
+          package_sha256: PKG_SHA,
+          trusted: true,
+          trust_revision: 1,
+        },
+      });
+    }
+    if (method === "POST" && url.endsWith(`/plugins/${PLUGIN_ID}/process/restart`)) {
+      restartCalls += 1;
+      state = "ready";
+      return okEnvelope({ restarted: true });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  };
+
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    cleanup();
+  });
+
+  const view = render(
+    <PluginProcessPanel pluginId={PLUGIN_ID} pluginEnabled refreshKey="k1" />,
+  );
+  const btn = await view.findByRole("button", { name: "重新拉起" });
+  assert.equal((btn as HTMLButtonElement).disabled, false);
+  fireEvent.click(btn);
+  await waitFor(() => {
+    assert.equal(restartCalls, 1);
+    assert.ok(view.queryByRole("button", { name: "重启进程" }));
+  });
+
+  const before = statusCalls;
+  view.rerender(<PluginProcessPanel pluginId={PLUGIN_ID} pluginEnabled refreshKey="k2" />);
+  await waitFor(() => {
+    assert.ok(statusCalls > before);
+  });
 });

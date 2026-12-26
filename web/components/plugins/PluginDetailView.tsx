@@ -13,7 +13,7 @@ import {
   TrustGrantModal,
 } from "@/components/plugins/PluginDetailTabs";
 import { PluginMainPanel } from "@/components/plugins/PluginMainPanel";
-import { PluginProcessPanel } from "@/components/plugins/PluginProcessPanel";
+import { PluginProcessBanner, PluginProcessPanel } from "@/components/plugins/PluginProcessPanel";
 import { useRepositoryReview } from "@/components/plugins/useRepositoryReview";
 import { usePluginDetailActions } from "@/components/plugins/usePluginDetailActions";
 import {
@@ -373,10 +373,21 @@ function PluginDetailPane({ pluginId, preferredSurfaceId }: PluginDetailProps) {
     if (!state.detail) return null;
     if (section === "overview") {
       return (
-        <PluginOverviewSection
-          pluginId={pluginId} detail={state.detail} uiDesc={state.uiDesc} uiAuthExpired={state.uiAuthExpired}
-          busyAction={busyAction} onPrepareTrust={() => void actions.handlePrepareTrust()} onRevokeTrust={() => void actions.handleRevokeTrust()}
-        />
+        <div className="space-y-4">
+          <PluginOverviewSection
+            pluginId={pluginId} detail={state.detail} uiDesc={state.uiDesc} uiAuthExpired={state.uiAuthExpired}
+            busyAction={busyAction} onPrepareTrust={() => void actions.handlePrepareTrust()} onRevokeTrust={() => void actions.handleRevokeTrust()}
+          />
+          {state.detail.runtime === "process" && (
+            <PluginProcessPanel
+              pluginId={pluginId}
+              pluginEnabled={state.detail.enabled}
+              refreshKey={reloadKey}
+              writableDirSlots={state.detail.writable_dir_slots}
+              onChanged={() => void state.loadAll()}
+            />
+          )}
+        </div>
       );
     }
     if (section === "permissions") {
@@ -457,10 +468,15 @@ function PluginDetailPane({ pluginId, preferredSurfaceId }: PluginDetailProps) {
         )}
 
         {state.detail.runtime === "process" && (
-          <PluginProcessPanel
+          <PluginProcessBanner
             pluginId={pluginId}
-            writableDirSlots={state.detail.writable_dir_slots}
+            pluginEnabled={state.detail.enabled}
+            refreshKey={reloadKey}
             onChanged={() => void state.loadAll()}
+            onOpenAdvanced={() => {
+              setAdvancedTab("overview");
+              setAdvancedOpen(true);
+            }}
           />
         )}
 

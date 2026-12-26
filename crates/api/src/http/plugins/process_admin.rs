@@ -230,14 +230,30 @@ pub(super) async fn restart_process(
         }
         Err(_) => return crate::http::store_wait::busy_response(),
     }
-    let _ = state.plugins().process_supervisor().stop_plugin(&id).await;
-    match ensure_process_plugin_started(&state, &id).await {
-        Ok(()) => ok_json(
+    // Run stop + start + wait_ready in a detached task so a client disconnect
+    // or timeout mid-restart can never leave an enabled plugin stopped.
+    let restart_state = state.clone();
+    let restart_id = id.clone();
+    let task_res = tokio::spawn(async move {
+        let sup = restart_state.plugins().process_supervisor().clone();
+        let _ = sup.stop_plugin(&restart_id).await;
+        ensure_process_plugin_started(&restart_state, &restart_id).await?;
+        sup.wait_ready(&restart_id, std::time::Duration::from_secs(15))
+            .await
+    })
+    .await;
+    match task_res {
+        Ok(Ok(())) => ok_json(
             StatusCode::OK,
             &serde_json::json!({ "restarted": true, "plugin_id": id }),
         ),
-        Err(err) => crate::http::err(
+        Ok(Err(err)) => crate::http::err(
             StatusCode::CONFLICT,
+            "plugin.process_restart_failed",
+            &err.to_string(),
+        ),
+        Err(err) => crate::http::err(
+            StatusCode::INTERNAL_SERVER_ERROR,
             "plugin.process_restart_failed",
             &err.to_string(),
         ),

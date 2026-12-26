@@ -624,3 +624,80 @@ async fn revoke_process_trust_disables_and_blocks_restart_and_untrusted_disable_
         "restart after trust revocation must be blocked: {srs} {brs:?}"
     );
 }
+
+#[tokio::test]
+async fn restart_with_active_sse_action_loop_finishes_fast_and_stays_ready() {
+    let env = TestEnv::new().await;
+    let action_loop = api::plugins::process::action_consumer::spawn_action_loop(env.state.clone());
+
+    let (pkg, bin_sha, platform) = build_process_fixture_package();
+    let installed = env.install_fixture(&pkg).await;
+    let pkg_hash = installed["package_hash"]
+        .as_str()
+        .expect("pkg hash")
+        .to_string();
+
+    let tok = env.reauth("plugin-process-trust").await;
+    let (sg, bg) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process-trust/grant"),
+            "\"0\"",
+            "grant-sse-restart",
+            json!({
+                "expected_revision": 0,
+                "reauth_token": tok,
+                "package_sha256": pkg_hash,
+                "binary_sha256": bin_sha,
+            }),
+        )
+        .await;
+    assert_eq!(sg, StatusCode::OK, "{platform} {bg:?}");
+
+    let (_, det) = env.get_json(&format!("/api/v1/plugins/{PLUGIN_ID}")).await;
+    let rev = det["data"]["revision"].as_i64().expect("rev");
+    let (se, be) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/enable"),
+            &format!("\"{rev}\""),
+            "enable-sse-restart",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        (se, &be["data"]["state"]),
+        (StatusCode::ACCEPTED, &json!("succeeded")),
+        "{be:?}"
+    );
+
+    let sup = env.state.plugins().process_supervisor().clone();
+    sup.wait_ready(PLUGIN_ID, Duration::from_secs(10))
+        .await
+        .expect("initial ready");
+    let pid_before = sup.status(PLUGIN_ID).pid;
+    assert!(pid_before.is_some());
+
+    // Give spawn_action_loop time to open SSE /actions/stream over UDS.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let started = std::time::Instant::now();
+    let (sr, br) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process/restart"),
+            "\"0\"",
+            "restart-with-sse",
+            json!({}),
+        )
+        .await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(sr, StatusCode::OK, "{br:?}");
+    assert_eq!(sup.status(PLUGIN_ID).state, ProcessPluginState::Ready);
+    assert_ne!(sup.status(PLUGIN_ID).pid, pid_before);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "restart with active SSE watcher took too long ({elapsed:?}); expected immediate SSE disconnect instead of waiting for drain timeout"
+    );
+
+    action_loop.abort();
+    sup.stop_all().await;
+}

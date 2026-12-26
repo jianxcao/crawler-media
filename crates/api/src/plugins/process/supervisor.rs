@@ -31,6 +31,7 @@ struct ManagedProcess {
     stop: Arc<AtomicBool>,
     restart_notify: Arc<Notify>,
     ready_notify: Arc<Notify>,
+    state_notify: Arc<Notify>,
     status: Mutex<ProcessPluginStatusView>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -46,14 +47,27 @@ impl ManagedProcess {
     }
 }
 
-#[derive(Default)]
 pub struct ProcessSupervisor {
     entries: RwLock<HashMap<String, Arc<ManagedProcess>>>,
+    state_notify: Arc<Notify>,
+}
+
+impl Default for ProcessSupervisor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ProcessSupervisor {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_state_notify(Arc::new(Notify::new()))
+    }
+
+    pub fn with_state_notify(state_notify: Arc<Notify>) -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            state_notify,
+        }
     }
 
     pub fn status(&self, plugin_id: &str) -> ProcessPluginStatusView {
@@ -114,6 +128,7 @@ impl ProcessSupervisor {
             stop: Arc::new(AtomicBool::new(false)),
             restart_notify: Arc::new(Notify::new()),
             ready_notify: Arc::new(Notify::new()),
+            state_notify: Arc::clone(&self.state_notify),
             status: Mutex::new(initial_status),
             task: Mutex::new(None),
         });
@@ -163,6 +178,9 @@ impl ProcessSupervisor {
         managed.stop.store(true, Ordering::SeqCst);
         managed.restart_notify.notify_waiters();
         managed.ready_notify.notify_waiters();
+        // Wake action_consumer immediately so it aborts any open SSE UDS stream before SIGTERM waits.
+        self.state_notify.notify_waiters();
+        tokio::task::yield_now().await;
         let handle = managed.task.lock().take();
         if let Some(h) = handle {
             let _ = h.await;
@@ -434,6 +452,7 @@ async fn run_child_lifecycle(managed: &ManagedProcess, child: &mut Child) -> Opt
                         s.last_error = None;
                     });
                     managed.ready_notify.notify_waiters();
+                    managed.state_notify.notify_waiters();
                 } else if ready {
                     managed.set_status(|s| s.active_jobs = snap.active_jobs);
                 }

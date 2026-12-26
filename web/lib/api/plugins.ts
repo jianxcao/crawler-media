@@ -767,7 +767,7 @@ export function revokeProcessPluginTrust(pluginId: string, expectedRevision: num
 }
 
 export function restartProcessPlugin(pluginId: string): Promise<{ restarted: boolean }> {
-  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/process/restart`, {});
+  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/process/restart`, {}, { timeoutMs: 45_000 });
 }
 
 export function getProcessPluginLogs(pluginId: string, tail = 200): Promise<{ lines: string[] }> {

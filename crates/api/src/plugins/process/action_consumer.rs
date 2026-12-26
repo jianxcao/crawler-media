@@ -424,7 +424,22 @@ pub fn spawn_action_loop(state: ApiState) -> tokio::task::JoinHandle<()> {
         let notify = state.plugins().actions_notify().clone();
         let mut watchers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         loop {
-            watchers.retain(|_, handle| !handle.is_finished());
+            watchers.retain(|pid, handle| {
+                if handle.is_finished() {
+                    return false;
+                }
+                let still_ready = state.instance_writable()
+                    && state
+                        .plugins()
+                        .process_supervisor()
+                        .socket_path_if_ready(pid)
+                        .is_some();
+                if !still_ready {
+                    handle.abort();
+                    return false;
+                }
+                true
+            });
             if state.instance_writable() {
                 for pid in state.plugins().process_supervisor().running_plugin_ids() {
                     if let Some(sock) = state
