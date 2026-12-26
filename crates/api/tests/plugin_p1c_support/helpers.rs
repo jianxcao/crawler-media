@@ -13,6 +13,7 @@ pub async fn prepare_state_reset_ok(state: &ApiState, pid: &str) -> StateResetPr
             pid,
             PrepareStateResetInput {
                 security_scopes: vec![],
+                remove_private_data: false,
             },
         )
         .await

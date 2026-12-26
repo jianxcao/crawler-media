@@ -236,7 +236,9 @@ pub(super) async fn restart_process(
     let restart_id = id.clone();
     let task_res = tokio::spawn(async move {
         let sup = restart_state.plugins().process_supervisor().clone();
-        let _ = sup.stop_plugin(&restart_id).await;
+        let lock = sup.plugin_op_lock(&restart_id);
+        let _op_guard = lock.lock().await;
+        sup.stop_plugin(&restart_id).await?;
         ensure_process_plugin_started(&restart_state, &restart_id).await?;
         sup.wait_ready(&restart_id, std::time::Duration::from_secs(15))
             .await

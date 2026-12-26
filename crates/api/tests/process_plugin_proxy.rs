@@ -28,8 +28,11 @@ impl Fetcher for OfflineFetcher {
     }
 }
 
+#[path = "support/process_fixture.rs"]
+mod process_fixture;
+
 fn fixture_binary_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sdk/target/debug/process-fixture")
+    process_fixture::fixture_binary_path()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -237,6 +240,10 @@ impl ProxyEnv {
     }
 
     async fn install_grant_and_enable(&self) {
+        self.install_with_refresh_grant(false).await;
+    }
+
+    async fn install_with_refresh_grant(&self, refresh: bool) {
         let pkg = build_fixture_pkg();
         let (sr, br) = self
             .post_json(
@@ -295,7 +302,7 @@ impl ProxyEnv {
             .await;
         assert_eq!(sp, StatusCode::ACCEPTED, "{bp:?}");
         let p = &bp["data"]["result"];
-        let grants = json!([
+        let mut grants = json!([
             { "capability": "endpoints", "scope": "Global", "sensitive": false },
             { "capability": "endpoints:public", "scope": "Global", "sensitive": true },
             { "capability": "endpoints:external-redirect", "scope": "Global", "sensitive": true },
@@ -303,6 +310,11 @@ impl ProxyEnv {
             { "capability": "command:library.replace-with-strm", "scope": "Global", "sensitive": true },
             { "capability": "library:read", "scope": "Global", "sensitive": false },
         ]);
+        if refresh {
+            grants.as_array_mut().unwrap().push(json!({
+                "capability": "command:library.refresh", "scope": "Global", "sensitive": false
+            }));
+        }
         let (si, bi) = self
             .post_json(
                 "/api/v1/plugin-installations",
@@ -1327,4 +1339,318 @@ async fn path_based_library_refresh_matches_longest_root_and_targets_subdir() {
         .process_supervisor()
         .stop_plugin(PLUGIN_ID)
         .await;
+}
+
+#[tokio::test]
+async fn review_f462_receipt_must_commit_before_ack() {
+    use api::plugins::process::action_consumer::drain_pending_actions;
+    let env = ProxyEnv::new().await;
+    env.install_with_refresh_grant(true).await;
+    let store = env.state.store();
+    let db = rusqlite::Connection::open(store.data_dir().join("app.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_review_receipt BEFORE INSERT ON plugin_action_receipts
+        WHEN NEW.action_id='act-review-ack' BEGIN SELECT RAISE(ABORT,'receipt write failed'); END;",
+    )
+    .unwrap();
+    let (st, _, _) = env
+        .send_raw(
+            Request::post(format!(
+                "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+            ))
+            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"action_id":"act-review-ack","kind":"library_refresh",
+            "paths":["/tmp/not-a-library/clip.strm"]})
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await;
+    assert!(st.is_success());
+    let one = drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap();
+    assert!(
+        store
+            .get_action_receipt(PLUGIN_ID, "act-review-ack")
+            .unwrap()
+            .is_none()
+    );
+    db.execute_batch("DROP TRIGGER fail_review_receipt")
+        .unwrap();
+    let two = drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap();
+    let persisted = store
+        .get_action_receipt(PLUGIN_ID, "act-review-ack")
+        .unwrap();
+    let three = drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(
+        (one, two, persisted.map(|r| r.outcome), three),
+        (1, 1, Some(store::plugins::PluginActionOutcome::Applied), 0)
+    );
+}
+
+#[tokio::test]
+async fn review_f462_known_root_unavailable() {
+    use api::plugins::process::action_consumer::drain_pending_actions;
+    let env = ProxyEnv::new().await;
+    let root = env.dir.path().join("offline");
+    let show = root.join("Show");
+    std::fs::create_dir_all(&show).unwrap();
+    let lib = env
+        .state
+        .store()
+        .create_library(
+            MediaKind::Tv,
+            "Offline",
+            &[root.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    env.install_with_refresh_grant(true).await;
+    let other = env.dir.path().join("elsewhere");
+    std::fs::rename(&root, &other).unwrap();
+    let (st, _, _) = env
+        .send_raw(
+            Request::post(format!(
+                "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+            ))
+            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"kind":"library_refresh","action_id":"offline",
+            "paths":[show.join("Show.S01E01.strm")]})
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await;
+    assert!(st.is_success());
+    assert_eq!(
+        drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap(),
+        1
+    );
+    let store = env.state.store();
+    let early = store.get_action_receipt(PLUGIN_ID, "offline").unwrap();
+    let scans = store.scan_operations_for_library(&lib.id).unwrap();
+    std::fs::rename(&other, &root).unwrap();
+    let retried = drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap();
+    let after = store.scan_operations_for_library(&lib.id).unwrap();
+    let receipt = store.get_action_receipt(PLUGIN_ID, "offline").unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(
+        (early.is_none(), scans.len(), retried, after.len()),
+        (true, 0, 1, 1),
+        "early={early:?} final={receipt:?}"
+    );
+    assert_eq!(after[0].targets, vec![show]);
+    assert_eq!(
+        receipt.unwrap().outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+}
+
+#[tokio::test]
+async fn mixed_roots_wait_for_unavailable_target_and_explicit_never_widens() {
+    use api::plugins::process::action_consumer::drain_pending_actions;
+    let env = ProxyEnv::new().await;
+    let root_a = env.dir.path().join("root-a");
+    let root_b = env.dir.path().join("root-b");
+    let show_a = root_a.join("ShowA");
+    let show_b = root_b.join("ShowB");
+    std::fs::create_dir_all(&show_a).unwrap();
+    std::fs::create_dir_all(&show_b).unwrap();
+    let lib_a = env
+        .state
+        .store()
+        .create_library(
+            MediaKind::Tv,
+            "LibA",
+            &[root_a.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    let lib_b = env
+        .state
+        .store()
+        .create_library(
+            MediaKind::Tv,
+            "LibB",
+            &[root_b.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    env.install_with_refresh_grant(true).await;
+
+    let moved_b = env.dir.path().join("root-b-offline");
+    std::fs::rename(&root_b, &moved_b).unwrap();
+    let (st1, _, _) = env
+        .send_raw(
+            Request::post(format!(
+                "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+            ))
+            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "kind": "library_refresh",
+                    "action_id": "mixed-offline",
+                    "paths": [
+                        show_a.join("A.S01E01.strm"),
+                        show_b.join("B.S01E01.strm"),
+                        "/tmp/totally-unmatched/clip.strm"
+                    ]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await;
+    assert!(st1.is_success());
+    let (st2, _, _) = env
+        .send_raw(
+            Request::post(format!(
+                "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+            ))
+            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "kind": "library_refresh",
+                    "action_id": "explicit-offline",
+                    "library_id": lib_b.id,
+                    "relative_paths": ["ShowB/B.S01E01.strm"]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await;
+    assert!(st2.is_success());
+
+    assert_eq!(
+        drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap(),
+        2
+    );
+    let store = env.state.store();
+    assert!(
+        store
+            .get_action_receipt(PLUGIN_ID, "mixed-offline")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_action_receipt(PLUGIN_ID, "explicit-offline")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .scan_operations_for_library(&lib_b.id)
+            .unwrap()
+            .is_empty()
+    );
+
+    std::fs::rename(&moved_b, &root_b).unwrap();
+    assert_eq!(
+        drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .get_action_receipt(PLUGIN_ID, "mixed-offline")
+            .unwrap()
+            .unwrap()
+            .outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+    assert_eq!(
+        store
+            .get_action_receipt(PLUGIN_ID, "explicit-offline")
+            .unwrap()
+            .unwrap()
+            .outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+    assert_eq!(
+        store.scan_operations_for_library(&lib_a.id).unwrap().len(),
+        1
+    );
+    let scans_b = store.scan_operations_for_library(&lib_b.id).unwrap();
+    assert!(!scans_b.is_empty());
+    assert!(scans_b.iter().all(|s| s.targets == vec![show_b.clone()]));
+    env.state.plugins().process_supervisor().stop_all().await;
+}
+
+#[tokio::test]
+async fn receipt_busy_and_ack_loss_replay_saved_outcome() {
+    use api::plugins::process::action_consumer::drain_pending_actions;
+    let env = ProxyEnv::new().await;
+    env.install_with_refresh_grant(true).await;
+    let store = env.state.store();
+
+    let (st, _, _) = env
+        .send_raw(
+            Request::post(format!(
+                "/api/v1/plugins/{PLUGIN_ID}/endpoints/debug/enqueue-action"
+            ))
+            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "action_id": "act-replay-1",
+                    "kind": "library_refresh",
+                    "paths": ["/tmp/unmatched-replay/clip.strm"]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await;
+    assert!(st.is_success());
+
+    // Simulate App writer held while action runs so receipt write returns Busy.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker = store.clone();
+    let t = std::thread::spawn(move || {
+        blocker.app_write(|_| {
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            Ok(())
+        })
+    });
+    held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let one = drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap();
+    release_tx.send(()).unwrap();
+    t.join().unwrap().unwrap();
+    assert_eq!(one, 1);
+    assert!(
+        store
+            .get_action_receipt(PLUGIN_ID, "act-replay-1")
+            .unwrap()
+            .is_none()
+    );
+
+    // Now App writer is free: action must be replayed, persisted, and acked.
+    let two = drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap();
+    assert_eq!(two, 1);
+    assert_eq!(
+        store
+            .get_action_receipt(PLUGIN_ID, "act-replay-1")
+            .unwrap()
+            .unwrap()
+            .outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+    let three = drain_pending_actions(&env.state, PLUGIN_ID).await.unwrap();
+    assert_eq!(three, 0);
+    env.state.plugins().process_supervisor().stop_all().await;
 }

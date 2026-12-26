@@ -611,6 +611,10 @@ impl PluginService {
                 super::process::lifecycle::purge_process_plugin_data_dir(state, plugin_id).await
         {
             tracing::warn!(plugin_id, error = %err, "failed to purge process plugin data dir");
+            return Err(PluginServiceError::conflict(
+                "plugin.private_purge_failed",
+                format!("failed to purge process plugin data dir: {err}"),
+            ));
         }
         res
     }
@@ -700,7 +704,15 @@ async fn ensure_drained_for_uninstall(
                 .in_flight()
                 .close_dispatch(plugin_id, draining.generation);
         }
-        let _ = service.process_supervisor().stop_plugin(plugin_id).await;
+        let op_lock = service.process_supervisor().plugin_op_lock(plugin_id);
+        let _plugin_op_guard = op_lock.lock_owned().await;
+        service
+            .process_supervisor()
+            .stop_plugin(plugin_id)
+            .await
+            .map_err(|err| {
+                PluginServiceError::conflict("plugin.process_stop_failed", err.to_string())
+            })?;
         let s = state.clone();
         let drained = run_blocking(move || {
             let _guard = _op_guard;

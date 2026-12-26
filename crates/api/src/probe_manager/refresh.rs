@@ -218,10 +218,16 @@ impl ProbeManager {
                     }
                     // A still-valid existing batch is not dormant ordinary work.
                     // Look for it before paused supersession can replace its ID.
-                    if let Some(existing) = reusable_season_refresh_job(store, scope, &ledger_ids)
+                    match reusable_season_refresh_job(store, scope, &ledger_ids, reuse)
                         .map_err(RefreshPersistErr::Store)?
                     {
-                        return Err(RefreshPersistErr::AlreadyRunning(existing));
+                        SeasonRefreshReuse::Reuse(existing) => {
+                            return Err(RefreshPersistErr::AlreadyRunning(existing));
+                        }
+                        SeasonRefreshReuse::Conflict => {
+                            return Err(RefreshPersistErr::Conflict);
+                        }
+                        SeasonRefreshReuse::None => {}
                     }
                     let cancelled = if paused {
                         store
@@ -521,26 +527,41 @@ impl ProbeManager {
     }
 }
 
+enum SeasonRefreshReuse {
+    None,
+    Reuse(String),
+    Conflict,
+}
+
 fn reusable_season_refresh_job(
     store: &store::LibraryConnection<'_>,
     scope: &str,
     requested_ledgers: &[String],
-) -> Result<Option<String>, store::StoreError> {
+    reuse: bool,
+) -> Result<SeasonRefreshReuse, store::StoreError> {
     let Some(job) = store
         .active_probe_job_for_scope(scope)?
-        .filter(|job| job.kind == "marker_refresh" && job.total == requested_ledgers.len())
+        .filter(|job| job.kind == "marker_refresh")
     else {
-        return Ok(None);
+        return Ok(SeasonRefreshReuse::None);
     };
+    if job.total != requested_ledgers.len() {
+        return Ok(SeasonRefreshReuse::Conflict);
+    }
     let current_units = store.current_marker_refresh_units(&job.id)?;
     let requested: HashSet<_> = requested_ledgers.iter().map(String::as_str).collect();
     let matches = current_units.len() == requested_ledgers.len()
         && current_units.iter().all(|unit| {
             requested.contains(unit.ledger_id.as_str())
+                && (reuse || !unit.reuse_fingerprint_cache)
                 && (unit.can_satisfy_explicit_marker_request()
                     || (unit.is_explicit_marker_detection() && unit.status == "succeeded"))
         });
-    Ok(matches.then_some(job.id))
+    Ok(if matches {
+        SeasonRefreshReuse::Reuse(job.id)
+    } else {
+        SeasonRefreshReuse::Conflict
+    })
 }
 
 struct ItemRefreshBatch {

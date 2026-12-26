@@ -51,7 +51,23 @@ async fn main() {
         .route("/play/stream", get(play_stream))
         .with_state(state)
         .merge(hub_router);
-    serve(&env.listen, router).await.expect("serve fixture");
+    let gate_file = std::env::var_os("CM_FIXTURE_SHUTDOWN_GATE_FILE");
+    let signal_file = std::env::var_os("CM_FIXTURE_SHUTDOWN_ENTERED_FILE");
+    let serve_fut = serve(&env.listen, router);
+    if gate_file.is_none() && signal_file.is_none() {
+        serve_fut.await.expect("serve fixture");
+        return;
+    }
+    serve_fut.await.expect("serve fixture");
+    if let Some(entered) = signal_file {
+        let _ = std::fs::write(entered, b"entered");
+    }
+    if let Some(gate) = gate_file {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::path::Path::new(&gate).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 }
 
 async fn debug_roots(State(state): State<FixtureState>) -> Response {

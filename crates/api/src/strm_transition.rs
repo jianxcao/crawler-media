@@ -3,12 +3,13 @@
 //! Disk IO (observing the local file, atomically writing `<stem>.strm`, and
 //! unlinking the old local file when idle) runs strictly outside database locks.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use domain::{FileVersion, LedgerId, LibraryId};
 use store::library_write::{DeferredLocalDeletion, WriteScope};
-use uuid::Uuid;
+
+mod staged_file;
+use staged_file::{StagedStrm, publish_exclusive, rollback_if_owned};
 
 use crate::http::file_delete::transfer_claim;
 use crate::http::store_wait::{store_read, store_write};
@@ -89,21 +90,14 @@ fn map_store_error(error: store::StoreError) -> ReplaceWithStrmError {
 }
 
 #[derive(Clone, Debug)]
-struct LocalFileIdentity {
+pub(crate) struct LocalFileIdentity {
     size_bytes: u64,
     device: u64,
     inode: u64,
     mtime_ns: i64,
 }
 
-fn capture_local_identity(path: &Path) -> Result<LocalFileIdentity, ReplaceWithStrmError> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| ReplaceWithStrmError::NotFound(format!("local file missing: {e}")))?;
-    if !meta.is_file() {
-        return Err(ReplaceWithStrmError::Conflict(
-            "source path is not a regular file".into(),
-        ));
-    }
+pub(super) fn file_identity_from_meta(meta: &std::fs::Metadata) -> LocalFileIdentity {
     #[cfg(unix)]
     let (device, inode, mtime_ns) = {
         use std::os::unix::fs::MetadataExt;
@@ -117,103 +111,88 @@ fn capture_local_identity(path: &Path) -> Result<LocalFileIdentity, ReplaceWithS
     };
     #[cfg(not(unix))]
     let (device, inode, mtime_ns) = (0, 0, 0);
-    Ok(LocalFileIdentity {
+    LocalFileIdentity {
         size_bytes: meta.len(),
         device,
         inode,
         mtime_ns,
-    })
+    }
 }
 
-fn write_strm_atomic(strm_path: &Path, strm_url: &str) -> Result<(), ReplaceWithStrmError> {
-    if strm_path.exists() {
-        return Err(ReplaceWithStrmError::Conflict(format!(
-            "destination {} already exists on disk",
-            strm_path.display()
-        )));
+fn verified_local_source(
+    path: &Path,
+    expected: &FileVersion,
+    expected_size: Option<u64>,
+) -> Result<LocalFileIdentity, ReplaceWithStrmError> {
+    let lmeta = std::fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ReplaceWithStrmError::NotFound(format!("local file missing: {e}"))
+        } else {
+            ReplaceWithStrmError::Io(format!("stat local file failed: {e}"))
+        }
+    })?;
+    if !lmeta.is_file() {
+        return Err(ReplaceWithStrmError::Conflict(
+            "source path is not a regular file".into(),
+        ));
     }
-    let parent = strm_path
-        .parent()
-        .ok_or_else(|| ReplaceWithStrmError::Invalid("strm_path missing parent dir".into()))?;
-    let stem = strm_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("media");
-    let tmp_path = parent.join(format!(".{stem}.strm.{}.tmp", Uuid::new_v4().simple()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(strm_url.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp_path, strm_path)?;
-        Ok(())
-    })();
-    if let Err(error) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(ReplaceWithStrmError::Io(format!(
-            "failed writing {}: {error}",
-            strm_path.display()
-        )));
+    let path_id = file_identity_from_meta(&lmeta);
+    let file = std::fs::File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ReplaceWithStrmError::NotFound(format!("local file missing: {e}"))
+        } else {
+            ReplaceWithStrmError::Io(format!("open local file failed: {e}"))
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ReplaceWithStrmError::Io(format!("fstat local file failed: {e}")))?;
+    if !meta.is_file() {
+        return Err(ReplaceWithStrmError::Conflict(
+            "source path is not a regular file".into(),
+        ));
     }
-    Ok(())
-}
-
-fn remove_verified_local(path: &Path, expected: &LocalFileIdentity) -> Result<bool, String> {
-    let current = match capture_local_identity(path) {
-        Ok(id) => id,
-        Err(ReplaceWithStrmError::NotFound(_)) => return Ok(true),
-        Err(error) => return Err(error.to_string()),
-    };
-    if current.size_bytes != expected.size_bytes
-        || current.device != expected.device
-        || current.inode != expected.inode
-        || current.mtime_ns != expected.mtime_ns
+    let fd_id = file_identity_from_meta(&meta);
+    if fd_id.device != path_id.device || fd_id.inode != path_id.inode {
+        return Err(ReplaceWithStrmError::Conflict(
+            "local source changed during verification".into(),
+        ));
+    }
+    let observed = library::observe_open_source(path, &file, &meta)
+        .map_err(|e| ReplaceWithStrmError::Io(format!("observe local source failed: {e}")))?;
+    if observed.source_version != expected.source_version
+        || expected_size.is_some_and(|size| size != meta.len())
     {
-        tracing::warn!(path = %path.display(), "本地文件身份在转换后发生变化，跳过删除以保护新文件");
-        return Ok(false);
+        return Err(ReplaceWithStrmError::Conflict(
+            "local source changed".into(),
+        ));
     }
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.to_string()),
-    }
+    Ok(fd_id)
 }
 
 fn prepare_disk_strm(
+    store: &store::Store,
     old_path: &Path,
     strm_path: &Path,
     strm_url: &str,
+    expected_version: &FileVersion,
     expected_size_bytes: Option<u64>,
     claim_keys: &[String],
-) -> Result<(LocalFileIdentity, library::SourceObservation), ReplaceWithStrmError> {
+) -> Result<(LocalFileIdentity, StagedStrm), ReplaceWithStrmError> {
     let mut keys = claim_keys.to_vec();
     keys.sort();
     keys.dedup();
     let _guards: Vec<_> = keys.iter().map(|k| transfer_claim(k).lock()).collect();
 
-    let local_id = capture_local_identity(old_path)?;
-    if let Some(expected) = expected_size_bytes
-        && local_id.size_bytes != expected
-    {
-        return Err(ReplaceWithStrmError::Conflict(format!(
-            "expected_size_bytes mismatch: expected {expected}, got {}",
-            local_id.size_bytes
-        )));
+    let local_id = verified_local_source(old_path, expected_version, expected_size_bytes)?;
+    let staged = publish_exclusive(strm_path, strm_url)?;
+    // Re-check local source wasn't swapped right before we published; if it was, roll back cleanly.
+    if let Err(err) = verified_local_source(old_path, expected_version, expected_size_bytes) {
+        drop(_guards);
+        let _ = rollback_if_owned(store, &staged);
+        return Err(err);
     }
-    write_strm_atomic(strm_path, strm_url)?;
-    let obs = match library::observe_source(strm_path) {
-        Ok(obs) => obs,
-        Err(error) => {
-            let _ = std::fs::remove_file(strm_path);
-            return Err(ReplaceWithStrmError::Io(format!(
-                "failed observing {}: {error}",
-                strm_path.display()
-            )));
-        }
-    };
-    Ok((local_id, obs))
+    Ok((local_id, staged))
 }
 
 pub async fn replace_with_strm(
@@ -232,11 +211,12 @@ pub async fn replace_with_strm(
 
     let old_path = lookup.file.path.clone();
     let strm_path = old_path.with_extension("strm");
-    let (local_id, strm_obs) = stage_strm_on_disk(
+    let (local_id, staged) = stage_strm_on_disk(
         state,
         &old_path,
         &strm_path,
         &req.strm_url,
+        &lookup.file.version,
         req.expected_size_bytes,
     )
     .await?;
@@ -247,28 +227,35 @@ pub async fn replace_with_strm(
         device: local_id.device,
         inode: local_id.inode,
         mtime_ns: local_id.mtime_ns,
+        require_target: staged.identity.clone(),
     };
     let result = commit_strm_transition(
         state,
         &req,
         &lookup,
         &strm_path,
-        &strm_obs,
-        req.delete_local.then(|| defer_target.clone()),
+        &staged,
+        req.delete_local.then_some(defer_target),
     )
     .await?;
 
     rewrite_subscribe_facts_best_effort(state, lookup.file.media_id, &old_path, &strm_path).await;
     if req.delete_local && !result.deferred_local_deletion {
-        remove_or_defer_local_file(
-            state,
-            req.library_id,
-            result.file_id,
-            &old_path,
-            &local_id,
-            defer_target,
-        )
+        let store_for_del = state.store.clone();
+        let old_str = old_path.to_string_lossy().into_owned();
+        let del_res = tokio::task::spawn_blocking(move || {
+            crate::http::file_delete::retry_queued_deletions_for(&store_for_del, &old_str)
+        })
         .await;
+        match del_res {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(path = %old_path.display(), %error, "STRM 转换后即时执行待删意图未完成，留待后台重试");
+            }
+            Err(error) => {
+                tracing::warn!(path = %old_path.display(), %error, "STRM 转换后待删任务被中断，留待后台重试");
+            }
+        }
     }
 
     Ok(ReplaceWithStrmOutcome::Applied {
@@ -320,20 +307,25 @@ async fn stage_strm_on_disk(
     old_path: &Path,
     strm_path: &Path,
     strm_url: &str,
+    expected_version: &FileVersion,
     expected_size: Option<u64>,
-) -> Result<(LocalFileIdentity, library::SourceObservation), ReplaceWithStrmError> {
+) -> Result<(LocalFileIdentity, StagedStrm), ReplaceWithStrmError> {
     let claim_keys = vec![
         state.store.recorded_path_key(&old_path.to_string_lossy()),
         state.store.recorded_path_key(&strm_path.to_string_lossy()),
     ];
+    let store = state.store.clone();
     let old_for_prep = old_path.to_path_buf();
     let strm_for_prep = strm_path.to_path_buf();
     let url_for_prep = strm_url.to_string();
+    let ver_for_prep = expected_version.clone();
     tokio::task::spawn_blocking(move || {
         prepare_disk_strm(
+            &store,
             &old_for_prep,
             &strm_for_prep,
             &url_for_prep,
+            &ver_for_prep,
             expected_size,
             &claim_keys,
         )
@@ -347,7 +339,7 @@ async fn commit_strm_transition(
     req: &ReplaceWithStrmRequest,
     lookup: &store::library_write::StrmTransitionLookup,
     strm_path: &Path,
-    strm_obs: &library::SourceObservation,
+    staged: &StagedStrm,
     defer_for_db: Option<DeferredLocalDeletion>,
 ) -> Result<store::library_write::StrmTransitionResult, ReplaceWithStrmError> {
     let scope = WriteScope {
@@ -357,7 +349,7 @@ async fn commit_strm_transition(
     let expected_ver = lookup.file.version.clone();
     let file_id = lookup.file.file_id;
     let strm_for_db = strm_path.to_path_buf();
-    let obs_for_db = strm_obs.clone();
+    let obs_for_db = staged.observation.clone();
     let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
     match store_write(state, move |store| {
         store.transition_file_to_strm(
@@ -374,13 +366,17 @@ async fn commit_strm_transition(
     {
         Ok(Ok(res)) => Ok(res),
         Ok(Err(err)) => {
-            let rm_path = strm_path.to_path_buf();
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(rm_path)).await;
+            let store_rb = state.store.clone();
+            let staged_rb = staged.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || rollback_if_owned(&store_rb, &staged_rb)).await;
             Err(map_store_error(err))
         }
         Err(err) => {
-            let rm_path = strm_path.to_path_buf();
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(rm_path)).await;
+            let store_rb = state.store.clone();
+            let staged_rb = staged.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || rollback_if_owned(&store_rb, &staged_rb)).await;
             Err(ReplaceWithStrmError::Busy(format!(
                 "store write unavailable ({})",
                 err.status()
@@ -409,30 +405,6 @@ async fn rewrite_subscribe_facts_best_effort(
         Err(err) => {
             tracing::warn!(%media_id, status = %err.status(), "STRM 转换后 subscribe_facts 写入繁忙");
         }
-    }
-}
-
-async fn remove_or_defer_local_file(
-    state: &ApiState,
-    lib_id: LibraryId,
-    file_id: LedgerId,
-    old_path: &Path,
-    local_id: &LocalFileIdentity,
-    fallback_target: DeferredLocalDeletion,
-) {
-    let old_for_rm = old_path.to_path_buf();
-    let id_for_rm = local_id.clone();
-    let rm_res =
-        tokio::task::spawn_blocking(move || remove_verified_local(&old_for_rm, &id_for_rm))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
-    if let Err(error) = rm_res {
-        tracing::warn!(path = %old_path.display(), %error, "STRM 转换后删除本地文件失败，转入延迟清理队列");
-        let _ = store_write(state, move |store| {
-            store.enqueue_deferred_strm_local_deletion(lib_id, file_id, &fallback_target)
-        })
-        .await;
     }
 }
 

@@ -99,24 +99,28 @@ fn stale_bound_event(
     binding: &IssuedBinding,
     media_id: MediaId,
     unit: UnitKey,
-) -> Result<bool, StoreError> {
+) -> Result<(bool, Option<(i64, String)>), StoreError> {
     if !binding_matches(binding, event, media_id, unit) {
         tracing::debug!(
             session_id = %event.session_id,
             generation = event.generation,
             "playback event does not match its issued binding"
         );
-        return Ok(true);
+        return Ok((true, None));
     }
-    if !source_still_current(tx, event)? {
+    let (current, strm_target) = source_still_current(tx, event)?;
+    if !current {
         tracing::debug!(
             session_id = %event.session_id,
             file_id = %event.source_id.file_id,
             "playback event for a replaced source ignored"
         );
-        return Ok(true);
+        return Ok((true, None));
     }
-    Ok(!library_still_readable(tx, store, event, binding)?)
+    if !library_still_readable(tx, store, event, binding)? {
+        return Ok((true, None));
+    }
+    Ok((false, strm_target))
 }
 
 /// Close the issued session of an admin-ended device without writing any unit fact.
@@ -202,10 +206,13 @@ fn binding_matches(
 
 /// The issued physical source must still be the published, present generation that covers the
 /// event's unit. A replacement scan that bumped the revision makes the old event stale.
+/// Returns `(true, Some((strm_target_rev, strm_target_src)))` when allowed via an exact
+/// active local playback session bound to the in-place `.strm` transition, `(true, None)`
+/// when the source matches exactly, or `(false, None)` when stale.
 fn source_still_current(
     tx: &rusqlite::Connection,
     event: &BoundPlaybackEvent,
-) -> Result<bool, StoreError> {
+) -> Result<(bool, Option<(i64, String)>), StoreError> {
     let file: Option<(String, i64, String, String, String, String)> = tx
         .query_row(
             "SELECT library_id, file_revision, source_version, presence_state, publication_state,
@@ -225,23 +232,38 @@ fn source_still_current(
         )
         .optional()?;
     let Some((_, revision, source_version, presence, publication, _media)) = file else {
-        return Ok(false);
+        return Ok((false, None));
     };
     if presence != "present" || publication != "published" {
-        return Ok(false);
+        return Ok((false, None));
     }
-    let version_ok =
+    let strm_target =
         if revision == event.source_id.revision && source_version == event.source_version {
-            true
+            None
         } else {
-            // In-place local-file -> `.strm` transition preserves the logical stream and file_id.
-            !event.source_version.starts_with("strm:")
-                && source_version.starts_with("strm:")
-                && revision > event.source_id.revision
+            let Some(strm_binding) = super::strm_session::active_strm_local_binding_in_tx(
+                tx,
+                event.user_id,
+                &event.device_id,
+                &event.session_id,
+            )?
+            else {
+                return Ok((false, None));
+            };
+            if strm_binding.generation != event.generation
+                || strm_binding.file_id != event.source_id.file_id.to_string()
+                || strm_binding.file_revision != event.source_id.revision
+                || strm_binding.source_version != event.source_version
+                || strm_binding.strm_target_revision != revision
+                || strm_binding.strm_target_source_version != source_version
+            {
+                return Ok((false, None));
+            }
+            Some((
+                strm_binding.strm_target_revision,
+                strm_binding.strm_target_source_version,
+            ))
         };
-    if !version_ok {
-        return Ok(false);
-    }
     let (media_id, unit) = playback_unit(&event.item);
     let covers: i64 = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM library_file_units
@@ -254,7 +276,10 @@ fn source_still_current(
         ],
         |r| r.get(0),
     )?;
-    Ok(covers != 0)
+    if covers == 0 {
+        return Ok((false, None));
+    }
+    Ok((true, strm_target))
 }
 
 /// The Library recorded at issuance must still be `ready`, at the same config revision, and
@@ -324,6 +349,7 @@ fn library_still_readable(
 ///
 /// Progress events never bump `play_count`: only a real terminal stop is a play. The clock is
 /// `now_ms`, and a seek (a position jump beyond the elapsed time) never counts as watch time.
+#[allow(clippy::too_many_arguments)]
 fn write_unit_facts(
     store: &crate::LibraryConnection<'_>,
     tx: &rusqlite::Connection,
@@ -333,24 +359,12 @@ fn write_unit_facts(
     position_ms: i64,
     duration: Option<i64>,
     now_ms: i64,
+    strm_target_version: Option<&(i64, String)>,
 ) -> Result<(), StoreError> {
     let tracks_version = store.file_tracks_version(event.source_id.file_id)?;
-    let current_ver: Option<(i64, String)> = tx
-        .query_row(
-            "SELECT file_revision, source_version FROM library_files WHERE file_id = ?1",
-            params![event.source_id.file_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (resume_revision, resume_source_version) = match current_ver {
-        Some((rev, src))
-            if !event.source_version.starts_with("strm:")
-                && src.starts_with("strm:")
-                && rev > event.source_id.revision =>
-        {
-            (rev, src)
-        }
-        _ => (event.source_id.revision, event.source_version.clone()),
+    let (resume_revision, resume_source_version) = match strm_target_version {
+        Some((rev, src)) => (*rev, src.clone()),
+        None => (event.source_id.revision, event.source_version.clone()),
     };
     // One duration decides both the stored package and completion (C06).
     let reached_played = UnitState::playback_completed(position_ms, duration);

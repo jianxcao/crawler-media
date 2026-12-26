@@ -58,42 +58,70 @@ pub(crate) struct EnqueueFileDeletion<'a> {
 }
 
 /// Enqueue an exact-path deletion inside an existing Library write transaction
-/// for a local file whose ledger row has just transitioned to `.strm` while a
-/// local playback session is still active. `file_id` stays `NULL` because the
-/// row now points at `.strm`.
-#[allow(clippy::too_many_arguments)]
+/// for a local file whose ledger row has just transitioned to `.strm`.
+/// `file_id` stays `NULL` because the row now points at `.strm`.
 pub(crate) fn enqueue_deferred_strm_local_deletion_in_tx(
     tx: &rusqlite::Connection,
-    path: &std::path::Path,
     library_id: domain::LibraryId,
     wait_for_playback_file_id: domain::LedgerId,
-    size_bytes: u64,
-    device: u64,
-    inode: u64,
-    mtime_ns: i64,
+    target: &crate::library_write::DeferredLocalDeletion,
 ) -> Result<(), StoreError> {
-    let path_str = path.to_string_lossy();
-    tx.execute(
+    let path_str = target.path.to_string_lossy();
+    let lib_str = library_id.to_string();
+    let wait_str = wait_for_playback_file_id.to_string();
+    let req = &target.require_target;
+    let inserted = tx.execute(
         "INSERT INTO pending_file_deletions (
             path, path_key, deletion_id, reason, scope,
             file_id, library_id,
             file_size, file_device, file_inode, file_mtime_ns,
+            require_target_path, require_target_size, require_target_device,
+            require_target_inode, require_target_mtime_ns,
             wait_for_playback_file_id
          )
          VALUES (?1, norm_path_key(?1), ?2, 'strm_transition_local_copy', 'exact_path',
-                 NULL, ?3, ?4, ?5, ?6, ?7, ?8)
+                 NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT DO NOTHING",
         params![
             path_str,
             uuid::Uuid::new_v4().to_string(),
-            library_id.to_string(),
-            size_bytes as i64,
-            device as i64,
-            inode as i64,
-            mtime_ns,
-            wait_for_playback_file_id.to_string(),
+            lib_str,
+            target.size_bytes as i64,
+            target.device as i64,
+            target.inode as i64,
+            target.mtime_ns,
+            req.path,
+            req.size_bytes as i64,
+            req.device as i64,
+            req.inode as i64,
+            req.mtime_ns,
+            wait_str,
         ],
     )?;
+    if inserted == 0 {
+        let sql = format!(
+            "SELECT {QUEUED_DELETION_COLS} FROM pending_file_deletions
+             WHERE path_key = norm_path_key(?1)"
+        );
+        let existing = tx
+            .query_row(&sql, params![path_str], read_queued_deletion)
+            .optional()?;
+        let equivalent = existing.is_some_and(|e| {
+            e.file_id.is_none()
+                && e.library_id.as_deref() == Some(lib_str.as_str())
+                && e.wait_for_playback_file_id.as_deref() == Some(wait_str.as_str())
+                && e.file_size == Some(target.size_bytes)
+                && e.file_device == Some(target.device)
+                && e.file_inode == Some(target.inode)
+                && e.file_mtime_ns == Some(target.mtime_ns)
+                && e.require_target.as_ref() == Some(req)
+        });
+        if !equivalent {
+            return Err(StoreError::Protected(
+                "conflicting pending deletion for local source".into(),
+            ));
+        }
+    }
     Ok(())
 }
 

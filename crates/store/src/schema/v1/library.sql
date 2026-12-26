@@ -354,7 +354,15 @@ CREATE TABLE playback_sessions (
  started_at INTEGER NOT NULL, last_report_at INTEGER NOT NULL, file_id TEXT NOT NULL, file_revision INTEGER NOT NULL CHECK(file_revision>0),
  source_version TEXT NOT NULL, library_id TEXT NOT NULL, config_revision INTEGER NOT NULL CHECK(config_revision>=0), timeline_mode TEXT NOT NULL CHECK(timeline_mode='full_file'),
  tracks_version INTEGER, play_session_id TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>=0),
- last_report_at_ms INTEGER NOT NULL DEFAULT 0, last_event_sequence INTEGER, PRIMARY KEY(user_id,device_id)
+ last_report_at_ms INTEGER NOT NULL DEFAULT 0, last_event_sequence INTEGER,
+ strm_local_path TEXT,
+ strm_target_revision INTEGER CHECK(strm_target_revision IS NULL OR strm_target_revision>0),
+ strm_target_source_version TEXT,
+ CHECK(
+  (strm_local_path IS NULL AND strm_target_revision IS NULL AND strm_target_source_version IS NULL)
+  OR (strm_local_path IS NOT NULL AND strm_target_revision IS NOT NULL AND strm_target_source_version IS NOT NULL)
+ ),
+ PRIMARY KEY(user_id,device_id)
 );
 CREATE INDEX playback_sessions_media ON playback_sessions(media_id);
 -- Historic Playback facts survive file cleanup; orphan Media cleanup removes

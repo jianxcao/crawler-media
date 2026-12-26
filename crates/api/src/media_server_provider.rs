@@ -30,6 +30,7 @@ struct ServerReadSnapshot {
 mod item_metadata;
 mod person_images;
 mod playback;
+pub(crate) use stream_binding::verify_local_file_version as verify_local_file_version_pub;
 mod stream_binding;
 mod subtitle;
 mod sync_operations;

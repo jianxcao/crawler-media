@@ -41,6 +41,7 @@ pub struct InstanceLease {
     owner: String,
     /// H-1: set by the heartbeat when another instance took the lease over.
     lost: AtomicBool,
+    lost_notify: Arc<tokio::sync::Notify>,
 }
 
 impl InstanceLease {
@@ -48,8 +49,13 @@ impl InstanceLease {
         self.lost.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn lost_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.lost_notify)
+    }
+
     fn mark_lost(&self) {
         self.lost.store(true, Ordering::SeqCst);
+        self.lost_notify.notify_waiters();
     }
 }
 
@@ -135,6 +141,7 @@ pub fn acquire(store: &Arc<Store>) -> std::io::Result<Option<Arc<InstanceLease>>
         heartbeat,
         owner,
         lost: AtomicBool::new(false),
+        lost_notify: Arc::new(tokio::sync::Notify::new()),
     });
     spawn_heartbeat(Arc::downgrade(&lease));
     Ok(Some(lease))

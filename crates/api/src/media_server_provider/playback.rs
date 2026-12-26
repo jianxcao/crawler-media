@@ -99,8 +99,35 @@ pub(super) fn report_event(
         None
     };
     let source = identity.media_source_id.as_ref().or(bound_source.as_ref());
-    let Some(target) = resolve_target(provider, user_id, id, source)? else {
-        return Ok(());
+    let target = match resolve_target(provider, user_id, id, source)? {
+        Some(target) => target,
+        None => {
+            let Some(session_id) = identity.play_session_id.as_deref() else {
+                return Ok(());
+            };
+            if provider.is_device_revoked_sync(user_id, &client.device_id)? {
+                return Ok(());
+            }
+            let Some(entry) = provider.resolve_active_strm_local_entry(
+                user_id,
+                &client.device_id,
+                session_id,
+                id,
+                source,
+            )?
+            else {
+                return Ok(());
+            };
+            let duration_ms = entry.file.duration_ms.filter(|d| *d > 0);
+            PlaybackTarget {
+                media: entry.media,
+                ledger_id: entry.file.file_id.to_string(),
+                season: entry.unit.0,
+                episode: entry.unit.1,
+                file: entry.file,
+                duration_ms,
+            }
+        }
     };
     let now_ms = provider.state.playback_clock.now_ms();
     let committed = provider.bounded_write_store(|store| {

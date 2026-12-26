@@ -28,8 +28,11 @@ impl Fetcher for OfflineFetcher {
     }
 }
 
+#[path = "support/process_fixture.rs"]
+mod process_fixture;
+
 fn fixture_binary_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sdk/target/debug/process-fixture")
+    process_fixture::fixture_binary_path()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -630,6 +633,38 @@ async fn restart_with_active_sse_action_loop_finishes_fast_and_stays_ready() {
     let env = TestEnv::new().await;
     let action_loop = api::plugins::process::action_consumer::spawn_action_loop(env.state.clone());
 
+    enable_for_review(&env).await;
+    let sup = env.state.plugins().process_supervisor().clone();
+    let pid_before = sup.status(PLUGIN_ID).pid;
+    assert!(pid_before.is_some());
+
+    // Give spawn_action_loop time to open SSE /actions/stream over UDS.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let started = std::time::Instant::now();
+    let (sr, br) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/process/restart"),
+            "\"0\"",
+            "restart-with-sse",
+            json!({}),
+        )
+        .await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(sr, StatusCode::OK, "{br:?}");
+    assert_eq!(sup.status(PLUGIN_ID).state, ProcessPluginState::Ready);
+    assert_ne!(sup.status(PLUGIN_ID).pid, pid_before);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "restart with active SSE watcher took too long ({elapsed:?}); expected immediate SSE disconnect instead of waiting for drain timeout"
+    );
+
+    action_loop.abort();
+    sup.stop_all().await;
+}
+
+async fn enable_for_review(env: &TestEnv) {
     let (pkg, bin_sha, platform) = build_process_fixture_package();
     let installed = env.install_fixture(&pkg).await;
     let pkg_hash = installed["package_hash"]
@@ -673,31 +708,294 @@ async fn restart_with_active_sse_action_loop_finishes_fast_and_stays_ready() {
     sup.wait_ready(PLUGIN_ID, Duration::from_secs(10))
         .await
         .expect("initial ready");
-    let pid_before = sup.status(PLUGIN_ID).pid;
-    assert!(pid_before.is_some());
+}
 
-    // Give spawn_action_loop time to open SSE /actions/stream over UDS.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+async fn ready_for_review() -> TestEnv {
+    let env = TestEnv::new().await;
+    enable_for_review(&env).await;
+    env
+}
 
-    let started = std::time::Instant::now();
-    let (sr, br) = env
+#[tokio::test]
+async fn review_f462_scoped_reset_preserves_private_dir() {
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package();
+    let installed = env.install_fixture(&pkg).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let data_dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let file = data_dir.join("state.db");
+    std::fs::write(&file, b"unrelated private state").unwrap();
+    let id = domain::SiteId::new();
+    env.state
+        .store()
+        .insert_site(&domain::Site {
+            id,
+            name: "Reset Site".into(),
+            url: "https://example.invalid/".into(),
+            profile_id: "demo".into(),
+            cookie: None,
+            api_key: None,
+            rss_url: None,
+            proxy: None,
+            rate_limit_per_minute: Some(12),
+            cdp_url: None,
+            downloader_id: None,
+            enabled: true,
+            maintenance_via: domain::MaintenanceVia::Http,
+            browser_search: false,
+            timezone: "UTC".into(),
+        })
+        .unwrap();
+    let scopes = json!([{"site_id":id}]);
+    let path = format!("/api/v1/plugins/{PLUGIN_ID}/state/reset");
+    let (st, prep) = env
         .post_json(
-            &format!("/api/v1/plugins/{PLUGIN_ID}/process/restart"),
+            &format!("{path}/prepare"),
             "\"0\"",
-            "restart-with-sse",
-            json!({}),
+            "scope-review-prep",
+            json!({"security_scopes": scopes}),
         )
         .await;
-    let elapsed = started.elapsed();
-
-    assert_eq!(sr, StatusCode::OK, "{br:?}");
-    assert_eq!(sup.status(PLUGIN_ID).state, ProcessPluginState::Ready);
-    assert_ne!(sup.status(PLUGIN_ID).pid, pid_before);
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "restart with active SSE watcher took too long ({elapsed:?}); expected immediate SSE disconnect instead of waiting for drain timeout"
+    assert_eq!(st, StatusCode::OK, "{prep}");
+    assert_eq!(prep["data"]["kv_entries"], 0, "{prep}");
+    assert_eq!(prep["data"]["blob_entries"], 0, "{prep}");
+    let tok = env.reauth("plugin:state-reset").await;
+    let (status, body) = env.post_json(&path, &format!("\"{rev}\""), "scope-review-exec", json!({
+        "security_scopes": scopes, "consent_token":prep["data"]["consent_token"],"reauth_token":tok
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["state"], "succeeded", "{body}");
+    assert_eq!(
+        std::fs::read(&file).ok(),
+        Some(b"unrelated private state".to_vec()),
+        "file still exists={}",
+        file.exists()
     );
+}
 
-    action_loop.abort();
+#[tokio::test]
+async fn review_f462_concurrent_stop_waits_for_socket_close() {
+    let env = ready_for_review().await;
+    let owner = env.state.plugins().process_supervisor().clone();
+    let socket = compute_socket_path(env.state.store().data_dir(), PLUGIN_ID);
+    assert!(socket.exists());
+    let (first, second) = tokio::join!(biased;
+        owner.stop_plugin(PLUGIN_ID),
+        async {
+            let result = owner.stop_plugin(PLUGIN_ID).await;
+            let still_accepts_connections = std::os::unix::net::UnixStream::connect(&socket).is_ok();
+            (result.is_ok(), still_accepts_connections)
+        },
+    );
+    first.unwrap();
+    assert!(!socket.exists());
+    assert_ne!(
+        second,
+        (true, true),
+        "a successful stop must wait until the previous process exits"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_f462_lease_loss_stops_ready_plugin() {
+    let env = ready_for_review().await;
+    let store = env.state.store();
+    let sup = env.state.plugins().process_supervisor().clone();
+    let handle = api::job_loop::spawn_job_loop_with(
+        env.state.clone(),
+        Duration::from_millis(100),
+        api::job_loop::unix_now,
+    );
+    assert!(!handle.is_read_only());
+    let socket = compute_socket_path(store.data_dir(), PLUGIN_ID);
+    assert!(socket.exists());
+    let now = api::job_loop::unix_now();
+    assert_eq!(
+        store
+            .try_acquire_instance_lock("next", now + 120, 60)
+            .unwrap(),
+        None
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !handle.is_read_only() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while socket.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let after = (
+        sup.status(PLUGIN_ID).state,
+        std::os::unix::net::UnixStream::connect(&socket).is_ok(),
+    );
     sup.stop_all().await;
+    handle.shutdown().await.unwrap();
+    sup.stop_all().await;
+    assert_eq!(after, (ProcessPluginState::Stopped, false));
+}
+
+#[tokio::test]
+async fn site_reset_leaves_other_scopes_and_config_and_checks_consent() {
+    let env = TestEnv::new().await;
+    let (pkg, _, _) = build_process_fixture_package();
+    let installed = env.install_fixture(&pkg).await;
+    let rev = installed["revision"].as_i64().unwrap();
+    let data_dir = plugin_data_dir(env.state.store().data_dir(), PLUGIN_ID);
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let private_file = data_dir.join("private.db");
+    std::fs::write(&private_file, b"keep-private").unwrap();
+
+    let mk_site = |name: &str| {
+        let id = domain::SiteId::new();
+        env.state
+            .store()
+            .insert_site(&domain::Site {
+                id,
+                name: name.into(),
+                url: "https://example.invalid/".into(),
+                profile_id: "demo".into(),
+                cookie: None,
+                api_key: None,
+                rss_url: None,
+                proxy: None,
+                rate_limit_per_minute: Some(12),
+                cdp_url: None,
+                downloader_id: None,
+                enabled: true,
+                maintenance_via: domain::MaintenanceVia::Http,
+                browser_search: false,
+                timezone: "UTC".into(),
+            })
+            .unwrap();
+        id
+    };
+    let site_a = mk_site("Site A");
+    let site_b = mk_site("Site B");
+    let obs_a = env.state.store().observe_site(site_a).unwrap().unwrap();
+    let obs_b = env.state.store().observe_site(site_b).unwrap().unwrap();
+    let scope_a = store::plugins::PluginSecurityScope::for_site(&obs_a);
+    let scope_b = store::plugins::PluginSecurityScope::for_site(&obs_b);
+    let key_a = format!(
+        r#"{{"Site":{{"id":"{}","epoch":"{}"}}}}"#,
+        site_a,
+        obs_a.credential_epoch().storage_key()
+    );
+    let key_b = format!(
+        r#"{{"Site":{{"id":"{}","epoch":"{}"}}}}"#,
+        site_b,
+        obs_b.credential_epoch().storage_key()
+    );
+    {
+        let conn = rusqlite::Connection::open(env.state.store().data_dir().join("app.db")).unwrap();
+        conn.execute(
+            "INSERT INTO plugin_kv (plugin_id, security_scope, key, revision, value) VALUES (?1, ?2, 'k1', 1, ?3)",
+            rusqlite::params![PLUGIN_ID, key_a, b"va".as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO plugin_kv (plugin_id, security_scope, key, revision, value) VALUES (?1, ?2, 'k1', 1, ?3)",
+            rusqlite::params![PLUGIN_ID, key_b, b"vb".as_slice()],
+        )
+        .unwrap();
+    }
+
+    let path = format!("/api/v1/plugins/{PLUGIN_ID}/state/reset");
+    // Scoped reset with remove_private_data=true must be rejected at prepare.
+    let (bad_st, bad_body) = env
+        .post_json(
+            &format!("{path}/prepare"),
+            "\"0\"",
+            "scoped-bad-purge",
+            json!({"security_scopes": [{"site_id": site_a}], "remove_private_data": true}),
+        )
+        .await;
+    assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{bad_body}");
+
+    // Prepare without remove_private_data, then try executing with remove_private_data=true -> consent mismatch.
+    let (prep_st, prep) = env
+        .post_json(
+            &format!("{path}/prepare"),
+            "\"0\"",
+            "full-prep-no-purge",
+            json!({"security_scopes": [], "remove_private_data": false}),
+        )
+        .await;
+    assert_eq!(prep_st, StatusCode::OK, "{prep}");
+    let tok = env.reauth("plugin:state-reset").await;
+    let (esc_st, esc_body) = env
+        .post_json(
+            &path,
+            &format!("\"{rev}\""),
+            "full-exec-escalate",
+            json!({
+                "security_scopes": [],
+                "remove_private_data": true,
+                "consent_token": prep["data"]["consent_token"],
+                "reauth_token": tok,
+            }),
+        )
+        .await;
+    assert_eq!(esc_st, StatusCode::CONFLICT, "{esc_body}");
+    assert!(private_file.exists());
+
+    // Scoped reset for site A clears only A and preserves B and private dir.
+    let (pa_st, pa) = env
+        .post_json(
+            &format!("{path}/prepare"),
+            "\"0\"",
+            "site-a-prep",
+            json!({"security_scopes": [{"site_id": site_a}]}),
+        )
+        .await;
+    assert_eq!(pa_st, StatusCode::OK, "{pa}");
+    assert_eq!(pa["data"]["kv_entries"], 1, "{pa}");
+    let tok2 = env.reauth("plugin:state-reset").await;
+    let (ea_st, ea) = env
+        .post_json(
+            &path,
+            &format!("\"{rev}\""),
+            "site-a-exec",
+            json!({
+                "security_scopes": [{"site_id": site_a}],
+                "consent_token": pa["data"]["consent_token"],
+                "reauth_token": tok2,
+            }),
+        )
+        .await;
+    assert_eq!(ea_st, StatusCode::ACCEPTED, "{ea}");
+    assert_eq!(std::fs::read(&private_file).unwrap(), b"keep-private");
+    let after_a = env
+        .state
+        .store()
+        .preview_plugin_state_reset(PLUGIN_ID, Some(&[scope_a]))
+        .unwrap();
+    let after_b = env
+        .state
+        .store()
+        .preview_plugin_state_reset(PLUGIN_ID, Some(&[scope_b]))
+        .unwrap();
+    assert_eq!(after_a.kv_entries, 0);
+    assert_eq!(after_b.kv_entries, 1);
+}
+
+#[tokio::test]
+async fn cancelled_stop_waiter_does_not_strand_reaper() {
+    let env = ready_for_review().await;
+    let owner = env.state.plugins().process_supervisor().clone();
+    let socket = compute_socket_path(env.state.store().data_dir(), PLUGIN_ID);
+    assert!(socket.exists());
+
+    let owner1 = owner.clone();
+    let first = tokio::spawn(async move { owner1.stop_plugin(PLUGIN_ID).await });
+    // Cancel the first waiter immediately; the detached reaper must still complete.
+    first.abort();
+    let _ = first.await;
+
+    owner.stop_plugin(PLUGIN_ID).await.unwrap();
+    assert!(!socket.exists());
+    assert_eq!(owner.status(PLUGIN_ID).state, ProcessPluginState::Stopped);
 }

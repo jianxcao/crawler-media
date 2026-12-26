@@ -135,6 +135,20 @@ fn queued_path_was_reused(
         return Ok(DeletionReuseCheck::Reused);
     }
     if let Some(target) = &entry.require_target {
+        if entry.companion_file_id.is_none()
+            && let Some(wait_fid) = entry.wait_for_playback_file_id.as_deref()
+        {
+            let fid = wait_fid.parse::<domain::LedgerId>()?;
+            let ledger_ok = store.file_coverage_by_id(fid)?.is_some_and(|row| {
+                row.file.presence == domain::FilePresence::Present
+                    && row.file.publication == domain::FilePublication::Published
+                    && store.recorded_path_key(&row.file.path.to_string_lossy())
+                        == store.recorded_path_key(&target.path)
+            });
+            if !ledger_ok {
+                return Ok(DeletionReuseCheck::Reused);
+            }
+        }
         return check_required_target(target);
     }
     Ok(DeletionReuseCheck::StillValid)
@@ -258,8 +272,13 @@ fn process_queued_deletion(
             return Ok(None);
         }
         Ok(DeletionReuseCheck::RequiredTargetVanished) => {
-            tracing::warn!(path = %path, "去重附属文件的目标副本已消失，放弃删除并恢复引用");
-            store.abandon_file_deletion_restoring_sidecar(entry)?;
+            if entry.companion_file_id.is_some() {
+                tracing::warn!(path = %path, "去重附属文件的目标副本已消失，放弃删除并恢复引用");
+                store.abandon_file_deletion_restoring_sidecar(entry)?;
+            } else {
+                tracing::warn!(path = %path, "替代 STRM 目标文件已消失，放弃删除并保留原本地文件");
+                store.abandon_file_deletion(entry)?;
+            }
             return Ok(None);
         }
         Ok(DeletionReuseCheck::StillValid) => {}

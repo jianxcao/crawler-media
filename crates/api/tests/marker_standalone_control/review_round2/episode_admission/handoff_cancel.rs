@@ -621,3 +621,199 @@ async fn round26_season_retry_multi_episode_and_cross_library_controls() {
     assert_eq!(season_cancel_status, StatusCode::CONFLICT);
     state.probe.shutdown_workers().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_f462_season_recapture_during_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("tv-review");
+    std::fs::create_dir_all(&root).unwrap();
+    let name = "SeasonRetry.S01E01.mkv";
+    let env = state_with_gated_tracks(dir.path(), root.join(name));
+    let state = env.state.clone();
+    let app = api::router(state.clone());
+    let (lib_id, media_id) = seed_tv_library_and_show(&state.store(), &root, "Season Retry", false);
+    insert_file_in_root(
+        &state.store(),
+        &root,
+        name,
+        media_id,
+        UnitKey::new(1, 1),
+        false,
+    );
+    state.probe.try_start_workers();
+    let url = format!("/api/v1/libraries/{lib_id}/items/{media_id}/markers/detect");
+    let reuse = json!({"season":1, "mode":"reuse_valid"});
+    let (st1, det1) = post_json(&app, &url, reuse.clone()).await;
+    assert_eq!(st1, StatusCode::OK, "{det1}");
+    let job = det1["job"]["id"].as_str().unwrap();
+    env.entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (st2, det2) = post_json(&app, &url, reuse).await;
+    let res = tower::ServiceExt::oneshot(
+        app,
+        super::super::super::common::request(
+            "POST",
+            &url,
+            Some("management-secret"),
+            json!({"season":1,"mode":"recapture"}),
+        ),
+    )
+    .await
+    .unwrap();
+    let status = res.status();
+    let body = super::super::super::common::json_body(res).await;
+    env.release.store(true, Ordering::Release);
+    let _ = wait_job_terminal(&state.store(), job).await;
+    state.probe.shutdown_workers().await.unwrap();
+    state.probe.shutdown_workers().await.unwrap();
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(det2["already_running"], true);
+    assert_eq!(det2["job"]["id"], job);
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "reuse job={job} forced result={body}"
+    );
+    assert_eq!(body["error"]["code"], "markers.conflict");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn season_policy_reuse_matrix() {
+    let cases = [
+        ("reuse_valid", "reuse_valid", StatusCode::OK, true),
+        ("reuse_valid", "recapture", StatusCode::CONFLICT, false),
+        ("recapture", "recapture", StatusCode::OK, true),
+        ("recapture", "reuse_valid", StatusCode::OK, true),
+    ];
+    for (first_mode, second_mode, expected_status, expect_same_job) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tv-matrix");
+        std::fs::create_dir_all(&root).unwrap();
+        let name = format!("Matrix_{first_mode}_{second_mode}.S01E01.mkv");
+        let env = state_with_gated_tracks(dir.path(), root.join(&name));
+        let state = env.state.clone();
+        let app = api::router(state.clone());
+        let (lib_id, media_id) =
+            seed_tv_library_and_show(&state.store(), &root, "Season Matrix", false);
+        insert_file_in_root(
+            &state.store(),
+            &root,
+            &name,
+            media_id,
+            UnitKey::new(1, 1),
+            false,
+        );
+        state.probe.try_start_workers();
+        let url = format!("/api/v1/libraries/{lib_id}/items/{media_id}/markers/detect");
+        let (st1, det1) = post_json(&app, &url, json!({"season": 1, "mode": first_mode})).await;
+        assert_eq!(st1, StatusCode::OK, "{first_mode}->{second_mode}: {det1}");
+        let job_id = det1["job"]["id"].as_str().unwrap().to_string();
+        env.entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let res2 = tower::ServiceExt::oneshot(
+            app.clone(),
+            super::super::super::common::request(
+                "POST",
+                &url,
+                Some("management-secret"),
+                json!({"season": 1, "mode": second_mode}),
+            ),
+        )
+        .await
+        .unwrap();
+        let st2 = res2.status();
+        let raw2 = super::super::super::common::json_body(res2).await;
+        assert_eq!(st2, expected_status, "{first_mode}->{second_mode}: {raw2}");
+        if expect_same_job {
+            let det2 = &raw2["data"];
+            assert_eq!(det2["already_running"], true);
+            assert_eq!(det2["job"]["id"], job_id);
+        } else {
+            assert_eq!(raw2["error"]["code"], "markers.conflict");
+        }
+        let active_jobs = state
+            .store()
+            .active_probe_jobs_by_kind("marker_refresh")
+            .unwrap()
+            .into_iter()
+            .filter(|(j, _)| j.media_id == media_id.to_string())
+            .count();
+        assert_eq!(active_jobs, 1, "{first_mode}->{second_mode}");
+
+        env.release.store(true, Ordering::Release);
+        let term = wait_job_terminal(&state.store(), &job_id).await;
+        assert_eq!(term.status, "succeeded", "{first_mode}->{second_mode}");
+        state.probe.shutdown_workers().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn season_partial_or_paused_does_not_drop_recapture() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("tv-partial");
+    std::fs::create_dir_all(&root).unwrap();
+    let ep1 = "Partial.S01E01.mkv";
+    let ep2 = "Partial.S01E02.mkv";
+    let env = state_with_gated_tracks(dir.path(), root.join(ep2));
+    let state = env.state.clone();
+    let app = api::router(state.clone());
+    let (lib_id, media_id) =
+        seed_tv_library_and_show(&state.store(), &root, "Season Partial", false);
+    insert_file_in_root(
+        &state.store(),
+        &root,
+        ep1,
+        media_id,
+        UnitKey::new(1, 1),
+        false,
+    );
+    insert_file_in_root(
+        &state.store(),
+        &root,
+        ep2,
+        media_id,
+        UnitKey::new(1, 2),
+        false,
+    );
+    state.probe.try_start_workers();
+    let url = format!("/api/v1/libraries/{lib_id}/items/{media_id}/markers/detect");
+
+    let (st1, det1) = post_json(&app, &url, json!({"season": 1, "mode": "reuse_valid"})).await;
+    assert_eq!(st1, StatusCode::OK, "{det1}");
+    let job1 = det1["job"]["id"].as_str().unwrap().to_string();
+    env.entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Pause metadata queue while ep2 is in flight so a conflicting recapture must
+    // NOT supersede or drop the active explicit batch.
+    state.probe.pause_background();
+
+    let conflict_res = tower::ServiceExt::oneshot(
+        app.clone(),
+        super::super::super::common::request(
+            "POST",
+            &url,
+            Some("management-secret"),
+            json!({"season": 1, "mode": "recapture"}),
+        ),
+    )
+    .await
+    .unwrap();
+    let st_conflict = conflict_res.status();
+    let body_conflict = super::super::super::common::json_body(conflict_res).await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT, "{body_conflict}");
+    assert_eq!(body_conflict["error"]["code"], "markers.conflict");
+
+    // Resume and let original batch finish completely.
+    state.probe.resume_background();
+    env.release.store(true, Ordering::Release);
+    let term1 = wait_job_terminal(&state.store(), &job1).await;
+    assert_eq!(term1.status, "succeeded");
+
+    // Now a fresh recapture creates a brand new job ID.
+    let (st_next, det_next) =
+        post_json(&app, &url, json!({"season": 1, "mode": "recapture"})).await;
+    assert_eq!(st_next, StatusCode::OK, "{det_next}");
+    let job2 = det_next["job"]["id"].as_str().unwrap().to_string();
+    assert_ne!(job1, job2);
+    let _ = wait_job_terminal(&state.store(), &job2).await;
+    state.probe.shutdown_workers().await.unwrap();
+}

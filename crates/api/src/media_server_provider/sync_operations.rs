@@ -1,5 +1,7 @@
 //! Synchronous protocol stages run in the bounded HTTP blocking budget.
+use super::stream_binding::verify_local_file_version;
 use super::*;
+
 impl ApiServerProvider {
     pub(super) fn bounded_write_store<T>(
         &self,
@@ -187,8 +189,32 @@ impl ApiServerProvider {
         let entry = self.bounded_reader(&[store::Db::Library, store::Db::App], |store| {
             items::resolve_entry_with_source(store, Some(user_id), id, preferred_source)
         })?;
-        let Some(entry) = entry else {
-            return Ok(None);
+        let entry = match entry {
+            Some(entry) => entry,
+            None => {
+                let (Some(session_id), Some(device_id)) = (play_session_id, device_id) else {
+                    return Ok(None);
+                };
+                if self.is_device_revoked_sync(user_id, device_id)? {
+                    return Ok(None);
+                }
+                let Some(entry) = self.resolve_active_strm_local_entry(
+                    user_id,
+                    device_id,
+                    session_id,
+                    id,
+                    preferred_source,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if !verify_local_file_version(&entry.file.path, &entry.file.version.source_version)
+                {
+                    tracing::warn!(%user_id, item_id = %id, "STRM 转换期间原本地文件身份已变更，拒绝旧会话取流");
+                    return Ok(None);
+                }
+                entry
+            }
         };
 
         // Resolve an explicit source through the requested typed item's playable entries.

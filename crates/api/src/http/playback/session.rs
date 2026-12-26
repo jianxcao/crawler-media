@@ -359,7 +359,7 @@ fn session_source_path(
     user_id: domain::UserId,
     device_id: &str,
     play_session_id: &str,
-) -> Result<(std::path::PathBuf, bool), StatusCode> {
+) -> Result<(std::path::PathBuf, bool, Option<String>), StatusCode> {
     let binding = match store.play_session_binding(user_id, device_id, play_session_id) {
         Ok(Some(b))
             if matches!(
@@ -375,37 +375,62 @@ fn session_source_path(
     let Some(file_id_str) = binding.file_id.as_deref() else {
         return Err(StatusCode::NOT_FOUND);
     };
-    let (path, is_strm) = {
+    let (path, is_strm, expected_local_version) = {
         let Ok(file_id) = file_id_str.parse::<domain::LedgerId>() else {
             return Err(StatusCode::NOT_FOUND);
         };
-        let Some(file) = store.visible_file(user_id, file_id).ok().flatten() else {
-            return Err(StatusCode::NOT_FOUND);
-        };
-        let library_id = file.library_id.to_string();
-        if binding.media_id != file.media_id
-            || binding.file_revision != Some(file.version.revision)
-            || binding.source_version.as_deref() != Some(file.version.source_version.as_str())
-            || binding.library_id.as_deref() != Some(library_id.as_str())
-            || store.library_config_revision(&library_id).ok() != Some(binding.config_revision)
-            || !store
-                .get_file_units(file_id)
-                .ok()
-                .is_some_and(|units| units.contains(&binding.unit))
-            || store.is_device_revoked(user_id, device_id).unwrap_or(true)
-            || !store.library_accepts_work(&library_id).unwrap_or(false)
-        {
+        if store.is_device_revoked(user_id, device_id).unwrap_or(true) {
             return Err(StatusCode::NOT_FOUND);
         }
-        let is_strm = file
-            .path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
-        (file.path, is_strm)
+        let normal_file = store.visible_file(user_id, file_id).ok().flatten();
+        let normal_ok = normal_file.as_ref().is_some_and(|file| {
+            let library_id = file.library_id.to_string();
+            binding.media_id == file.media_id
+                && binding.file_revision == Some(file.version.revision)
+                && binding.source_version.as_deref() == Some(file.version.source_version.as_str())
+                && binding.library_id.as_deref() == Some(library_id.as_str())
+                && store.library_config_revision(&library_id).ok() == Some(binding.config_revision)
+                && store
+                    .get_file_units(file_id)
+                    .ok()
+                    .is_some_and(|units| units.contains(&binding.unit))
+                && store.library_accepts_work(&library_id).unwrap_or(false)
+        });
+        if normal_ok {
+            let file = normal_file.unwrap();
+            let is_strm = file
+                .path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
+            (file.path, is_strm, None)
+        } else {
+            let Some(strm_local) = store
+                .active_strm_local_source(user_id, device_id, play_session_id)
+                .ok()
+                .flatten()
+            else {
+                return Err(StatusCode::NOT_FOUND);
+            };
+            let library_id = strm_local.library_id.to_string();
+            if binding.state != crate::store::PlaySessionIdState::Active
+                || binding.media_id != strm_local.media_id
+                || binding.file_revision != Some(strm_local.version.revision)
+                || binding.source_version.as_deref()
+                    != Some(strm_local.version.source_version.as_str())
+                || binding.library_id.as_deref() != Some(library_id.as_str())
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            (
+                strm_local.path,
+                false,
+                Some(strm_local.version.source_version),
+            )
+        }
     };
 
-    Ok((path, is_strm))
+    Ok((path, is_strm, expected_local_version))
 }
 
 async fn strm_redirect_url(path: std::path::PathBuf) -> Result<Option<String>, StatusCode> {
@@ -423,7 +448,7 @@ pub(crate) async fn session_stream(
 ) -> Result<Response, StatusCode> {
     // Review L2: binding validation is a Store read on the streaming hot path.
     let device_id = query.device_id.clone();
-    let (path, is_strm) = match store_read(
+    let (path, is_strm, expected_local_version) = match store_read(
         &state,
         &[store::Db::Library, store::Db::App],
         move |store| session_source_path(store, user_id, &device_id, &play_session_id),
@@ -446,6 +471,21 @@ pub(crate) async fn session_stream(
             )
                 .into_response());
         } else {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
+
+    if let Some(expected_version) = expected_local_version {
+        let verify_path = path.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            crate::media_server_provider::verify_local_file_version_pub(
+                &verify_path,
+                &expected_version,
+            )
+        })
+        .await
+        .unwrap_or(false);
+        if !ok {
             return Err(StatusCode::NOT_FOUND);
         }
     }

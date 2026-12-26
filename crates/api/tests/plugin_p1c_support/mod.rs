@@ -550,6 +550,7 @@ pub async fn exec_state_reset_req(
             ExecuteStateResetInput {
                 actor_user_id: admin_id(),
                 security_scopes: vec![],
+                remove_private_data: false,
                 consent_token,
                 reauth_token,
                 expected_revision,

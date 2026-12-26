@@ -162,6 +162,10 @@ impl PluginService {
                 super::process::lifecycle::purge_process_plugin_data_dir(state, plugin_id).await
         {
             tracing::warn!(plugin_id, error = %err, "failed to purge process plugin data dir after reset upgrade");
+            return Err(PluginServiceError::conflict(
+                "plugin.private_purge_failed",
+                format!("failed to purge process plugin data dir: {err}"),
+            ));
         }
         res
     }

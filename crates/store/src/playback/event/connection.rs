@@ -14,7 +14,8 @@ impl crate::LibraryConnection<'_> {
         let Some(binding) = read_binding(&tx, event)? else {
             return Ok(EventOutcome::IgnoredStale);
         };
-        if stale_bound_event(self, &tx, event, &binding, media_id, unit)? {
+        let (stale, strm_target) = stale_bound_event(self, &tx, event, &binding, media_id, unit)?;
+        if stale {
             return Ok(EventOutcome::IgnoredStale);
         }
         // The caller may have classified this event before a newer event acquired the
@@ -74,6 +75,7 @@ impl crate::LibraryConnection<'_> {
                 position_ms,
                 duration,
                 now_ms,
+                strm_target.as_ref(),
             )?;
             if event.event_type == PlaybackEventType::Stopped {
                 bump_play_count_for_completed_stop(

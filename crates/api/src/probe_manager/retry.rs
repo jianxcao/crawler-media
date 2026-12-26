@@ -499,7 +499,46 @@ impl ProbeManager {
         if let Some(target) = stage.retry_target.as_ref()
             && target.sampling_mode == "adaptive"
         {
-            match super::policy::target_window_covered(&self.store, row, need, key.stage, target) {
+            let effective_target = match super::analysis::reconcile_plan_for_duration(
+                &self.store,
+                row,
+                &target.sampling_plan_json,
+                need.media_duration_ms,
+            ) {
+                Ok(reconciled) if reconciled.changed => {
+                    let encoded = match serde_json::to_string(&reconciled.plan) {
+                        Ok(json) => json,
+                        Err(error) => {
+                            tracing::warn!(%error, ledger_id = %key.ledger_id, "序列化校正后重试计划失败，保留失败阶段");
+                            return DueStageDecision::Skip;
+                        }
+                    };
+                    match super::analysis::reconciled_retry_target(
+                        target,
+                        key.stage,
+                        &reconciled.plan,
+                        &encoded,
+                    ) {
+                        Some(next) => next,
+                        None => return DueStageDecision::Proceed,
+                    }
+                }
+                Ok(_) => target.clone(),
+                Err(store::StoreError::Json(_) | store::StoreError::Invalid(_)) => {
+                    return DueStageDecision::Proceed;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, ledger_id = %key.ledger_id, "校正待重试窗口失败，保留失败阶段");
+                    return DueStageDecision::Skip;
+                }
+            };
+            match super::policy::target_window_covered(
+                &self.store,
+                row,
+                need,
+                key.stage,
+                &effective_target,
+            ) {
                 Ok(true) => return DueStageDecision::Covered,
                 Ok(false) => {}
                 Err(error) => {

@@ -201,6 +201,12 @@ async fn lease_loop(
         if !loop_writable.swap(true, std::sync::atomic::Ordering::SeqCst) {
             tracing::info!("已获取实例锁，恢复后台任务");
         }
+        if let Some(active_lease) = lease.as_ref() {
+            state
+                .plugins()
+                .process_supervisor()
+                .attach_lease_owner(Arc::downgrade(active_lease));
+        }
         let startup_state = state.clone();
         if let Some(Err(error)) = off_executor("ensure_writable_runtime_started", move || {
             startup_state.ensure_writable_runtime_started()
@@ -211,7 +217,15 @@ async fn lease_loop(
         }
         crate::root_reassign_work::notify(&state);
         recover_startup_work(&state).await;
-        match owner_round(&state, &loop_control, &mut lease, &clock, interval).await {
+        crate::plugins::process::lifecycle::start_enabled_process_plugins_on_startup(&state).await;
+        let round_end = owner_round(&state, &loop_control, &mut lease, &clock, interval).await;
+        // Always revoke plugin ownership and wait for child reaping BEFORE releasing the lease.
+        state
+            .plugins()
+            .process_supervisor()
+            .revoke_owner_and_stop_all()
+            .await;
+        match round_end {
             RoundEnd::Stop => return,
             RoundEnd::Reacquire => {
                 loop_writable.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -369,7 +383,17 @@ async fn owner_round(
             );
         });
         loop_control.track_worker(worker_handle);
-        tokio::time::sleep(interval).await;
+        let lost_notify = lease.as_ref().map(|l| l.lost_notify());
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {},
+            _ = async {
+                if let Some(n) = lost_notify.as_ref() {
+                    n.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {},
+        }
     }
 }
 

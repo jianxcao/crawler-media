@@ -194,6 +194,8 @@ pub(super) struct RollbackRequest {
 pub(super) struct PrepareStateResetRequest {
     #[serde(default)]
     pub security_scopes: Vec<HttpSecurityScope>,
+    #[serde(default)]
+    pub remove_private_data: bool,
 }
 
 #[derive(Deserialize)]
@@ -201,6 +203,8 @@ pub(super) struct PrepareStateResetRequest {
 pub(super) struct ExecuteStateResetRequest {
     #[serde(default)]
     pub security_scopes: Vec<HttpSecurityScope>,
+    #[serde(default)]
+    pub remove_private_data: bool,
     pub consent_token: String,
     pub reauth_token: String,
 }

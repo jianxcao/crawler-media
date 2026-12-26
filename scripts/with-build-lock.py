@@ -118,6 +118,100 @@ def run_command(cmd, env):
     return rc
 
 
+def repo_root():
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def needs_process_fixture(command):
+    if len(command) < 2 or os.path.basename(command[0]) != "cargo":
+        return False
+    cargo_args = command[: command.index("--")] if "--" in command else list(command)
+    is_cargo_test = cargo_args[1] == "test"
+    is_cargo_nextest_run = (
+        len(cargo_args) >= 3 and cargo_args[1] == "nextest" and cargo_args[2] == "run"
+    )
+    if not (is_cargo_test or is_cargo_nextest_run):
+        return False
+    start_idx = 3 if is_cargo_nextest_run else 2
+    packages = []
+    tests = []
+    has_workspace = False
+    only_non_integration = False
+    skip_next = False
+    i = start_idx
+    while i < len(cargo_args):
+        arg = cargo_args[i]
+        if skip_next:
+            skip_next = False
+            i += 1
+            continue
+        if arg in ("--no-run", "--doc"):
+            return False
+        if arg in ("--lib", "--bins", "--examples", "--benches"):
+            only_non_integration = True
+        elif arg == "--tests":
+            only_non_integration = False
+        elif arg in ("--workspace", "--all"):
+            has_workspace = True
+        elif arg in ("-p", "--package") and i + 1 < len(cargo_args):
+            packages.append(cargo_args[i + 1])
+            i += 1
+        elif arg.startswith("--package="):
+            packages.append(arg.split("=", 1)[1])
+        elif arg == "--test" and i + 1 < len(cargo_args):
+            tests.append(cargo_args[i + 1])
+            i += 1
+        elif arg.startswith("--test="):
+            tests.append(arg.split("=", 1)[1])
+        elif arg == "--manifest-path" and i + 1 < len(cargo_args):
+            manifest = os.path.normpath(cargo_args[i + 1])
+            i += 1
+            if manifest.endswith(os.path.join("sdk", "Cargo.toml")):
+                return False
+            if os.path.isabs(manifest):
+                expected = os.path.normpath(os.path.join(repo_root(), "Cargo.toml"))
+                if manifest != expected:
+                    return False
+        elif arg.startswith("--manifest-path="):
+            manifest = os.path.normpath(arg.split("=", 1)[1])
+            if manifest.endswith(os.path.join("sdk", "Cargo.toml")):
+                return False
+            if os.path.isabs(manifest):
+                expected = os.path.normpath(os.path.join(repo_root(), "Cargo.toml"))
+                if manifest != expected:
+                    return False
+        elif arg in (
+            "-j",
+            "--jobs",
+            "--build-jobs",
+            "--test-threads",
+            "--target",
+            "--target-dir",
+            "--profile",
+            "--features",
+            "--bin",
+            "--example",
+            "--bench",
+            "--exclude",
+            "-E",
+            "--filterset",
+            "--status-level",
+            "--final-status-level",
+            "--show-progress",
+            "--config",
+            "--config-file",
+        ):
+            skip_next = True
+        i += 1
+    if only_non_integration and not tests:
+        return False
+    if packages and not has_workspace and "api" not in packages:
+        return False
+    if tests and "api_suite_4" not in tests:
+        return False
+    return True
+
+
 def main():
     global active_proc, locks_acquired, received_signal, signaled_proc
     exclusive = len(sys.argv) > 1 and sys.argv[1] == "--exclusive"
@@ -143,6 +237,31 @@ def main():
         if sys.platform == "darwin" and os.environ.get("CM_NO_BG_QOS") != "1":
             taskpolicy = shutil.which("taskpolicy") or (
                 "/usr/sbin/taskpolicy" if os.path.exists("/usr/sbin/taskpolicy") else None
+            )
+
+        if needs_process_fixture(command):
+            root = repo_root()
+            sdk_manifest = os.path.join(root, "sdk", "Cargo.toml")
+            sdk_target = os.path.join(root, "sdk", "target")
+            fixture_cmd = [
+                command[0],
+                "build",
+                "-j4",
+                "--locked",
+                "--manifest-path",
+                sdk_manifest,
+                "-p",
+                "process-fixture",
+                "--target-dir",
+                sdk_target,
+            ]
+            if taskpolicy is not None:
+                fixture_cmd = [taskpolicy, "-b", *fixture_cmd]
+            rc = run_command(fixture_cmd, env)
+            if rc != 0 or received_signal is not None:
+                return rc if rc != 0 else 128 + received_signal
+            env["CM_TEST_PROCESS_FIXTURE"] = os.path.join(
+                sdk_target, "debug", "process-fixture"
             )
 
         is_cargo_test = (

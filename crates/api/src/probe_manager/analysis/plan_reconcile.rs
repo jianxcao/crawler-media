@@ -38,8 +38,16 @@ pub(in crate::probe_manager) fn reconcile_plan_for_duration(
             )
             && !plan.searches.iter().any(|s| s.kind == SegmentKind::Outro)
     });
+    let needs_outro_tail_shift = duration_ms.filter(|d| *d > 0).is_some_and(|d| {
+        plan.searches
+            .iter()
+            .any(|s| full_tail_moved(s, d, &plan.policy))
+    });
     if plan.sampling_mode == "full_window"
-        || (!needs_outro_reopen && !needs_new_outro && plan.validate(duration_ms).is_ok())
+        || (!needs_outro_reopen
+            && !needs_new_outro
+            && !needs_outro_tail_shift
+            && plan.validate(duration_ms).is_ok())
     {
         return Ok(ReconciledPlan {
             plan,
@@ -247,6 +255,28 @@ struct OutroSamplePrune {
     kept_any: bool,
 }
 
+fn full_tail_moved(search: &KindSearch, duration_ms: i64, policy: &SamplingPolicy) -> bool {
+    if search.kind != SegmentKind::Outro
+        || !matches!(
+            search.pending_phase.as_deref(),
+            Some("full_window" | "fallback_full_window")
+        )
+    {
+        return false;
+    }
+    let expected = crate::fingerprint_job::expected_outro_window(
+        Some(duration_ms),
+        policy.full_window_duration_secs,
+    );
+    search
+        .pending
+        .as_ref()
+        .is_some_and(|window| match expected.as_ref() {
+            None => true,
+            Some(exp) => window.end_ms != exp.end_ms || window.duration_ms() < exp.duration_ms(),
+        })
+}
+
 fn reconcile_outro_search(
     row: &domain::FileCoverage,
     search: &mut KindSearch,
@@ -266,10 +296,10 @@ fn reconcile_outro_search(
     search
         .windows
         .retain(|w| validate_window(w, SegmentKind::Outro, Some(duration)).is_ok());
-    let pending_valid = search
-        .pending
-        .as_ref()
-        .is_some_and(|w| validate_window(w, SegmentKind::Outro, Some(duration)).is_ok());
+    let pending_valid = search.pending.as_ref().is_some_and(|w| {
+        validate_window(w, SegmentKind::Outro, Some(duration)).is_ok()
+            && !full_tail_moved(search, duration, policy)
+    });
     let reopened = search.terminal_reason.as_deref() == Some("outro_not_expected_for_duration");
     let all_prior_invalidated = (had_windows || outro_samples.removed_any)
         && search.windows.is_empty()
@@ -383,6 +413,59 @@ mod tests {
             Some(1),
             Some(1),
         )
+    }
+
+    #[test]
+    fn duration_shift_preserves_fast_verify_and_intro() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store::Store::open(tmp.path().join("data")).unwrap();
+        let row = test_row();
+        let policy = marker::SamplingPolicy {
+            full_window_duration_secs: 180,
+            max_windows_per_kind: 3,
+            ..marker::SamplingPolicy::default()
+        };
+        let verify_window = SampleWindow::new(2_250_000, 2_310_000);
+        let plan = CapturePlan {
+            searches: vec![
+                KindSearch {
+                    kind: SegmentKind::Intro,
+                    windows: vec![SampleWindow::new(0, 180_000)],
+                    consumed_windows: vec![],
+                    prior_attempts: 1,
+                    pending: None,
+                    pending_phase: None,
+                    terminal_reason: None,
+                    deferred_for_siblings: false,
+                },
+                KindSearch {
+                    kind: SegmentKind::Outro,
+                    windows: vec![],
+                    consumed_windows: vec![],
+                    prior_attempts: 1,
+                    pending: Some(verify_window.clone()),
+                    pending_phase: Some("fast_verify".into()),
+                    terminal_reason: None,
+                    deferred_for_siblings: false,
+                },
+            ],
+            selected_samples: vec![],
+            policy,
+            sampling_mode: "adaptive".into(),
+            refresh_job_id: None,
+        };
+        let encoded = serde_json::to_string(&plan).unwrap();
+        let reconciled =
+            reconcile_plan_for_duration(&store, &row, &encoded, Some(2_500_000)).unwrap();
+        assert!(
+            !reconciled.changed,
+            "fast_verify inside tail guard must not move"
+        );
+        assert_eq!(
+            reconciled.plan.searches[0].windows,
+            vec![SampleWindow::new(0, 180_000)]
+        );
+        assert_eq!(reconciled.plan.searches[1].pending, Some(verify_window));
     }
 
     #[test]

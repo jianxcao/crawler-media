@@ -380,6 +380,13 @@ pub async fn start_enabled_process_plugins_on_startup(state: &ApiState) {
         return;
     };
     for plugin in plugins {
+        if state
+            .plugins()
+            .process_supervisor()
+            .is_current_owner_ready_or_starting(&plugin.plugin_id)
+        {
+            continue;
+        }
         if let Err(err) = ensure_process_plugin_started(state, &plugin.plugin_id).await {
             tracing::warn!(
                 plugin_id = %plugin.plugin_id,
@@ -533,7 +540,11 @@ pub async fn revoke_process_trust(
         .plugins
         .process_supervisor()
         .stop_plugin(plugin_id)
-        .await;
+        .await
+        .map_err(|err| {
+            tracing::warn!(plugin_id, error = %err, "撤销进程信任后停止子进程失败");
+            err
+        });
     if plugin.lifecycle == PluginLifecycle::Enabled {
         let disable_res = state
             .plugins()

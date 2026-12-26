@@ -1,0 +1,395 @@
+//! Target directory resolution for `library_refresh` plugin actions.
+//!
+//! Strictly distinguishes unmatched paths, accessible directories (including
+//! deepest existing ancestor for deleted files), and temporarily unavailable
+//! configured roots so offline mounts are never folded into "no match" or
+//! widened into a full-library scan.
+
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+use store::plugins::{PluginActionOutcome, PluginGrant};
+
+use super::{ActionDecision, has_scoped_command_grant, rejected_refresh};
+use crate::http::store_wait::store_read;
+use crate::management::ApiState;
+
+#[derive(Debug)]
+pub(super) enum RefreshTarget {
+    Unmatched,
+    Directory(PathBuf),
+    Unavailable(std::io::Error),
+}
+
+pub(super) fn is_safe_relative_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\\') || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let p = Path::new(raw);
+    !p.is_absolute() && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+pub(super) fn is_safe_abs_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let p = Path::new(raw);
+    p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+pub(super) fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+/// Resolve a file or directory path inside `root` to the deepest existing directory inside `root`.
+/// Must run on a blocking thread.
+pub(super) fn resolve_scan_target_dir(root: &Path, candidate: &Path) -> RefreshTarget {
+    if !candidate.starts_with(root) {
+        return RefreshTarget::Unmatched;
+    }
+    // Check the configured root first so an offline/unreadable root never gets
+    // folded into "unmatched" or silently dropped.
+    match std::fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return RefreshTarget::Unavailable(std::io::Error::other(
+                "library root is not a directory",
+            ));
+        }
+        Err(err) => return RefreshTarget::Unavailable(err),
+    }
+    match std::fs::metadata(candidate) {
+        Ok(meta) if meta.is_dir() => return RefreshTarget::Directory(candidate.to_path_buf()),
+        Ok(_) => {}
+        Err(err) if err.kind() != ErrorKind::NotFound => {
+            return RefreshTarget::Unavailable(err);
+        }
+        Err(_) => {}
+    }
+    let mut cur = candidate.parent();
+    while let Some(dir) = cur {
+        if !dir.starts_with(root) {
+            break;
+        }
+        match std::fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => return RefreshTarget::Directory(dir.to_path_buf()),
+            Ok(_) => {
+                return RefreshTarget::Unavailable(std::io::Error::other(
+                    "ancestor path is not a directory",
+                ));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if dir == root {
+                    return RefreshTarget::Unavailable(err);
+                }
+                cur = dir.parent();
+            }
+            Err(err) => return RefreshTarget::Unavailable(err),
+        }
+    }
+    RefreshTarget::Directory(root.to_path_buf())
+}
+
+pub(super) async fn execute_path_based_refresh(
+    state: &ApiState,
+    grants: &[PluginGrant],
+    paths: Vec<String>,
+) -> Option<ActionDecision> {
+    if paths.iter().any(|p| !is_safe_abs_path(p)) {
+        return Some(rejected_refresh(
+            "invalid paths entry",
+            None,
+            None,
+            paths.first().cloned(),
+        ));
+    }
+    let roots_res = store_read(state, &[store::Db::Library], |store| {
+        store.list_library_roots()
+    })
+    .await;
+    let all_roots = match roots_res {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "path-based library_refresh root lookup failed; retrying");
+            return None;
+        }
+        Err(_) => return None,
+    };
+
+    // Match against configured roots purely in memory and validate all grants
+    // before touching the filesystem, so offline mounts never hide permission errors.
+    let mut matched: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut matched_libs: Vec<String> = Vec::new();
+    for raw in &paths {
+        let candidate = Path::new(raw);
+        let Some(best_root) = all_roots
+            .iter()
+            .filter(|r| candidate.starts_with(Path::new(&r.path)))
+            .max_by_key(|r| Path::new(&r.path).components().count())
+        else {
+            continue;
+        };
+        if !matched_libs.contains(&best_root.library_id) {
+            matched_libs.push(best_root.library_id.clone());
+        }
+        matched.push((
+            best_root.library_id.clone(),
+            PathBuf::from(&best_root.path),
+            candidate.to_path_buf(),
+        ));
+    }
+
+    if matched.is_empty() {
+        return Some(ActionDecision {
+            outcome: PluginActionOutcome::Applied,
+            detail: Some("no matching library root for paths".into()),
+            action_kind: "library_refresh",
+            library_id: None,
+            root_id: None,
+            relative_path: paths.first().cloned(),
+        });
+    }
+
+    for lib_id in &matched_libs {
+        if !has_scoped_command_grant(grants, "command:library.refresh", lib_id) {
+            return Some(rejected_refresh(
+                format!("missing command:library.refresh grant for library {lib_id}"),
+                Some(lib_id.clone()),
+                None,
+                paths.first().cloned(),
+            ));
+        }
+    }
+
+    let resolve_res = tokio::task::spawn_blocking(move || {
+        let mut targets_by_lib: Vec<(String, Vec<PathBuf>)> = Vec::new();
+        for (lib_id, root_path, candidate) in matched {
+            let target_dir = match resolve_scan_target_dir(&root_path, &candidate) {
+                RefreshTarget::Directory(dir) => dir,
+                RefreshTarget::Unmatched => continue,
+                RefreshTarget::Unavailable(err) => return Err((lib_id, root_path, err)),
+            };
+            if let Some((_, list)) = targets_by_lib.iter_mut().find(|(lid, _)| lid == &lib_id) {
+                push_unique_dir(list, target_dir);
+            } else {
+                targets_by_lib.push((lib_id, vec![target_dir]));
+            }
+        }
+        Ok(targets_by_lib)
+    })
+    .await;
+
+    let targets_by_lib = match resolve_res {
+        Ok(Ok(groups)) => groups,
+        Ok(Err((lib_id, root_path, err))) => {
+            tracing::warn!(
+                library_id = %lib_id,
+                root = %root_path.display(),
+                error = %err,
+                "configured library root temporarily unavailable; keeping library_refresh unacked"
+            );
+            return None;
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "library_refresh target resolution interrupted; retrying");
+            return None;
+        }
+    };
+
+    if targets_by_lib.is_empty() {
+        return Some(ActionDecision {
+            outcome: PluginActionOutcome::Applied,
+            detail: Some("no matching library root for paths".into()),
+            action_kind: "library_refresh",
+            library_id: None,
+            root_id: None,
+            relative_path: paths.first().cloned(),
+        });
+    }
+
+    let first_lib = targets_by_lib[0].0.clone();
+    let first_path = paths.first().cloned();
+    let enqueue_state = state.clone();
+    let enqueue_res = tokio::task::spawn_blocking(move || {
+        for (lib_id, targets) in targets_by_lib {
+            if let Err(err) =
+                enqueue_state
+                    .scan_coordinator
+                    .enqueue(&enqueue_state, &lib_id, targets)
+            {
+                return Err((lib_id, err));
+            }
+        }
+        Ok(())
+    })
+    .await;
+
+    match enqueue_res {
+        Ok(Ok(())) => Some(ActionDecision {
+            outcome: PluginActionOutcome::Applied,
+            detail: None,
+            action_kind: "library_refresh",
+            library_id: Some(first_lib),
+            root_id: None,
+            relative_path: first_path,
+        }),
+        Ok(Err((lib_id, crate::scan_operations::ScanEnqueueError::Busy))) => {
+            tracing::debug!(library_id = %lib_id, "library_refresh scan queue busy; retrying");
+            None
+        }
+        Ok(Err((lib_id, err))) => Some(rejected_refresh(
+            format!("enqueue scan failed: {err:?}"),
+            Some(lib_id),
+            None,
+            first_path,
+        )),
+        Err(err) => {
+            tracing::warn!(error = %err, "library_refresh scan enqueue interrupted; retrying");
+            None
+        }
+    }
+}
+
+pub(super) async fn execute_explicit_library_refresh(
+    state: &ApiState,
+    grants: &[PluginGrant],
+    library_id: String,
+    root_id: Option<String>,
+    relative_paths: Vec<String>,
+) -> Option<ActionDecision> {
+    let first_rel = relative_paths.first().cloned();
+    if !has_scoped_command_grant(grants, "command:library.refresh", &library_id) {
+        return Some(rejected_refresh(
+            "missing command:library.refresh grant for target library",
+            Some(library_id),
+            root_id,
+            first_rel,
+        ));
+    }
+    if relative_paths.iter().any(|p| !is_safe_relative_path(p)) {
+        return Some(rejected_refresh(
+            "invalid relative_paths entry",
+            Some(library_id),
+            root_id,
+            first_rel,
+        ));
+    }
+    let lib_chk = library_id.clone();
+    let root_chk = root_id.clone();
+    let has_rels = !relative_paths.is_empty();
+    let lib_res = store_read(state, &[store::Db::Library], move |store| {
+        let Some(lib) = store.get_library(&lib_chk)? else {
+            return Ok::<_, store::StoreError>(Err("library not found"));
+        };
+        let lib_roots: Vec<_> = store
+            .list_library_roots()?
+            .into_iter()
+            .filter(|r| r.library_id == lib.id)
+            .collect();
+        let selected_root = if let Some(rid) = root_chk.as_deref() {
+            match lib_roots.iter().find(|r| r.id == rid) {
+                Some(r) => Some(PathBuf::from(&r.path)),
+                None => return Ok(Err("root_id does not belong to library_id")),
+            }
+        } else if has_rels {
+            match lib_roots.len() {
+                1 => Some(PathBuf::from(&lib_roots[0].path)),
+                0 => return Ok(Err("library has no roots")),
+                _ => return Ok(Err("ambiguous_root: root_id required for relative_paths")),
+            }
+        } else {
+            lib_roots.first().map(|r| PathBuf::from(&r.path))
+        };
+        Ok(Ok(selected_root))
+    })
+    .await;
+    let selected_root = match lib_res {
+        Ok(Ok(Ok(root))) => root,
+        Ok(Ok(Err(msg))) => {
+            return Some(rejected_refresh(msg, Some(library_id), root_id, first_rel));
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(library_id, error = %err, "library_refresh lookup failed; retrying");
+            return None;
+        }
+        Err(_) => return None,
+    };
+
+    let targets = if has_rels {
+        let Some(root_path) = selected_root else {
+            return Some(rejected_refresh(
+                "library has no roots",
+                Some(library_id),
+                root_id,
+                first_rel,
+            ));
+        };
+        let rels = relative_paths.clone();
+        let resolve_res = tokio::task::spawn_blocking(move || {
+            let mut resolved = Vec::new();
+            for rel in &rels {
+                let candidate = root_path.join(rel);
+                match resolve_scan_target_dir(&root_path, &candidate) {
+                    RefreshTarget::Directory(dir) => push_unique_dir(&mut resolved, dir),
+                    RefreshTarget::Unavailable(err) => return Err((root_path, err)),
+                    RefreshTarget::Unmatched => {}
+                }
+            }
+            Ok(resolved)
+        })
+        .await;
+        match resolve_res {
+            Ok(Ok(dirs)) if dirs.is_empty() => return None,
+            Ok(Ok(dirs)) => dirs,
+            Ok(Err((root_path, err))) => {
+                tracing::warn!(
+                    library_id,
+                    root = %root_path.display(),
+                    error = %err,
+                    "explicit library_refresh root temporarily unavailable; never widening to full scan"
+                );
+                return None;
+            }
+            Err(err) => {
+                tracing::warn!(library_id, error = %err, "explicit library_refresh target resolution interrupted");
+                return None;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let enqueue_state = state.clone();
+    let lib_for_enq = library_id.clone();
+    let enqueue_res = tokio::task::spawn_blocking(move || {
+        enqueue_state
+            .scan_coordinator
+            .enqueue(&enqueue_state, &lib_for_enq, targets)
+    })
+    .await;
+    let (outcome, detail) = match enqueue_res {
+        Ok(Ok(_)) => (PluginActionOutcome::Applied, None),
+        Ok(Err(crate::scan_operations::ScanEnqueueError::Busy)) => {
+            tracing::debug!(library_id, "library_refresh scan queue busy; retrying");
+            return None;
+        }
+        Ok(Err(err)) => (
+            PluginActionOutcome::Rejected,
+            Some(format!("enqueue scan failed: {err:?}")),
+        ),
+        Err(err) => {
+            tracing::warn!(library_id, error = %err, "library_refresh scan enqueue interrupted");
+            return None;
+        }
+    };
+    Some(ActionDecision {
+        outcome,
+        detail,
+        action_kind: "library_refresh",
+        library_id: Some(library_id),
+        root_id,
+        relative_path: first_rel,
+    })
+}

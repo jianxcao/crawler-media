@@ -666,3 +666,108 @@ async fn unspecified_event_source_does_not_revive_stale_session_source() {
         );
     }
 }
+
+#[tokio::test]
+async fn review_f462_playing_across_strm() {
+    let f = Fixture::new();
+    let info = f.info("").await;
+    let source = info["MediaSources"][0]["Id"].as_str().unwrap();
+    let sid = info["PlaySessionId"].as_str().unwrap();
+    f.event("", "/Sessions/Playing", Some(source), Some(sid), 10_000_000)
+        .await;
+    assert_eq!(f.state().0.unwrap().position_ms, 1_000);
+    let range = || {
+        f.app.clone().oneshot(
+            Request::get(format!(
+                "/Videos/{}/stream?MediaSourceId={source}&PlaySessionId={sid}",
+                f.item
+            ))
+            .header("authorization", "Bearer admin-token")
+            .header("X-Emby-Device-Id", DEVICE)
+            .header("range", "bytes=0-3")
+            .body(Body::empty())
+            .unwrap(),
+        )
+    };
+    let before = range().await.unwrap();
+    assert_eq!(before.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        to_bytes(before.into_body(), 1024).await.unwrap().as_ref(),
+        b"0123"
+    );
+    let path = f._tmp.path().join("matrix.mkv");
+    let entry = f
+        .store
+        .file_coverage_by_path(&path.display().to_string())
+        .unwrap()
+        .unwrap();
+    let state = ApiState::new(
+        Store::open(f._tmp.path().join("data")).unwrap(),
+        "admin-token".into(),
+        RegistrySnapshot::builtin().unwrap(),
+        Arc::new(NoFetch),
+        Arc::new(MemoryDownloader::new(f._tmp.path().join("stage"))),
+    )
+    .unwrap();
+    let outcome = api::strm_transition::replace_with_strm(
+        &state,
+        api::strm_transition::ReplaceWithStrmRequest {
+            library_id: entry.file.library_id,
+            root_id: Some(
+                f.store
+                    .list_library_roots()
+                    .unwrap()
+                    .into_iter()
+                    .find(|root| root.path == f._tmp.path())
+                    .unwrap()
+                    .id,
+            ),
+            relative_path: "matrix.mkv".into(),
+            strm_url: "https://example.invalid/play/review".into(),
+            delete_local: true,
+            expected_size_bytes: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        api::strm_transition::ReplaceWithStrmOutcome::Applied {
+            deferred_local_deletion: true,
+            ..
+        }
+    ));
+    assert!(path.exists());
+    let after = range().await.unwrap();
+    let status = after.status();
+    let bytes = to_bytes(after.into_body(), 65536).await.unwrap();
+    f.event(
+        "",
+        "/Sessions/Playing/Progress",
+        Some(source),
+        Some(sid),
+        30_000_000,
+    )
+    .await;
+    let progress = f.state().1.unwrap().position_ms;
+    f.event(
+        "",
+        "/Sessions/Playing/Stopped",
+        Some(source),
+        Some(sid),
+        50_000_000,
+    )
+    .await;
+    let (active, unit, logs) = f.state();
+    assert_eq!(
+        (
+            status,
+            progress,
+            active.is_none(),
+            unit.unwrap().position_ms,
+            logs.len()
+        ),
+        (StatusCode::PARTIAL_CONTENT, 3_000, true, 5_000, 1)
+    );
+    assert_eq!(bytes.as_ref(), b"0123");
+}

@@ -73,4 +73,94 @@ impl ApiServerProvider {
             && binding.file_revision == Some(file.version.revision)
             && binding.source_version.as_deref() == Some(file.version.source_version.as_str()))
     }
+
+    pub(super) fn resolve_active_strm_local_entry(
+        &self,
+        user_id: UserId,
+        device_id: &str,
+        session_id: &str,
+        id: &str,
+        preferred_source: Option<&domain::PhysicalSourceId>,
+    ) -> Result<Option<ResolvedEntry>, String> {
+        let Some(item) = domain::TypedItemId::from_wire_string(id) else {
+            return Ok(None);
+        };
+        self.bounded_reader(&[store::Db::Library, store::Db::App], |store| {
+            let Some(file) = store
+                .active_strm_local_source(user_id, device_id, session_id)
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(None);
+            };
+            if let Some(pref) = preferred_source
+                && (file.file_id != pref.file_id || file.version.revision != pref.revision)
+            {
+                return Ok(None);
+            }
+            let Some(binding) = store
+                .play_session_binding(user_id, device_id, session_id)
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(None);
+            };
+            if binding.state != PlaySessionIdState::Active
+                || binding.media_id != file.media_id
+                || binding.file_id.as_deref() != Some(file.file_id.to_string().as_str())
+                || binding.file_revision != Some(file.version.revision)
+                || binding.source_version.as_deref() != Some(file.version.source_version.as_str())
+            {
+                return Ok(None);
+            }
+            let item_matches = match item {
+                domain::TypedItemId::Work(media) => media == binding.media_id,
+                domain::TypedItemId::Season { media, season } => {
+                    media == binding.media_id && binding.unit.season == season as i32
+                }
+                domain::TypedItemId::Unit { media, key } => {
+                    media == binding.media_id && binding.unit == key
+                }
+            };
+            if !item_matches {
+                return Ok(None);
+            }
+            let Some(media) = store.get_media(file.media_id).map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            let is_series =
+                media.kind == domain::MediaKind::Tv && matches!(item, domain::TypedItemId::Work(_));
+            Ok(Some(ResolvedEntry {
+                file,
+                media,
+                unit: (binding.unit.season, binding.unit.episode),
+                is_series,
+            }))
+        })
+    }
+}
+
+pub(crate) fn verify_local_file_version(path: &std::path::Path, expected_version: &str) -> bool {
+    let Ok(lmeta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !lmeta.is_file() {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino() {
+            return false;
+        }
+    }
+    library::observe_open_source(path, &file, &meta)
+        .is_ok_and(|obs| obs.source_version == expected_version)
 }

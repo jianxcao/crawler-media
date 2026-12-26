@@ -92,6 +92,7 @@ class WithBuildLockTests(unittest.TestCase):
     def test_cargo_nextest_run_strips_fail_fast_during_no_run(self) -> None:
         if sys.platform != "darwin":
             self.skipTest("taskpolicy is macOS-only")
+        mod = self._load_module()
         lines = self.run_lock(
             "cargo",
             "nextest",
@@ -103,9 +104,14 @@ class WithBuildLockTests(unittest.TestCase):
             "--workspace",
             "--no-fail-fast",
         )
+        root = mod.repo_root()
+        sdk_manifest = os.path.join(root, "sdk", "Cargo.toml")
+        sdk_target = os.path.join(root, "sdk", "target")
         self.assertEqual(
             lines,
             [
+                f"TASKPOLICY:-b cargo build -j4 --locked --manifest-path {sdk_manifest} -p process-fixture --target-dir {sdk_target}",
+                f"CARGO:build -j4 --locked --manifest-path {sdk_manifest} -p process-fixture --target-dir {sdk_target}",
                 "TASKPOLICY:-b cargo nextest run --build-jobs 8 --test-threads 8 --workspace --no-run",
                 "CARGO:nextest run --build-jobs 8 --test-threads 8 --workspace --no-run",
                 "CARGO:nextest run --build-jobs 8 --test-threads 8 --workspace --no-fail-fast",
@@ -498,6 +504,129 @@ class WithBuildLockTests(unittest.TestCase):
         self.assertEqual(rc, 128 + signal.SIGINT)
         self.assertEqual(len(invocations), 1)
         self.assertIn("--no-run", invocations[0])
+
+    def test_process_fixture_before_api_suite(self) -> None:
+        mod = self._load_module()
+        self.assertTrue(
+            mod.needs_process_fixture(
+                ["cargo", "test", "-j4", "-p", "api", "--test", "api_suite_4"]
+            )
+        )
+        self.assertTrue(
+            mod.needs_process_fixture(["cargo", "test", "-p", "api"])
+        )
+        self.assertTrue(
+            mod.needs_process_fixture(["cargo", "test", "--workspace"])
+        )
+        self.assertTrue(
+            mod.needs_process_fixture(
+                ["cargo", "nextest", "run", "--build-jobs", "4", "-p", "api"]
+            )
+        )
+        self.assertTrue(
+            mod.needs_process_fixture(
+                ["cargo", "nextest", "run", "--workspace", "--no-fail-fast"]
+            )
+        )
+        self.assertFalse(
+            mod.needs_process_fixture(["cargo", "test", "-p", "domain"])
+        )
+        self.assertFalse(
+            mod.needs_process_fixture(
+                ["cargo", "test", "-p", "api", "--test", "api_suite_3"]
+            )
+        )
+        self.assertFalse(
+            mod.needs_process_fixture(["cargo", "test", "-p", "api", "--lib"])
+        )
+        self.assertFalse(
+            mod.needs_process_fixture(["cargo", "test", "-p", "api", "--doc"])
+        )
+        self.assertFalse(
+            mod.needs_process_fixture(["cargo", "test", "-p", "api", "--no-run"])
+        )
+        self.assertFalse(
+            mod.needs_process_fixture(
+                [
+                    "cargo",
+                    "test",
+                    "--manifest-path",
+                    "sdk/Cargo.toml",
+                    "-p",
+                    "crawler-process-plugin-sdk",
+                ]
+            )
+        )
+        self.assertFalse(mod.needs_process_fixture(["pnpm", "--dir", "web", "test"]))
+
+        if sys.platform != "darwin":
+            self.skipTest("taskpolicy is macOS-only")
+        write_exe(
+            os.path.join(self.bin_dir, "cargo"),
+            '#!/bin/sh\necho "CARGO:$*|$CM_TEST_PROCESS_FIXTURE" >> "${CM_TRACE_LOG}"\n',
+        )
+        lines = self.run_lock(
+            "cargo", "test", "-j4", "--locked", "-p", "api", "--test", "api_suite_4"
+        )
+        root = mod.repo_root()
+        expected_sdk_manifest = os.path.join(root, "sdk", "Cargo.toml")
+        expected_sdk_target = os.path.join(root, "sdk", "target")
+        expected_bin = os.path.join(expected_sdk_target, "debug", "process-fixture")
+        self.assertEqual(len(lines), 5)
+        self.assertEqual(
+            lines[0],
+            f"TASKPOLICY:-b cargo build -j4 --locked --manifest-path {expected_sdk_manifest} -p process-fixture --target-dir {expected_sdk_target}",
+        )
+        self.assertEqual(
+            lines[1],
+            f"CARGO:build -j4 --locked --manifest-path {expected_sdk_manifest} -p process-fixture --target-dir {expected_sdk_target}|",
+        )
+        self.assertTrue(lines[4].endswith(f"|{expected_bin}"), lines[4])
+
+    def test_fixture_failure_blocks_test_without_lock_leak(self) -> None:
+        write_exe(
+            os.path.join(self.bin_dir, "cargo"),
+            '#!/bin/sh\necho "CARGO:$*" >> "${CM_TRACE_LOG}"\n'
+            'if [ "$1" = "build" ]; then exit 23; fi\n',
+        )
+        env = self._isolated_env(no_bg_qos=True)
+        res = subprocess.run(
+            [
+                sys.executable,
+                "scripts/with-build-lock.py",
+                "cargo",
+                "test",
+                "-j4",
+                "-p",
+                "api",
+                "--test",
+                "api_suite_4",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 23)
+        with open(self.trace_log, encoding="utf-8") as fh:
+            lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("CARGO:build "))
+        excl = subprocess.run(
+            [
+                sys.executable,
+                "scripts/with-build-lock.py",
+                "--exclusive",
+                sys.executable,
+                "-c",
+                "pass",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=True,
+        )
+        self.assertEqual(excl.returncode, 0)
 
 
 if __name__ == "__main__":

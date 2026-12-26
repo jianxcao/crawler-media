@@ -221,7 +221,10 @@ pub(super) async fn prepare_state_reset(
             &state,
             user_id,
             &id,
-            PrepareStateResetInput { security_scopes },
+            PrepareStateResetInput {
+                security_scopes,
+                remove_private_data: body.remove_private_data,
+            },
         )
         .await
     {
@@ -248,6 +251,7 @@ pub(super) async fn execute_state_reset(
             ExecuteStateResetInput {
                 actor_user_id: user_id,
                 security_scopes,
+                remove_private_data: w.body.remove_private_data,
                 consent_token: w.body.consent_token,
                 reauth_token: w.body.reauth_token,
                 expected_revision: w.expected_revision,

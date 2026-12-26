@@ -335,7 +335,19 @@ fn upsert_live_session(
             timeline_mode = excluded.timeline_mode,
             play_session_id = excluded.play_session_id, generation = excluded.generation,
             last_report_at_ms = excluded.last_report_at_ms,
-            last_event_sequence = COALESCE(excluded.last_event_sequence, playback_sessions.last_event_sequence)",
+            last_event_sequence = COALESCE(excluded.last_event_sequence, playback_sessions.last_event_sequence),
+            strm_local_path = CASE
+                WHEN playback_sessions.play_session_id = excluded.play_session_id
+                     AND playback_sessions.generation = excluded.generation
+                THEN playback_sessions.strm_local_path ELSE NULL END,
+            strm_target_revision = CASE
+                WHEN playback_sessions.play_session_id = excluded.play_session_id
+                     AND playback_sessions.generation = excluded.generation
+                THEN playback_sessions.strm_target_revision ELSE NULL END,
+            strm_target_source_version = CASE
+                WHEN playback_sessions.play_session_id = excluded.play_session_id
+                     AND playback_sessions.generation = excluded.generation
+                THEN playback_sessions.strm_target_source_version ELSE NULL END",
         params![
             event.user_id.to_string(),
             event.device_id,

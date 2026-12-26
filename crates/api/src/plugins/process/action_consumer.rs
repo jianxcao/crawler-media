@@ -1,15 +1,21 @@
 //! SSE + pull-based action consumer for managed process plugins (`/actions/{stream,pending,id/ack}`).
 
-use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::http::Method;
 use domain::LibraryId;
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
-use store::plugins::{PluginActionOutcome, PluginGrant, RecordPluginActionReceipt};
+use store::plugins::{
+    PluginActionOutcome, PluginActionReceiptRecord, PluginGrant, RecordPluginActionReceipt,
+};
+
+mod refresh_targets;
+use refresh_targets::{execute_explicit_library_refresh, execute_path_based_refresh};
 
 use super::uds_client::{open_sse_stream, send_json_request};
 use crate::http::store_wait::{store_read, store_write};
@@ -18,6 +24,29 @@ use crate::plugins::hooks_runtime::grant_covers_target_scope;
 use crate::strm_transition::{
     ReplaceWithStrmError, ReplaceWithStrmOutcome, ReplaceWithStrmRequest, replace_with_strm,
 };
+
+static IN_FLIGHT_ACTIONS: LazyLock<Mutex<HashSet<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct InFlightActionGuard {
+    key: (String, String),
+}
+
+impl InFlightActionGuard {
+    fn try_acquire(plugin_id: &str, action_id: &str) -> Option<Self> {
+        let key = (plugin_id.to_string(), action_id.to_string());
+        let mut guard = IN_FLIGHT_ACTIONS.lock().ok()?;
+        guard.insert(key.clone()).then_some(Self { key })
+    }
+}
+
+impl Drop for InFlightActionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = IN_FLIGHT_ACTIONS.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
 
 const ACTION_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
@@ -128,6 +157,14 @@ async fn process_single_action(
     action: ProcessAction,
 ) {
     let action_id = action.action_id().to_string();
+    let Some(_in_flight) = InFlightActionGuard::try_acquire(plugin_id, &action_id) else {
+        tracing::debug!(
+            plugin_id,
+            action_id,
+            "action already in flight; skipping duplicate delivery"
+        );
+        return;
+    };
     let pid = plugin_id.to_string();
     let aid = action_id.clone();
     let existing_and_grants = store_read(state, &[store::Db::App], move |store| {
@@ -152,7 +189,9 @@ async fn process_single_action(
         }
     };
     if let Some(receipt) = existing {
-        let _ = send_ack(sock, &action_id, receipt.outcome.as_str(), receipt.detail).await;
+        if let Err(error) = ack_saved(sock, receipt).await {
+            tracing::warn!(plugin_id, action_id, %error, "action ack replay pending");
+        }
         return;
     }
 
@@ -170,15 +209,24 @@ async fn process_single_action(
         root_id: decision.root_id,
         relative_path: decision.relative_path,
         outcome: decision.outcome,
-        detail: decision.detail.clone(),
+        detail: decision.detail,
         created_at,
     };
-    if let Err(resp) =
-        store_write(state, move |store| store.record_action_receipt(&rec_input)).await
+    let saved = match store_write(state, move |store| store.record_action_receipt(&rec_input)).await
     {
-        tracing::warn!(plugin_id, action_id, status = %resp.status(), "action receipt write busy");
+        Ok(Ok(saved)) => saved,
+        Ok(Err(error)) => {
+            tracing::warn!(plugin_id, action_id, %error, "action receipt write failed");
+            return;
+        }
+        Err(response) => {
+            tracing::warn!(plugin_id, action_id, status = %response.status(), "action receipt busy");
+            return;
+        }
+    };
+    if let Err(error) = ack_saved(sock, saved).await {
+        tracing::warn!(plugin_id, action_id, %error, "action ack pending");
     }
-    let _ = send_ack(sock, &action_id, decision.outcome.as_str(), decision.detail).await;
 }
 
 fn has_scoped_command_grant(grants: &[PluginGrant], capability: &str, library_id: &str) -> bool {
@@ -293,55 +341,6 @@ async fn execute_replace_with_strm(
     })
 }
 
-fn is_safe_relative_path(raw: &str) -> bool {
-    if raw.is_empty() || raw.contains('\\') || raw.chars().any(char::is_control) {
-        return false;
-    }
-    let p = Path::new(raw);
-    !p.is_absolute() && p.components().all(|c| matches!(c, Component::Normal(_)))
-}
-
-fn is_safe_abs_path(raw: &str) -> bool {
-    if raw.is_empty() || raw.chars().any(char::is_control) {
-        return false;
-    }
-    let p = Path::new(raw);
-    p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
-}
-
-/// Resolve a file or directory path inside `root` to the deepest existing directory inside `root`
-/// so `ScanWalker::from_targets` always receives directories (even for deleted `.strm` files).
-fn resolve_scan_target_dir(root: &Path, candidate: &Path) -> Option<PathBuf> {
-    if !candidate.starts_with(root) {
-        return None;
-    }
-    let mut dir = if candidate.is_dir() {
-        candidate.to_path_buf()
-    } else {
-        candidate.parent()?.to_path_buf()
-    };
-    while !dir.is_dir() && dir.starts_with(root) {
-        if let Some(parent) = dir.parent() {
-            dir = parent.to_path_buf();
-        } else {
-            break;
-        }
-    }
-    if dir.starts_with(root) && dir.is_dir() {
-        Some(dir)
-    } else if root.is_dir() {
-        Some(root.to_path_buf())
-    } else {
-        None
-    }
-}
-
-fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
-    if !dirs.contains(&dir) {
-        dirs.push(dir);
-    }
-}
-
 fn rejected_refresh(
     detail: impl Into<String>,
     library_id: Option<String>,
@@ -383,197 +382,6 @@ async fn execute_library_refresh(
             execute_explicit_library_refresh(state, grants, lib_id, root_id, relative_paths).await
         }
     }
-}
-
-async fn execute_path_based_refresh(
-    state: &ApiState,
-    grants: &[PluginGrant],
-    paths: Vec<String>,
-) -> Option<ActionDecision> {
-    if paths.iter().any(|p| !is_safe_abs_path(p)) {
-        return Some(rejected_refresh(
-            "invalid paths entry",
-            None,
-            None,
-            paths.first().cloned(),
-        ));
-    }
-    let roots_res = store_read(state, &[store::Db::Library], |store| {
-        store.list_library_roots()
-    })
-    .await;
-    let all_roots = match roots_res {
-        Ok(Ok(r)) => r,
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "path-based library_refresh root lookup failed; retrying");
-            return None;
-        }
-        Err(_) => return None,
-    };
-
-    let mut targets_by_lib: Vec<(String, Vec<PathBuf>)> = Vec::new();
-    for raw in &paths {
-        let candidate = Path::new(raw);
-        let Some(best_root) = all_roots
-            .iter()
-            .filter(|r| candidate.starts_with(Path::new(&r.path)))
-            .max_by_key(|r| Path::new(&r.path).components().count())
-        else {
-            continue;
-        };
-        let root_path = Path::new(&best_root.path);
-        let Some(target_dir) = resolve_scan_target_dir(root_path, candidate) else {
-            continue;
-        };
-        if let Some((_, list)) = targets_by_lib
-            .iter_mut()
-            .find(|(lid, _)| lid == &best_root.library_id)
-        {
-            push_unique_dir(list, target_dir);
-        } else {
-            targets_by_lib.push((best_root.library_id.clone(), vec![target_dir]));
-        }
-    }
-
-    if targets_by_lib.is_empty() {
-        return Some(ActionDecision {
-            outcome: PluginActionOutcome::Applied,
-            detail: Some("no matching library root for paths".into()),
-            action_kind: "library_refresh",
-            library_id: None,
-            root_id: None,
-            relative_path: paths.first().cloned(),
-        });
-    }
-
-    for (lib_id, _) in &targets_by_lib {
-        if !has_scoped_command_grant(grants, "command:library.refresh", lib_id) {
-            return Some(rejected_refresh(
-                format!("missing command:library.refresh grant for library {lib_id}"),
-                Some(lib_id.clone()),
-                None,
-                paths.first().cloned(),
-            ));
-        }
-    }
-
-    let first_lib = targets_by_lib[0].0.clone();
-    for (lib_id, targets) in targets_by_lib {
-        match state.scan_coordinator.enqueue(state, &lib_id, targets) {
-            Ok(_) => {}
-            Err(crate::scan_operations::ScanEnqueueError::Busy) => {
-                tracing::debug!(library_id = %lib_id, "library_refresh scan queue busy; retrying");
-                return None;
-            }
-            Err(err) => {
-                return Some(rejected_refresh(
-                    format!("enqueue scan failed: {err:?}"),
-                    Some(lib_id),
-                    None,
-                    paths.first().cloned(),
-                ));
-            }
-        }
-    }
-
-    Some(ActionDecision {
-        outcome: PluginActionOutcome::Applied,
-        detail: None,
-        action_kind: "library_refresh",
-        library_id: Some(first_lib),
-        root_id: None,
-        relative_path: paths.first().cloned(),
-    })
-}
-
-async fn execute_explicit_library_refresh(
-    state: &ApiState,
-    grants: &[PluginGrant],
-    library_id: String,
-    root_id: Option<String>,
-    relative_paths: Vec<String>,
-) -> Option<ActionDecision> {
-    let first_rel = relative_paths.first().cloned();
-    if !has_scoped_command_grant(grants, "command:library.refresh", &library_id) {
-        return Some(rejected_refresh(
-            "missing command:library.refresh grant for target library",
-            Some(library_id),
-            root_id,
-            first_rel,
-        ));
-    }
-    if relative_paths.iter().any(|p| !is_safe_relative_path(p)) {
-        return Some(rejected_refresh(
-            "invalid relative_paths entry",
-            Some(library_id),
-            root_id,
-            first_rel,
-        ));
-    }
-    let lib_chk = library_id.clone();
-    let root_chk = root_id.clone();
-    let lib_res = store_read(state, &[store::Db::Library], move |store| {
-        let Some(lib) = store.get_library(&lib_chk)? else {
-            return Ok::<_, store::StoreError>(Err("library not found"));
-        };
-        let roots = store.list_library_roots()?;
-        let selected_root = if let Some(rid) = root_chk.as_deref() {
-            match roots.iter().find(|r| r.library_id == lib.id && r.id == rid) {
-                Some(r) => Some(PathBuf::from(&r.path)),
-                None => return Ok(Err("root_id does not belong to library_id")),
-            }
-        } else {
-            roots
-                .iter()
-                .find(|r| r.library_id == lib.id)
-                .map(|r| PathBuf::from(&r.path))
-        };
-        Ok(Ok(selected_root))
-    })
-    .await;
-    let selected_root = match lib_res {
-        Ok(Ok(Ok(root))) => root,
-        Ok(Ok(Err(msg))) => {
-            return Some(rejected_refresh(msg, Some(library_id), root_id, first_rel));
-        }
-        Ok(Err(err)) => {
-            tracing::warn!(library_id, error = %err, "library_refresh lookup failed; retrying");
-            return None;
-        }
-        Err(_) => return None,
-    };
-
-    let mut targets = Vec::new();
-    if !relative_paths.is_empty()
-        && let Some(root_path) = selected_root.as_deref()
-    {
-        for rel in &relative_paths {
-            let candidate = root_path.join(rel);
-            if let Some(dir) = resolve_scan_target_dir(root_path, &candidate) {
-                push_unique_dir(&mut targets, dir);
-            }
-        }
-    }
-
-    let (outcome, detail) = match state.scan_coordinator.enqueue(state, &library_id, targets) {
-        Ok(_) => (PluginActionOutcome::Applied, None),
-        Err(crate::scan_operations::ScanEnqueueError::Busy) => {
-            tracing::debug!(library_id, "library_refresh scan queue busy; retrying");
-            return None;
-        }
-        Err(err) => (
-            PluginActionOutcome::Rejected,
-            Some(format!("enqueue scan failed: {err:?}")),
-        ),
-    };
-    Some(ActionDecision {
-        outcome,
-        detail,
-        action_kind: "library_refresh",
-        library_id: Some(library_id),
-        root_id,
-        relative_path: first_rel,
-    })
 }
 
 async fn watch_plugin_action_stream(state: ApiState, plugin_id: String, sock: PathBuf) {
@@ -663,6 +471,16 @@ pub fn spawn_action_loop(state: ApiState) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+async fn ack_saved(sock: &Path, receipt: PluginActionReceiptRecord) -> Result<(), String> {
+    send_ack(
+        sock,
+        &receipt.action_id,
+        receipt.outcome.as_str(),
+        receipt.detail,
+    )
+    .await
 }
 
 async fn send_ack(

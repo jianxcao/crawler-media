@@ -176,6 +176,13 @@ pub(super) fn recover_claimed_staged_operation(
                     state, claim, intent, actor, now, foreground, resume_ctx,
                 );
             }
+            if op_kind == "state-reset"
+                && intent.state_policy.as_deref() == Some("reset-with-private-dir")
+            {
+                return super::state_reset_ops::recover_staged_state_reset_purge(
+                    state, claim, intent, now, foreground, resume_ctx,
+                );
+            }
             complete_staged_with_resume_tx(
                 state,
                 foreground,

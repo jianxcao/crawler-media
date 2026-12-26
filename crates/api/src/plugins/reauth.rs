@@ -426,6 +426,7 @@ pub(crate) enum ConsentPayload {
         base_revision: i64,
         state_revision: i64,
         scopes_digest: [u8; 32],
+        remove_private_data: bool,
     },
     UiTrust {
         plugin_id: String,

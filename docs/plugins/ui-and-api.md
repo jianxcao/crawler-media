@@ -239,8 +239,8 @@ GET operation 纯读不推进工作；轮询页面可见时进行，按服务端
 | POST `/plugins/:id/rollback` | `package_hash,preparation_id,consent_token,state_policy,target_config_digest` | 202 Op；同样重新校验权限/状态，reset需reauth | A或A+R / Plugin |
 | POST `/plugins/:id/state/exports` | `security_scopes[],include_blobs:bool,reauth_token` | 202 Op；result只含export_id/expiry，不含数据 | A+R / Plugin；仅disabled且drain完成 |
 | GET `/plugin-operations/:id/export` | 无 | 200 authenticated附件流，含包digest/state_schema/配置revision/各scope数据 | A+R；仅原导出主体，默认10分钟有效，Cache-Control:no-store |
-| POST `/plugins/:id/state/reset/prepare` | `security_scopes[]` | 200 清除数量/字节、state revision、短期consent_token | A；只读 |
-| POST `/plugins/:id/state/reset` | `security_scopes[],consent_token,reauth_token` | 202 Op；只清明确选中的KV/blob，配置另行修改 | A+R / Plugin；仅disabled且drain完成 |
+| POST `/plugins/:id/state/reset/prepare` | `security_scopes[],remove_private_data?:bool` | 200 清除数量/字节、state revision、remove_private_data、短期consent_token | A；只读；局部范围禁止 `remove_private_data=true`，仅全量 process 插件允许清私有目录 |
+| POST `/plugins/:id/state/reset` | `security_scopes[],remove_private_data?:bool,consent_token,reauth_token` | 202 Op；按准备范围清理 KV/blob（仅全量 process 且显式 `remove_private_data=true` 才在两阶段内删私有目录），配置另行修改 | A+R / Plugin；仅disabled且drain完成 |
 | GET `/plugin-operations/:id` | 无 | 200 Operation | A |
 | POST `/plugin-operations/:id/cancel` | `reason?` | 202 同一 Op | A / Operation |
 | POST `/plugin-operations/:id/resume` | `evidence_ref?` | 202 同一 Op；不重复已有副作用 | A / Operation |

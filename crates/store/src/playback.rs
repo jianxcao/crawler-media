@@ -15,6 +15,7 @@ mod event;
 mod event_duration;
 pub mod mutate;
 pub mod source;
+mod strm_session;
 pub use source::PlaybackSource;
 pub mod types;
 pub use types::*;

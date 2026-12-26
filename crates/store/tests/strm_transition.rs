@@ -375,6 +375,13 @@ fn transition_file_to_strm_enqueues_wait_for_playback_deletion_when_local_sessio
                 device: 1,
                 inode: 42,
                 mtime_ns: 123,
+                require_target: store::RequiredDeletionTarget {
+                    path: strm.to_string_lossy().into_owned(),
+                    size_bytes: 32,
+                    device: 1,
+                    inode: 99,
+                    mtime_ns: 456,
+                },
             }),
             2000,
         )
@@ -559,6 +566,13 @@ fn direct_play_and_live_session_survive_strm_transition_and_close_cleanly() {
                 device: 1,
                 inode: 77,
                 mtime_ns: 123,
+                require_target: store::RequiredDeletionTarget {
+                    path: strm.to_string_lossy().into_owned(),
+                    size_bytes: 32,
+                    device: 1,
+                    inode: 88,
+                    mtime_ns: 456,
+                },
             }),
             1_005_000,
         )

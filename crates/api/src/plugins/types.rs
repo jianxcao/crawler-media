@@ -541,6 +541,7 @@ pub struct RollbackInput {
 #[derive(Clone, Debug)]
 pub struct PrepareStateResetInput {
     pub security_scopes: Vec<PluginSecurityScope>,
+    pub remove_private_data: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -553,6 +554,7 @@ pub struct StateResetPreparationView {
     pub kv_bytes: i64,
     pub blob_bytes: i64,
     pub state_revision: i64,
+    pub remove_private_data: bool,
     pub consent_token: String,
     pub expires_at: String,
 }
@@ -564,6 +566,7 @@ impl fmt::Debug for StateResetPreparationView {
             .field("plugin_id", &self.plugin_id)
             .field("base_revision", &self.base_revision)
             .field("state_revision", &self.state_revision)
+            .field("remove_private_data", &self.remove_private_data)
             .field("consent_token", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
             .finish()
@@ -574,6 +577,7 @@ impl fmt::Debug for StateResetPreparationView {
 pub struct ExecuteStateResetInput {
     pub actor_user_id: UserId,
     pub security_scopes: Vec<PluginSecurityScope>,
+    pub remove_private_data: bool,
     pub consent_token: String,
     pub reauth_token: String,
     pub expected_revision: i64,

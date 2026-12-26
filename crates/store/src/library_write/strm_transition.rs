@@ -36,6 +36,7 @@ pub struct DeferredLocalDeletion {
     pub device: u64,
     pub inode: u64,
     pub mtime_ns: i64,
+    pub require_target: crate::RequiredDeletionTarget,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,13 +135,9 @@ impl Store {
             let tx = crate::write_tx(db.library)?;
             enqueue_deferred_strm_local_deletion_in_tx(
                 &tx,
-                &target.path,
                 library_id,
                 wait_for_playback_file_id,
-                target.size_bytes,
-                target.device,
-                target.inode,
-                target.mtime_ns,
+                target,
             )?;
             tx.commit()?;
             Ok(())
@@ -235,6 +232,7 @@ impl LibraryConnection<'_> {
         apply_strm_transition_updates(
             &tx,
             &file_id_str,
+            &row.display_path,
             expected,
             &strm_str,
             new_revision,
@@ -244,7 +242,7 @@ impl LibraryConnection<'_> {
         reduce_library_media(&tx, scope.library_id, media_id)?;
 
         let deferred_local_deletion =
-            maybe_enqueue_deferred_deletion(&tx, scope.library_id, file_id, defer_delete)?;
+            record_local_deletion(&tx, scope.library_id, file_id, defer_delete)?;
         tx.commit()?;
         Ok(StrmTransitionResult {
             file_id,
@@ -304,9 +302,11 @@ fn validate_transition_row(
     Ok(row)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_strm_transition_updates(
     tx: &rusqlite::Connection,
     file_id_str: &str,
+    old_display_path: &str,
     expected: &FileVersion,
     strm_str: &str,
     new_revision: i64,
@@ -380,31 +380,41 @@ fn apply_strm_transition_updates(
             expected.source_version,
         ],
     )?;
+    // Bind live local playback sessions to the exact transition target so they can keep
+    // reading the old local file and commit progress/stop against this STRM generation.
+    tx.execute(
+        "UPDATE playback_sessions
+         SET strm_local_path = ?6,
+             strm_target_revision = ?2,
+             strm_target_source_version = ?3
+         WHERE file_id = ?1
+           AND file_revision = ?4
+           AND source_version = ?5
+           AND admin_ended = 0
+           AND strm_local_path IS NULL",
+        params![
+            file_id_str,
+            new_revision,
+            new_source_version,
+            expected.revision,
+            expected.source_version,
+            old_display_path,
+        ],
+    )?;
     Ok(())
 }
 
-fn maybe_enqueue_deferred_deletion(
+fn record_local_deletion(
     tx: &rusqlite::Connection,
     library_id: LibraryId,
     file_id: LedgerId,
     defer_delete: Option<&DeferredLocalDeletion>,
 ) -> Result<bool, StoreError> {
-    if let Some(target) = defer_delete
-        && active_local_playback_in_tx(tx, file_id)?
-    {
-        enqueue_deferred_strm_local_deletion_in_tx(
-            tx,
-            &target.path,
-            library_id,
-            file_id,
-            target.size_bytes,
-            target.device,
-            target.inode,
-            target.mtime_ns,
-        )?;
-        return Ok(true);
-    }
-    Ok(false)
+    let Some(target) = defer_delete else {
+        return Ok(false);
+    };
+    enqueue_deferred_strm_local_deletion_in_tx(tx, library_id, file_id, target)?;
+    active_local_playback_in_tx(tx, file_id)
 }
 
 struct TransitionRow {
@@ -412,6 +422,7 @@ struct TransitionRow {
     media_id: String,
     root_id: String,
     path_key: String,
+    display_path: String,
     file_revision: i64,
     source_version: String,
     presence_state: String,
@@ -423,7 +434,7 @@ fn load_transition_row(
     file_id: &str,
 ) -> Result<TransitionRow, StoreError> {
     tx.query_row(
-        "SELECT library_id, media_id, root_id, path_key, file_revision,
+        "SELECT library_id, media_id, root_id, path_key, display_path, file_revision,
                 source_version, presence_state, publication_state
          FROM library_files WHERE file_id = ?1",
         [file_id],
@@ -433,10 +444,11 @@ fn load_transition_row(
                 media_id: r.get(1)?,
                 root_id: r.get(2)?,
                 path_key: r.get(3)?,
-                file_revision: r.get(4)?,
-                source_version: r.get(5)?,
-                presence_state: r.get(6)?,
-                publication_state: r.get(7)?,
+                display_path: r.get(4)?,
+                file_revision: r.get(5)?,
+                source_version: r.get(6)?,
+                presence_state: r.get(7)?,
+                publication_state: r.get(8)?,
             })
         },
     )
