@@ -148,3 +148,21 @@ async fn cli_catalog_lists_and_deletes_cache_row() {
     let listed = run(Command::Catalog, &t).await.unwrap();
     assert_eq!(listed, "No cache\n");
 }
+
+#[tokio::test]
+async fn cli_catalog_reads_every_raw_page_once_with_tied_timestamps_and_sources() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Store::open(tmp.path().join("data")).unwrap();
+    for source in ["fanart", "tmdb"] {
+        for id in 1..=102 {
+            store.put_catalog_cache(source, &format!("/movie/{id}"), r#"{"title":"Title"}"#, 100, None).unwrap();
+        }
+    }
+    drop(store);
+    let output = run(Command::Catalog, &transport(&tmp)).await.unwrap();
+    let unique = output.lines().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(output.lines().count(), 204);
+    assert_eq!(unique.len(), 204);
+    assert!(unique.contains("fanart	/movie/102	Title"));
+    assert!(unique.contains("tmdb	/movie/102	Title"));
+}

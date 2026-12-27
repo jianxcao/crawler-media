@@ -214,6 +214,18 @@ metadata/discovery/Playback 及独立 Jellyfin/Emby Router 的变更统一经过
 
 Playback history/watch stats 的 `member_id` 只接受 User UUID；数字或其他无效值返回 400。Library/Filter/Media ID 在 Web adapter 中保留 UUID 字符串，不作 `Number(...)` 转换。
 
+### Playback 历史分页
+
+`GET /playback/history` 按 `started_at`、`id` 降序分页。首页省略 `before`，`data.hidden_count` 是当前成员、时间窗口和 Library 可见范围下隐藏的播放场次总数。续页传入上一页的 `next_cursor`（Unix 毫秒字符串）和 `next_cursor_id`，分别作为 `before` 和 `before_id`，服务端每页重新检查可见范围。只传 `before` 时仅返回更早的秒。两种续页的 `hidden_count` 都为 `null`，客户端保留首页总数。切换成员、时间窗口或可见范围后从首页重新加载。
+
+### Catalog 缓存
+
+成员可读 `GET /catalog/cache`。页码 `page` 从 1 开始，`page_size` 默认为 18，范围为 1 到 200。成功信封的 `data` 是当前页数组，顶层 `page`、`page_size`、`total` 分别给出页码、每页容量和条件匹配的总数。越界页返回空数组。非法页码、容量或筛选项返回 400 `catalog.invalid`。
+
+- 省略 `view` 时列出六个来源的缓存键、标题、抓取和过期时间。CLI 逐页列举这些记录。
+- `view=aggregate` 先按来源、作品类型和来源 ID 合并，按 `fetched_at` 降序、作品 `id` 升序分页。支持 `source=tmdb|douban|anilist|bangumi`、`kind=movie|tv` 和 `q`。搜索按不区分大小写的字面子串匹配片名、原名、简介或任一类型。顶层 `source_counts` 为各来源筛选前的作品数。每项 `cached_keys` 包含该作品关联的全部缓存键。
+- 过期响应在实际删除前保留。管理员通过 `DELETE /catalog/cache?source=…&cache_key=…` 精确删除单个缓存键，受影响的所有作品在同一事务内更新。删除共享搜索结果会同时移除它在其他作品中的关联。
+
 ### Similar 推荐就绪状态
 
 `GET /libraries/{id}/items/{media_item_id}/similar` 返回带状态的 `data`：

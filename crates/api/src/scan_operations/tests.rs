@@ -4,6 +4,7 @@
 mod admission;
 mod failures;
 mod fixture;
+mod recovery;
 mod requeue;
 #[path = "scope_changes.rs"]
 mod scope_changes;

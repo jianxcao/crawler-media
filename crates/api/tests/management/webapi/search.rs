@@ -731,3 +731,65 @@ async fn assert_history_deletion(app: &axum::Router, id: &str) {
         "清空后历史应为空"
     );
 }
+
+async fn save_keyword(app: &axum::Router, keyword: &str) {
+    let response = send(app, "GET", &format!("/api/v1/search/torrents?keyword={keyword}&save_history=true"),
+        Some("management-secret"), Value::Null).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+async fn saved_keywords(app: &axum::Router) -> Vec<Value> {
+    let response = send(app, "GET", "/api/v1/search/history", Some("management-secret"), Value::Null).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    json_body(response).await["data"]["items"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn search_history_keeps_rare_keywords_replayable_across_repeated_searches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = authed_app(&tmp);
+    let first = save_empty_search(&app).await;
+    for _ in 0..55 { save_keyword(&app, "frequent").await; }
+    let items = saved_keywords(&app).await;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1]["id"], first);
+    assert_empty_snapshot(&app, &first).await;
+    let last = items[0]["id"].as_str().unwrap();
+    let response = send(&app, "GET", &format!("/api/v1/search/history/{last}"), Some("management-secret"), Value::Null).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn search_history_failure_rolls_back_snapshot_and_preserves_previous_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = authed_app(&tmp);
+    let id = save_empty_search(&app).await;
+    let db = rusqlite::Connection::open(tmp.path().join("data/app.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER deny_history BEFORE INSERT ON settings WHEN NEW.key LIKE 'user.%.search.history'
+        BEGIN SELECT RAISE(ABORT,'offline'); END;").unwrap();
+    save_keyword(&app, "failed").await;
+    assert_empty_snapshot(&app, &id).await;
+    assert_eq!(saved_keywords(&app).await.len(), 1);
+    let count = || db.query_row("SELECT count(*) FROM search_snapshots", [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count(), 1, "orphan search snapshot survived rollback");
+    db.execute_batch("DROP TRIGGER deny_history; UPDATE settings SET value='damaged' WHERE key LIKE 'user.%.search.history';").unwrap();
+    save_keyword(&app,"recovery").await;
+    assert_eq!(count(), 1);
+    let raw: String = db.query_row("SELECT value FROM settings WHERE key LIKE 'user.%.search.history'", [], |row| row.get(0)).unwrap();
+    assert_eq!(raw, "damaged", "an unreadable history must not be overwritten");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn search_history_merges_concurrent_searches_under_the_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = authed_app(&tmp);
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..12 {
+        let app = app.clone();
+        tasks.spawn(async move { save_keyword(&app, &format!("query{i}")).await; });
+    }
+    while let Some(result) = tasks.join_next().await { result.unwrap(); }
+    let items = saved_keywords(&app).await;
+    let unique = items.iter().map(|v|v["query"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(unique.len(),12);
+}

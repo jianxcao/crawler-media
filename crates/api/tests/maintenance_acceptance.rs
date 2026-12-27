@@ -110,6 +110,53 @@ fn fresh_state_registers_the_four_maintenance_defs_with_documented_defaults() {
 }
 
 #[test]
+fn retry_after_policy_change_keeps_history_inside_the_new_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = real_state(tmp.path());
+    let now = support::unix_now();
+    let old = now - 180 * DAY;
+    let history = support::enqueue_claim(&state, JobKind::Scrape, "{}", old);
+    let queue = state.jobs();
+    let retry = {
+        let guard = queue.acquire().unwrap();
+        guard.succeed_claimed(&history, old).unwrap().unwrap();
+        let def = guard
+            .def_for_identity(jobs::JobIdentity::global(JobKind::JobsRetention))
+            .unwrap()
+            .unwrap();
+        guard.ensure_scheduled_for(0, def.id).unwrap();
+        let running = guard.claim(now, 1).unwrap().remove(0);
+        assert_eq!(running.def_id, Some(def.id));
+        let safer = r#"{"version":1,"retention_days":365,"dry_run":true}"#;
+        assert_eq!(
+            guard
+                .set_def_payload_cas(def.id, &def.payload, safer)
+                .unwrap(),
+            jobs::PayloadUpdate::Updated
+        );
+        assert_eq!(guard.get(running.id).unwrap().unwrap(), running);
+        let queued = guard
+            .fail_claimed(&running, now, "interrupted")
+            .unwrap()
+            .unwrap();
+        let retry = guard.claim(queued.run_after, 1).unwrap().remove(0);
+        assert_eq!(retry.id, running.id);
+        retry
+    };
+
+    StateRunner {
+        state: state.clone(),
+    }
+    .run(&retry)
+    .unwrap();
+    assert!(queue.acquire().unwrap().get(history.id).unwrap().is_some());
+    let report = support::progress_of(&state, &retry);
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["cutoff"], retry.started_at.unwrap() - 365 * DAY);
+    assert_eq!(report["deleted"], 0);
+}
+
+#[test]
 fn state_runner_executes_a_jobs_retention_job_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
     let state = real_state(tmp.path());

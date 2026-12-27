@@ -1,6 +1,6 @@
 //! B5b：播放历史接入 SQL 可见范围分页。
 //!
-//! characterization：entries/hidden_count/has_more/复合游标/days/scope=all 语义不变；
+//! characterization：entries/has_more/复合游标/days/scope=all 语义不变，hidden_count 仅首屏统计；
 //! 另有一条真实回归：hidden_count 必须覆盖整个 scope，而不是旧的「前 20 万行」窗口。
 use store::test_support::{FixtureFile, publish_fixture_file};
 
@@ -259,6 +259,40 @@ async fn entries_skip_hidden_rows_and_hidden_count_covers_scope() {
     assert_eq!(data["has_more"], false);
     assert_eq!(data["next_cursor"], Value::Null);
     assert_eq!(data["next_cursor_id"], Value::Null);
+}
+
+#[tokio::test]
+async fn hidden_total_is_only_returned_once_and_continuations_recheck_access() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let state = make_state(tmp.path());
+    let app = router(state.clone());
+    let store = state.store();
+    let library_root = seed_visible_library(&store, tmp.path());
+    let (member, token) = seed_member(&store, "paging");
+    let (media, file) = seed_media_with_ledger(&store, &library_root, "Visible");
+    let (hidden, hidden_file, library_id) =
+        seed_hidden_playable_media(&store, tmp.path(), "Private", member);
+    log_play(&store, member, hidden, hidden_file, 1000, "first-hidden");
+    log_play(&store, member, media, file, 2000, "middle");
+    log_play(&store, member, media, file, 3000, "latest");
+    store.update_library(&library_id, None, None, Some(("selected", true, &[]))).unwrap();
+
+    let first = history(&app, &token, "limit=1").await;
+    assert_eq!(first["hidden_count"], 1);
+    let query = format!("scope=all&before={}&before_id={}",
+        first["next_cursor"].as_str().unwrap(), first["next_cursor_id"].as_str().unwrap());
+    let next = history(&app, &token, &query).await;
+    assert_eq!(next["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(next["entries"][0]["media"]["title"], "Visible");
+    assert_eq!(next.get("hidden_count"), Some(&Value::Null), "{next}");
+    let time_only = history(&app, &token, "before=2000000").await;
+    assert_eq!(time_only["entries"], serde_json::json!([]));
+    assert_eq!(time_only.get("hidden_count"), Some(&Value::Null));
+
+    store.update_library(&library_id, None, None, Some(("selected", true, &[member]))).unwrap();
+    let changed = history(&app, &token, &query).await;
+    assert_eq!(changed["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(history(&app, &token, "limit=1").await["hidden_count"], 0);
 }
 
 #[tokio::test]

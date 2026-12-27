@@ -363,3 +363,36 @@ fn media_and_aliases_isolation_and_conflict() {
     assert_eq!(fetched_tv.title, "Some TV");
     assert_eq!(fetched_tv.tmdb_id.as_deref(), Some("603"));
 }
+
+#[test]
+fn cache_v1_is_refused_without_writing_or_relabeling_old_responses() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let file = tmp.path().join("cache.db");
+    let conn = media::response_cache::open(&file).unwrap();
+    put_cache(&conn, CacheSource::Tmdb, "/movie/1", "retained", 12, None).unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    drop(conn);
+    let before = std::fs::read(&file).unwrap();
+    assert!(media::response_cache::open(&file).is_err());
+    assert!(Store::open(tmp.path()).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[test]
+fn catalog_first_page_reads_summaries_and_page_keys_without_fetching_response_bodies() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.relax_sync_for_scale_seed();
+    let mut conn = media::response_cache::open(store.cache_db_path()).unwrap();
+    let tx = conn.transaction().unwrap();
+    let body = serde_json::json!({"title":"Title", "details":"z".repeat(16_384)}).to_string();
+    for n in 1..=2000 {
+        put_cache(&tx, CacheSource::Tmdb, &format!("/movie/{n}"), &body, n, None).unwrap();
+    }
+    tx.commit().unwrap();
+    let (entries, work) = store.with_stats(store::stats::StatsScope::Cache, || {
+        store.list_catalog_cache().unwrap()
+    });
+    assert!(work.sql_result_value_bytes < 32_768, "first-page SQL work: {work:?}");
+    assert_eq!(entries.len(), 18);
+}

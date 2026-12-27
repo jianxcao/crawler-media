@@ -55,6 +55,41 @@ fn large_visible_scope_keeps_history_query_bounded() {
     );
 }
 
+#[test]
+fn deep_composite_pages_seek_into_same_second_and_skip_the_scope_recount() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.relax_sync_for_scale_seed();
+    let user = UserId::new();
+    let (visible, _) = support::seed_published_file(&store, &tmp.path().join("library"), "deep");
+    let library = library_for(&store, visible);
+    let db = rusqlite::Connection::open(tmp.path().join("library.db")).unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 20000)
+         INSERT INTO playback_logs (id,user_id,media_id,device_id,started_at,ended_at,
+             play_session_id,generation,file_id,file_revision,source_version,timeline_mode)
+         SELECT printf('%05d',i),?1,?2,'dev',100,101,printf('%05d',i),1,'file',1,'source','normal'
+         FROM n",
+        rusqlite::params![user.to_string(), visible.to_string()],
+    ).unwrap();
+    for user_id in [Some(user), None] {
+        let mut scoped = scope(user, Some(vec![library]), Some(10));
+        scoped.user_id = user_id;
+        scoped.before = Some(100);
+        scoped.before_id = Some("05001".into());
+        let (page, work) = store.with_stats(store::stats::StatsScope::Library, || {
+            store.playback_log_page(&scoped, 30).unwrap()
+        });
+        assert_eq!(page.entries.len(), 30);
+        assert_eq!(page.entries[0].id, "05000");
+        assert_eq!(page.entries[29].id, "04971");
+        assert!(page.has_more);
+        assert!(work.vm_steps < 5_000, "deep cursor read {work:?}");
+        scoped.before_id = None;
+        assert!(store.playback_log_page(&scoped, 30).unwrap().entries.is_empty());
+    }
+}
+
 /// 没有公开 insert_log：用 issue_play_session 绑定 + upsert_session + close_session
 /// 造一条 playback_logs。
 fn log_fixture(

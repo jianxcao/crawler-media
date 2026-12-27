@@ -1652,3 +1652,156 @@ test("Round 3: UiPrefsProvider.savePrefs writes server-committed prefs to localS
     else globalThis.MutationObserver = prevMO;
   }
 });
+
+test("catalog requests one page, applies remote filters and ignores late responses", async () => {
+  const counts = { tmdb: 20, douban: 7, anilist: 3, bangumi: 0 };
+  function envelope(title, total = 30) {
+    return {
+      ok: true,
+      data: [{ id: title, title, source: "tmdb", kind: "movie", genres: [], cached_keys: ["key"] }],
+      source_counts: counts,
+      total,
+    };
+  }
+  let finishOlder;
+  const { CatalogCacheView } = transpileFile("components/catalog-cache-view.tsx", {
+    "@/components/poster-image": { PosterImage: () => null },
+    "@/components/feedback": { useConfirm: () => async () => true, useToast: () => ({}) },
+    "@/lib/image-proxy": { imageUrl: (u) => u },
+    "@/lib/http": {
+      request: async (path) => {
+        const url = new URL(path, "http://local");
+        const params = url.searchParams;
+        if (url.pathname !== "/catalog/cache" || params.get("view") !== "aggregate" || params.get("page_size") !== "18") throw new Error("invalid page request");
+        if (params.get("page") === "2") return envelope("下一页作品");
+        if (params.get("page") !== "1") throw new Error("expected first page");
+        if (params.get("source") === "tmdb" && params.get("kind") === "movie") {
+          return envelope(params.get("q") === "海&%" ? "远端命中" : "电影作品", 1);
+        }
+        if (params.get("source") === "tmdb") return new Promise((resolve) => { finishOlder = resolve; });
+        return envelope("首页作品");
+      },
+    },
+  });
+  let renderer;
+  await act(async () => { renderer = create(React.createElement(CatalogCacheView)); });
+  const text = () => textOf(renderer.root);
+  const click = (name) => act(async () => {
+    const button = renderer.root.findAllByType("button").find((b) => textOf(b).trim() === name);
+    assert.ok(button, name);
+    button.props.onClick();
+  });
+  try {
+    assert.match(text(), /首页作品/);
+    assert.match(text(), /共 30 部/);
+    assert.match(text(), /豆瓣影视7 部/);
+    await click("下一页");
+    assert.match(text(), /下一页作品/);
+    assert.doesNotMatch(text(), /首页作品/);
+    await click("TMDB (影视)");
+    await click("电影");
+    assert.match(text(), /电影作品/);
+    await act(async () => { finishOlder(envelope("过期的筛选结果")); });
+    assert.doesNotMatch(text(), /过期的筛选结果/);
+    await act(async () => { renderer.root.findByType("input").props.onChange({ target: { value: "海&%" } }); });
+    assert.match(text(), /远端命中/);
+    assert.match(text(), /共 1 部/);
+    assert.doesNotMatch(text(), /下一页/);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
+test("playback history keeps its first hidden total and resets on a new member or visibility scope", async () => {
+  let finishOld;
+  const { PlaybackHistoryList } = transpileFile("components/playback-stats-section.tsx", {
+    "@/components/icons": IconStub,
+    "@/components/overflow-text": { OverflowText: ({ children }) => children },
+    "@/components/poster-image": { PosterImage: () => null },
+    "@/lib/time": { timelineDayKey: () => "today", formatTimelineDayLabel: () => "today", formatClockTime: () => "12:07" },
+    "@/lib/image-proxy": { imageUrl: (u) => u },
+    "@/lib/api/playback": {
+      fetchPlaybackHistory: async ({ before, beforeId, scope, memberId }) => {
+        const page = (title, count, cursor = null) => ({
+          entries: [{ id: title, media: { title, kind: "movie" }, watched_ms: 0, started_at: "2000" }],
+          hidden_count: count,
+          next_cursor: cursor,
+          next_cursor_id: cursor && "entry-" + cursor,
+          has_more: cursor !== null,
+        });
+        if (scope === "all") return page("全部可见", 0);
+        if (memberId === "new") return page("新成员", 4);
+        if (before === "2000" && beforeId === "entry-2000") return page("续页", null, "1000");
+        if (before === "1000") return new Promise((resolve) => { finishOld = () => resolve(page("迟到的续页", null)); });
+        return page("首屏", 1, "2000");
+      },
+    },
+  });
+  const view = (memberId, scope = "visible") => React.createElement(PlaybackHistoryList, { memberId, scope });
+  let renderer;
+  await act(async () => { renderer = create(view("initial")); });
+  const text = () => textOf(renderer.root);
+  const more = () => act(async () => { renderer.root.findAllByType("button").find((b) => textOf(b) === "加载更多").props.onClick(); });
+  try {
+    await more();
+    assert.match(text(), /续页/);
+    assert.match(text(), /另有 1 场播放/);
+    await more();
+    await act(async () => { renderer.update(view("new")); });
+    await act(async () => { finishOld(); });
+    assert.match(text(), /新成员/);
+    assert.match(text(), /另有 4 场播放/);
+    assert.doesNotMatch(text(), /续页/);
+    await act(async () => { renderer.update(view("new", "all")); });
+    assert.match(text(), /全部可见/);
+    assert.doesNotMatch(text(), /另有/);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
+test("catalog delete on the final page refreshes the last remaining page", async () => {
+  const deleted = new Set();
+  const { CatalogCacheView } = transpileFile("components/catalog-cache-view.tsx", {
+    "@/components/poster-image": { PosterImage: () => null },
+    "@/components/feedback": { useConfirm: () => async () => true, useToast: () => ({ success() {}, error(message) { throw new Error(message); } }) },
+    "@/lib/image-proxy": { imageUrl: (u) => u },
+    "@/lib/http": {
+      request: async (path, options) => {
+        const params = new URL(path, "http://local").searchParams;
+        if (options?.method === "DELETE") {
+          if (params.get("source") !== "tmdb") throw new Error("wrong source");
+          deleted.add(params.get("cache_key"));
+          return { ok: true, data: { deleted: true } };
+        }
+        const last = params.get("page") === "2";
+        const removed = deleted.has("/movie/1?language=zh-CN") && deleted.has("/search?q=水 & 沙");
+        const total = removed ? 18 : 19;
+        const title = last ? "最后一部" : "第一部";
+        return {
+          ok: true,
+          data: last && removed ? [] : [{ id: title, title, source: "tmdb", kind: "movie", genres: [], cached_keys: ["/movie/1?language=zh-CN", "/search?q=水 & 沙"] }],
+          source_counts: { tmdb: total, douban: 0, anilist: 0, bangumi: 0 },
+          total,
+        };
+      },
+    },
+  });
+  let renderer;
+  await act(async () => { renderer = create(React.createElement(CatalogCacheView)); });
+  const click = (name) => act(async () => {
+    const button = renderer.root.findAllByType("button").find((b) => textOf(b).trim() === name);
+    assert.ok(button, name);
+    await button.props.onClick();
+  });
+  try {
+    await click("下一页");
+    assert.match(textOf(renderer.root), /最后一部/);
+    await click("清除");
+    assert.match(textOf(renderer.root), /第一部/);
+    assert.match(textOf(renderer.root), /共 18 部/);
+    assert.doesNotMatch(textOf(renderer.root), /最后一部|下一页/);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});

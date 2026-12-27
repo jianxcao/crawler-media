@@ -4,6 +4,116 @@ use domain::{Confidence, LedgerId, Media, MediaId, MediaKind, QualitySource};
 use store::test_support::FixtureFile;
 use store::{ScanOperationStatus, Store};
 
+fn scan_history(store: &Store, count: i64) {
+    store.relax_sync_for_scale_seed();
+    store
+        .with_writer(store::Db::Library, |db| {
+            db.execute(
+                "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n < ?1)
+                 INSERT INTO scan_operations (id, library_id, scope_signature, status, generation, created_at_ms)
+                 SELECT 'history-' || n, 'A', 'test', 'completed', n, n FROM rows",
+                [count],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn scan_claim_cost_and_order_depend_on_pending_work_only() {
+    use store::stats::StatsScope;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("data")).unwrap();
+    scan_history(&store, 20_000);
+    let claim = |excluded: &[String]| {
+        let (result, work) = store.with_stats(StatsScope::Library, || {
+            store.claim_next_queued_scan(excluded).unwrap()
+        });
+        println!("scan claim with {} excluded: {work:?}", excluded.len());
+        assert!((1..1_000).contains(&work.vm_steps), "{work:?}");
+        assert_eq!(work.sort_operations, 0, "{work:?}");
+        result
+    };
+    assert!(claim(&[]).is_none());
+    let first = store.enqueue_scan("A", "test", &[], 30_000).unwrap();
+    let second = store.enqueue_scan("B", "test", &[], 30_000).unwrap();
+    let earlier = store.enqueue_scan("C", "test", &[], 25_000).unwrap();
+    assert_eq!(
+        claim(std::slice::from_ref(&earlier.id)).unwrap().id,
+        first.id
+    );
+    assert_eq!(claim(&[]).unwrap().id, earlier.id);
+    assert_eq!(claim(&[]).unwrap().id, second.id);
+    assert!(claim(&[]).is_none());
+}
+
+#[test]
+fn scan_generation_lookup_stays_bounded_after_pruning_history() {
+    use store::stats::StatsScope;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("data")).unwrap();
+    scan_history(&store, 20_000);
+    let (pruned, cleanup) = store.with_stats(StatsScope::Library, || {
+        store.prune_terminal_operations(10_000, 100, false).unwrap()
+    });
+    assert_eq!(pruned.deleted, 100);
+    println!("scan history cleanup of 100 rows: {cleanup:?}");
+    assert!((1..20_000).contains(&cleanup.vm_steps), "{cleanup:?}");
+    for (library, generation) in [("A", 20_001), ("B", 1)] {
+        let (op, work) = store.with_stats(StatsScope::Library, || {
+            store.enqueue_scan(library, "test", &[], 30_000).unwrap()
+        });
+        assert_eq!(op.generation, generation);
+        println!("scan enqueue for {library}: {work:?}");
+        assert!((1..1_000).contains(&work.vm_steps), "{work:?}");
+        assert_eq!(work.sort_operations, 0, "{work:?}");
+    }
+}
+
+#[test]
+fn recovered_scan_rejects_a_late_attempt_even_when_dirty_rev_is_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("data")).unwrap();
+    let library = store
+        .create_library(MediaKind::Movie, "A", &["/media/a"], "everyone", true, &[])
+        .unwrap();
+    let op = store.enqueue_scan(&library.id, "test", &[], 1).unwrap();
+    let original = store.claim_next_queued_scan(&[]).unwrap().unwrap();
+    let file = tmp.path().join("seen.mkv");
+    std::fs::write(&file, b"file").unwrap();
+    store
+        .record_scan_seen(&op.id, std::slice::from_ref(&file))
+        .unwrap();
+    assert_eq!(store.recover_orphaned_scans().unwrap(), 1);
+    let current = store.claim_next_queued_scan(&[]).unwrap().unwrap();
+    assert_eq!(original.id, current.id);
+    assert_eq!(original.dirty_rev, current.dirty_rev);
+    store
+        .finalize_or_requeue_scan(
+            &original.id,
+            original.dirty_rev,
+            ScanOperationStatus::Failed,
+            &serde_json::json!({"error":"late"}),
+        )
+        .unwrap();
+    let persisted = store.scan_operation(&op.id).unwrap().unwrap();
+    assert_eq!(persisted.status, ScanOperationStatus::Running);
+    assert_eq!(persisted.report, serde_json::json!({}));
+    assert!(store.is_scan_seen(&op.id, file.to_str().unwrap()).unwrap());
+    store
+        .finalize_or_requeue_scan(
+            &current.id,
+            current.dirty_rev,
+            ScanOperationStatus::Completed,
+            &serde_json::json!({"inserted":1}),
+        )
+        .unwrap();
+    let done = store.scan_operation(&op.id).unwrap().unwrap();
+    assert_eq!(done.status, ScanOperationStatus::Completed);
+    assert_eq!(done.report["inserted"], 1);
+    assert!(!store.is_scan_seen(&op.id, file.to_str().unwrap()).unwrap());
+}
+
 fn publish_fixture_row(store: &Store, path: &std::path::Path) -> String {
     let media = Media {
         id: MediaId::new(),
