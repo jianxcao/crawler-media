@@ -165,10 +165,17 @@ function ReviewForm(props: ReviewProps & { rows: ReturnType<typeof grantCandidat
   const resetPreviewInvalid = upgrade && prep.state_policy === "reset" && (
     !prep.state_diff.reset_preview || typeof prep.state_diff.reset_preview.removes_private_data !== "boolean"
   );
-  const blocked = busy || missing.length > 0 || resetPreviewInvalid || (prep.impact.requires_reauth && !reauthPassword);
-  const action = upgrade ? (props.local ? "升级" : "更新") : "安装";
   const isProcess = prep.runtime === "process";
   const procPreview = isProcess ? prep.process_preview : null;
+  const processPreviewValid = !isProcess || (
+    Boolean(procPreview)
+    && typeof procPreview?.platform === "string"
+    && procPreview.platform.trim().length > 0
+    && typeof procPreview.binary_sha256 === "string"
+    && /^[0-9a-f]{64}$/i.test(procPreview.binary_sha256)
+  );
+  const blocked = busy || missing.length > 0 || resetPreviewInvalid || !processPreviewValid || (prep.impact.requires_reauth && !reauthPassword);
+  const action = upgrade ? (props.local ? "升级" : "更新") : "安装";
 
   return (
     <form className="space-y-4" onSubmit={(e) => {
@@ -179,7 +186,7 @@ function ReviewForm(props: ReviewProps & { rows: ReturnType<typeof grantCandidat
       {isProcess && (
         <div role="note" className="space-y-1.5 rounded-xl border border-amber-400/35 bg-amber-400/10 p-3 text-caption text-amber-100">
           <p>该插件为独立进程插件，安装或升级后不会自动启用，需在详情页核对包与二进制摘要并单独授予进程执行信任才会启动。</p>
-          {procPreview && (
+          {processPreviewValid && procPreview ? (
             <div className="space-y-1 font-mono text-[var(--text-muted)]">
               <p>平台：{procPreview.platform}</p>
               <p>二进制 SHA-256：{procPreview.binary_sha256}</p>
@@ -197,6 +204,8 @@ function ReviewForm(props: ReviewProps & { rows: ReturnType<typeof grantCandidat
                 </ul>
               )}
             </div>
+          ) : (
+            <p role="alert" className="text-amber-200">当前平台的运行信息不完整，请重新预检</p>
           )}
         </div>
       )}

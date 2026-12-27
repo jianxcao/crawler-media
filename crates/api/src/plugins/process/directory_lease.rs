@@ -19,6 +19,15 @@ pub(crate) struct DirectoryLease {
     _file: File,
 }
 
+impl DirectoryLease {
+    #[cfg(unix)]
+    pub(crate) fn try_clone_for_owner(&self) -> Result<File, ProcessError> {
+        self._file
+            .try_clone()
+            .map_err(|e| ProcessError::Io(format!("clone directory lease fd: {e}")))
+    }
+}
+
 /// Attempts to acquire the exclusive non-blocking lease for `plugin_id`.
 ///
 /// Returns `Ok(None)` only when another holder currently owns the lease. Any I/O

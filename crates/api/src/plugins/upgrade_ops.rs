@@ -554,6 +554,7 @@ fn build_upgrade_prep_view(
             analysis.val_errs,
         ));
     }
+    let process_preview = super::process::preview::build_process_preview(&validated.manifest)?;
     let grant_diff = compute_upgrade_grant_diff(validated, &ctx.existing_grants);
     let pkg_hash = validated.package_sha256_hex.clone();
     let ver_str = validated.manifest.version.clone();
@@ -582,7 +583,7 @@ fn build_upgrade_prep_view(
         package_hash: pkg_hash.clone(),
         base_revision: input.expected_revision,
         runtime: validated.manifest.runtime,
-        process_preview: super::process::preview::build_process_preview(&validated.manifest),
+        process_preview,
         state_policy: input.state_policy.clone(),
         target_config_digest: analysis.target_config_digest.clone(),
         http_destinations: validated.manifest.http.clone(),

@@ -9,13 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use domain::{FileVersion, LedgerId, LibraryId};
-use store::library_write::RegisterPendingStrmTransition;
 
+mod admission;
 mod ownership;
 mod recovery;
 mod replay;
 mod staged_file;
+mod steps;
 
+pub(crate) use admission::{ActionPermit, flush_action_receipts_async};
 pub(crate) use ownership::TransitionOwners;
 use recovery::{LocalSourceState, inspect_local_source, settle_committed_transition};
 pub use recovery::{drain_strm_fact_rewrites, recover_pending_strm_transitions};
@@ -23,6 +25,7 @@ use staged_file::{
     PreparedStrm, StagedStrm, cleanup_owned_temp, prepare_temp_strm, publish_prepared,
     rollback_if_owned, verify_staged_target,
 };
+use steps::{StepOutcome, commit_transition_step, register_transition_step};
 
 use crate::http::file_delete::transfer_claim;
 use crate::http::store_wait::store_write;
@@ -65,6 +68,8 @@ pub enum ReplaceWithStrmError {
     Conflict(String),
     #[error("busy: {0}")]
     Busy(String),
+    #[error("action cancelled")]
+    Cancelled,
     #[error("io error: {0}")]
     Io(String),
 }
@@ -108,6 +113,7 @@ impl Drop for TempStrmGuard {
                 let error_kind = match err {
                     ReplaceWithStrmError::Io(_) => "io",
                     ReplaceWithStrmError::Busy(_) => "busy",
+                    ReplaceWithStrmError::Cancelled => "cancelled",
                     ReplaceWithStrmError::Conflict(_) => "conflict",
                     ReplaceWithStrmError::Invalid(_) => "invalid",
                     ReplaceWithStrmError::NotFound(_) => "not_found",
@@ -265,7 +271,15 @@ pub async fn replace_with_strm(
     state: &ApiState,
     req: ReplaceWithStrmRequest,
 ) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
-    replace_with_strm_inner(state, req, TransitionHooks::default()).await
+    replace_with_strm_inner(state, req, None, TransitionHooks::default()).await
+}
+
+pub(crate) async fn replace_from_action(
+    state: &ApiState,
+    req: ReplaceWithStrmRequest,
+    permit: ActionPermit,
+) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
+    replace_with_strm_inner(state, req, Some(permit), TransitionHooks::default()).await
 }
 
 /// Test seam to synchronize right around this request's registration write attempt.
@@ -279,6 +293,7 @@ pub async fn replace_with_strm_register_hooks_for_test(
     replace_with_strm_inner(
         state,
         req,
+        None,
         TransitionHooks {
             before_register: Some(Box::new(before_register)),
             after_register_attempt: Some(Box::new(after_register_attempt)),
@@ -298,6 +313,7 @@ pub async fn replace_with_strm_after_publish_for_test(
     replace_with_strm_inner(
         state,
         req,
+        None,
         TransitionHooks {
             after_publish: Some(Box::new(before_commit)),
             ..TransitionHooks::default()
@@ -316,6 +332,7 @@ pub async fn replace_with_strm_after_commit_for_test(
     replace_with_strm_inner(
         state,
         req,
+        None,
         TransitionHooks {
             after_commit: Some(Box::new(before_confirm)),
             ..TransitionHooks::default()
@@ -327,8 +344,12 @@ pub async fn replace_with_strm_after_commit_for_test(
 async fn replace_with_strm_inner(
     state: &ApiState,
     req: ReplaceWithStrmRequest,
+    permit: Option<ActionPermit>,
     hooks: TransitionHooks,
 ) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
+    if permit.as_ref().is_some_and(ActionPermit::is_cancelled) {
+        return Err(ReplaceWithStrmError::Cancelled);
+    }
     validate_strm_url(&req.strm_url)?;
     let _lease = state
         .acquire_library_work(&req.library_id.to_string())
@@ -380,6 +401,7 @@ async fn replace_with_strm_inner(
         &prepared,
         temp_guard,
         req.expected_size_bytes,
+        permit,
         hooks,
     )
     .await?
@@ -463,37 +485,6 @@ fn map_write_err(err: axum::response::Response) -> ReplaceWithStrmError {
     ReplaceWithStrmError::Busy(format!("store write unavailable ({})", err.status()))
 }
 
-fn build_register_pending_strm(
-    transition_id: String,
-    delete_local: bool,
-    lookup: &store::library_write::StrmTransitionLookup,
-    local_id: &LocalFileIdentity,
-    strm_path: &Path,
-    prepared: &PreparedStrm,
-) -> RegisterPendingStrmTransition {
-    RegisterPendingStrmTransition {
-        transition_id,
-        library_id: lookup.file.library_id,
-        config_revision: lookup.config_revision,
-        file_id: lookup.file.file_id,
-        expected: lookup.file.version.clone(),
-        old_size: local_id.size_bytes,
-        old_device: local_id.device,
-        old_inode: local_id.inode,
-        old_mtime_ns: local_id.mtime_ns,
-        temp_path: prepared.temp_path.clone(),
-        strm_path: strm_path.to_path_buf(),
-        strm_size: prepared.identity.size_bytes,
-        strm_device: prepared.identity.device,
-        strm_inode: prepared.identity.inode,
-        strm_mtime_ns: prepared.identity.mtime_ns,
-        strm_source_version: prepared.observation.source_version.clone(),
-        strm_content_digest: prepared.observation.content_digest.clone(),
-        delete_local,
-        created_at_ms: crate::job_loop::unix_now().saturating_mul(1_000),
-    }
-}
-
 async fn abort_and_cleanup(
     state: &ApiState,
     transition_id: &str,
@@ -573,8 +564,12 @@ async fn execute_registered_transition(
     prepared: &PreparedStrm,
     temp_guard: TempStrmGuard,
     expected_size: Option<u64>,
+    permit: Option<ActionPermit>,
     hooks: TransitionHooks,
 ) -> Result<RegistrationResult, ReplaceWithStrmError> {
+    if permit.as_ref().is_some_and(ActionPermit::is_cancelled) {
+        return Err(ReplaceWithStrmError::Cancelled);
+    }
     let lease = state
         .strm_transitions
         .try_acquire(&transition_id)
@@ -583,41 +578,28 @@ async fn execute_registered_transition(
                 "strm transition {transition_id} already active"
             ))
         })?;
-    let reg = build_register_pending_strm(
-        transition_id.clone(),
+    if let StepOutcome::Recheck(err) = register_transition_step(
+        state,
+        &transition_id,
         delete_local,
         lookup,
         local_id,
         strm_path,
         prepared,
-    );
-    let reg_disarm = temp_guard.disarm_handle();
-    let reg_lease = lease.clone();
-    if let Some(hook) = hooks.before_register {
-        hook();
+        temp_guard,
+        lease.clone(),
+        permit.as_ref(),
+        hooks.before_register,
+        hooks.after_register_attempt,
+    )
+    .await?
+    {
+        return Ok(RegistrationResult::Recheck(err));
     }
-    let reg_done_guard = FnDropGuard(hooks.after_register_attempt);
-    let reg_res = store_write(state, move |store| {
-        let _done = reg_done_guard;
-        let _lease = reg_lease;
-        let res = store.register_pending_strm_transition(&reg);
-        if res.is_ok() {
-            reg_disarm.store(true, Ordering::Release);
-        }
-        res
-    })
-    .await;
-    match reg_res {
-        Ok(Ok(())) => temp_guard.disarm(),
-        Ok(Err(err @ store::StoreError::Protected(_))) => {
-            drop(lease);
-            drop(temp_guard);
-            return Ok(RegistrationResult::Recheck(map_store_error(err)));
-        }
-        Ok(Err(err)) => return Err(map_store_error(err)),
-        Err(err) => return Err(map_write_err(err)),
+    if permit.as_ref().is_some_and(ActionPermit::is_cancelled) {
+        abort_and_cleanup(state, &transition_id, prepared, lease).await;
+        return Err(ReplaceWithStrmError::Cancelled);
     }
-
     if let Err(err) = publish_and_verify_staged(
         old_path,
         &lookup.file.version,
@@ -631,34 +613,21 @@ async fn execute_registered_transition(
         abort_and_cleanup(state, &transition_id, prepared, lease).await;
         return Err(err);
     }
-
     if let Some(hook) = hooks.after_publish {
         hook();
     }
-
-    let tid = transition_id.clone();
-    let commit_lease = lease.clone();
-    let commit_res = store_write(state, move |store| {
-        let _lease = commit_lease;
-        store.commit_pending_strm_transition(&tid)
-    })
-    .await;
-    match commit_res {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => {
-            abort_and_cleanup(state, &transition_id, prepared, lease).await;
-            return Err(map_store_error(err));
-        }
-        Err(err) => {
-            abort_and_cleanup(state, &transition_id, prepared, lease).await;
-            return Err(map_write_err(err));
-        }
-    }
-
+    commit_transition_step(
+        state,
+        &transition_id,
+        prepared,
+        lease.clone(),
+        permit.as_ref(),
+    )
+    .await?;
     if let Some(hook) = hooks.after_commit {
         hook();
     }
-
+    let has_action = permit.is_some();
     let settled = settle_in_foreground(
         state,
         &transition_id,
@@ -671,6 +640,9 @@ async fn execute_registered_transition(
         lease,
     )
     .await?;
+    if has_action {
+        flush_action_receipts_async(state).await;
+    }
     Ok(RegistrationResult::Applied(settled))
 }
 

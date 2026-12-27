@@ -361,17 +361,45 @@ fn resolve_switch_target_version(
     }
 }
 
-fn load_and_validate_switch_package(
+/// Validate the target archive digest, plugin identity/version, and host-platform
+/// process binary BEFORE draining or stopping a running plugin.
+pub(super) fn preflight_switch_target(
     s: &ApiState,
-    host: &plugin_host::PluginHost,
     pid: &str,
     expected_actor: Option<domain::UserId>,
     upload_id: Option<Uuid>,
     package_hash: &str,
-) -> Result<(Vec<u8>, plugin_package::ValidatedPackage, PackageSource), PluginServiceError> {
-    let (pkg_bytes, source) = if let Some(uid) = upload_id {
+    expected_version: &str,
+) -> Result<(), PluginServiceError> {
+    let (pkg_bytes, source) = read_switch_archive(s, pid, expected_actor, upload_id, package_hash)?;
+    let policy = package_policy(&s.store, source)?;
+    let validated = validate_cmplugin_bytes(&pkg_bytes, &policy).map_err(map_package_err)?;
+    if validated.package_sha256_hex != package_hash {
+        return Err(PluginServiceError::conflict(
+            "plugin.package_conflict",
+            "target package hash mismatch",
+        ));
+    }
+    if validated.manifest.id != pid || validated.manifest.version != expected_version {
+        return Err(PluginServiceError::conflict(
+            "plugin.package_conflict",
+            "target package identity or version mismatch",
+        ));
+    }
+    let _ = super::process::preview::build_process_preview(&validated.manifest)?;
+    Ok(())
+}
+
+fn read_switch_archive(
+    s: &ApiState,
+    pid: &str,
+    expected_actor: Option<domain::UserId>,
+    upload_id: Option<Uuid>,
+    package_hash: &str,
+) -> Result<(Vec<u8>, PackageSource), PluginServiceError> {
+    if let Some(uid) = upload_id {
         let (b, meta) = read_staged_upload_for_actor_sync(s.store.data_dir(), uid, expected_actor)?;
-        (b, meta.source)
+        Ok((b, meta.source))
     } else {
         let hist = s
             .store
@@ -383,8 +411,19 @@ fn load_and_validate_switch_package(
                 )
             })?;
         let b = read_packaged_archive_for_version(s.store.data_dir(), &hist)?;
-        (b, PackageSource::from_label(&hist.package_source)?)
-    };
+        Ok((b, PackageSource::from_label(&hist.package_source)?))
+    }
+}
+
+fn load_and_validate_switch_package(
+    s: &ApiState,
+    host: &plugin_host::PluginHost,
+    pid: &str,
+    expected_actor: Option<domain::UserId>,
+    upload_id: Option<Uuid>,
+    package_hash: &str,
+) -> Result<(Vec<u8>, plugin_package::ValidatedPackage, PackageSource), PluginServiceError> {
+    let (pkg_bytes, source) = read_switch_archive(s, pid, expected_actor, upload_id, package_hash)?;
     let policy = package_policy(&s.store, source)?;
     let validated = validate_cmplugin_bytes(&pkg_bytes, &policy).map_err(map_package_err)?;
     if validated.package_sha256_hex != package_hash {
@@ -393,6 +432,7 @@ fn load_and_validate_switch_package(
             "target package hash mismatch",
         ));
     }
+    let _ = super::process::preview::build_process_preview(&validated.manifest)?;
     compile_validated_package_components(host, &validated)
         .map_err(|e| PluginServiceError::invalid("plugin.invalid_component", e.to_string()))?;
     Ok((pkg_bytes, validated, source))

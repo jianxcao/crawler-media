@@ -566,5 +566,6 @@ pub fn recover_pending_strm_transitions(state: &ApiState) -> Result<(), store::S
         }
     }
     drain_strm_fact_rewrites(state)?;
+    super::admission::flush_pending_action_receipts(state)?;
     Ok(())
 }

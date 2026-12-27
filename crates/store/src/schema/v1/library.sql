@@ -528,6 +528,7 @@ CREATE TABLE pending_strm_transitions (
  expected_revision INTEGER NOT NULL,
  expected_source_version TEXT NOT NULL,
  old_path TEXT NOT NULL,
+ old_path_key TEXT NOT NULL,
  old_source_digest TEXT,
  old_size INTEGER NOT NULL,
  old_device INTEGER NOT NULL,
@@ -535,6 +536,7 @@ CREATE TABLE pending_strm_transitions (
  old_mtime_ns INTEGER NOT NULL,
  temp_path TEXT NOT NULL DEFAULT '',
  strm_path TEXT NOT NULL,
+ strm_path_key TEXT NOT NULL,
  strm_size INTEGER NOT NULL,
  strm_device INTEGER NOT NULL,
  strm_inode INTEGER NOT NULL,
@@ -544,7 +546,26 @@ CREATE TABLE pending_strm_transitions (
  delete_local INTEGER NOT NULL CHECK(delete_local IN (0,1)),
  phase TEXT NOT NULL CHECK(phase IN ('staged','committed')),
  committed_revision INTEGER,
+ action_plugin_id TEXT,
+ action_id TEXT,
+ action_relative_path TEXT,
  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX pending_strm_transitions_old_path_key
+ ON pending_strm_transitions(old_path_key);
+CREATE INDEX pending_strm_transitions_strm_path_key
+ ON pending_strm_transitions(strm_path_key);
+CREATE TABLE pending_plugin_action_receipts (
+ plugin_id TEXT NOT NULL,
+ action_id TEXT NOT NULL,
+ action_kind TEXT NOT NULL,
+ library_id TEXT,
+ root_id TEXT,
+ relative_path TEXT,
+ outcome TEXT NOT NULL,
+ detail TEXT,
+ created_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(plugin_id, action_id)
 );
 CREATE TABLE pending_strm_fact_rewrites (
  transition_id TEXT PRIMARY KEY NOT NULL,

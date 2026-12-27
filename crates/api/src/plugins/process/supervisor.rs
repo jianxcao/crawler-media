@@ -13,7 +13,9 @@ use tokio::sync::{Notify, watch};
 use super::uds_client::send_json_request;
 use super::{ProcessError, ProcessPluginSpec, ProcessPluginState, ProcessPluginStatusView};
 
+mod child_owner;
 mod runner;
+pub use child_owner::run_guardian;
 pub(crate) use runner::verify_and_prepare_binary;
 use runner::{prepare_private_dir, remove_socket_if_owned, supervise_loop};
 
@@ -77,14 +79,19 @@ struct FileIdentity {
 
 static NEXT_SPAWN_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct ReadyInstance {
     pub(crate) spawn_id: u64,
     pub(crate) generation: i64,
     pub(crate) package_hash: String,
     pub(crate) socket_path: PathBuf,
-    pub(crate) pid: Option<u32>,
-    pub(crate) started_at: Option<i64>,
+    pub(crate) alive: Arc<AtomicBool>,
+}
+
+pub(crate) enum DeliveryState {
+    Ready(ReadyInstance),
+    Waiting,
+    Unavailable(String),
 }
 
 /// Preflight closure run before every spawn (including crash restarts).
@@ -103,6 +110,7 @@ struct ManagedProcess {
     state_notify: Arc<Notify>,
     events_notify: Arc<Notify>,
     ready_spawn_id: AtomicU64,
+    ready_alive: Mutex<Option<Arc<AtomicBool>>>,
     roots_dirty: AtomicBool,
     status: Mutex<ProcessPluginStatusView>,
     task: Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
@@ -117,6 +125,13 @@ impl ManagedProcess {
 
     fn snapshot(&self) -> ProcessPluginStatusView {
         self.status.lock().clone()
+    }
+
+    pub(super) fn invalidate_ready(&self) {
+        self.ready_spawn_id.store(0, Ordering::Release);
+        if let Some(flag) = self.ready_alive.lock().take() {
+            flag.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -194,6 +209,7 @@ impl ProcessSupervisor {
         let entries: Vec<_> = self.entries.read().values().cloned().collect();
         for entry in entries {
             entry.stop.store(true, Ordering::SeqCst);
+            entry.invalidate_ready();
             let _ = entry.stop_tx.send_if_modified(|p| {
                 if *p == StopPhase::Running {
                     *p = StopPhase::Stopping;
@@ -227,23 +243,44 @@ impl ProcessSupervisor {
     }
 
     pub(crate) fn ready_instance_if_ready(&self, plugin_id: &str) -> Option<ReadyInstance> {
-        let entry = self.entries.read().get(plugin_id).cloned()?;
+        match self.delivery_state(plugin_id) {
+            DeliveryState::Ready(inst) => Some(inst),
+            DeliveryState::Waiting | DeliveryState::Unavailable(_) => None,
+        }
+    }
+
+    pub(crate) fn delivery_state(&self, plugin_id: &str) -> DeliveryState {
+        let Some(entry) = self.entries.read().get(plugin_id).cloned() else {
+            return DeliveryState::Waiting;
+        };
         if entry.stop.load(Ordering::SeqCst) || !entry.owner.is_current() {
-            return None;
+            return DeliveryState::Waiting;
         }
         let spawn_id = entry.ready_spawn_id.load(Ordering::Acquire);
+        let alive = entry.ready_alive.lock().clone();
         let snap = entry.snapshot();
-        if snap.state == ProcessPluginState::Ready && spawn_id != 0 {
-            Some(ReadyInstance {
-                spawn_id,
-                generation: entry.spec.generation,
-                package_hash: entry.spec.package_hash.clone(),
-                socket_path: entry.spec.socket_path.clone(),
-                pid: snap.pid,
-                started_at: snap.started_at,
-            })
-        } else {
-            None
+        match snap.state {
+            ProcessPluginState::Ready if spawn_id != 0 => {
+                if let Some(alive) = alive.filter(|flag| flag.load(Ordering::Acquire)) {
+                    DeliveryState::Ready(ReadyInstance {
+                        spawn_id,
+                        generation: entry.spec.generation,
+                        package_hash: entry.spec.package_hash.clone(),
+                        socket_path: entry.spec.socket_path.clone(),
+                        alive,
+                    })
+                } else {
+                    DeliveryState::Waiting
+                }
+            }
+            ProcessPluginState::Degraded => DeliveryState::Unavailable(
+                snap.last_error
+                    .unwrap_or_else(|| format!("process plugin `{plugin_id}` is degraded")),
+            ),
+            ProcessPluginState::Starting
+            | ProcessPluginState::Backoff
+            | ProcessPluginState::Stopped
+            | ProcessPluginState::Ready => DeliveryState::Waiting,
         }
     }
 
@@ -343,6 +380,7 @@ impl ProcessSupervisor {
             state_notify: Arc::clone(&self.state_notify),
             events_notify: Arc::clone(&self.events_notify),
             ready_spawn_id: AtomicU64::new(0),
+            ready_alive: Mutex::new(None),
             roots_dirty: AtomicBool::new(false),
             status: Mutex::new(initial_status),
             task: Mutex::new(None),
@@ -393,6 +431,7 @@ impl ProcessSupervisor {
         };
         let mut rx = managed.stop_tx.subscribe();
         managed.stop.store(true, Ordering::SeqCst);
+        managed.invalidate_ready();
         let _ = managed.stop_tx.send_if_modified(|p| {
             if *p == StopPhase::Running {
                 *p = StopPhase::Stopping;
@@ -477,6 +516,7 @@ impl ProcessSupervisor {
             .cloned()
             .ok_or_else(|| ProcessError::NotRunning(plugin_id.to_string()))?;
         verify_and_prepare_binary(&entry.spec.binary_path, &entry.spec.binary_sha256)?;
+        entry.invalidate_ready();
         entry.restart_notify.notify_waiters();
         Ok(())
     }

@@ -145,27 +145,93 @@ where
     }
 }
 
+/// Error returned by [`store_write_checked`] and its synchronous counterparts.
+#[derive(Debug)]
+pub(crate) enum CheckedWriteError {
+    /// Caller's custom admission check refused the write while holding the writer.
+    Refused(store::StoreError),
+    /// Standard foreground admission or store error mapped to an HTTP response.
+    Response(Response),
+}
+
+/// A bounded off-executor mutation with an extra admission check re-run immediately
+/// after acquiring each actual database writer.
+pub(crate) async fn store_write_checked<T, F, C>(
+    state: &ApiState,
+    check: C,
+    work: F,
+) -> Result<T, CheckedWriteError>
+where
+    F: FnOnce(&crate::Store) -> T + Send + 'static,
+    C: Fn() -> Result<(), store::StoreError> + Send + 'static,
+    T: Send + 'static,
+{
+    let worker = state.clone();
+    let metrics = media_server::query_metrics::QueryMetrics::current()
+        .filter(media_server::query_metrics::QueryMetrics::diagnostic);
+    let result = state
+        .http_work
+        .run_to_completion(move || {
+            with_foreground_store_checked(&worker, check, |store| {
+                observe_store_work(store, metrics, work)
+            })
+        })
+        .await;
+    match result {
+        Ok(value) => value,
+        Err(crate::blocking_budget::BlockingError::Busy) => {
+            Err(CheckedWriteError::Response(busy_response()))
+        }
+        Err(error) => Err(CheckedWriteError::Response(
+            StoreCallError::Worker(error.to_string()).response(),
+        )),
+    }
+}
+
+/// Bounded foreground mutation for callers already on a blocking worker, with an
+/// extra check executed after each actual database writer is acquired.
+pub(crate) fn with_foreground_store_checked<T>(
+    state: &ApiState,
+    check: impl Fn() -> Result<(), store::StoreError> + 'static,
+    work: impl FnOnce(&crate::Store) -> T,
+) -> Result<T, CheckedWriteError> {
+    state
+        .require_writable()
+        .map_err(CheckedWriteError::Response)?;
+    state
+        .require_write_admitted()
+        .map_err(CheckedWriteError::Response)?;
+    with_write_admission_checked(state, check, || work(&state.store))
+}
+
 /// Bounded foreground mutation for callers already on a blocking worker.
 /// Check admission at the outer Store and again at every actual database writer.
 pub(crate) fn with_foreground_store<T>(
     state: &ApiState,
     work: impl FnOnce(&crate::Store) -> T,
 ) -> Result<T, Response> {
-    state.require_writable()?;
-    state.require_write_admitted()?;
-    with_write_admission(state, || work(&state.store))
+    with_foreground_store_checked(state, || Ok(()), work).map_err(|write_err| match write_err {
+        CheckedWriteError::Response(resp) => resp,
+        CheckedWriteError::Refused(error) => {
+            tracing::error!(%error, "unexpected write refusal");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "store.error", "写入失败")
+        }
+    })
 }
 
-/// Apply the same foreground policy at every actual database writer acquisition.
+/// Apply the same foreground policy plus `check` at every actual database writer acquisition.
 /// This scope is synchronous and runs only on a blocking worker.
-pub(crate) fn with_write_admission<T>(
+pub(crate) fn with_write_admission_checked<T>(
     state: &ApiState,
+    check: impl Fn() -> Result<(), store::StoreError> + 'static,
     work: impl FnOnce() -> T,
-) -> Result<T, Response> {
+) -> Result<T, CheckedWriteError> {
     let writable = state.instance_writable.clone();
     let gate = state.write_gate.clone();
     let refusal = std::sync::Arc::new(parking_lot::Mutex::new(None));
     let observed = refusal.clone();
+    let extra_refusal = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let extra_observed = extra_refusal.clone();
     let result = state.writers.with_write_admission(
         STORE_WRITE_WAIT,
         move || {
@@ -184,17 +250,42 @@ pub(crate) fn with_write_admission<T>(
                     "foreground write admission closed".into(),
                 ));
             }
+            if let Err(error) = check() {
+                let message = error.to_string();
+                *extra_observed.lock() = Some(error);
+                return Err(store::StoreError::Protected(message));
+            }
             Ok(())
         },
         work,
     );
     if let Some(response) = refusal.lock().take() {
-        return Err(response);
+        return Err(CheckedWriteError::Response(response));
     }
-    result.map_err(|error| match error {
-        store::StoreError::WriteBusy => busy_response(),
-        error => {
-            tracing::error!(%error, "database writer scope failed");
+    if let Some(error) = extra_refusal.lock().take() {
+        return Err(CheckedWriteError::Refused(error));
+    }
+    result.map_err(|error| {
+        CheckedWriteError::Response(match error {
+            store::StoreError::WriteBusy => busy_response(),
+            error => {
+                tracing::error!(%error, "database writer scope failed");
+                err(StatusCode::INTERNAL_SERVER_ERROR, "store.error", "写入失败")
+            }
+        })
+    })
+}
+
+/// Apply the same foreground policy at every actual database writer acquisition.
+/// This scope is synchronous and runs only on a blocking worker.
+pub(crate) fn with_write_admission<T>(
+    state: &ApiState,
+    work: impl FnOnce() -> T,
+) -> Result<T, Response> {
+    with_write_admission_checked(state, || Ok(()), work).map_err(|write_err| match write_err {
+        CheckedWriteError::Response(resp) => resp,
+        CheckedWriteError::Refused(error) => {
+            tracing::error!(%error, "unexpected write refusal");
             err(StatusCode::INTERNAL_SERVER_ERROR, "store.error", "写入失败")
         }
     })

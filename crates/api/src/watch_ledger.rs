@@ -80,16 +80,16 @@ pub(crate) fn plan_paths_with_intake_pins(
             continue;
         }
         if store
-            .file_deletion_pending(&file.path.to_string_lossy())
+            .scan_path_reserved(&file.path.to_string_lossy())
             .map_err(|e| e.to_string())?
         {
             if intake_pin.is_some() {
                 return Err(format!(
-                    "Watch intake 目标路径正由持久删除意图持有: {}",
+                    "Watch intake 目标路径正由持久删除意图或 STRM 转换保留: {}",
                     file.path.display()
                 ));
             }
-            tracing::debug!(path = %file.path.display(), "跳过待删除中的扫描路径");
+            tracing::debug!(path = %file.path.display(), "跳过待删除或 STRM 转换保留中的扫描路径");
             continue;
         }
         if let Some(pin) = &intake_pin
@@ -152,10 +152,10 @@ pub(crate) fn plan_video_paths(
             continue;
         }
         if store
-            .file_deletion_pending(&path.to_string_lossy())
+            .scan_path_reserved(&path.to_string_lossy())
             .map_err(|e| e.to_string())?
         {
-            tracing::debug!(path = %path.display(), "跳过待删除中的扫描视频路径");
+            tracing::debug!(path = %path.display(), "跳过待删除或 STRM 转换保留中的扫描视频路径");
             continue;
         }
         if plan.reuse(store, &path, false, None)? {

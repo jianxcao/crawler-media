@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::catalog::ArtworkCandidate;
@@ -7,10 +7,16 @@ use domain::Media;
 use crate::management::ApiState;
 use crate::scrape_store::ScrapeStoreExt;
 
+pub(crate) mod backdrop;
+pub(crate) mod locks;
 mod policy;
 mod series;
+pub(crate) use backdrop::attach_backdrop_outcome_scoped;
+pub use backdrop::{
+    attach_backdrop, attach_backdrop_outcome, backdrop_target, force_attach_backdrop,
+};
 pub(crate) use policy::allowed_fanart_url;
-pub(crate) use series::refresh_show_poster;
+pub(crate) use series::refresh_show_poster_scoped;
 
 pub trait PosterFetch: Send + Sync {
     fn get(&self, url: &str) -> Result<Vec<u8>, String>;
@@ -103,10 +109,6 @@ pub fn attach_poster_outcome_if_missing(
     attach_poster_outcome_opts(state, media, video, false)
 }
 
-pub fn attach_backdrop_outcome(state: &ApiState, media: &Media, video: &Path) -> ArtworkOutcome {
-    attach_backdrop_outcome_opts(state, media, video, false)
-}
-
 fn attach_poster_opts(
     state: &ApiState,
     media: &Media,
@@ -151,15 +153,13 @@ fn check_existing_poster(
     target: &Path,
     force: bool,
 ) -> ExistingPoster {
-    let locked = state
-        .store
-        .as_ref()
-        .get_setting(&format!("artwork.{}", media.id))
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|value| value["poster_locked"].as_bool())
-        .unwrap_or(false);
+    let locked = match locks::read_locks(state.store.as_ref(), media.id) {
+        Ok(lock_state) => lock_state.poster_locked,
+        Err(error) => {
+            tracing::warn!(%error, media = %media.title, path = %target.display(), "读取海报锁定状态失败，按锁定拒绝覆盖");
+            return ExistingPoster::Locked;
+        }
+    };
     if locked && target.is_file() {
         tracing::debug!(media = %media.title, path = %target.display(), "海报已锁定，保留现有文件");
         return match std::fs::metadata(target) {
@@ -169,6 +169,9 @@ fn check_existing_poster(
                 ExistingPoster::Missing
             }
         };
+    }
+    if locked {
+        return ExistingPoster::Locked;
     }
     if !force && target.is_file() {
         tracing::debug!(media = %media.title, path = %target.display(), "海报已存在且未锁定强制刷新，跳过重新下载/截帧");
@@ -183,12 +186,14 @@ fn check_existing_poster(
     ExistingPoster::Missing
 }
 
-fn attach_poster_catalog(
+fn attach_poster_catalog_scoped(
     state: &ApiState,
     media: &Media,
     video: &Path,
     target: &Path,
     lease: Option<&crate::library_lifecycle::LibraryWorkLease>,
+    scope: Option<&crate::scrape_metadata::sidecar_scope::SidecarScope>,
+    expected_rev: Option<u64>,
 ) -> Option<Vec<u8>> {
     let tmdb_id = media.tmdb_id.as_deref()?;
     let config = state.store.as_ref().get_scrape_config().ok();
@@ -215,13 +220,39 @@ fn attach_poster_catalog(
             }
         }
     };
-    if let Some(bytes) = picked {
-        if !crate::scrape_metadata::targets::video_present(video) {
+    let bytes = picked?;
+    if !crate::scrape_metadata::targets::video_present(video) {
+        return None;
+    }
+    if let Some(rev) = expected_rev
+        && locks::current_manual_revision(media.id, locks::ArtworkKind::Poster) != rev
+    {
+        tracing::debug!(media = %media.title, "海报手动版本已更新，取消过期自动写入");
+        return None;
+    }
+    match locks::read_locks(state.store.as_ref(), media.id) {
+        Ok(lock_state) if lock_state.poster_locked => {
+            tracing::debug!(media = %media.title, path = %target.display(), "海报已锁定，取消自动覆盖");
             return None;
         }
-        return publish_artwork(lease, media, target, "海报", &bytes);
+        Err(error) => {
+            tracing::warn!(%error, media = %media.title, "读取海报锁定状态失败，按锁定拒绝覆盖");
+            return None;
+        }
+        Ok(_) => {}
     }
-    None
+    if let Some(scope) = scope {
+        return match crate::scrape_metadata::sidecar_scope::atomic_write_sidecar(
+            state, scope, target, &bytes,
+        ) {
+            Ok(()) => Some(bytes),
+            Err(error) => {
+                tracing::warn!(%error, media = %media.title, path = %target.display(), "海报安全写入失败");
+                None
+            }
+        };
+    }
+    publish_artwork(lease, media, target, "海报", &bytes)
 }
 
 fn attach_poster_with(
@@ -273,6 +304,7 @@ fn attach_poster_with_opts(
     let target = dir.join("poster.jpg");
     tracing::debug!(media = %media.title, video = %video.display(), target = %target.display(), "为媒体文件补充海报");
 
+    let captured_rev = locks::current_manual_revision(media.id, locks::ArtworkKind::Poster);
     match check_existing_poster(state, media, &target, force) {
         ExistingPoster::Locked | ExistingPoster::Present => {
             record_discovered_artwork(state, video);
@@ -282,7 +314,17 @@ fn attach_poster_with_opts(
     }
 
     // Channel 1: catalog artwork.
-    if attach_poster_catalog(state, media, video, &target, lease.as_ref()).is_some() {
+    if attach_poster_catalog_scoped(
+        state,
+        media,
+        video,
+        &target,
+        lease.as_ref(),
+        None,
+        Some(captured_rev),
+    )
+    .is_some()
+    {
         record_discovered_artwork(state, video);
         return ArtworkOutcome::Written;
     }
@@ -512,7 +554,73 @@ pub(crate) fn record_discovered_artwork(state: &ApiState, video: &Path) {
     record_discovered_artwork_with_poster(state, video, None);
 }
 
-pub(super) fn record_discovered_artwork_with_poster(
+/// Persist ONLY `backdrop_path` without overwriting sibling artwork columns.
+pub(crate) fn record_backdrop(state: &ApiState, video: &Path, backdrop_path: &Path) {
+    record_single_artwork(
+        state,
+        video,
+        store::library_write::FileArtwork {
+            poster: None,
+            backdrop: Some(backdrop_path),
+            still: None,
+        },
+        "背景图",
+    );
+}
+
+/// Persist ONLY `still_path` without overwriting sibling artwork columns.
+pub(crate) fn record_still(state: &ApiState, video: &Path, still_path: &Path) {
+    record_single_artwork(
+        state,
+        video,
+        store::library_write::FileArtwork {
+            poster: None,
+            backdrop: None,
+            still: Some(still_path),
+        },
+        "剧照",
+    );
+}
+
+fn record_single_artwork(
+    state: &ApiState,
+    video: &Path,
+    artwork: store::library_write::FileArtwork<'_>,
+    label: &str,
+) {
+    let captured =
+        crate::http::store_wait::with_store_read(state, &[store::Db::Library], |store| {
+            store.file_version_for_path(&video.to_string_lossy())
+        });
+    let (file_id, version) = match captured {
+        Ok(Ok(Some(version))) => version,
+        Ok(Ok(None)) => return,
+        Ok(Err(error)) => {
+            tracing::error!(%error, video=%video.display(), "failed to capture artwork owner");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(video=%video.display(), "artwork owner capture is busy");
+            return;
+        }
+    };
+    let result = crate::http::store_wait::with_foreground_store(state, |store| {
+        state
+            .require_writable()
+            .map_err(|_| store::StoreError::Protected("instance.read_only".into()))?;
+        state
+            .require_write_admitted()
+            .map_err(|_| store::StoreError::Protected("runtime.busy".into()))?;
+        store.record_file_artwork(file_id, &version, &artwork)
+    });
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, video=%video.display(), "记录文件{label}失败"),
+        Err(_) => tracing::warn!(video=%video.display(), "artwork publication is busy"),
+    }
+}
+
+pub(crate) fn record_discovered_artwork_with_poster(
     state: &ApiState,
     video: &Path,
     poster_override: Option<&Path>,
@@ -649,124 +757,6 @@ pub fn pick_candidate<'a>(
         .iter()
         .find(|c| c.width >= min_width)
         .or_else(|| candidates.first())
-}
-
-/// Best-effort backdrop (fanart.jpg) beside a file, using the backdrop
-/// language priority + min-width gate. Any failure keeps sidecars intact.
-pub fn backdrop_target(video: &Path) -> Option<PathBuf> {
-    let dir = video.parent()?;
-    let show_dir = if dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name.to_ascii_lowercase().starts_with("season"))
-    {
-        dir.parent().unwrap_or(dir)
-    } else {
-        dir
-    };
-    Some(show_dir.join("fanart.jpg"))
-}
-
-pub fn attach_backdrop(state: &ApiState, media: &Media, video: &Path) -> Option<Vec<u8>> {
-    attach_backdrop_opts(state, media, video, false)
-}
-
-pub fn force_attach_backdrop(state: &ApiState, media: &Media, video: &Path) -> Option<Vec<u8>> {
-    attach_backdrop_opts(state, media, video, true)
-}
-
-fn attach_backdrop_opts(
-    state: &ApiState,
-    media: &Media,
-    video: &Path,
-    force: bool,
-) -> Option<Vec<u8>> {
-    let outcome = attach_backdrop_outcome_opts(state, media, video, force);
-    match outcome {
-        ArtworkOutcome::Written | ArtworkOutcome::AlreadyPresent => {
-            let target = backdrop_target(video)?;
-            std::fs::read(&target).ok()
-        }
-        ArtworkOutcome::Skipped | ArtworkOutcome::Failed => None,
-    }
-}
-
-fn attach_backdrop_outcome_opts(
-    state: &ApiState,
-    media: &Media,
-    video: &Path,
-    force: bool,
-) -> ArtworkOutcome {
-    let lease = match state.acquire_path_work(video, media.kind) {
-        Ok(lease) => lease,
-        Err(error) => {
-            tracing::warn!(%error, media = %media.title, video = %video.display(), "获取路径工作租约失败，跳过背景图");
-            return ArtworkOutcome::Skipped;
-        }
-    };
-    let Some(config) = state.store.as_ref().get_scrape_config().ok() else {
-        tracing::warn!(media = %media.title, "读取刮削配置失败，跳过背景图");
-        return ArtworkOutcome::Failed;
-    };
-    if !config.effective.mirror_images {
-        tracing::info!(media = %media.title, "镜像图片已关闭，跳过背景图");
-        return ArtworkOutcome::Skipped;
-    }
-    if !crate::scrape_metadata::targets::video_present(video) {
-        return ArtworkOutcome::Skipped;
-    }
-    let Some(target) = backdrop_target(video) else {
-        tracing::warn!(media = %media.title, video = %video.display(), "背景图落盘失败：视频没有父目录");
-        return ArtworkOutcome::Failed;
-    };
-    if !force && target.is_file() {
-        tracing::debug!(media = %media.title, path = %target.display(), "背景图已存在，跳过下载");
-        record_discovered_artwork(state, video);
-        return ArtworkOutcome::AlreadyPresent;
-    }
-    let Some(tmdb_id) = media.tmdb_id.as_deref() else {
-        tracing::warn!(media = %media.title, "没有 TMDB ID，跳过背景图");
-        return ArtworkOutcome::Failed;
-    };
-    let candidates = match state.catalog.image_candidates(media.kind, tmdb_id) {
-        Ok(candidates) => candidates,
-        Err(error) => {
-            tracing::warn!(%error, media = %media.title, tmdb_id, "拉取背景图候选失败");
-            return ArtworkOutcome::Failed;
-        }
-    };
-    if candidates.backdrops.is_empty() {
-        tracing::warn!(media = %media.title, tmdb_id, "目录没有背景图候选");
-        return ArtworkOutcome::Failed;
-    }
-    let Some(picked) = pick_candidate(
-        &candidates.backdrops,
-        &config.effective.backdrop_language_priority,
-        config.effective.primary_language(),
-        config.effective.backdrop_min_width,
-    ) else {
-        tracing::warn!(
-            media = %media.title,
-            tmdb_id,
-            backdrops = candidates.backdrops.len(),
-            min_width = config.effective.backdrop_min_width,
-            "没有符合语言和宽度的背景图候选"
-        );
-        return ArtworkOutcome::Failed;
-    };
-    let url = picked.url(&config.effective.backdrop_size);
-    let Some(bytes) = fetch_artwork(state, media, "背景图", &url) else {
-        return ArtworkOutcome::Failed;
-    };
-    if !crate::scrape_metadata::targets::video_present(video) {
-        return ArtworkOutcome::Skipped;
-    }
-    if publish_artwork(lease.as_ref(), media, &target, "背景图", &bytes).is_some() {
-        record_discovered_artwork(state, video);
-        ArtworkOutcome::Written
-    } else {
-        ArtworkOutcome::Failed
-    }
 }
 
 fn lang_subtag(language: &str) -> String {

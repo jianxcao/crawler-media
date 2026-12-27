@@ -106,6 +106,8 @@ impl Drop for PollGuard {
 #[derive(Debug)]
 pub(super) enum ActionAdmission {
     Allowed(Vec<PluginGrant>),
+    /// The plugin source is valid, but the target library is missing or no longer accepts work.
+    TargetRemoved,
     Denied(&'static str),
     Retry,
 }
@@ -141,30 +143,31 @@ pub(super) async fn check_action_source_admitted(
     };
     let read = store_read(state, dbs, move |store| {
         let Some(plugin) = store.get_plugin(&pid)? else {
-            return Ok::<_, store::StoreError>(Err("plugin not installed"));
+            return Ok::<_, store::StoreError>(ActionAdmission::Denied("plugin not installed"));
         };
         if plugin.lifecycle != PluginLifecycle::Enabled || !plugin.desired_enabled {
-            return Ok(Err("plugin is disabled or draining"));
+            return Ok(ActionAdmission::Denied("plugin is disabled or draining"));
         }
         if plugin.generation != expected_gen || plugin.package_hash != expected_hash {
-            return Ok(Err("plugin generation or package changed"));
+            return Ok(ActionAdmission::Denied(
+                "plugin generation or package changed",
+            ));
         }
         if let Some(lid) = lib_chk.as_deref()
             && !store.library_accepts_work(lid)?
         {
-            return Ok(Err("target library is not accepting work"));
+            return Ok(ActionAdmission::TargetRemoved);
         }
         let grants = if load_grants {
             store.get_plugin_grants(&pid)?
         } else {
             Vec::new()
         };
-        Ok(Ok(grants))
+        Ok(ActionAdmission::Allowed(grants))
     })
     .await;
     match read {
-        Ok(Ok(Ok(grants))) => ActionAdmission::Allowed(grants),
-        Ok(Ok(Err(reason))) => ActionAdmission::Denied(reason),
+        Ok(Ok(admission)) => admission,
         Ok(Err(err)) => {
             tracing::warn!(plugin_id, error = %err, "action admission read failed; retrying");
             ActionAdmission::Retry

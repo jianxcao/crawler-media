@@ -527,3 +527,464 @@ async fn review_efae_event_without_library_read_strips_local_path() {
         "local_path must be stripped without library:read: {ev}"
     );
 }
+
+#[tokio::test]
+async fn review048a_queue() {
+    let env = ProxyEnv::new().await;
+    let a = add_root(&env, "Gone");
+    let b = add_root(&env, "Live");
+    env.install_with_refresh_grant(true).await;
+    let s = env.state.store();
+    for (id, lib) in [("first", &a), ("second", &b)] {
+        enqueue(
+            &env,
+            json!({"action_id":id,"kind":"library_refresh","library_id":lib}),
+        )
+        .await;
+    }
+    s.begin_library_removal(&a).unwrap();
+    assert!(!s.library_accepts_work(&a).unwrap());
+    assert!(s.library_accepts_work(&b).unwrap());
+    for _ in 0..3 {
+        let n =
+            api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+                .await
+                .unwrap();
+        eprintln!("drained {n}");
+    }
+    let outcome = |id| {
+        s.get_action_receipt(PLUGIN_ID, id)
+            .unwrap()
+            .map(|r| r.outcome)
+    };
+    let got = (
+        outcome("first"),
+        outcome("second"),
+        s.scan_operations_for_library(&b).unwrap().len(),
+    );
+    env.state.plugins().process_supervisor().stop_all().await;
+    use store::plugins::PluginActionOutcome::{Applied, Rejected};
+    assert_eq!(got, (Some(Rejected), Some(Applied), 1));
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review048a_cancel_before_register() {
+    let env = ProxyEnv::new().await;
+    let lib_id = add_root(&env, "Library");
+    let local_file = env.dir.path().join("Library/Demo.mkv");
+    std::fs::write(&local_file, b"hello world").unwrap();
+    let media = domain::Media {
+        id: domain::MediaId::new(),
+        kind: MediaKind::Movie,
+        title: "Demo".into(),
+        year: Some(2024),
+        original_title: None,
+        tmdb_id: None,
+        douban_id: None,
+        tvdb_id: None,
+        bangumi_id: None,
+        anilist_id: None,
+        aliases: Vec::new(),
+    };
+    env.state
+        .store()
+        .insert_media(&media)
+        .expect("insert media");
+    let file_id = domain::LedgerId::new();
+    publish_fixture_file(
+        &env.state.store(),
+        &FixtureFile {
+            file_id: Some(file_id),
+            media_id: media.id,
+            path: local_file.to_string_lossy().into_owned(),
+            season: None,
+            episode: None,
+            resolution: Some("1080p".into()),
+            codec: Some("h264".into()),
+            hdr: None,
+            quality_source: domain::QualitySource::Probe,
+            confidence: domain::Confidence::High,
+            filter_score: Some(80),
+            source_path: None,
+            transfer_mode: Some("copy".into()),
+        },
+    )
+    .expect("publish");
+
+    env.install_with_refresh_grant(true).await;
+    let store = env.state.store();
+    let published = store.file_coverage_by_id(file_id).unwrap().unwrap().file;
+    enqueue(&env, json!({"action_id":"late-replace","kind":"replace_with_strm",
+        "library_id":lib_id,"file_id":file_id.to_string(),"file_revision":published.version.revision,
+        "source_version":published.version.source_version,"relative_path":"Demo.mkv",
+        "strm_url":"http://127.0.0.1:18765/api/v1/plugins/cm.fixture/public/play/redirect",
+        "delete_local":true,"expected_size_bytes":11})).await;
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker = store.clone();
+    let worker = std::thread::spawn(move || {
+        blocker.with_writer(store::Db::Library, |_| {
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(6));
+            Ok(())
+        })
+    });
+    held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    let st = env.state.clone();
+    let task = tokio::spawn(async move {
+        api::plugins::process::action_consumer::drain_pending_actions(&st, PLUGIN_ID).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while store.writer_waiters(store::Db::Library) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rev = store.get_plugin(PLUGIN_ID).unwrap().unwrap().revision;
+    let path = format!("/api/v1/plugins/{PLUGIN_ID}/disable");
+    let revision = format!("\"{rev}\"");
+    let disable = env.post_json(&path, &revision, json!({}));
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store.get_plugin(PLUGIN_ID).unwrap().unwrap().lifecycle
+                == store::plugins::PluginLifecycle::Enabled
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        release_tx.send(()).unwrap();
+    };
+    let ((status, reply), _) = tokio::join!(disable, release);
+    let _ = task.await.unwrap();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["data"]["state"], "succeeded", "{reply}");
+    worker.join().unwrap().unwrap();
+    let late = store.get_action_receipt(PLUGIN_ID, "late-replace").unwrap();
+    assert!(
+        local_file.is_file() && !local_file.with_extension("strm").exists() && late.is_none(),
+        "local={} strm={} late outcome={:?}",
+        local_file.is_file(),
+        local_file.with_extension("strm").exists(),
+        late.map(|r| r.outcome)
+    );
+}
+
+#[tokio::test]
+async fn review048a_pre_start() {
+    let env = ProxyEnv::new().await;
+    let lib = add_root(&env, "Pending");
+    env.install_grant_and_enable().await;
+    let sup = env.state.plugins().process_supervisor().clone();
+    sup.stop_plugin(PLUGIN_ID).await.unwrap();
+    let t = 1_700_000_000_000;
+    emit(&env, "waiting", &lib, t);
+    for n in 0..=5 {
+        let _ = api::drain_plugin_events_for_test(&env.state, t + n * 60_000).await;
+    }
+    let waiting = env
+        .state
+        .store()
+        .get_delivery_receipt(OutboxDb::Library, "waiting", PLUGIN_ID)
+        .unwrap()
+        .unwrap();
+    api::plugins::process::lifecycle::start_enabled_process_plugins_on_startup(&env.state).await;
+    sup.wait_ready(PLUGIN_ID, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let _ = api::drain_plugin_events_for_test(&env.state, t + 400_000).await;
+    let after = env
+        .state
+        .store()
+        .get_delivery_receipt(OutboxDb::Library, "waiting", PLUGIN_ID)
+        .unwrap()
+        .unwrap();
+    let events = debug(&env, "GET", "events").await;
+    sup.stop_all().await;
+    eprintln!("SDK events after readiness: {events}");
+    assert_eq!(
+        (
+            waiting.status,
+            waiting.attempt_count,
+            after.status,
+            after.attempt_count
+        ),
+        (
+            OutboxDeliveryStatus::Pending,
+            0,
+            OutboxDeliveryStatus::Delivered,
+            1
+        )
+    );
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event_id"] == "waiting")
+    );
+}
+
+async fn review048a_request(
+    env: &ProxyEnv,
+    method: &str,
+    url: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let (status, _, bytes) = env
+        .send_raw(
+            Request::builder()
+                .method(method)
+                .uri(url)
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+#[tokio::test]
+async fn review048a_update_roots() {
+    let env = ProxyEnv::new().await;
+    let id = add_root(&env, "Original");
+    env.install_grant_and_enable().await;
+    let sup = env.state.plugins().process_supervisor().clone();
+    let before = sup.status(PLUGIN_ID).pid.unwrap();
+    let url = format!("/api/v1/libraries/{id}");
+    let target = env.dir.path().join("Replacement");
+    std::fs::create_dir_all(&target).unwrap();
+    let (status, body) =
+        review048a_request(&env, "PATCH", &url, json!({"root_paths":[target]})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = body["data"]["operation_id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let (_, body) =
+                review048a_request(&env, "GET", &format!("{url}/operations/{op}"), Value::Null)
+                    .await;
+            if body["data"]["state"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        env.state
+            .store()
+            .get_library(&id)
+            .unwrap()
+            .unwrap()
+            .root_paths,
+        vec![target.clone()]
+    );
+    let updated = |events: &Value| {
+        events.as_array().unwrap().iter().any(|v| {
+            v["event_kind"] == "host.libraries.updated" && v.to_string().contains("Replacement")
+        })
+    };
+    let wait = || async {
+        for _ in 0..40 {
+            let events = debug(&env, "GET", "events").await;
+            if updated(&events) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    };
+    let root_update = wait().await;
+    if !root_update {
+        let (s, _) = review048a_request(&env, "PATCH", &url, json!({"name":"Renamed"})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(wait().await, "control failed");
+    }
+    let after = sup.status(PLUGIN_ID).pid;
+    sup.stop_all().await;
+    assert_eq!(after, Some(before));
+    assert!(root_update, "only rename notified the running process");
+}
+#[tokio::test]
+async fn review048a_control_live_queue() {
+    let env = ProxyEnv::new().await;
+    let id = add_root(&env, "Live");
+    env.install_with_refresh_grant(true).await;
+    enqueue(
+        &env,
+        json!({"action_id":"control","kind":"library_refresh","library_id":id}),
+    )
+    .await;
+    api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+        .await
+        .unwrap();
+    let store = env.state.store();
+    let outcome = store
+        .get_action_receipt(PLUGIN_ID, "control")
+        .unwrap()
+        .map(|r| r.outcome);
+    let count = store.scan_operations_for_library(&id).unwrap().len();
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(outcome, Some(store::plugins::PluginActionOutcome::Applied));
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn review048a_ctrl_lost_ack_replays_applied_after_library_delete() {
+    let env = ProxyEnv::new().await;
+    let id = add_root(&env, "Gone");
+    env.install_with_refresh_grant(true).await;
+    let store = env.state.store();
+    store
+        .record_action_receipt(&store::plugins::RecordPluginActionReceipt {
+            plugin_id: PLUGIN_ID.into(),
+            action_id: "already-applied".into(),
+            action_kind: "library_refresh".into(),
+            library_id: Some(id.clone()),
+            root_id: None,
+            relative_path: None,
+            outcome: store::plugins::PluginActionOutcome::Applied,
+            detail: None,
+            created_at: 1000,
+        })
+        .unwrap();
+    store.begin_library_removal(&id).unwrap();
+    enqueue(
+        &env,
+        json!({"action_id":"already-applied","kind":"library_refresh","library_id":id}),
+    )
+    .await;
+    api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+        .await
+        .unwrap();
+    let outcome = store
+        .get_action_receipt(PLUGIN_ID, "already-applied")
+        .unwrap()
+        .map(|r| r.outcome);
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert_eq!(outcome, Some(store::plugins::PluginActionOutcome::Applied));
+}
+
+#[tokio::test]
+async fn review048a_ctrl_unauthorized_library_not_leaked_in_roots_event() {
+    let env = ProxyEnv::new().await;
+    let allowed = add_root(&env, "Allowed");
+    let secret = add_root(&env, "SecretVault");
+    env.install_grant_and_enable().await;
+    // Disable to narrow grants strictly to `allowed`, then re-enable.
+    let store = env.state.store();
+    let rev = store.get_plugin(PLUGIN_ID).unwrap().unwrap().revision;
+    let (ds, dr) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/disable"),
+            &format!("\"{rev}\""),
+            json!({}),
+        )
+        .await;
+    assert_eq!(ds, StatusCode::ACCEPTED, "{dr}");
+    let cur = store.get_plugin(PLUGIN_ID).unwrap().unwrap();
+    store
+        .replace_plugin_grants(
+            PLUGIN_ID,
+            &cur.package_hash,
+            cur.revision,
+            &[
+                store::plugins::PluginGrant {
+                    capability: "library:read".into(),
+                    scope: store::plugins::PluginGrantScope::Object {
+                        kind: "library".into(),
+                        id: allowed.clone(),
+                    },
+                    sensitive: false,
+                },
+                store::plugins::PluginGrant {
+                    capability: "events:host.libraries.updated".into(),
+                    scope: store::plugins::PluginGrantScope::Global,
+                    sensitive: false,
+                },
+            ],
+        )
+        .unwrap();
+    let rev = store.get_plugin(PLUGIN_ID).unwrap().unwrap().revision;
+    let (es, er) = env
+        .post_json(
+            &format!("/api/v1/plugins/{PLUGIN_ID}/enable"),
+            &format!("\"{rev}\""),
+            json!({}),
+        )
+        .await;
+    assert_eq!(es, StatusCode::ACCEPTED, "{er}");
+    env.state
+        .plugins()
+        .process_supervisor()
+        .wait_ready(PLUGIN_ID, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let (s, _) = review048a_request(
+        &env,
+        "PATCH",
+        &format!("/api/v1/libraries/{secret}"),
+        json!({"name": "SecretRenamed"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let mut leaked = false;
+    let mut saw_allowed = false;
+    for _ in 0..20 {
+        let events = debug(&env, "GET", "events").await;
+        for ev in events.as_array().into_iter().flatten() {
+            if ev["event_kind"] == "host.libraries.updated" {
+                let text = ev.to_string();
+                if text.contains("SecretVault") || text.contains("SecretRenamed") {
+                    leaked = true;
+                }
+                if text.contains("Allowed") {
+                    saw_allowed = true;
+                }
+            }
+        }
+        if saw_allowed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    env.state.plugins().process_supervisor().stop_all().await;
+    assert!(saw_allowed, "authorized library missing from event");
+    assert!(
+        !leaked,
+        "unauthorized library leaked into host.libraries.updated"
+    );
+}
+
+#[tokio::test]
+async fn review048a_ctrl_real_send_failures_still_dead_letter() {
+    let env = ProxyEnv::new().await;
+    let lib = add_root(&env, "FailLib");
+    env.install_grant_and_enable().await;
+    // Swap the running plugin binary with a crashing stub or stop and mark unavailable
+    // via a socket that returns HTTP 500 on POST /events? Even simpler: stop listener
+    // by killing the child with Degraded or test `send_prepared_process_event` retry count
+    // through `drain_plugin_events_for_test` while the plugin socket refuses / fails.
+    let sup = env.state.plugins().process_supervisor().clone();
+    // Request a failing /events response by removing the socket file while Ready.
+    let sock = sup.status(PLUGIN_ID).socket_path.unwrap();
+    let _ = std::fs::remove_file(&sock);
+    let t = 1_700_000_000_000;
+    emit(&env, "dead-evt", &lib, t);
+    for step in 0..6 {
+        let _ = api::drain_plugin_events_for_test(&env.state, t + step * 120_000).await;
+    }
+    let rec = env
+        .state
+        .store()
+        .get_delivery_receipt(OutboxDb::Library, "dead-evt", PLUGIN_ID)
+        .unwrap()
+        .unwrap();
+    sup.stop_all().await;
+    assert_eq!(rec.status, OutboxDeliveryStatus::DeadLetter);
+    assert!(rec.attempt_count >= 5);
+}

@@ -5,9 +5,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-use super::artwork_key;
 use crate::http::{err, ok, store_wait};
 use crate::management::ApiState;
+use crate::poster_fetch::locks::{ArtworkKind, bump_manual_revision, set_manual_lock};
+use crate::scrape_metadata::sidecar_scope::{SidecarScope, atomic_write_sidecar};
 
 const MAX_ARTWORK_BYTES: usize = 12 * 1024 * 1024;
 
@@ -16,6 +17,8 @@ struct Target {
     media: domain::Media,
     path: std::path::PathBuf,
     enabled_roots: Vec<std::path::PathBuf>,
+    kind: ArtworkKind,
+    scope: SidecarScope,
 }
 
 fn capture(
@@ -64,11 +67,40 @@ fn capture(
             .parent()
             .ok_or_else(|| err(StatusCode::CONFLICT, "artwork.path", "无法定位封面目录"))?
             .join(if backdrop { "fanart.jpg" } else { "poster.jpg" });
+        let kind = if backdrop {
+            ArtworkKind::Backdrop
+        } else {
+            ArtworkKind::Poster
+        };
+        let root_path = store
+            .list_library_roots()
+            .map_err(storage_error)?
+            .into_iter()
+            .find(|r| r.enabled && r.library_id == library_id_str && r.id == coverage.file.root_id)
+            .map(|r| r.path)
+            .ok_or_else(|| {
+                err(
+                    StatusCode::CONFLICT,
+                    "artwork.path",
+                    "所属媒体库根目录不存在或已禁用",
+                )
+            })?;
+        let config_revision = store
+            .library_config_revision(&library_id_str)
+            .map_err(storage_error)?;
+        let scope = SidecarScope {
+            library_id: library_id_str,
+            root_id: coverage.file.root_id.clone(),
+            root_path,
+            config_revision,
+        };
         Ok(Target {
             coverage,
             media,
             path,
             enabled_roots,
+            kind,
+            scope,
         })
     })?
 }
@@ -102,18 +134,11 @@ fn validate(store: &crate::Store, state: &ApiState, target: &Target) -> Result<(
 }
 
 fn update_lock(state: &ApiState, target: &Target, source: Option<&str>) -> Result<(), Response> {
+    let locked = source.is_some();
+    bump_manual_revision(target.media.id, target.kind);
     store_wait::with_foreground_store(state, |store| {
         validate(store, state, target)?;
-        match source {
-            Some(source) => store.put_setting(
-                &artwork_key(target.media.id),
-                &json!({"poster_locked":true,"source":source}).to_string(),
-            ),
-            None => store
-                .delete_setting(&artwork_key(target.media.id))
-                .map(|_| ()),
-        }
-        .map_err(storage_error)
+        set_manual_lock(store, target.media.id, target.kind, locked, source).map_err(storage_error)
     })?
 }
 
@@ -131,24 +156,36 @@ fn publish_bytes(
     target: &Target,
     bytes: &[u8],
     source: &str,
-    lease: &crate::library_lifecycle::LibraryWorkLease,
+    _lease: &crate::library_lifecycle::LibraryWorkLease,
 ) -> Response {
-    let published = lease.publish(|| {
+    bump_manual_revision(target.media.id, target.kind);
+    if let Err(response) =
         store_wait::with_foreground_store(state, |store| validate(store, state, target))
             .and_then(std::convert::identity)
-            .map_err(|response| format!("artwork rejected ({})", response.status()))?;
-        std::fs::write(&target.path, bytes).map_err(|error| error.to_string())
-    });
-    if let Err(error) = published {
+    {
+        return response;
+    }
+    if let Err(error) = atomic_write_sidecar(state, &target.scope, &target.path, bytes) {
         tracing::error!(%error, path=%target.path.display(), "manual artwork publication failed");
-        let code = if error == "Library work cancelled" {
+        let code = if error.contains("cancelled") {
             "library.deleting"
         } else {
             "artwork.write"
         };
         return err(StatusCode::CONFLICT, code, &error);
     }
-    crate::poster_fetch::record_discovered_artwork(state, &target.coverage.file.path);
+    match target.kind {
+        ArtworkKind::Backdrop => {
+            crate::poster_fetch::record_backdrop(state, &target.coverage.file.path, &target.path);
+        }
+        ArtworkKind::Poster => {
+            crate::poster_fetch::record_discovered_artwork_with_poster(
+                state,
+                &target.coverage.file.path,
+                Some(&target.path),
+            );
+        }
+    }
     if let Err(response) = update_lock(state, target, Some(source)) {
         return response;
     }

@@ -189,7 +189,7 @@ impl PluginService {
         {
             Ok(validated) => {
                 let prep_view =
-                    build_install_prep_view(self, input.actor_user_id, upload_id, &validated);
+                    build_install_prep_view(self, input.actor_user_id, upload_id, &validated)?;
                 persist_prepare_install_op(state, &input, &prep_view).await
             }
             Err(err) => Err(err),
@@ -535,7 +535,8 @@ fn build_install_prep_view(
     actor_user_id: domain::UserId,
     upload_id: Uuid,
     validated: &plugin_package::ValidatedPackage,
-) -> InstallationPreparationView {
+) -> Result<InstallationPreparationView, PluginServiceError> {
+    let process_preview = super::process::preview::build_process_preview(&validated.manifest)?;
     let plugin_id = validated.manifest.id.clone();
     let pkg_hash = validated.package_sha256_hex.clone();
     let version_str = validated.manifest.version.clone();
@@ -560,14 +561,14 @@ fn build_install_prep_view(
             allowed_capabilities: required_caps.clone(),
         },
     );
-    InstallationPreparationView {
+    Ok(InstallationPreparationView {
         preparation_id,
         plugin_id: plugin_id.clone(),
         version: version_str.clone(),
         package_hash: pkg_hash,
         base_revision: 0,
         runtime: validated.manifest.runtime,
-        process_preview: super::process::preview::build_process_preview(&validated.manifest),
+        process_preview,
         required_capabilities: required_caps.clone(),
         http_destinations: validated.manifest.http.clone(),
         grant_diff: GrantDiffView {
@@ -587,7 +588,7 @@ fn build_install_prep_view(
         },
         consent_token,
         expires_at,
-    }
+    })
 }
 
 async fn begin_and_claim_install(

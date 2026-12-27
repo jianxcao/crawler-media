@@ -111,3 +111,26 @@ test("review efae new process package needs separate trust", async (t) => {
   assert.doesNotMatch(result.enableWarning ?? "", /启动失败/);
   assert.match(result.enableWarning ?? "", /进程执行信任/);
 });
+
+test("review 048a missing or malformed process_preview blocks confirmation", () => {
+  const cases = [
+    null,
+    { platform: "", binary_sha256: "a".repeat(64), writable_dir_slots: [], public_routes: [] },
+    { platform: "darwin-arm64", binary_sha256: "not-a-sha256", writable_dir_slots: [], public_routes: [] },
+  ];
+  for (const process_preview of cases) {
+    const prep = {
+      ...installationPrep(),
+      runtime: "process" as const,
+      process_preview,
+    };
+    try {
+      render(<PluginGrantReview prep={prep} source="本地包" busy={false} error={null}
+        onCancel={() => {}} onConfirm={() => {}} />);
+      assert.ok(screen.getByText(/当前平台的运行信息不完整，请重新预检/));
+      assert.equal((screen.getByRole("button", { name: "确认安装" }) as HTMLButtonElement).disabled, true);
+    } finally {
+      cleanup();
+    }
+  }
+});

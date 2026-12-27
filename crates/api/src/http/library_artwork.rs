@@ -28,19 +28,7 @@ use crate::management::ApiState;
 use super::library::{poster_path, preferred_coverage, require_visible_library};
 use super::store_wait;
 
-fn artwork_key(media_id: MediaId) -> String {
-    format!("artwork.{}", media_id)
-}
-
-fn poster_locked(store: &crate::Store, media_id: MediaId) -> bool {
-    store
-        .get_setting(&artwork_key(media_id))
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|value| value["poster_locked"].as_bool())
-        .unwrap_or(false)
-}
+use crate::poster_fetch::locks::read_locks;
 
 /// GET /libraries/{id}/items/{item_id}/artwork/candidates
 pub(crate) async fn artwork_candidates(
@@ -89,7 +77,7 @@ fn load_artwork_candidates(
     media_id: MediaId,
     user_id: Option<domain::UserId>,
 ) -> Result<Value, Response> {
-    let (media, selected, locked, is_admin) =
+    let (media, selected, locks, is_admin) =
         store_wait::with_store_read(state, &[store::Db::Library, store::Db::App], |store| {
             let library = require_visible_library(store, id, user_id)?;
             let lib_id: domain::LibraryId = library
@@ -117,7 +105,8 @@ fn load_artwork_candidates(
                 ));
             }
             let selected = preferred_coverage(&rows).cloned();
-            let locked = poster_locked(store, media_id);
+            let locks = read_locks(store, media_id)
+                .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "store.error", "读取失败"))?;
             let is_admin = match user_id {
                 Some(uid) => {
                     store.user_role(uid).map_err(|_| {
@@ -126,12 +115,16 @@ fn load_artwork_candidates(
                 }
                 None => false,
             };
-            Ok((media, selected, locked, is_admin))
+            Ok((media, selected, locks, is_admin))
         })??;
 
     let current = selected
         .as_ref()
         .and_then(|coverage| poster_path(&coverage.file))
+        .map(|p| p.display().to_string());
+    let current_backdrop = selected
+        .as_ref()
+        .and_then(|coverage| coverage.file.backdrop_path.as_ref())
         .map(|p| p.display().to_string());
 
     let mut posters: Vec<Value> = Vec::new();
@@ -165,9 +158,9 @@ fn load_artwork_candidates(
         "posters": posters,
         "backdrops": [],
         "current_poster": if is_admin { current } else { None },
-        "current_backdrop": null,
-        "poster_locked": locked,
-        "backdrop_locked": false,
+        "current_backdrop": if is_admin { current_backdrop } else { None },
+        "poster_locked": locks.poster_locked,
+        "backdrop_locked": locks.backdrop_locked,
     }))
 }
 

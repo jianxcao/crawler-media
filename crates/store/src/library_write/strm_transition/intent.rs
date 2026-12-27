@@ -65,6 +65,26 @@ pub struct RegisterPendingStrmTransition {
     pub created_at_ms: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingStrmActionSource {
+    pub plugin_id: String,
+    pub action_id: String,
+    pub relative_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPluginActionReceipt {
+    pub plugin_id: String,
+    pub action_id: String,
+    pub action_kind: String,
+    pub library_id: Option<String>,
+    pub root_id: Option<String>,
+    pub relative_path: Option<String>,
+    pub outcome: String,
+    pub detail: Option<String>,
+    pub created_at_ms: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingStrmTransition {
     pub transition_id: String,
@@ -90,6 +110,7 @@ pub struct PendingStrmTransition {
     pub delete_local: bool,
     pub phase: PendingStrmPhase,
     pub committed_revision: Option<i64>,
+    pub action_source: Option<PendingStrmActionSource>,
     pub created_at_ms: i64,
 }
 
@@ -98,7 +119,7 @@ const COLS: &str =
     expected_source_version, old_path, old_source_digest, old_size, old_device, old_inode,
     old_mtime_ns, temp_path, strm_path, strm_size, strm_device, strm_inode, strm_mtime_ns,
     strm_source_version, strm_content_digest, delete_local, phase, committed_revision,
-    created_at_ms";
+    action_plugin_id, action_id, action_relative_path, created_at_ms";
 
 fn map_pending(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingStrmTransition> {
     let lib_raw: String = r.get(1)?;
@@ -134,11 +155,23 @@ fn map_pending(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingStrmTransition>
         delete_local: r.get::<_, i64>(21)? != 0,
         phase: PendingStrmPhase::from_db(&phase_raw)?,
         committed_revision: r.get(23)?,
-        created_at_ms: r.get(24)?,
+        action_source: match (
+            r.get::<_, Option<String>>(24)?,
+            r.get::<_, Option<String>>(25)?,
+            r.get::<_, Option<String>>(26)?,
+        ) {
+            (Some(plugin_id), Some(action_id), rel) => Some(PendingStrmActionSource {
+                plugin_id,
+                action_id,
+                relative_path: rel.unwrap_or_default(),
+            }),
+            _ => None,
+        },
+        created_at_ms: r.get(27)?,
     })
 }
 
-fn load_pending(
+pub(super) fn load_pending(
     tx: &rusqlite::Connection,
     transition_id: &str,
 ) -> Result<Option<PendingStrmTransition>, StoreError> {
@@ -179,7 +212,30 @@ impl Store {
         &self,
         req: &RegisterPendingStrmTransition,
     ) -> Result<(), StoreError> {
-        self.with_library_write(|db| db.register_pending_strm_transition(req))
+        self.register_pending_strm_transition_with_action(req, None)
+    }
+
+    pub fn register_pending_strm_transition_with_action(
+        &self,
+        req: &RegisterPendingStrmTransition,
+        action: Option<&PendingStrmActionSource>,
+    ) -> Result<(), StoreError> {
+        self.with_library_write(|db| db.register_pending_strm_transition_with_action(req, action))
+    }
+
+    pub fn list_pending_plugin_action_receipts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PendingPluginActionReceipt>, StoreError> {
+        self.with_library_read(|db| db.list_pending_plugin_action_receipts(limit))
+    }
+
+    pub fn delete_pending_plugin_action_receipt(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.with_library_write(|db| db.delete_pending_plugin_action_receipt(plugin_id, action_id))
     }
 
     pub fn abort_staged_strm_transition(&self, transition_id: &str) -> Result<bool, StoreError> {
@@ -239,6 +295,14 @@ impl LibraryConnection<'_> {
         &self,
         req: &RegisterPendingStrmTransition,
     ) -> Result<(), StoreError> {
+        self.register_pending_strm_transition_with_action(req, None)
+    }
+
+    pub fn register_pending_strm_transition_with_action(
+        &self,
+        req: &RegisterPendingStrmTransition,
+        action: Option<&PendingStrmActionSource>,
+    ) -> Result<(), StoreError> {
         if !super::is_strm_path(&req.strm_path) || !req.strm_path.is_absolute() {
             return Err(StoreError::Invalid(
                 "strm_path must be an absolute .strm path".into(),
@@ -264,20 +328,30 @@ impl LibraryConnection<'_> {
             )));
         }
         let row = validate_transition_row(&tx, &fid_str, &lib_str, &req.expected, &req.strm_path)?;
-        let old_digest: Option<String> = tx.query_row(
-            "SELECT source_digest FROM library_files WHERE file_id = ?1",
+        let (old_path_key, old_digest): (String, Option<String>) = tx.query_row(
+            "SELECT path_key, source_digest FROM library_files WHERE file_id = ?1",
             [&fid_str],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let strm_path_str = req.strm_path.to_string_lossy();
+        let strm_path_key = crate::path_key::canonical_recorded_key(&tx, &strm_path_str);
+        if super::scan_guard::transition_holds_path_key(&tx, &old_path_key)?
+            || super::scan_guard::transition_holds_path_key(&tx, &strm_path_key)?
+        {
+            return Err(StoreError::Protected(format!(
+                "STRM transition already holds path for file {fid_str}"
+            )));
+        }
         tx.execute(
             "INSERT INTO pending_strm_transitions (
                 transition_id, library_id, root_id, config_revision, file_id,
                 expected_revision, expected_source_version,
-                old_path, old_source_digest, old_size, old_device, old_inode, old_mtime_ns,
-                temp_path, strm_path, strm_size, strm_device, strm_inode, strm_mtime_ns,
+                old_path, old_path_key, old_source_digest, old_size, old_device, old_inode, old_mtime_ns,
+                temp_path, strm_path, strm_path_key, strm_size, strm_device, strm_inode, strm_mtime_ns,
                 strm_source_version, strm_content_digest,
-                delete_local, phase, committed_revision, created_at_ms
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24)",
+                delete_local, phase, committed_revision,
+                action_plugin_id, action_id, action_relative_path, created_at_ms
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,NULL,?26,?27,?28,?29)",
             params![
                 req.transition_id,
                 lib_str,
@@ -287,13 +361,15 @@ impl LibraryConnection<'_> {
                 req.expected.revision,
                 req.expected.source_version,
                 row.display_path,
+                old_path_key,
                 old_digest,
                 req.old_size as i64,
                 req.old_device as i64,
                 req.old_inode as i64,
                 req.old_mtime_ns,
                 req.temp_path.to_string_lossy(),
-                req.strm_path.to_string_lossy(),
+                strm_path_str,
+                strm_path_key,
                 req.strm_size as i64,
                 req.strm_device as i64,
                 req.strm_inode as i64,
@@ -302,6 +378,9 @@ impl LibraryConnection<'_> {
                 req.strm_content_digest,
                 req.delete_local,
                 PendingStrmPhase::Staged.as_str(),
+                action.map(|a| a.plugin_id.as_str()),
+                action.map(|a| a.action_id.as_str()),
+                action.map(|a| a.relative_path.as_str()),
                 req.created_at_ms,
             ],
         )?;
@@ -477,6 +556,24 @@ impl LibraryConnection<'_> {
             deletion_id.as_deref(),
             pending.created_at_ms,
         )?;
+        if let Some(action) = &pending.action_source {
+            let now_ms = crate::unix_now_ms().unwrap_or(pending.created_at_ms);
+            tx.execute(
+                "INSERT INTO pending_plugin_action_receipts (
+                    plugin_id, action_id, action_kind, library_id, root_id,
+                    relative_path, outcome, detail, created_at_ms
+                 ) VALUES (?1, ?2, 'replace_with_strm', ?3, ?4, ?5, 'applied', NULL, ?6)
+                 ON CONFLICT(plugin_id, action_id) DO NOTHING",
+                params![
+                    action.plugin_id,
+                    action.action_id,
+                    pending.library_id.to_string(),
+                    pending.root_id,
+                    action.relative_path,
+                    now_ms,
+                ],
+            )?;
+        }
         tx.execute(
             "DELETE FROM pending_strm_transitions WHERE transition_id = ?1",
             [transition_id],
@@ -489,71 +586,43 @@ impl LibraryConnection<'_> {
         })
     }
 
-    pub fn revert_committed_strm_transition(
+    pub fn list_pending_plugin_action_receipts(
         &self,
-        transition_id: &str,
-    ) -> Result<bool, StoreError> {
-        let tx = crate::write_tx(self.library)?;
-        let Some(pending) = load_pending(&tx, transition_id)? else {
-            return Ok(false);
-        };
-        let mut reverted = false;
-        if pending.phase == PendingStrmPhase::Committed
-            && let Some(committed_rev) = pending.committed_revision
-        {
-            let fid_str = pending.file_id.to_string();
-            super::super::rename_guard::ensure_no_live_rename(&tx, &fid_str)?;
-            let old_path_str = pending.old_path.to_string_lossy();
-            let lib_str = pending.library_id.to_string();
-            let strm_path_str = pending.strm_path.to_string_lossy();
-            let updated = tx.execute(
-                "UPDATE library_files
-                 SET path_key = norm_path_key(?2),
-                     display_path = ?2,
-                     file_revision = ?3,
-                     source_version = ?4,
-                     source_digest = ?5,
-                     size_bytes = ?6,
-                     mtime_ns = ?7,
-                     stat_known = 1,
-                     strm_from_revision = NULL,
-                     strm_from_source_version = NULL
-                 WHERE file_id = ?1 AND file_revision = ?8 AND source_version = ?9
-                   AND library_id = ?10
-                   AND root_id = ?11
-                   AND path_key = norm_path_key(?12)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM library_files AS other
-                       WHERE other.path_key = norm_path_key(?2) AND other.file_id <> ?1
-                   )",
-                params![
-                    fid_str,
-                    old_path_str,
-                    pending.expected.revision,
-                    pending.expected.source_version,
-                    pending.old_source_digest,
-                    pending.old_size as i64,
-                    pending.old_mtime_ns,
-                    committed_rev,
-                    pending.strm_source_version,
-                    lib_str,
-                    pending.root_id,
-                    strm_path_str,
-                ],
-            )?;
-            if updated == 1 {
-                rebind_reverted_dependents_in_tx(&tx, &pending, &fid_str, committed_rev)?;
-                reverted = true;
-            } else {
-                crate::path_registration_reviews::record_in_tx(&tx, &old_path_str, None)?;
-            }
-        }
-        tx.execute(
-            "DELETE FROM pending_strm_transitions WHERE transition_id = ?1",
-            [transition_id],
+        limit: usize,
+    ) -> Result<Vec<PendingPluginActionReceipt>, StoreError> {
+        let mut stmt = self.library.prepare(
+            "SELECT plugin_id, action_id, action_kind, library_id, root_id,
+                    relative_path, outcome, detail, created_at_ms
+             FROM pending_plugin_action_receipts
+             ORDER BY created_at_ms, plugin_id, action_id
+             LIMIT ?1",
         )?;
-        tx.commit()?;
-        Ok(reverted)
+        let rows = stmt.query_map([limit.clamp(1, 200) as i64], |r| {
+            Ok(PendingPluginActionReceipt {
+                plugin_id: r.get(0)?,
+                action_id: r.get(1)?,
+                action_kind: r.get(2)?,
+                library_id: r.get(3)?,
+                root_id: r.get(4)?,
+                relative_path: r.get(5)?,
+                outcome: r.get(6)?,
+                detail: r.get(7)?,
+                created_at_ms: r.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_pending_plugin_action_receipt(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self.library.execute(
+            "DELETE FROM pending_plugin_action_receipts WHERE plugin_id = ?1 AND action_id = ?2",
+            params![plugin_id, action_id],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn retire_superseded_committed_strm_transition(
@@ -621,7 +690,7 @@ impl LibraryConnection<'_> {
     }
 }
 
-fn rebind_reverted_dependents_in_tx(
+pub(super) fn rebind_reverted_dependents_in_tx(
     tx: &rusqlite::Connection,
     pending: &PendingStrmTransition,
     fid_str: &str,

@@ -16,9 +16,25 @@ use api::{
 use downloader::Downloader;
 use indexer::RegistrySnapshot;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("--cm-internal-process-owner") {
+        api::plugins::process::run_guardian(&args[1..]);
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("failed to build tokio runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    runtime.block_on(async_main(args));
+}
+
+async fn async_main(args: Vec<String>) {
     if args.first().map(|s| s.as_str()) == Some("plugin") {
         match plugin_cli::run(&args[1..]) {
             Ok(out) => {

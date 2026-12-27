@@ -110,16 +110,19 @@ impl crate::LibraryConnection<'_> {
                 )));
             }
             let watch_proof = watch_proofs.and_then(|proofs| proofs[i].as_ref());
-            if crate::pending_file_deletions::path_has_pending_deletion(&tx, &scanned.path)? {
+            if crate::library_write::strm_transition::scan_guard::path_reserved_from_scan(
+                &tx,
+                &scanned.path,
+            )? {
                 if watch_proof.is_some() {
                     return Err(StoreError::Protected(format!(
-                        "path {} has a deletion owner",
+                        "path {} is reserved by a deletion or STRM transition",
                         scanned.path
                     )));
                 }
                 tracing::debug!(
                     path = %scanned.path,
-                    "跳过由持久删除意图持有的扫描路径"
+                    "跳过由持久删除意图或未完成 STRM 转换保留的扫描路径"
                 );
                 continue;
             }

@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 
 use domain::{EntityScope, Media};
 
+use super::sidecar_scope::{SidecarScope, atomic_write_sidecar};
 use super::targets;
 use super::work::{
-    LeasedArtworkFetch, adopt_tmdb_metadata, fetch_tmdb_metadata, nfo_from_tmdb,
-    preferred_language, record_scraped_display,
+    adopt_tmdb_metadata, fetch_tmdb_metadata, nfo_from_tmdb, preferred_language,
+    record_scraped_display,
 };
 use crate::scrape_store::ScrapeStoreExt;
 
@@ -86,9 +87,33 @@ pub(crate) fn scrape_tv_sidecars(
 pub(crate) fn scrape_tv_sidecars_with_options(
     state: &crate::management::ApiState,
     media: &Media,
+    show_root: &Path,
+    coverages: &[domain::FileCoverage],
+    overwrite_stills: bool,
+) {
+    let mut by_root: std::collections::BTreeMap<(String, String), Vec<domain::FileCoverage>> =
+        std::collections::BTreeMap::new();
+    for cov in coverages {
+        by_root
+            .entry((cov.file.library_id.to_string(), cov.file.root_id.clone()))
+            .or_default()
+            .push(cov.clone());
+    }
+    for ((lib_id, root_id), rows) in by_root {
+        let Ok(scope) = SidecarScope::capture(state, &lib_id, &root_id) else {
+            continue;
+        };
+        scrape_tv_sidecars_with_scope(state, media, show_root, &rows, overwrite_stills, &scope);
+    }
+}
+
+pub(crate) fn scrape_tv_sidecars_with_scope(
+    state: &crate::management::ApiState,
+    media: &Media,
     _show_root: &Path,
     coverages: &[domain::FileCoverage],
     overwrite_stills: bool,
+    scope: &SidecarScope,
 ) {
     let Some(tmdb_id) = media.tmdb_id.as_deref() else {
         return;
@@ -142,10 +167,17 @@ pub(crate) fn scrape_tv_sidecars_with_options(
             &group_rows,
             mirror_nfo,
             overwrite_stills,
+            scope,
         );
 
         if mirror_thumbs {
-            scrape_tv_stills(state, matched_episodes, &still_size, overwrite_stills);
+            scrape_tv_stills(
+                state,
+                matched_episodes,
+                &still_size,
+                overwrite_stills,
+                scope,
+            );
         }
 
         if mirror_images && let Some(ref api_key) = fanart_api_key {
@@ -156,12 +188,40 @@ pub(crate) fn scrape_tv_sidecars_with_options(
                 &group_rows,
                 api_key,
                 &fanart_lang,
+                scope,
             );
         }
     }
     tracing::info!(media = %media.title, "完成电视剧刮削与附属文件处理");
 }
 
+struct ScopedArtworkFetch<'a> {
+    state: &'a crate::management::ApiState,
+    scope: &'a SidecarScope,
+    fetch: &'a dyn crate::poster_fetch::PosterFetch,
+}
+
+impl crate::poster_fetch::PosterFetch for ScopedArtworkFetch<'_> {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.scope.admit(self.state)?;
+        let bytes = self.fetch.get(url)?;
+        self.scope.admit(self.state)?;
+        Ok(bytes)
+    }
+
+    fn get_fanart(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.scope.admit(self.state)?;
+        let bytes = self.fetch.get_fanart(url)?;
+        self.scope.admit(self.state)?;
+        Ok(bytes)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        atomic_write_sidecar(self.state, self.scope, path, bytes).map_err(std::io::Error::other)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scrape_tv_episodes_and_nfos(
     state: &crate::management::ApiState,
     media: &Media,
@@ -170,6 +230,7 @@ fn scrape_tv_episodes_and_nfos(
     rows: &[domain::FileCoverage],
     mirror_nfo: bool,
     refresh_mode: bool,
+    scope: &SidecarScope,
 ) -> Vec<(PathBuf, Option<String>)> {
     let captured = crate::metadata_service::capture_metadata_revision(state, media.id).ok();
     let tmdb_meta = match fetch_tmdb_metadata(state, media.kind, tmdb_id) {
@@ -241,6 +302,7 @@ fn scrape_tv_episodes_and_nfos(
             &show_nfo,
             seasons_ok,
             &season_artworks,
+            scope,
         );
     }
     process_series_episodes(
@@ -252,6 +314,7 @@ fn scrape_tv_episodes_and_nfos(
         captured,
         lease.as_ref(),
         mirror_nfo,
+        scope,
     )
 }
 
@@ -260,12 +323,14 @@ fn scrape_tv_stills(
     matched_episodes: Vec<(PathBuf, Option<String>)>,
     still_size: &str,
     overwrite_stills: bool,
+    scope: &SidecarScope,
 ) {
     scrape_tv_stills_with(
         state,
         matched_episodes,
         still_size,
         overwrite_stills,
+        Some(scope),
         |video, at, target| {
             let lease = state.acquire_path_work(video, domain::MediaKind::Tv)?;
             let control = lease
@@ -283,6 +348,7 @@ fn scrape_tv_stills_with(
     matched_episodes: Vec<(PathBuf, Option<String>)>,
     still_size: &str,
     overwrite_stills: bool,
+    explicit_scope: Option<&SidecarScope>,
     extract: impl Fn(&Path, i64, &Path) -> Result<(), String>,
 ) {
     let is_allowed = |path: &Path| -> bool {
@@ -310,12 +376,21 @@ fn scrape_tv_stills_with(
         if !targets::video_present(&ep_path) {
             continue;
         }
-        let Ok(lease) = state.acquire_path_work(&ep_path, domain::MediaKind::Tv) else {
-            continue;
+        let scope = match explicit_scope {
+            Some(s) => s.clone(),
+            None => match SidecarScope::capture_for_video(state, &ep_path) {
+                Ok(s) => s,
+                Err(_) => continue,
+            },
         };
-        let fetch = LeasedArtworkFetch {
+        let still_dest = crate::episode_still::path(&ep_path);
+        if scope.validate_target(&still_dest).is_err() {
+            continue;
+        }
+        let fetch = ScopedArtworkFetch {
+            state,
+            scope: &scope,
             fetch: state.poster_fetch.as_ref(),
-            lease: lease.as_ref(),
         };
         let ok = crate::fanart_artwork::mirror_episode_still_opts(
             &fetch,
@@ -324,23 +399,21 @@ fn scrape_tv_stills_with(
             still_size,
             overwrite_stills,
         );
-        if lease
-            .as_ref()
-            .is_some_and(|lease| lease.control().is_cancelled())
-        {
+        if scope.admit(state).is_err() {
             continue;
         }
         if !ok
             && targets::video_present(&ep_path)
             && is_allowed(&ep_path)
             && crate::episode_still::existing(&ep_path).is_none()
+            && scope.validate_target(&still_dest).is_ok()
+            && let Err(err) = extract(&ep_path, 60_000, &still_dest)
         {
-            let still_dest = crate::episode_still::path(&ep_path);
-            if let Err(err) = extract(&ep_path, 60_000, &still_dest) {
-                tracing::warn!(error = %err, path = %ep_path.display(), "ffmpeg 抽取剧照失败");
-            }
+            tracing::warn!(error = %err, path = %ep_path.display(), "ffmpeg 抽取剧照失败");
         }
-        crate::poster_fetch::record_discovered_artwork(state, &ep_path);
+        if let Some(existing_still) = crate::episode_still::existing(&ep_path) {
+            crate::poster_fetch::record_still(state, &ep_path, &existing_still);
+        }
     }
 }
 
@@ -370,11 +443,31 @@ mod still_fallback_tests {
     #[test]
     fn still_fallback_skips_ffmpeg_when_source_vanishes_during_download() {
         let tmp = tempfile::tempdir().unwrap();
-        let video = tmp.path().join("S01E01.mkv");
+        let tv_dir = tmp.path().join("tv");
+        std::fs::create_dir_all(&tv_dir).unwrap();
+        let video = tv_dir.join("S01E01.mkv");
         std::fs::write(&video, b"video").unwrap();
         let called = AtomicBool::new(false);
+        let store = crate::Store::open(tmp.path().join("data")).unwrap();
+        let lib = store
+            .create_library(
+                domain::MediaKind::Tv,
+                "TV",
+                &[tv_dir.to_str().unwrap()],
+                "everyone",
+                true,
+                &[],
+            )
+            .unwrap();
+        let root_id = store
+            .list_library_roots()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.library_id == lib.id)
+            .unwrap()
+            .id;
         let state = crate::management::ApiState::new(
-            crate::Store::open(tmp.path().join("data")).unwrap(),
+            store,
             "test-token".into(),
             indexer::RegistrySnapshot::builtin().unwrap(),
             Arc::new(EmptyFetcher),
@@ -384,11 +477,13 @@ mod still_fallback_tests {
         .with_poster_fetch(Arc::new(RenameFetch {
             video: video.clone(),
         }));
+        let scope = SidecarScope::capture(&state, &lib.id, &root_id).unwrap();
         scrape_tv_stills_with(
             &state,
             vec![(video.clone(), Some("/ep1.jpg".into()))],
             "w300",
             false,
+            Some(&scope),
             |_, _, _| {
                 called.store(true, Ordering::SeqCst);
                 panic!("ffmpeg must not run after the source disappears");
@@ -406,6 +501,7 @@ fn scrape_tv_fanart(
     rows: &[domain::FileCoverage],
     api_key: &str,
     fanart_lang: &[String],
+    scope: &SidecarScope,
 ) {
     let Some(tmdb_id) = media.tmdb_id.as_deref() else {
         return;
@@ -431,12 +527,10 @@ fn scrape_tv_fanart(
         return;
     };
 
-    let Ok(lease) = state.acquire_path_work(show_root, media.kind) else {
-        return;
-    };
-    let fetch = LeasedArtworkFetch {
+    let fetch = ScopedArtworkFetch {
+        state,
+        scope,
         fetch: state.poster_fetch.as_ref(),
-        lease: lease.as_ref(),
     };
     let getter = PosterFetchCatalogGet { fetch: &fetch };
     let client = media::fanart::FanartClient::with_cache(getter, state.fanart_cache(), api_key);

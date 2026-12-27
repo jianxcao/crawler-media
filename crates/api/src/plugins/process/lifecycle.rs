@@ -147,6 +147,7 @@ pub(crate) async fn notify_process_plugins_libraries_updated(state: &ApiState) {
         if supervisor.is_starting_or_backoff(&pid) {
             // Defer push until the newly starting/restarting child reaches Ready.
             supervisor.mark_roots_dirty(&pid);
+            continue;
         }
         let pid_read = pid.clone();
         let payload = crate::http::store_wait::store_read(
@@ -174,10 +175,22 @@ pub(crate) async fn notify_process_plugins_libraries_updated(state: &ApiState) {
             },
         )
         .await;
-        if let Ok(Ok(Some(bytes))) = payload
-            && let Err(err) = supervisor.push_event(&pid, &bytes).await
-        {
-            tracing::debug!(plugin_id = %pid, error = %err, "host.libraries.updated push skipped");
+        match payload {
+            Ok(Ok(Some(bytes))) => {
+                if let Err(err) = supervisor.push_event(&pid, &bytes).await {
+                    supervisor.mark_roots_dirty(&pid);
+                    tracing::debug!(plugin_id = %pid, error = %err, "host.libraries.updated push skipped; marked dirty");
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                supervisor.mark_roots_dirty(&pid);
+                tracing::debug!(plugin_id = %pid, error = %err, "host.libraries.updated read failed; marked dirty");
+            }
+            Err(err) => {
+                supervisor.mark_roots_dirty(&pid);
+                tracing::debug!(plugin_id = %pid, error = %err, "host.libraries.updated snapshot busy; marked dirty");
+            }
         }
     }
 }

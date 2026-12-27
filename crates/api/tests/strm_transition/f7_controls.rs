@@ -929,3 +929,85 @@ fn review_efae_rename_during_fact_rewrite() {
     assert_eq!(fact.score, 88);
     assert!(blocked, "rename must wait for the pending STRM rewrite");
 }
+
+#[test]
+fn review048a_ctrl_action_receipt_flush_and_abort() {
+    let fix = PresenceFixture::new();
+    let rel = "ActionReceipt/Movie.mkv";
+    let (lib, fid, mkv, _, sz) = seed_local_movie(&fix, rel, false);
+    let strm = mkv.with_extension("strm");
+    let strm_body = format!("{STRM_URL}\n");
+    std::fs::write(&strm, &strm_body).unwrap();
+    let meta_old = std::fs::metadata(&mkv).unwrap();
+    let meta_strm = std::fs::metadata(&strm).unwrap();
+    let obs_strm = library::observe_source(&strm).unwrap();
+    let (odev, oino, omtime) = file_id_tuple(&meta_old);
+    let (sdev, sino, smtime) = file_id_tuple(&meta_strm);
+    let s = fix.state.store();
+    let lkp = s.resolve_strm_transition_target(lib, None, rel).unwrap();
+    let action_src = store::library_write::PendingStrmActionSource {
+        plugin_id: "cm.ctrl".into(),
+        action_id: "act-commit-1".into(),
+        relative_path: rel.into(),
+    };
+    let req = store::library_write::RegisterPendingStrmTransition {
+        transition_id: "tx-act-abort".into(),
+        library_id: lib,
+        config_revision: lkp.config_revision,
+        file_id: fid,
+        expected: lkp.file.version.clone(),
+        old_size: sz,
+        old_device: odev,
+        old_inode: oino,
+        old_mtime_ns: omtime,
+        temp_path: std::path::PathBuf::new(),
+        strm_path: strm.clone(),
+        strm_size: meta_strm.len(),
+        strm_device: sdev,
+        strm_inode: sino,
+        strm_mtime_ns: smtime,
+        strm_source_version: obs_strm.source_version.clone(),
+        strm_content_digest: obs_strm.content_digest.clone(),
+        delete_local: false,
+        created_at_ms: 1000,
+    };
+    // Staged abort leaves no pending or flushed receipt.
+    s.register_pending_strm_transition_with_action(&req, Some(&action_src))
+        .unwrap();
+    assert!(s.abort_staged_strm_transition("tx-act-abort").unwrap());
+    assert!(
+        s.list_pending_plugin_action_receipts(10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        s.get_action_receipt("cm.ctrl", "act-commit-1")
+            .unwrap()
+            .is_none()
+    );
+
+    // Committed + confirmed with action_source persists a durable Library receipt
+    // that recovery flushes idempotently to app.db as `Applied`.
+    let mut commit_req = req;
+    commit_req.transition_id = "tx-act-commit".into();
+    s.register_pending_strm_transition_with_action(&commit_req, Some(&action_src))
+        .unwrap();
+    s.commit_pending_strm_transition("tx-act-commit").unwrap();
+    s.confirm_committed_strm_transition("tx-act-commit", false, false)
+        .unwrap();
+    assert_eq!(s.list_pending_plugin_action_receipts(10).unwrap().len(), 1);
+    api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    assert!(
+        s.list_pending_plugin_action_receipts(10)
+            .unwrap()
+            .is_empty()
+    );
+    let receipt = s
+        .get_action_receipt("cm.ctrl", "act-commit-1")
+        .unwrap()
+        .expect("flushed receipt");
+    assert_eq!(
+        receipt.outcome,
+        store::plugins::PluginActionOutcome::Applied
+    );
+}

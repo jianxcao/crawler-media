@@ -1268,3 +1268,451 @@ async fn review_efae_tv_locked_show_poster_and_fetch_failure_preserve_file() {
     run_global_catalog_refresh_job(&app).await;
     assert_eq!(std::fs::read(&show_poster).unwrap(), b"img-v1");
 }
+
+#[tokio::test]
+async fn review048a_poster_outside() {
+    review048a_tv(true, false).await;
+}
+#[tokio::test]
+async fn review048a_poster_outside_nfo_on() {
+    review048a_tv(true, true).await;
+}
+#[tokio::test]
+async fn review048a_stored_poster() {
+    review048a_tv(false, true).await;
+}
+async fn review048a_tv(boundary: bool, mirror_nfo: bool) {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let mock = MockTmdb::new(1, "Returning Series");
+    let poster = Arc::new(Mutex::new(Ok(b"img-v1".to_vec())));
+    let state = make_state(tmp.path(), mock.clone(), poster.clone());
+    let app = router(state.clone());
+    let tv_dir = tmp.path().join("tv");
+    std::fs::create_dir_all(&tv_dir).unwrap();
+    let tv_show = make_media(MediaKind::Tv, "Show 200 v1", "200");
+    let ep1_path = tv_dir.join("Show/Season 1/Show - S01E01.mkv");
+    let root = if boundary {
+        ep1_path.parent().unwrap()
+    } else {
+        &tv_dir
+    };
+    std::fs::create_dir_all(root).unwrap();
+    let store = state.store();
+    let lib: LibraryId = store
+        .create_library(
+            MediaKind::Tv,
+            "TV",
+            &[root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap()
+        .id
+        .parse()
+        .unwrap();
+    store.insert_media(&tv_show).unwrap();
+    publish_file(
+        &store,
+        &lib,
+        &tv_show,
+        &ep1_path,
+        UnitKey::new(1, 1),
+        api::job_loop::unix_now() - DAY_SECS,
+    );
+    let (status, _) = json_body(
+        app.clone()
+            .oneshot(req(
+                "PUT",
+                "/api/v1/settings/scrape",
+                json!({"setting": {"mirror_nfo": mirror_nfo, "mirror_images": true}}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let season = ep1_path.parent().unwrap().join("poster.jpg");
+    let show = tv_dir.join("Show/poster.jpg");
+    let nfo = tv_dir.join("Show/tvshow.nfo");
+    let backdrop = tv_dir.join("Show/fanart.jpg");
+    std::fs::write(&backdrop, b"original-backdrop").unwrap();
+    std::fs::write(&season, b"season-art").unwrap();
+    std::fs::write(&show, b"keep-me").unwrap();
+
+    *mock.version.lock() = 2;
+    *poster.lock() = Ok(b"img-v2".to_vec());
+    run_global_catalog_refresh_job(&app).await;
+    let file = store
+        .file_coverage_by_path(ep1_path.to_str().unwrap())
+        .unwrap()
+        .unwrap()
+        .file;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/posters/{}", file.file_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = to_bytes(resp.into_body(), 8192).await.unwrap();
+    let info = std::fs::read(&nfo).unwrap_or_default();
+
+    eprintln!(
+        "db={:?}, served={:?}, show={:?}, nfo.len={}",
+        file.poster_path,
+        bytes,
+        String::from_utf8_lossy(&std::fs::read(&show).unwrap()),
+        info.len()
+    );
+    assert_eq!(std::fs::read(&season).unwrap(), b"season-art");
+    if boundary {
+        eprintln!("backdrop={:?}", std::fs::read(&backdrop).unwrap());
+        if mirror_nfo {
+            assert!(!nfo.exists());
+        }
+        assert_eq!(std::fs::read(&show).unwrap(), b"keep-me");
+        assert_eq!(std::fs::read(&backdrop).unwrap(), b"original-backdrop");
+    } else {
+        assert_eq!(std::fs::read(&show).unwrap(), b"img-v2");
+        assert_eq!(file.poster_path.as_deref(), Some(show.as_path()));
+        assert_eq!(bytes.as_ref(), b"img-v2");
+    }
+}
+
+#[tokio::test]
+async fn review048a_backdrop() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let mock = MockTmdb::new(1, "Returning Series");
+    let poster = Arc::new(Mutex::new(Ok(b"img-v1".to_vec())));
+    let state = make_state(tmp.path(), mock.clone(), poster.clone());
+    let app = router(state.clone());
+    let movie_dir = tmp.path().join("tv");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    let movie = make_media(MediaKind::Movie, "Movie 100 v1", "100");
+    let video = movie_dir.join("Movie/Movie.mkv");
+    let root = &movie_dir;
+    std::fs::create_dir_all(root).unwrap();
+    let store = state.store();
+    let lib: LibraryId = store
+        .create_library(
+            MediaKind::Movie,
+            "Movies",
+            &[root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap()
+        .id
+        .parse()
+        .unwrap();
+    store.insert_media(&movie).unwrap();
+    publish_file(
+        &store,
+        &lib,
+        &movie,
+        &video,
+        UnitKey::WHOLE,
+        api::job_loop::unix_now() - DAY_SECS,
+    );
+    let (status, _) = json_body(
+        app.clone()
+            .oneshot(req(
+                "PUT",
+                "/api/v1/settings/scrape",
+                json!({"setting": {"mirror_nfo": false, "mirror_images": true}}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let target = video.parent().unwrap().join("fanart.jpg");
+    let url = format!("/api/v1/libraries/{lib}/items/{}/artwork/upload", movie.id);
+    let (code, body) = json_body(
+        app.clone()
+            .oneshot(req(
+                "POST",
+                &url,
+                json!({"kind":"backdrop","data_url":"data:image/jpeg;base64,/9j/bWFudWFs"}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["locked"], true);
+    let original = std::fs::read(&target).unwrap();
+    assert!(original.ends_with(b"manual"));
+    *mock.version.lock() = 2;
+    *poster.lock() = Ok(b"img-v2".to_vec());
+    run_global_catalog_refresh_job(&app).await;
+    assert_eq!(std::fs::read(&target).unwrap(), original);
+}
+
+struct HideOnStat {
+    store: Arc<Store>,
+    library_id: String,
+    once: AtomicBool,
+}
+impl api::file_stat_read::FileStatRead for HideOnStat {
+    fn read_nfo(&self, _: &Path) -> Option<library::NfoMeta> {
+        None
+    }
+    fn metadata(&self, p: &Path) -> std::io::Result<std::fs::Metadata> {
+        let meta = std::fs::metadata(p)?;
+        if !self.once.swap(true, Ordering::SeqCst) {
+            self.store.begin_library_removal(&self.library_id).unwrap();
+        }
+        Ok(meta)
+    }
+}
+#[tokio::test]
+async fn review048a_control_hidden_early() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let mock = MockTmdb::new(1, "Returning Series");
+    let poster = Arc::new(Mutex::new(Ok(b"img-v1".to_vec())));
+    let state = make_state(tmp.path(), mock.clone(), poster.clone());
+
+    let tv_dir = tmp.path().join("tv");
+    std::fs::create_dir_all(&tv_dir).unwrap();
+    let tv_show = make_media(MediaKind::Tv, "Show 200 v1", "200");
+    let ep1_path = tv_dir.join("Show/Season 1/Show - S01E01.mkv");
+    let root = &tv_dir;
+    std::fs::create_dir_all(root).unwrap();
+    let store = state.store();
+    let lib: LibraryId = store
+        .create_library(
+            MediaKind::Tv,
+            "TV",
+            &[root.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap()
+        .id
+        .parse()
+        .unwrap();
+    store.insert_media(&tv_show).unwrap();
+    publish_file(
+        &store,
+        &lib,
+        &tv_show,
+        &ep1_path,
+        UnitKey::new(1, 1),
+        api::job_loop::unix_now() - DAY_SECS,
+    );
+    let app = router(state.with_file_stat_read(Arc::new(HideOnStat {
+        store: store.clone(),
+        library_id: lib.to_string(),
+        once: AtomicBool::new(false),
+    })));
+    let (status, _) = json_body(
+        app.clone()
+            .oneshot(req(
+                "PUT",
+                "/api/v1/settings/scrape",
+                json!({"setting": {"mirror_nfo": true, "mirror_images": true}}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let nfo = ep1_path.with_extension("nfo");
+    assert!(!nfo.exists());
+    run_global_catalog_refresh_job(&app).await;
+    assert!(!store.library_accepts_work(&lib.to_string()).unwrap());
+    assert!(!nfo.exists(), "created episode NFO after removing library");
+}
+
+#[tokio::test]
+async fn review048a_ctrl_symlink_sidecar_skipped() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let mock = MockTmdb::new(1, "Returning Series");
+    let poster = Arc::new(Mutex::new(Ok(b"img-v1".to_vec())));
+    let state = make_state(tmp.path(), mock.clone(), poster.clone());
+
+    let outside = tmp.path().join("outside-target.jpg");
+    std::fs::write(&outside, b"do-not-touch").unwrap();
+    let tv_dir = tmp.path().join("tv");
+    let show_dir = tv_dir.join("Show");
+    let ep1_path = show_dir.join("Season 1/Show - S01E01.mkv");
+    std::fs::create_dir_all(ep1_path.parent().unwrap()).unwrap();
+    std::fs::write(&ep1_path, b"video").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, show_dir.join("poster.jpg")).unwrap();
+
+    let store = state.store();
+    let lib: LibraryId = store
+        .create_library(
+            MediaKind::Tv,
+            "TV",
+            &[tv_dir.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap()
+        .id
+        .parse()
+        .unwrap();
+    let tv_show = make_media(MediaKind::Tv, "Show 200 v1", "200");
+    store.insert_media(&tv_show).unwrap();
+    publish_file(
+        &store,
+        &lib,
+        &tv_show,
+        &ep1_path,
+        UnitKey::new(1, 1),
+        api::job_loop::unix_now() - DAY_SECS,
+    );
+    let app = router(state);
+    let (status, _) = json_body(
+        app.clone()
+            .oneshot(req(
+                "PUT",
+                "/api/v1/settings/scrape",
+                json!({"setting": {"mirror_nfo": false, "mirror_images": true}}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    *mock.version.lock() = 2;
+    *poster.lock() = Ok(b"img-v2".to_vec());
+    run_global_catalog_refresh_job(&app).await;
+    assert_eq!(std::fs::read(&outside).unwrap(), b"do-not-touch");
+}
+
+#[tokio::test]
+async fn review048a_ctrl_bidirectional_artwork_locks() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let mock = MockTmdb::new(1, "Returning Series");
+    let poster = Arc::new(Mutex::new(Ok(b"img-v1".to_vec())));
+    let state = make_state(tmp.path(), mock.clone(), poster.clone());
+
+    let tv_dir = tmp.path().join("tv");
+    let show_dir = tv_dir.join("Show");
+    let ep1_path = show_dir.join("Season 1/Show - S01E01.mkv");
+    std::fs::create_dir_all(ep1_path.parent().unwrap()).unwrap();
+    std::fs::write(&ep1_path, b"video").unwrap();
+    let store = state.store();
+    let lib: LibraryId = store
+        .create_library(
+            MediaKind::Tv,
+            "TV",
+            &[tv_dir.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap()
+        .id
+        .parse()
+        .unwrap();
+    let tv_show = make_media(MediaKind::Tv, "Show 200 v1", "200");
+    store.insert_media(&tv_show).unwrap();
+    publish_file(
+        &store,
+        &lib,
+        &tv_show,
+        &ep1_path,
+        UnitKey::new(1, 1),
+        api::job_loop::unix_now() - DAY_SECS,
+    );
+    let app = router(state);
+    // Lock poster via upload (JPEG magic header).
+    use base64::Engine;
+    let jpg_b64 =
+        base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xff\xe0poster-manual");
+    let (s, _) = json_body(
+        app.clone()
+            .oneshot(req(
+                "POST",
+                &format!(
+                    "/api/v1/libraries/{lib}/items/{}/artwork/upload",
+                    tv_show.id
+                ),
+                json!({"kind": "poster", "data_url": format!("data:image/jpeg;base64,{jpg_b64}")}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, view) = json_body(
+        app.clone()
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/api/v1/libraries/{lib}/items/{}/artwork/candidates",
+                    tv_show.id
+                ),
+                json!({}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(view["data"]["poster_locked"], true);
+    assert_eq!(view["data"]["backdrop_locked"], false);
+
+    // Lock backdrop independently.
+    let bg_b64 = base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xff\xe0bg-manual");
+    let (s, _) = json_body(
+        app.clone()
+            .oneshot(req(
+                "POST",
+                &format!(
+                    "/api/v1/libraries/{lib}/items/{}/artwork/upload",
+                    tv_show.id
+                ),
+                json!({"kind": "backdrop", "data_url": format!("data:image/jpeg;base64,{bg_b64}")}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    // Unlock backdrop; poster MUST stay locked.
+    let (s, _) = json_body(
+        app.clone()
+            .oneshot(req(
+                "POST",
+                &format!(
+                    "/api/v1/libraries/{lib}/items/{}/artwork/select",
+                    tv_show.id
+                ),
+                json!({"kind": "backdrop"}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, view) = json_body(
+        app.clone()
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/api/v1/libraries/{lib}/items/{}/artwork/candidates",
+                    tv_show.id
+                ),
+                json!({}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(view["data"]["poster_locked"], true);
+    assert_eq!(view["data"]["backdrop_locked"], false);
+}

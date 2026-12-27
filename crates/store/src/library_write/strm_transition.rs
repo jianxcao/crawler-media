@@ -22,8 +22,13 @@ use crate::{LibraryConnection, Store, StoreError};
 
 mod fact_rewrites;
 mod intent;
+mod revert;
+pub(crate) mod scan_guard;
 pub use fact_rewrites::PendingStrmFactRewrite;
-pub use intent::{PendingStrmPhase, PendingStrmTransition, RegisterPendingStrmTransition};
+pub use intent::{
+    PendingPluginActionReceipt, PendingStrmActionSource, PendingStrmPhase, PendingStrmTransition,
+    RegisterPendingStrmTransition,
+};
 
 #[derive(Clone, Debug)]
 pub struct StrmTransitionLookup {

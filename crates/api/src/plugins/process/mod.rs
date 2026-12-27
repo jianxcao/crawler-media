@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 pub use directory_lease::plugin_lock_path;
 pub(crate) use log_pipe::read_recent_logs;
-pub use supervisor::{ProcessPreflight, ProcessSupervisor};
+pub use supervisor::{ProcessPreflight, ProcessSupervisor, run_guardian};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProcessError {

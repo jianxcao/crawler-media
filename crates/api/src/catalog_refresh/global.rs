@@ -179,38 +179,60 @@ pub(super) fn refresh_library_sidecars(
                 );
             }
             MediaKind::Tv => {
-                let groups = crate::scrape_metadata::targets::live_groups(&live);
-                for (show_root, group_rows) in &groups {
+                let mut tv_groups: BTreeMap<
+                    (String, String, std::path::PathBuf),
+                    Vec<FileCoverage>,
+                > = BTreeMap::new();
+                for row in &live {
+                    let show_root = crate::scrape_metadata::show_root(&row.file.path, row);
+                    tv_groups
+                        .entry((
+                            row.file.library_id.to_string(),
+                            row.file.root_id.clone(),
+                            show_root,
+                        ))
+                        .or_default()
+                        .push(row.clone());
+                }
+                for ((lib_id, root_id, show_root), group_rows) in &tv_groups {
                     if lease.control().is_cancelled() {
                         break;
                     }
+                    let Ok(scope) = crate::scrape_metadata::sidecar_scope::SidecarScope::capture(
+                        state, lib_id, root_id,
+                    ) else {
+                        continue;
+                    };
                     let group_refs: Vec<&FileCoverage> = group_rows.iter().collect();
                     let Some(preferred) = crate::http::library::preferred_coverage(&group_refs)
                     else {
                         continue;
                     };
                     let path = &preferred.file.path;
-                    crate::scrape_metadata::scrape_tv_sidecars_with_options(
+                    crate::scrape_metadata::series::scrape_tv_sidecars_with_scope(
                         state,
                         media,
                         show_root,
                         group_rows,
                         force_overwrite,
+                        &scope,
                     );
                     if mirror_images && !lease.control().is_cancelled() {
-                        let _ = crate::poster_fetch::refresh_show_poster(
+                        let _ = crate::poster_fetch::refresh_show_poster_scoped(
                             state,
                             media,
                             path,
                             show_root,
                             force_overwrite,
+                            &scope,
                         );
-                        if force_overwrite {
-                            let _ = crate::poster_fetch::force_attach_backdrop(state, media, path);
-                        } else {
-                            let _ =
-                                crate::poster_fetch::attach_backdrop_outcome(state, media, path);
-                        }
+                        let _ = crate::poster_fetch::attach_backdrop_outcome_scoped(
+                            state,
+                            media,
+                            path,
+                            force_overwrite,
+                            &scope,
+                        );
                     }
                 }
             }

@@ -192,6 +192,7 @@ fn resolve_episode_still(
 /// SQLite when `expected_revision` is available, write episode `.nfo` only when
 /// `mirror_nfo` is true and the unit is the file's primary episode, and return
 /// collected `(video_path, still_path)` pairs for still mirroring.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn process_series_episodes(
     state: &ApiState,
     media: &Media,
@@ -201,6 +202,7 @@ pub(super) fn process_series_episodes(
     expected_revision: Option<i64>,
     lease: Option<&crate::library_lifecycle::LibraryWorkLease>,
     mirror_nfo: bool,
+    scope: &super::super::sidecar_scope::SidecarScope,
 ) -> Vec<(PathBuf, Option<String>)> {
     let catalog = state.catalog.as_ref();
     let seasons = owned_seasons(rows);
@@ -249,27 +251,23 @@ pub(super) fn process_series_episodes(
                         && file_nfo_episode(&row.units) == Some((unit_season, episode_number));
                     if writes_file_nfo {
                         let path = row.file.path.with_extension("nfo");
-                        let episode_coverage = domain::FileCoverage {
-                            path_key: String::new(),
-                            file: row.file.clone(),
-                            units: vec![*unit],
-                        };
-                        let write_res = match lease {
-                            Some(l) => l.publish(|| {
-                                Ok(write_nfo(
-                                    &path,
-                                    media,
-                                    &nfo_from_episode(&episode_coverage, ep),
-                                ))
-                            }),
-                            None => Ok(write_nfo(
-                                &path,
-                                media,
-                                &nfo_from_episode(&episode_coverage, ep),
-                            )),
-                        };
-                        if write_res.is_err() {
-                            return matched_episodes;
+                        if scope.validate_target(&path).is_ok() && scope.admit(state).is_ok() {
+                            let episode_coverage = domain::FileCoverage {
+                                path_key: String::new(),
+                                file: row.file.clone(),
+                                units: vec![*unit],
+                            };
+                            if let Ok(lib_lease) = state.acquire_library_work(&scope.library_id) {
+                                let _ = lib_lease.publish(|| {
+                                    scope.admit(state)?;
+                                    scope.validate_target(&path)?;
+                                    Ok(write_nfo(
+                                        &path,
+                                        media,
+                                        &nfo_from_episode(&episode_coverage, ep),
+                                    ))
+                                });
+                            }
                         }
                     }
                 }
@@ -301,6 +299,7 @@ pub(super) fn build_season_artworks(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_tvshow_and_season_nfos(
     state: &ApiState,
     media: &Media,
@@ -309,23 +308,27 @@ pub(super) fn write_tvshow_and_season_nfos(
     show_metadata: &library::NfoMeta,
     seasons_ok: bool,
     season_artworks: &[crate::fanart_artwork::SeasonArtwork],
+    scope: &super::super::sidecar_scope::SidecarScope,
 ) {
     let target = show_root.join("tvshow.nfo");
-    if let Ok(lease) = state.acquire_path_work(&target, media.kind) {
-        let write = || Ok(write_nfo(&target, media, show_metadata));
-        let _ = match lease {
-            Some(l) => l.publish(write),
-            None => write(),
-        };
+    if scope.validate_target(&target).is_ok()
+        && let Ok(lease) = state.acquire_library_work(&scope.library_id)
+    {
+        let _ = lease.publish(|| {
+            scope.admit(state)?;
+            scope.validate_target(&target)?;
+            Ok(write_nfo(&target, media, show_metadata))
+        });
     }
-    if seasons_ok && let Ok(lease) = state.acquire_path_work(show_root, media.kind) {
-        let write = || {
+    if seasons_ok
+        && scope.validate_target(show_root).is_ok()
+        && let Ok(lease) = state.acquire_library_work(&scope.library_id)
+    {
+        let _ = lease.publish(|| {
+            scope.admit(state)?;
+            scope.validate_target(show_root)?;
             crate::fanart_artwork::write_season_nfos(show_root, rows, season_artworks);
             Ok(())
-        };
-        let _ = match lease {
-            Some(l) => l.publish(write),
-            None => write(),
-        };
+        });
     }
 }

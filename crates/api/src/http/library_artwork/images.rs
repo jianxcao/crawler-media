@@ -137,6 +137,7 @@ fn read_error_response(kind: Kind, image: &FsPath, error: &std::io::Error) -> Re
 
 fn read_sidecar_bytes(
     path: &FsPath,
+    preferred: Option<&FsPath>,
     roots: &[PathBuf],
     kind: Kind,
     files: &dyn crate::file_stat_read::FileStatRead,
@@ -145,7 +146,17 @@ fn read_sidecar_bytes(
         .iter()
         .filter_map(|root| std::fs::canonicalize(root).ok())
         .collect();
-    for candidate in candidate_paths(path, roots, &canon_roots, kind) {
+    let mut candidates = candidate_paths(path, roots, &canon_roots, kind);
+    if let Some(pref) = preferred {
+        let pref_buf = pref.to_path_buf();
+        if !candidates.iter().any(|c| c == &pref_buf) {
+            candidates.insert(0, pref_buf);
+        } else if candidates.first() != Some(&pref_buf) {
+            candidates.retain(|c| c != &pref_buf);
+            candidates.insert(0, pref_buf);
+        }
+    }
+    for candidate in candidates {
         if let Ok(sym_meta) = files.symlink_metadata(&candidate)
             && sym_meta.file_type().is_symlink()
         {
@@ -179,6 +190,7 @@ fn read_sidecar_bytes(
 async fn local_bytes(
     state: &ApiState,
     path: PathBuf,
+    preferred: Option<PathBuf>,
     roots: Vec<PathBuf>,
     kind: Kind,
 ) -> Result<Option<Vec<u8>>, Response> {
@@ -190,7 +202,7 @@ async fn local_bytes(
         .map_err(|_| store_wait::busy_response())?;
     reservation
         .run(IMAGE_READ, move || {
-            read_sidecar_bytes(&path, &roots, kind, files.as_ref())
+            read_sidecar_bytes(&path, preferred.as_deref(), &roots, kind, files.as_ref())
         })
         .await
         .map_err(super::super::library::browse_work_error)?
@@ -220,16 +232,21 @@ async fn artwork_bytes(
             let media = store.get_media(coverage.file.media_id).ok().flatten()?;
             let library = super::super::library::library_for_file(store, &coverage.file, &media)
                 .filter(|library| super::super::library::library_visible(store, library, user))?;
-            Some((coverage.file.path, library.root_paths))
+            let preferred = match kind {
+                Kind::Poster => coverage.file.poster_path,
+                Kind::Backdrop => coverage.file.backdrop_path,
+                Kind::Still => None,
+            };
+            Some((coverage.file.path, preferred, library.root_paths))
         },
     )
     .await;
-    let (file_path, root_paths) = match captured {
+    let (file_path, preferred, root_paths) = match captured {
         Ok(Some(facts)) => facts,
         Ok(None) => return kind.missing(),
         Err(error) => return error.response(),
     };
-    match local_bytes(&state, file_path, root_paths, kind).await {
+    match local_bytes(&state, file_path, preferred, root_paths, kind).await {
         Ok(Some(bytes)) => {
             let mime = image_content_type(&bytes);
             conditional_image(&headers, bytes, mime, true)

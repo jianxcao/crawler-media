@@ -2688,3 +2688,155 @@ async fn review_f7_confirmed_control() {
 
 #[path = "strm_transition/f7_controls.rs"]
 mod f7_controls;
+
+fn review048a_transition(
+    commit: bool,
+    fix2: &PresenceFixture,
+) -> (LedgerId, std::path::PathBuf, std::path::PathBuf) {
+    let rel2 = "Movie (2024)/Movie (2024).mkv";
+    let (lib2, fid2, mkv2, _, sz2) = seed_local_movie(fix2, rel2, false);
+    let strm2 = mkv2.with_extension("strm");
+    let strm_body = format!("{STRM_URL}\n");
+    std::fs::write(&strm2, &strm_body).unwrap();
+    let meta_old = std::fs::metadata(&mkv2).unwrap();
+    let meta_strm = std::fs::metadata(&strm2).unwrap();
+    let obs_strm = library::observe_source(&strm2).unwrap();
+    let s2 = fix2.state.store();
+    let lkp2 = s2.resolve_strm_transition_target(lib2, None, rel2).unwrap();
+    let id_of = |m: &std::fs::Metadata| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (
+                m.dev(),
+                m.ino(),
+                m.mtime()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(m.mtime_nsec()),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            (0u64, 0u64, 0i64)
+        }
+    };
+    let (odev, oino, omtime) = id_of(&meta_old);
+    let (sdev, sino, smtime) = id_of(&meta_strm);
+    s2.register_pending_strm_transition(&store::library_write::RegisterPendingStrmTransition {
+        transition_id: "tx-staged-ctrl".into(),
+        library_id: lib2,
+        config_revision: lkp2.config_revision,
+        file_id: fid2,
+        expected: lkp2.file.version.clone(),
+        old_size: sz2,
+        old_device: odev,
+        old_inode: oino,
+        old_mtime_ns: omtime,
+        temp_path: std::path::PathBuf::new(),
+        strm_path: strm2.clone(),
+        strm_size: meta_strm.len(),
+        strm_device: sdev,
+        strm_inode: sino,
+        strm_mtime_ns: smtime,
+        strm_source_version: obs_strm.source_version.clone(),
+        strm_content_digest: obs_strm.content_digest.clone(),
+        delete_local: true,
+        created_at_ms: 1000,
+    })
+    .unwrap();
+
+    if commit {
+        s2.commit_pending_strm_transition("tx-staged-ctrl").unwrap();
+    }
+    (fid2, mkv2, strm2)
+}
+
+#[test]
+fn review048a_scan_committed() {
+    check048a(true);
+}
+#[test]
+fn review048a_scan_staged() {
+    check048a(false);
+}
+fn check048a(commit: bool) {
+    let fix = PresenceFixture::new();
+    let (id, old, target) = review048a_transition(commit, &fix);
+    let store = fix.state.store();
+    let other = fix.root.join("Other (2025)/Other (2025).mkv");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, b"fake-video-bytes-for-strm-transition").unwrap();
+    let get = |p: &std::path::Path| {
+        store
+            .file_coverage_by_path(p.to_str().unwrap())
+            .unwrap()
+            .map(|c| c.file.file_id)
+    };
+    let before = (get(&old), get(&target));
+    assert!(store.list_pending_strm_transitions().unwrap().len() == 1);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(fix.scan_and_wait_completed(&fix.library_id));
+    assert!(get(&other).is_some());
+    let scanned = (get(&old), get(&target));
+    api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    api::strm_transition::retry_queued_deletions_for_test(&fix.state).unwrap();
+    let recovered = (get(&old), get(&target), old.exists(), target.exists());
+    eprintln!("commit={commit} before={before:?} scanned={scanned:?} recovered={recovered:?}");
+    assert_eq!(scanned, before);
+    assert_eq!(
+        recovered,
+        if commit {
+            (None, Some(id), false, true)
+        } else {
+            (Some(id), None, true, false)
+        }
+    );
+}
+
+#[test]
+fn review048a_revert_missing() {
+    let fix = PresenceFixture::new();
+    let (file_id, old, target) = committed_for_review(&fix);
+    let store = fix.state.store();
+    let cov = store.file_coverage_by_id(file_id).unwrap().unwrap();
+    let offline = target.with_extension("offline");
+    std::fs::rename(&target, &offline).unwrap();
+    let result = store
+        .apply_ledger_presence(
+            &[store::LedgerPresenceObservation {
+                observed_source: None,
+                path_key: cov.path_key.clone(),
+                file: cov.clone(),
+                missing_at: None,
+                presence: domain::FilePresence::Missing,
+            }],
+            store::LedgerPresenceMode::Verify,
+            9000,
+        )
+        .unwrap();
+    assert_eq!(result.missing, 1);
+
+    api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    let restored = store.file_coverage_by_id(file_id).unwrap().unwrap().file;
+    assert_eq!(restored.path, old);
+    assert!(old.is_file());
+    assert_eq!(restored.presence, domain::FilePresence::Present);
+}
+#[test]
+fn review048a_control_no_scan() {
+    for commit in [false, true] {
+        let fix = PresenceFixture::new();
+        let (id, old, target) = review048a_transition(commit, &fix);
+        api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+        api::strm_transition::retry_queued_deletions_for_test(&fix.state).unwrap();
+        let file = fix
+            .state
+            .store()
+            .file_coverage_by_id(id)
+            .unwrap()
+            .unwrap()
+            .file;
+        assert_eq!((old.exists(), target.exists()), (!commit, commit));
+        assert_eq!(file.path, if commit { target } else { old });
+    }
+}

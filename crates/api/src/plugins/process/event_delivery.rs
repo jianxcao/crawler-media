@@ -235,11 +235,16 @@ pub(crate) async fn send_prepared_process_event(
     body: &[u8],
 ) -> ProcessEventOutcome {
     let supervisor = plugins.process_supervisor();
-    let Some(instance) = supervisor.ready_instance_if_ready(plugin_id) else {
-        if supervisor.is_starting_or_backoff(plugin_id) {
+    let instance = match supervisor.delivery_state(plugin_id) {
+        super::supervisor::DeliveryState::Ready(inst) => inst,
+        super::supervisor::DeliveryState::Waiting => {
             return ProcessEventOutcome::WaitingForReady;
         }
-        return ProcessEventOutcome::Retry(format!("process plugin `{plugin_id}` is not ready"));
+        super::supervisor::DeliveryState::Unavailable(reason) => {
+            return ProcessEventOutcome::Retry(format!(
+                "process plugin `{plugin_id}` is not ready: {reason}"
+            ));
+        }
     };
     if instance.generation != generation {
         return ProcessEventOutcome::Retry(format!(

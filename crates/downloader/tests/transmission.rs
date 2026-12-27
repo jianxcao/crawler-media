@@ -667,13 +667,28 @@ mod round9_rpc_versions {
                 while !st.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            stream
-                                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                                .ok();
-                            let raw = read_http_request(&mut stream);
-                            let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
-                            let rpc: serde_json::Value = serde_json::from_str(body_str)
-                                .unwrap_or_else(|_| serde_json::json!({}));
+                            let raw = match read_http_request(&mut stream) {
+                                Ok(raw) => raw,
+                                Err(_) => {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                    continue;
+                                }
+                            };
+                            let Some((_, body_str)) = raw.split_once("\r\n\r\n") else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            };
+                            let Ok(rpc) = serde_json::from_str::<serde_json::Value>(body_str)
+                            else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            };
                             reqs.lock().push(rpc.clone());
                             let method = rpc["method"].as_str().unwrap_or("");
                             let args = &rpc["arguments"];
@@ -866,27 +881,43 @@ mod round9_rpc_versions {
         }
     }
 
-    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    fn read_http_request(stream: &mut std::net::TcpStream) -> std::io::Result<String> {
+        use std::io::{Error, ErrorKind, Read};
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
-        let mut header_end = None;
-        let mut content_len = 0usize;
+        let mut header_end: Option<usize> = None;
+        let mut content_len: usize = 0;
         loop {
-            match std::io::Read::read(stream, &mut chunk) {
-                Ok(0) => break,
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                    return Err(Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "connection closed before full HTTP request",
+                    ));
+                }
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     if header_end.is_none()
                         && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
                     {
                         header_end = Some(pos + 4);
-                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        let hdr = std::str::from_utf8(&buf[..pos])
+                            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
                         for line in hdr.lines() {
-                            if let Some(rest) = line
-                                .strip_prefix("Content-Length:")
-                                .or_else(|| line.strip_prefix("content-length:"))
+                            if let Some((name, val)) = line.split_once(':')
+                                && name.trim().eq_ignore_ascii_case("content-length")
                             {
-                                content_len = rest.trim().parse().unwrap_or(0);
+                                content_len = val
+                                    .trim()
+                                    .parse::<usize>()
+                                    .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
                             }
                         }
                     }
@@ -896,10 +927,78 @@ mod round9_rpc_versions {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
             }
         }
-        String::from_utf8_lossy(&buf).into_owned()
+        String::from_utf8(buf).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
+    #[test]
+    fn review048a_split_rpc_body() {
+        use std::io::Read;
+        use std::time::Duration;
+        let stub = StatefulTxStub::start(16, "split");
+        let mut stream = std::net::TcpStream::connect(stub.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let body = r#"{"method":"session-get","arguments":{}}"#;
+        write!(
+            stream,
+            "POST /transmission/rpc HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            stub.addr, body.len()
+        ).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let write = stream.write_all(body.as_bytes());
+        let mut raw = String::new();
+        let read = stream.read_to_string(&mut raw);
+        let reply = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("{}");
+        let json: serde_json::Value = serde_json::from_str(reply).unwrap();
+        assert_eq!(
+            json["arguments"]["rpc-version"], 16,
+            "write={write:?} read={read:?} raw={raw}"
+        );
+    }
+
+    #[test]
+    fn review048a_ctrl_lowercase_and_truncated_rpc_body() {
+        use std::io::Read;
+        use std::time::Duration;
+        let stub = StatefulTxStub::start(16, "split-ctrl");
+
+        // Chunked lowercase `content-length` succeeds.
+        let mut s1 = std::net::TcpStream::connect(stub.addr).unwrap();
+        s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let body = r#"{"method":"session-get","arguments":{}}"#;
+        write!(
+            s1,
+            "POST /transmission/rpc HTTP/1.1\r\nHost: {}\r\ncontent-length: {}\r\nConnection: close\r\n\r\n",
+            stub.addr,
+            body.len()
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        s1.write_all(&body.as_bytes()[..12]).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        s1.write_all(&body.as_bytes()[12..]).unwrap();
+        let mut r1 = String::new();
+        s1.read_to_string(&mut r1).unwrap();
+        assert!(r1.starts_with("HTTP/1.1 200"), "unexpected reply: {r1}");
+
+        // Truncated body returns HTTP 400 cleanly.
+        let mut s2 = std::net::TcpStream::connect(stub.addr).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(
+            s2,
+            "POST /transmission/rpc HTTP/1.1\r\nHost: {}\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{{\"method\":",
+            stub.addr
+        )
+        .unwrap();
+        s2.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut r2 = String::new();
+        s2.read_to_string(&mut r2).unwrap();
+        assert!(r2.starts_with("HTTP/1.1 400"), "expected 400, got: {r2}");
     }
 
     #[test]
@@ -1097,10 +1196,15 @@ mod round9_rpc_versions {
                 while !st.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            stream
-                                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                                .ok();
-                            let raw = read_http_request(&mut stream);
+                            let raw = match read_http_request(&mut stream) {
+                                Ok(raw) => raw,
+                                Err(_) => {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                    continue;
+                                }
+                            };
                             let cur_sess = sess.lock().clone();
                             let sent_sess = raw
                                 .lines()
@@ -1118,9 +1222,19 @@ mod round9_rpc_versions {
                                 let _ = stream.write_all(http.as_bytes());
                                 continue;
                             }
-                            let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
-                            let rpc: serde_json::Value = serde_json::from_str(body_str)
-                                .unwrap_or_else(|_| serde_json::json!({}));
+                            let Some((_, body_str)) = raw.split_once("\r\n\r\n") else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            };
+                            let Ok(rpc) = serde_json::from_str::<serde_json::Value>(body_str)
+                            else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            };
                             let method = rpc["method"].as_str().unwrap_or("");
                             let args = &rpc["arguments"];
                             let resp_body = match method {

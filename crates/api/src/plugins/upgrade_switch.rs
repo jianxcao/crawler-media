@@ -102,6 +102,23 @@ impl PluginService {
         }
         // Store still validates on write. Reject duplicates before disabling a running plugin.
         PluginGrant::validate_set(&req_in.grants)?;
+        let pre_s = state.clone();
+        let pre_pid = plugin_id.to_string();
+        let pre_actor = req_in.actor_user_id;
+        let pre_upload = consent.upload_id;
+        let pre_hash = consent.package_hash.clone();
+        let pre_ver = consent.version.clone();
+        run_blocking(move || {
+            super::upgrade_switch_exec::preflight_switch_target(
+                &pre_s,
+                &pre_pid,
+                Some(pre_actor),
+                pre_upload,
+                &pre_hash,
+                &pre_ver,
+            )
+        })
+        .await?;
         let reset_token_owned = reset_token.map(str::to_string);
         let drain_rev = match self.pre_drain_for_switch(state, plugin_id, &req_in).await? {
             Ok(rev) => rev,

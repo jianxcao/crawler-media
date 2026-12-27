@@ -31,6 +31,7 @@ pub(crate) fn spawn_claimed_driver(state: &ApiState, operation_id: &str, library
             }
         }
         finalize(&state, &library_id, &operation_id).await;
+        notify_completed_roots(&state, &operation_id, &library_id).await;
     });
 }
 
@@ -240,6 +241,22 @@ fn release_driver_claims(state: &ApiState, library_id: &str, operation_id: &str)
     state.library_work.release(library_id, operation_id);
     state.library_work.release_driver(operation_id);
     crate::root_reassign_work::notify(state);
+}
+
+async fn notify_completed_roots(state: &ApiState, operation_id: &str, library_id: &str) {
+    if state.job_loop_control().is_stopping() || !state.instance_writable() {
+        return;
+    }
+    let owned = state.clone();
+    let op_id = operation_id.to_string();
+    let view = tokio::task::spawn_blocking(move || current_view(&owned, &op_id)).await;
+    if let Ok(Ok(Some(op))) = view
+        && op.library_id == library_id
+        && op.kind == "roots"
+        && op.state == "succeeded"
+    {
+        crate::plugins::process::lifecycle::notify_process_plugins_libraries_updated(state).await;
+    }
 }
 
 async fn finalize(state: &ApiState, library_id: &str, operation_id: &str) {
