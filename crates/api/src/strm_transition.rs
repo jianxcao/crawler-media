@@ -369,7 +369,7 @@ async fn replace_with_strm_inner(
     )
     .await?;
 
-    let result = execute_registered_transition(
+    let result = match execute_registered_transition(
         state,
         transition_id,
         req.delete_local,
@@ -382,7 +382,13 @@ async fn replace_with_strm_inner(
         req.expected_size_bytes,
         hooks,
     )
-    .await?;
+    .await?
+    {
+        RegistrationResult::Applied(result) => result,
+        RegistrationResult::Recheck(original) => {
+            return replay::recheck_registration(state, &req, original).await;
+        }
+    };
 
     let drain_state = state.clone();
     match tokio::task::spawn_blocking(move || drain_strm_fact_rewrites(&drain_state)).await {
@@ -550,6 +556,11 @@ async fn publish_and_verify_staged(
     .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?
 }
 
+enum RegistrationResult {
+    Applied(store::library_write::StrmTransitionResult),
+    Recheck(ReplaceWithStrmError),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_registered_transition(
     state: &ApiState,
@@ -563,7 +574,7 @@ async fn execute_registered_transition(
     temp_guard: TempStrmGuard,
     expected_size: Option<u64>,
     hooks: TransitionHooks,
-) -> Result<store::library_write::StrmTransitionResult, ReplaceWithStrmError> {
+) -> Result<RegistrationResult, ReplaceWithStrmError> {
     let lease = state
         .strm_transitions
         .try_acquire(&transition_id)
@@ -598,6 +609,11 @@ async fn execute_registered_transition(
     .await;
     match reg_res {
         Ok(Ok(())) => temp_guard.disarm(),
+        Ok(Err(err @ store::StoreError::Protected(_))) => {
+            drop(lease);
+            drop(temp_guard);
+            return Ok(RegistrationResult::Recheck(map_store_error(err)));
+        }
         Ok(Err(err)) => return Err(map_store_error(err)),
         Err(err) => return Err(map_write_err(err)),
     }
@@ -643,11 +659,38 @@ async fn execute_registered_transition(
         hook();
     }
 
+    let settled = settle_in_foreground(
+        state,
+        &transition_id,
+        old_path,
+        &lookup.file.version,
+        local_id,
+        delete_local,
+        strm_path,
+        prepared,
+        lease,
+    )
+    .await?;
+    Ok(RegistrationResult::Applied(settled))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_in_foreground(
+    state: &ApiState,
+    transition_id: &str,
+    old_path: &Path,
+    expected: &FileVersion,
+    old_id: &LocalFileIdentity,
+    delete_local: bool,
+    strm_path: &Path,
+    prepared: &PreparedStrm,
+    lease: ownership::TransitionLease,
+) -> Result<store::library_write::StrmTransitionResult, ReplaceWithStrmError> {
     let settle_state = state.clone();
-    let settle_tid = transition_id.clone();
+    let settle_tid = transition_id.to_string();
     let settle_old = old_path.to_path_buf();
-    let settle_ver = lookup.file.version.clone();
-    let settle_old_id = local_id.clone();
+    let settle_ver = expected.clone();
+    let settle_old_id = old_id.clone();
     let settle_strm = strm_path.to_path_buf();
     let settle_staged = prepared.as_staged();
     tokio::task::spawn_blocking(move || {

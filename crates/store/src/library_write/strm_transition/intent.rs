@@ -69,6 +69,7 @@ pub struct RegisterPendingStrmTransition {
 pub struct PendingStrmTransition {
     pub transition_id: String,
     pub library_id: LibraryId,
+    pub root_id: String,
     pub config_revision: i64,
     pub file_id: LedgerId,
     pub expected: FileVersion,
@@ -92,7 +93,8 @@ pub struct PendingStrmTransition {
     pub created_at_ms: i64,
 }
 
-const COLS: &str = "transition_id, library_id, config_revision, file_id, expected_revision,
+const COLS: &str =
+    "transition_id, library_id, root_id, config_revision, file_id, expected_revision,
     expected_source_version, old_path, old_source_digest, old_size, old_device, old_inode,
     old_mtime_ns, temp_path, strm_path, strm_size, strm_device, strm_inode, strm_mtime_ns,
     strm_source_version, strm_content_digest, delete_local, phase, committed_revision,
@@ -100,38 +102,39 @@ const COLS: &str = "transition_id, library_id, config_revision, file_id, expecte
 
 fn map_pending(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingStrmTransition> {
     let lib_raw: String = r.get(1)?;
-    let fid_raw: String = r.get(3)?;
-    let phase_raw: String = r.get(21)?;
+    let fid_raw: String = r.get(4)?;
+    let phase_raw: String = r.get(22)?;
     let parse_err = |col, e: Box<dyn std::error::Error + Send + Sync>| {
         rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, e)
     };
     Ok(PendingStrmTransition {
         transition_id: r.get(0)?,
         library_id: lib_raw.parse().map_err(|e| parse_err(1, Box::new(e)))?,
-        config_revision: r.get(2)?,
-        file_id: fid_raw.parse().map_err(|e| parse_err(3, Box::new(e)))?,
+        root_id: r.get(2)?,
+        config_revision: r.get(3)?,
+        file_id: fid_raw.parse().map_err(|e| parse_err(4, Box::new(e)))?,
         expected: FileVersion {
-            revision: r.get(4)?,
-            source_version: r.get(5)?,
+            revision: r.get(5)?,
+            source_version: r.get(6)?,
         },
-        old_path: PathBuf::from(r.get::<_, String>(6)?),
-        old_source_digest: r.get(7)?,
-        old_size: r.get::<_, i64>(8)? as u64,
-        old_device: r.get::<_, i64>(9)? as u64,
-        old_inode: r.get::<_, i64>(10)? as u64,
-        old_mtime_ns: r.get(11)?,
-        temp_path: PathBuf::from(r.get::<_, String>(12)?),
-        strm_path: PathBuf::from(r.get::<_, String>(13)?),
-        strm_size: r.get::<_, i64>(14)? as u64,
-        strm_device: r.get::<_, i64>(15)? as u64,
-        strm_inode: r.get::<_, i64>(16)? as u64,
-        strm_mtime_ns: r.get(17)?,
-        strm_source_version: r.get(18)?,
-        strm_content_digest: r.get(19)?,
-        delete_local: r.get::<_, i64>(20)? != 0,
+        old_path: PathBuf::from(r.get::<_, String>(7)?),
+        old_source_digest: r.get(8)?,
+        old_size: r.get::<_, i64>(9)? as u64,
+        old_device: r.get::<_, i64>(10)? as u64,
+        old_inode: r.get::<_, i64>(11)? as u64,
+        old_mtime_ns: r.get(12)?,
+        temp_path: PathBuf::from(r.get::<_, String>(13)?),
+        strm_path: PathBuf::from(r.get::<_, String>(14)?),
+        strm_size: r.get::<_, i64>(15)? as u64,
+        strm_device: r.get::<_, i64>(16)? as u64,
+        strm_inode: r.get::<_, i64>(17)? as u64,
+        strm_mtime_ns: r.get(18)?,
+        strm_source_version: r.get(19)?,
+        strm_content_digest: r.get(20)?,
+        delete_local: r.get::<_, i64>(21)? != 0,
         phase: PendingStrmPhase::from_db(&phase_raw)?,
-        committed_revision: r.get(22)?,
-        created_at_ms: r.get(23)?,
+        committed_revision: r.get(23)?,
+        created_at_ms: r.get(24)?,
     })
 }
 
@@ -212,6 +215,13 @@ impl Store {
         self.with_library_write(|db| db.revert_committed_strm_transition(transition_id))
     }
 
+    pub fn retire_superseded_committed_strm_transition(
+        &self,
+        transition_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.with_library_write(|db| db.retire_superseded_committed_strm_transition(transition_id))
+    }
+
     pub fn list_pending_strm_transitions(&self) -> Result<Vec<PendingStrmTransition>, StoreError> {
         self.with_library_read(|db| db.list_pending_strm_transitions())
     }
@@ -261,16 +271,17 @@ impl LibraryConnection<'_> {
         )?;
         tx.execute(
             "INSERT INTO pending_strm_transitions (
-                transition_id, library_id, config_revision, file_id,
+                transition_id, library_id, root_id, config_revision, file_id,
                 expected_revision, expected_source_version,
                 old_path, old_source_digest, old_size, old_device, old_inode, old_mtime_ns,
                 temp_path, strm_path, strm_size, strm_device, strm_inode, strm_mtime_ns,
                 strm_source_version, strm_content_digest,
                 delete_local, phase, committed_revision, created_at_ms
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,NULL,?23)",
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24)",
             params![
                 req.transition_id,
                 lib_str,
+                row.root_id,
                 req.config_revision,
                 fid_str,
                 req.expected.revision,
@@ -335,6 +346,13 @@ impl LibraryConnection<'_> {
             &pending.expected,
             &pending.strm_path,
         )?;
+        let expected_old_key =
+            crate::path_key::canonical_recorded_key(&tx, &pending.old_path.to_string_lossy());
+        if row.root_id != pending.root_id || row.path_key != expected_old_key {
+            return Err(StoreError::Protected(format!(
+                "file {fid_str} ownership changed before STRM commit"
+            )));
+        }
         let media_id: MediaId = row.media_id.parse()?;
         let new_revision = row.file_revision + 1;
         let obs = library::SourceObservation {
@@ -387,19 +405,37 @@ impl LibraryConnection<'_> {
             .committed_revision
             .ok_or_else(|| StoreError::Invalid("committed_revision missing".into()))?;
         let fid_str = pending.file_id.to_string();
-        let current: Option<(String, i64, String)> = tx
+        super::super::rename_guard::ensure_no_live_rename(&tx, &fid_str)?;
+        let current: Option<(String, String, String, String, i64, String)> = tx
             .query_row(
-                "SELECT media_id, file_revision, source_version FROM library_files WHERE file_id = ?1",
+                "SELECT media_id, library_id, root_id, path_key, file_revision, source_version
+                 FROM library_files WHERE file_id = ?1",
                 [&fid_str],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((media_id, cur_rev, cur_ver)) = current else {
+        let Some((media_id, cur_lib, cur_root, cur_path_key, cur_rev, cur_ver)) = current else {
             return Err(StoreError::Protected(
                 "file changed before STRM transition confirmation".into(),
             ));
         };
-        if (cur_rev, cur_ver) != (committed_rev, pending.strm_source_version.clone()) {
+        let expected_strm_key =
+            crate::path_key::canonical_recorded_key(&tx, &pending.strm_path.to_string_lossy());
+        if cur_lib != pending.library_id.to_string()
+            || cur_root != pending.root_id
+            || cur_path_key != expected_strm_key
+            || cur_rev != committed_rev
+            || cur_ver != pending.strm_source_version
+        {
             return Err(StoreError::Protected(
                 "file changed before STRM transition confirmation".into(),
             ));
@@ -466,7 +502,10 @@ impl LibraryConnection<'_> {
             && let Some(committed_rev) = pending.committed_revision
         {
             let fid_str = pending.file_id.to_string();
+            super::super::rename_guard::ensure_no_live_rename(&tx, &fid_str)?;
             let old_path_str = pending.old_path.to_string_lossy();
+            let lib_str = pending.library_id.to_string();
+            let strm_path_str = pending.strm_path.to_string_lossy();
             let updated = tx.execute(
                 "UPDATE library_files
                  SET path_key = norm_path_key(?2),
@@ -479,7 +518,14 @@ impl LibraryConnection<'_> {
                      stat_known = 1,
                      strm_from_revision = NULL,
                      strm_from_source_version = NULL
-                 WHERE file_id = ?1 AND file_revision = ?8 AND source_version = ?9",
+                 WHERE file_id = ?1 AND file_revision = ?8 AND source_version = ?9
+                   AND library_id = ?10
+                   AND root_id = ?11
+                   AND path_key = norm_path_key(?12)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM library_files AS other
+                       WHERE other.path_key = norm_path_key(?2) AND other.file_id <> ?1
+                   )",
                 params![
                     fid_str,
                     old_path_str,
@@ -490,74 +536,16 @@ impl LibraryConnection<'_> {
                     pending.old_mtime_ns,
                     committed_rev,
                     pending.strm_source_version,
+                    lib_str,
+                    pending.root_id,
+                    strm_path_str,
                 ],
             )?;
             if updated == 1 {
-                tx.execute(
-                    "UPDATE file_details SET source_revision = ?2, source_version = ?3
-                     WHERE file_id = ?1",
-                    params![
-                        fid_str,
-                        pending.expected.revision,
-                        pending.expected.source_version
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE file_markers
-                     SET file_revision = ?2, source_version = ?3
-                     WHERE file_id = ?1 AND file_revision = ?4 AND source_version = ?5",
-                    params![
-                        fid_str,
-                        pending.expected.revision,
-                        pending.expected.source_version,
-                        committed_rev,
-                        pending.strm_source_version,
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE chapter_frame_tasks
-                     SET source_version = ?2
-                     WHERE file_id = ?1 AND source_version = ?3
-                       AND status NOT IN ('superseded','cancelled')",
-                    params![
-                        fid_str,
-                        pending.expected.source_version,
-                        pending.strm_source_version
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE playback_units
-                     SET resume_file_revision = ?2, resume_source_version = ?3
-                     WHERE resume_file_id = ?1
-                       AND resume_file_revision = ?4
-                       AND resume_source_version = ?5",
-                    params![
-                        fid_str,
-                        pending.expected.revision,
-                        pending.expected.source_version,
-                        committed_rev,
-                        pending.strm_source_version,
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE playback_sessions
-                     SET strm_local_path = NULL,
-                         strm_target_revision = NULL,
-                         strm_target_source_version = NULL
-                     WHERE file_id = ?1
-                       AND strm_target_revision = ?2
-                       AND strm_target_source_version = ?3",
-                    params![fid_str, committed_rev, pending.strm_source_version],
-                )?;
-                let media_id: MediaId = tx
-                    .query_row(
-                        "SELECT media_id FROM library_files WHERE file_id = ?1",
-                        [&fid_str],
-                        |r| r.get::<_, String>(0),
-                    )?
-                    .parse()?;
-                reduce_library_media(&tx, pending.library_id, media_id)?;
+                rebind_reverted_dependents_in_tx(&tx, &pending, &fid_str, committed_rev)?;
                 reverted = true;
+            } else {
+                crate::path_registration_reviews::record_in_tx(&tx, &old_path_str, None)?;
             }
         }
         tx.execute(
@@ -566,6 +554,55 @@ impl LibraryConnection<'_> {
         )?;
         tx.commit()?;
         Ok(reverted)
+    }
+
+    pub fn retire_superseded_committed_strm_transition(
+        &self,
+        transition_id: &str,
+    ) -> Result<bool, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        let Some(pending) = load_pending(&tx, transition_id)? else {
+            return Ok(false);
+        };
+        if pending.phase != PendingStrmPhase::Committed {
+            return Ok(false);
+        }
+        let Some(committed_rev) = pending.committed_revision else {
+            return Ok(false);
+        };
+        let fid_str = pending.file_id.to_string();
+        super::super::rename_guard::ensure_no_live_rename(&tx, &fid_str)?;
+        let current: Option<(String, String, String, i64, String)> = tx
+            .query_row(
+                "SELECT library_id, root_id, path_key, file_revision, source_version
+                 FROM library_files WHERE file_id = ?1",
+                [&fid_str],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let expected_strm_key =
+            crate::path_key::canonical_recorded_key(&tx, &pending.strm_path.to_string_lossy());
+        let still_current = current.is_some_and(|(lib, root, path_key, rev, ver)| {
+            lib == pending.library_id.to_string()
+                && root == pending.root_id
+                && path_key == expected_strm_key
+                && rev == committed_rev
+                && ver == pending.strm_source_version
+        });
+        if still_current {
+            return Ok(false);
+        }
+        crate::path_registration_reviews::record_in_tx(
+            &tx,
+            &pending.old_path.to_string_lossy(),
+            None,
+        )?;
+        tx.execute(
+            "DELETE FROM pending_strm_transitions WHERE transition_id = ?1",
+            [transition_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn list_pending_strm_transitions(&self) -> Result<Vec<PendingStrmTransition>, StoreError> {
@@ -582,4 +619,77 @@ impl LibraryConnection<'_> {
     ) -> Result<Option<PendingStrmTransition>, StoreError> {
         load_pending(self.library, transition_id)
     }
+}
+
+fn rebind_reverted_dependents_in_tx(
+    tx: &rusqlite::Connection,
+    pending: &PendingStrmTransition,
+    fid_str: &str,
+    committed_rev: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE file_details SET source_revision = ?2, source_version = ?3
+         WHERE file_id = ?1",
+        params![
+            fid_str,
+            pending.expected.revision,
+            pending.expected.source_version
+        ],
+    )?;
+    tx.execute(
+        "UPDATE file_markers
+         SET file_revision = ?2, source_version = ?3
+         WHERE file_id = ?1 AND file_revision = ?4 AND source_version = ?5",
+        params![
+            fid_str,
+            pending.expected.revision,
+            pending.expected.source_version,
+            committed_rev,
+            pending.strm_source_version,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE chapter_frame_tasks
+         SET source_version = ?2
+         WHERE file_id = ?1 AND source_version = ?3
+           AND status NOT IN ('superseded','cancelled')",
+        params![
+            fid_str,
+            pending.expected.source_version,
+            pending.strm_source_version
+        ],
+    )?;
+    tx.execute(
+        "UPDATE playback_units
+         SET resume_file_revision = ?2, resume_source_version = ?3
+         WHERE resume_file_id = ?1
+           AND resume_file_revision = ?4
+           AND resume_source_version = ?5",
+        params![
+            fid_str,
+            pending.expected.revision,
+            pending.expected.source_version,
+            committed_rev,
+            pending.strm_source_version,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE playback_sessions
+         SET strm_local_path = NULL,
+             strm_target_revision = NULL,
+             strm_target_source_version = NULL
+         WHERE file_id = ?1
+           AND strm_target_revision = ?2
+           AND strm_target_source_version = ?3",
+        params![fid_str, committed_rev, pending.strm_source_version],
+    )?;
+    let media_id: MediaId = tx
+        .query_row(
+            "SELECT media_id FROM library_files WHERE file_id = ?1",
+            [fid_str],
+            |r| r.get::<_, String>(0),
+        )?
+        .parse()?;
+    reduce_library_media(tx, pending.library_id, media_id)?;
+    Ok(())
 }

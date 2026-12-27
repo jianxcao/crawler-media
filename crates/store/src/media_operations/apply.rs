@@ -417,6 +417,16 @@ fn move_files(tx: &Connection, survivor: MediaId, loser: MediaId) -> Result<(), 
         params![loser],
     )?;
     tx.execute(
+        "UPDATE pending_strm_fact_rewrites
+         SET media_id = ?1
+         WHERE media_id = ?2
+           AND EXISTS (
+               SELECT 1 FROM library_files AS f
+               WHERE f.file_id = pending_strm_fact_rewrites.file_id AND f.media_id = ?2
+           )",
+        params![survivor, loser],
+    )?;
+    tx.execute(
         "UPDATE library_files SET media_id = ?1 WHERE media_id = ?2",
         params![survivor, loser],
     )?;

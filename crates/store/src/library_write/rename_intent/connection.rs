@@ -93,6 +93,7 @@ impl crate::LibraryConnection<'_> {
             &to.to_string_lossy(),
         )?;
         let owned = load_owned(&tx, &id, &from_str)?;
+        super::super::rename_guard::ensure_no_pending_strm_transition(&tx, &id)?;
         classify_shared_sidecars(&tx, &id, from, &mut sidecars)?;
         if owned.revision != expected.revision || owned.source_version != expected.source_version {
             return Err(StoreError::Protected(format!("file {id} version changed")));

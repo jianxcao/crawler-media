@@ -325,6 +325,7 @@ impl QueryTiming {
 pub struct ResolvedVideoStream {
     pub path: PathBuf,
     pub is_strm: bool,
+    pub verified_local: Option<std::fs::File>,
     pub on_playback: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -620,6 +621,7 @@ pub trait MediaServerProvider: Send + Sync + 'static {
                 stream.map(|(path, is_strm)| ResolvedVideoStream {
                     path,
                     is_strm,
+                    verified_local: None,
                     on_playback: None,
                 })
             })

@@ -322,7 +322,12 @@ async fn stream(
     let client = user.playback_client(&headers);
     let device_id = client.device_id.as_str();
 
-    let ResolvedVideoStream { path, is_strm, on_playback } = state
+    let ResolvedVideoStream {
+        path,
+        is_strm,
+        verified_local,
+        on_playback,
+    } = state
         .provider
         .prepare_video_stream(
             user.id,
@@ -379,7 +384,10 @@ async fn stream(
         return Ok(response);
     }
 
-    let file = File::open(&path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let file = match verified_local {
+        Some(file) => File::from_std(file),
+        None => File::open(&path).await.map_err(|_| StatusCode::NOT_FOUND)?,
+    };
     let response = stream_file(file, &path, headers).await?;
     if method == Method::GET
         && response.status().is_success()

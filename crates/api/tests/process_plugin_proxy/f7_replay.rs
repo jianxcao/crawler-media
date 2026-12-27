@@ -177,3 +177,141 @@ async fn review_f7_strm_action_replay_before_and_after_confirmation() {
     );
     env.state.plugins().process_supervisor().stop_all().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_0da_action_receipt_race() {
+    let env = ProxyEnv::new().await;
+    let store = env.state.store();
+    let root = env.dir.path().join("race-movies");
+    std::fs::create_dir_all(&root).unwrap();
+    let lib = store
+        .create_library(
+            MediaKind::Movie,
+            "RaceMovies",
+            &[root.to_str().unwrap()],
+            "everyone",
+            false,
+            &[],
+        )
+        .unwrap();
+    let lib_id: domain::LibraryId = lib.id.parse().unwrap();
+    env.install_with_refresh_grant(true).await;
+
+    let mkv = root.join("Race.mkv");
+    std::fs::write(&mkv, b"fake-video-bytes-race").unwrap();
+    let media = domain::Media {
+        id: domain::MediaId::new(),
+        kind: MediaKind::Movie,
+        title: "Race".into(),
+        year: Some(2024),
+        original_title: None,
+        tmdb_id: None,
+        douban_id: None,
+        tvdb_id: None,
+        bangumi_id: None,
+        anilist_id: None,
+        aliases: Vec::new(),
+    };
+    store.insert_media(&media).unwrap();
+    let fid = domain::LedgerId::new();
+    publish_fixture_file(
+        &store,
+        &FixtureFile {
+            file_id: Some(fid),
+            media_id: media.id,
+            path: mkv.to_string_lossy().into_owned(),
+            season: None,
+            episode: None,
+            resolution: Some("1080p".into()),
+            codec: Some("h264".into()),
+            hdr: None,
+            quality_source: domain::QualitySource::Probe,
+            confidence: domain::Confidence::High,
+            filter_score: Some(80),
+            source_path: None,
+            transfer_mode: Some("copy".into()),
+        },
+    )
+    .unwrap();
+    let ver = store
+        .resolve_strm_transition_target(lib_id, None, "Race.mkv")
+        .unwrap()
+        .file
+        .version;
+    let url = "https://example.invalid/race-play";
+    let (ready, wait) = tokio::sync::oneshot::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let state_bg = env.state.clone();
+    let first = tokio::spawn(async move {
+        api::strm_transition::replace_with_strm_after_publish_for_test(
+            &state_bg,
+            api::strm_transition::ReplaceWithStrmRequest {
+                library_id: lib_id,
+                root_id: None,
+                relative_path: "Race.mkv".into(),
+                expected_file_id: fid,
+                expected_version: ver.clone(),
+                strm_url: url.into(),
+                delete_local: false,
+                expected_size_bytes: None,
+            },
+            move || {
+                ready.send(()).unwrap();
+                proceed
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            },
+        )
+        .await
+    });
+    wait.await.unwrap();
+    let cur_ver = store
+        .resolve_strm_transition_target(lib_id, None, "Race.mkv")
+        .unwrap()
+        .file
+        .version;
+    // Action 1 arrives while first transition is unconfirmed: must NOT produce a terminal receipt.
+    df_emit(
+        &env,
+        json!({"action_id":"race-1","kind":"replace_with_strm","library_id":lib.id,"relative_path":"Race.mkv","file_id":fid,"file_revision":cur_ver.revision,"source_version":cur_ver.source_version,"strm_url":url,"delete_local":false}),
+    )
+    .await;
+    assert!(
+        store
+            .get_action_receipt(PLUGIN_ID, "race-1")
+            .unwrap()
+            .is_none()
+    );
+    release.send(()).unwrap();
+    assert!(matches!(
+        first.await.unwrap(),
+        Ok(api::strm_transition::ReplaceWithStrmOutcome::Applied { .. })
+    ));
+
+    // After confirmation, re-draining records Duplicate for race-1.
+    let _ = api::plugins::process::action_consumer::drain_pending_actions(&env.state, PLUGIN_ID)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_action_receipt(PLUGIN_ID, "race-1")
+            .unwrap()
+            .map(|r| r.outcome),
+        Some(store::plugins::PluginActionOutcome::Duplicate)
+    );
+
+    // Distinct action with different URL is Rejected without overwriting the STRM.
+    df_emit(
+        &env,
+        json!({"action_id":"race-diff-url","kind":"replace_with_strm","library_id":lib.id,"relative_path":"Race.mkv","file_id":fid,"file_revision":cur_ver.revision,"source_version":cur_ver.source_version,"strm_url":"https://example.invalid/other","delete_local":false}),
+    )
+    .await;
+    assert_eq!(
+        store
+            .get_action_receipt(PLUGIN_ID, "race-diff-url")
+            .unwrap()
+            .map(|r| r.outcome),
+        Some(store::plugins::PluginActionOutcome::Rejected)
+    );
+    env.state.plugins().process_supervisor().stop_all().await;
+}

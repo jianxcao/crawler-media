@@ -728,3 +728,75 @@ fn merge_restart_at_every_persisted_phase_keeps_counts_stable() {
 mod probe_work;
 #[path = "media_merge_recovery/watch_facts.rs"]
 mod watch_facts;
+
+#[test]
+fn review_0da_merge_rewrite_snapshot() {
+    let f = setup_merge();
+    let loser_file = f
+        .store
+        .list_file_coverage()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.file.media_id == f.survivor)
+        .unwrap();
+    let db = Connection::open(f.tmp.path().join("library.db")).unwrap();
+    // Simulate a merge that completed after a pre-merge snapshot was read.
+    let stale_item = store::library_write::PendingStrmFactRewrite {
+        transition_id: "tx-merge-snap".into(),
+        media_id: f.loser,
+        file_id: loser_file.file.file_id,
+        target_version: loser_file.file.version.clone(),
+        old_path: loser_file.file.path.with_extension("mkv"),
+        strm_path: loser_file.file.path.clone(),
+        deletion_id: None,
+        next_retry_at_ms: 0,
+        created_at_ms: 1000,
+    };
+    db.execute(
+        "INSERT INTO pending_strm_fact_rewrites(
+            transition_id, media_id, file_id, target_revision, target_source_version,
+            old_path, strm_path, deletion_id, next_retry_at_ms, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, 1000)",
+        params![
+            stale_item.transition_id,
+            f.survivor.to_string(),
+            stale_item.file_id.to_string(),
+            stale_item.target_version.revision,
+            stale_item.target_version.source_version,
+            stale_item.old_path.to_string_lossy(),
+            stale_item.strm_path.to_string_lossy(),
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    // Stale pre-merge snapshot cannot match, defer, revoke, or complete the post-merge row.
+    assert!(!f.store.strm_rewrite_is_current(&stale_item).unwrap());
+    assert!(
+        !f.store
+            .defer_pending_strm_fact_rewrite(&stale_item, 9999)
+            .unwrap()
+    );
+    assert!(
+        !f.store
+            .revoke_strm_fact_rewrite_deletion_and_record_review(&stale_item)
+            .unwrap()
+    );
+    assert!(
+        !f.store
+            .complete_pending_strm_fact_rewrite(&stale_item)
+            .unwrap()
+    );
+
+    // Fresh post-merge snapshot succeeds cleanly.
+    let mut fresh = stale_item;
+    fresh.media_id = f.survivor;
+    assert!(f.store.strm_rewrite_is_current(&fresh).unwrap());
+    assert!(f.store.complete_pending_strm_fact_rewrite(&fresh).unwrap());
+    assert!(
+        f.store
+            .list_pending_strm_fact_rewrites(10)
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -1,5 +1,5 @@
 //! Synchronous protocol stages run in the bounded HTTP blocking budget.
-use super::stream_binding::verify_local_file_version;
+use super::stream_binding::{BoundStreamSource, open_verified_local_file};
 use super::*;
 
 impl ApiServerProvider {
@@ -154,7 +154,7 @@ impl ApiServerProvider {
         media_source_id: Option<&str>,
         play_session_id: Option<&str>,
         device_id: Option<&str>,
-    ) -> Result<Option<(domain::LibraryFile, bool)>, String> {
+    ) -> Result<Option<BoundStreamSource>, String> {
         // Must not accept bare file UUID as a logical ID
         if id.len() == 36
             && id.chars().filter(|c| *c == '-').count() == 4
@@ -202,8 +202,8 @@ impl ApiServerProvider {
             None
         };
         let effective_session = play_session_id.or(implicit.as_deref());
-        let entry = match entry {
-            Some(entry) => entry,
+        let (entry, verified_local) = match entry {
+            Some(entry) => (entry, None),
             None => {
                 let (Some(session_id), Some(device_id)) = (effective_session, device_id) else {
                     return Ok(None);
@@ -221,12 +221,13 @@ impl ApiServerProvider {
                 else {
                     return Ok(None);
                 };
-                if !verify_local_file_version(&entry.file.path, &entry.file.version.source_version)
-                {
+                let Some(verified) =
+                    open_verified_local_file(&entry.file.path, &entry.file.version.source_version)
+                else {
                     tracing::warn!(%user_id, item_id = %id, "STRM 转换期间原本地文件身份已变更，拒绝旧会话取流");
                     return Ok(None);
-                }
-                entry
+                };
+                (entry, Some(verified))
             }
         };
 
@@ -246,7 +247,11 @@ impl ApiServerProvider {
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
-        Ok(Some((file, is_strm)))
+        Ok(Some(BoundStreamSource {
+            file,
+            is_strm,
+            verified_local,
+        }))
     }
 
     pub(super) fn resolve_playback_file_sync(

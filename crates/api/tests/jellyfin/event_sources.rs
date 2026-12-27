@@ -1245,3 +1245,281 @@ async fn review_976_implicit_range_negative_controls() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn review_0da_jellyfin_range_swap() {
+    check_range_swap(false).await;
+}
+#[tokio::test]
+async fn review_0da_web_range_swap() {
+    check_range_swap(true).await;
+}
+
+async fn check_range_swap(web: bool) {
+    let f = Fixture::new();
+    let info = f.info("").await;
+    let source = info["MediaSources"][0]["Id"].as_str().unwrap();
+    let sid = info["PlaySessionId"].as_str().unwrap();
+    f.event("", "/Sessions/Playing", Some(source), Some(sid), 10_000_000)
+        .await;
+    assert_eq!(f.state().0.unwrap().position_ms, 1_000);
+    let url = if web {
+        format!("/api/v1/playback/sessions/{sid}/stream?device_id={DEVICE}")
+    } else {
+        format!(
+            "/Videos/{}/stream?MediaSourceId={source}&PlaySessionId={sid}",
+            f.item
+        )
+    };
+    let range = || {
+        f.app.clone().oneshot(
+            Request::get(url.clone())
+                .header("authorization", "Bearer admin-token")
+                .header("X-Emby-Device-Id", DEVICE)
+                .header("range", "bytes=0-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let before = range().await.unwrap();
+    assert_eq!(before.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        to_bytes(before.into_body(), 1024).await.unwrap().as_ref(),
+        b"0123"
+    );
+    let path = f._tmp.path().join("matrix.mkv");
+    let entry = f
+        .store
+        .file_coverage_by_path(&path.display().to_string())
+        .unwrap()
+        .unwrap();
+    let state = ApiState::new(
+        Store::open(f._tmp.path().join("data")).unwrap(),
+        "admin-token".into(),
+        RegistrySnapshot::builtin().unwrap(),
+        Arc::new(NoFetch),
+        Arc::new(MemoryDownloader::new(f._tmp.path().join("stage"))),
+    )
+    .unwrap();
+    let outcome = api::strm_transition::replace_with_strm(
+        &state,
+        api::strm_transition::ReplaceWithStrmRequest {
+            library_id: entry.file.library_id,
+            root_id: Some(
+                f.store
+                    .list_library_roots()
+                    .unwrap()
+                    .into_iter()
+                    .find(|root| root.path == f._tmp.path())
+                    .unwrap()
+                    .id,
+            ),
+            relative_path: "matrix.mkv".into(),
+            expected_file_id: entry.file.file_id,
+            expected_version: entry.file.version.clone(),
+            strm_url: "https://example.invalid/play/review".into(),
+            delete_local: true,
+            expected_size_bytes: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        api::strm_transition::ReplaceWithStrmOutcome::Applied {
+            deferred_local_deletion: true,
+            ..
+        }
+    ));
+    assert!(path.exists());
+    let backup = path.with_extension("keep");
+    let other = path.with_extension("new");
+    for step in 0..32 {
+        std::fs::hard_link(&path, &backup).unwrap();
+        std::fs::write(&other, b"ZZZZZZZZZZZZZZZZ").unwrap();
+        let mut request = std::pin::pin!(range());
+        let mut turn = 0;
+        let mut swapped = false;
+        let response = std::future::poll_fn(|cx| {
+            if turn == step {
+                std::fs::rename(&other, &path).unwrap();
+                swapped = true;
+            }
+            turn += 1;
+            request.as_mut().poll(cx)
+        })
+        .await
+        .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        if swapped {
+            std::fs::rename(&backup, &path).unwrap();
+        } else {
+            std::fs::remove_file(&backup).unwrap();
+            std::fs::remove_file(&other).unwrap();
+        }
+        assert!(
+            status == StatusCode::NOT_FOUND
+                || (status == StatusCode::PARTIAL_CONTENT && bytes.as_ref() == b"0123"),
+            "step={step}, status={status}, bytes={bytes:?}"
+        );
+        if !swapped {
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+            return;
+        }
+    }
+    panic!("no unswapped control request");
+}
+
+#[tokio::test]
+async fn review_0da_stream_body_after_move() {
+    let f = Fixture::new();
+    let info = f.info("").await;
+    let source = info["MediaSources"][0]["Id"].as_str().unwrap();
+    let sid = info["PlaySessionId"].as_str().unwrap();
+    f.event("", "/Sessions/Playing", Some(source), Some(sid), 10_000_000)
+        .await;
+    let path = f._tmp.path().join("matrix.mkv");
+    let entry = f
+        .store
+        .file_coverage_by_path(&path.display().to_string())
+        .unwrap()
+        .unwrap();
+    let state = ApiState::new(
+        Store::open(f._tmp.path().join("data")).unwrap(),
+        "admin-token".into(),
+        RegistrySnapshot::builtin().unwrap(),
+        Arc::new(NoFetch),
+        Arc::new(MemoryDownloader::new(f._tmp.path().join("stage"))),
+    )
+    .unwrap();
+    api::strm_transition::replace_with_strm(
+        &state,
+        api::strm_transition::ReplaceWithStrmRequest {
+            library_id: entry.file.library_id,
+            root_id: Some(
+                f.store
+                    .list_library_roots()
+                    .unwrap()
+                    .into_iter()
+                    .find(|root| root.path == f._tmp.path())
+                    .unwrap()
+                    .id,
+            ),
+            relative_path: "matrix.mkv".into(),
+            expected_file_id: entry.file.file_id,
+            expected_version: entry.file.version.clone(),
+            strm_url: "https://example.invalid/play/review".into(),
+            delete_local: true,
+            expected_size_bytes: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. Swap AFTER receiving response headers: 200 full and 206 range still read original bytes.
+    let backup = path.with_extension("keep2");
+    let other = path.with_extension("new2");
+    for (url, range_hdr, expected_status, expected_bytes) in [
+        (
+            format!("/api/v1/playback/sessions/{sid}/stream?device_id={DEVICE}"),
+            None,
+            StatusCode::OK,
+            &b"0123456789abcdef"[..],
+        ),
+        (
+            format!(
+                "/Videos/{}/stream?MediaSourceId={source}&PlaySessionId={sid}",
+                f.item
+            ),
+            Some("bytes=4-7"),
+            StatusCode::PARTIAL_CONTENT,
+            &b"4567"[..],
+        ),
+    ] {
+        let mut builder = Request::get(url)
+            .header("authorization", "Bearer admin-token")
+            .header("X-Emby-Device-Id", DEVICE);
+        if let Some(r) = range_hdr {
+            builder = builder.header("range", r);
+        }
+        let resp = f
+            .app
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected_status);
+        std::fs::hard_link(&path, &backup).unwrap();
+        std::fs::write(&other, b"ZZZZZZZZZZZZZZZZ").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let body = to_bytes(resp.into_body(), 65536).await.unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        assert_eq!(body.as_ref(), expected_bytes);
+    }
+
+    // 2. Swap BEFORE calling the route: old session returns 404.
+    std::fs::hard_link(&path, &backup).unwrap();
+    std::fs::write(&other, b"ZZZZZZZZZZZZZZZZ").unwrap();
+    std::fs::rename(&other, &path).unwrap();
+    let pre_swapped = f
+        .app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/Videos/{}/stream?MediaSourceId={source}&PlaySessionId={sid}",
+                f.item
+            ))
+            .header("authorization", "Bearer admin-token")
+            .header("X-Emby-Device-Id", DEVICE)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    assert_eq!(pre_swapped.status(), StatusCode::NOT_FOUND);
+
+    // 3. Wrong device and stopped session are rejected.
+    let wrong_dev = f
+        .app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/Videos/{}/stream?MediaSourceId={source}&PlaySessionId={sid}",
+                f.item
+            ))
+            .header("authorization", "Bearer admin-token")
+            .header("X-Emby-Device-Id", "other-device")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_dev.status(), StatusCode::NOT_FOUND);
+
+    f.event(
+        "",
+        "/Sessions/Playing/Stopped",
+        Some(source),
+        Some(sid),
+        10_000_000,
+    )
+    .await;
+    let stopped = f
+        .app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/Videos/{}/stream?MediaSourceId={source}&PlaySessionId={sid}",
+                f.item
+            ))
+            .header("authorization", "Bearer admin-token")
+            .header("X-Emby-Device-Id", DEVICE)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), StatusCode::NOT_FOUND);
+}

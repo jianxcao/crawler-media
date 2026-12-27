@@ -224,6 +224,31 @@ impl Store {
         })
     }
 
+    /// Rewrite fact paths for a media's subscribes only while `media_id` is not
+    /// fenced by an in-progress Media merge.
+    pub fn rewrite_strm_fact_paths(
+        &self,
+        media_id: domain::MediaId,
+        from: &str,
+        to: &str,
+    ) -> Result<(), StoreError> {
+        let from_key = self.recorded_path_key(from);
+        let to_key = self.recorded_path_key(to);
+        self.with_writer(crate::Db::Subscribe, |subscribe| {
+            let tx = crate::write_tx(subscribe)?;
+            crate::subscribe_completion::ensure_not_merging(&tx, media_id)?;
+            tx.execute(
+                "UPDATE subscribe_facts
+                 SET path = ?3, path_key = ?4
+                 WHERE path_key = ?2
+                   AND subscribe_id IN (SELECT id FROM subscribes WHERE media_id = ?1)",
+                params![media_id.to_string(), from_key, to, to_key],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Rewrite fact paths only for subscriptions explicitly bound to `library_id`
     /// during a cross-library move so source/implicit subscriptions keep their
     /// original paths until the durable coverage review invalidates them.

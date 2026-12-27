@@ -251,12 +251,17 @@ pub(super) fn report_event(
 /// Offer only after the protocol route has prepared successful playable bytes.
 pub(super) fn resolved_video_stream(
     state: crate::management::ApiState,
-    file: domain::LibraryFile,
-    is_strm: bool,
+    source: super::stream_binding::BoundStreamSource,
 ) -> media_server::provider::ResolvedVideoStream {
+    let super::stream_binding::BoundStreamSource {
+        file,
+        is_strm,
+        verified_local,
+    } = source;
     media_server::provider::ResolvedVideoStream {
         path: file.path.clone(),
         is_strm,
+        verified_local,
         on_playback: Some(Box::new(move || {
             let Ok(budget) = state.http_work.try_reserve() else {
                 return;

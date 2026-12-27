@@ -30,7 +30,7 @@ struct ServerReadSnapshot {
 mod item_metadata;
 mod person_images;
 mod playback;
-pub(crate) use stream_binding::verify_local_file_version as verify_local_file_version_pub;
+pub(crate) use stream_binding::open_verified_local_file;
 mod stream_binding;
 mod subtitle;
 mod sync_operations;
@@ -703,9 +703,7 @@ impl MediaServerProvider for ApiServerProvider {
                 )
             })
             .await??;
-        Ok(stream.map(|(file, is_strm)| {
-            playback::resolved_video_stream(self.state.clone(), file, is_strm)
-        }))
+        Ok(stream.map(|source| playback::resolved_video_stream(self.state.clone(), source)))
     }
 
     async fn is_device_revoked(&self, user_id: UserId, device_id: &str) -> Result<bool, String> {

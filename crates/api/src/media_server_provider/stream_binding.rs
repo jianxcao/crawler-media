@@ -138,29 +138,37 @@ impl ApiServerProvider {
     }
 }
 
-pub(crate) fn verify_local_file_version(path: &std::path::Path, expected_version: &str) -> bool {
-    let Ok(lmeta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
+pub(super) struct BoundStreamSource {
+    pub(super) file: domain::LibraryFile,
+    pub(super) is_strm: bool,
+    pub(super) verified_local: Option<std::fs::File>,
+}
+
+pub(crate) fn open_verified_local_file(
+    path: &std::path::Path,
+    expected_version: &str,
+) -> Option<std::fs::File> {
+    use std::io::Seek;
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
     if !lmeta.is_file() {
-        return false;
+        return None;
     }
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() {
-        return false;
+        return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino() {
-            return false;
+            return None;
         }
     }
-    library::observe_open_source(path, &file, &meta)
-        .is_ok_and(|obs| obs.source_version == expected_version)
+    let obs = library::observe_open_source(path, &file, &meta).ok()?;
+    if obs.source_version != expected_version {
+        return None;
+    }
+    file.rewind().ok()?;
+    Some(file)
 }

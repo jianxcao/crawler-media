@@ -302,6 +302,7 @@ impl Store {
         }
         self.with_writer(Db::Subscribe, |subscribe| {
             let tx = crate::write_tx(subscribe)?;
+            crate::subscribe_completion::ensure_not_merging(&tx, media_id)?;
             let affected: Vec<String> = {
                 let mut stmt = tx.prepare(
                     "SELECT DISTINCT s.id

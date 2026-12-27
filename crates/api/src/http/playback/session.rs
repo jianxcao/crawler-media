@@ -439,19 +439,19 @@ async fn strm_redirect_url(path: std::path::PathBuf) -> Result<Option<String>, S
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-async fn verify_strm_local_version(
+async fn open_verified_strm_local_file(
     path: std::path::PathBuf,
     expected_version: String,
-) -> Result<(), StatusCode> {
-    let ok = tokio::task::spawn_blocking(move || {
-        crate::media_server_provider::verify_local_file_version_pub(&path, &expected_version)
+) -> Result<tokio::fs::File, StatusCode> {
+    let std_file = tokio::task::spawn_blocking(move || {
+        crate::media_server_provider::open_verified_local_file(&path, &expected_version)
     })
     .await
-    .unwrap_or(false);
-    if ok {
-        Ok(())
-    } else {
-        Err(StatusCode::NOT_FOUND)
+    .ok()
+    .flatten();
+    match std_file {
+        Some(file) => Ok(tokio::fs::File::from_std(file)),
+        None => Err(StatusCode::NOT_FOUND),
     }
 }
 
@@ -546,12 +546,14 @@ pub(crate) async fn session_stream(
             None => Err(StatusCode::NOT_FOUND),
         };
     }
-    if let Some(expected_version) = expected_local_version {
-        verify_strm_local_version(path.clone(), expected_version).await?;
-    }
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let file = match expected_local_version {
+        Some(expected_version) => {
+            open_verified_strm_local_file(path.clone(), expected_version).await?
+        }
+        None => tokio::fs::File::open(&path)
+            .await
+            .map_err(|_| StatusCode::NOT_FOUND)?,
+    };
     let content_type = media_content_type(&path);
     let file_size = file
         .metadata()

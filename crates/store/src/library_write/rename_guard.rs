@@ -15,6 +15,32 @@ pub(crate) fn has_active_file_rename(conn: &Connection, file_id: &str) -> Result
     Ok(active)
 }
 
+pub(crate) fn ensure_no_live_rename(conn: &Connection, file_id: &str) -> Result<(), StoreError> {
+    if has_active_file_rename(conn, file_id)? {
+        return Err(StoreError::Protected(format!(
+            "file {file_id} has an active durable rename"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_no_pending_strm_transition(
+    conn: &Connection,
+    file_id: &str,
+) -> Result<(), StoreError> {
+    let pending: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_strm_transitions WHERE file_id = ?1)",
+        [file_id],
+        |row| row.get(0),
+    )?;
+    if pending {
+        return Err(StoreError::Protected(format!(
+            "file {file_id} has a pending STRM transition"
+        )));
+    }
+    Ok(())
+}
+
 /// True when canonical `path_key` is claimed as source or destination of an active rename,
 /// optionally ignoring `exclude_file_id` (the file itself).
 pub(crate) fn path_key_claimed_by_active_rename(

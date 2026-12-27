@@ -141,7 +141,7 @@ fn clear_for_refresh(
     state: &ApiState,
     row: &FileCoverage,
     unit: UnitKey,
-    _media: &Media,
+    media: &Media,
 ) -> Result<(), ChapterRefreshError> {
     let lease = state
         .library_work
@@ -162,10 +162,15 @@ fn clear_for_refresh(
                             store
                                 .clear_cached_chapters(&row.file.file_id.to_string())
                                 .map_err(|error| ChapterRefreshError::Storage(error.to_string()))?;
-                            if !unit_marker_on(store, row, unit)
-                                .map_err(|error| ChapterRefreshError::Storage(error.to_string()))?
-                                .is_some_and(|marker| marker.locked)
-                            {
+                            let current = unit_marker_on(store, row, unit)
+                                .map_err(|error| ChapterRefreshError::Storage(error.to_string()))?;
+                            let keep = current.as_ref().is_some_and(|m| {
+                                m.locked
+                                    || (media.kind == domain::MediaKind::Movie
+                                        && unit == UnitKey::WHOLE
+                                        && m.source == "theintrodb")
+                            });
+                            if current.is_some() && !keep {
                                 store.delete_file_marker(row.file.file_id, unit).map_err(
                                     |error| ChapterRefreshError::Storage(error.to_string()),
                                 )?;

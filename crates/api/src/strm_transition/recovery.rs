@@ -104,6 +104,33 @@ pub(super) fn inspect_staged_target(
     }
 }
 
+fn confirm_or_retire_superseded(
+    state: &ApiState,
+    foreground: bool,
+    transition_id: &str,
+    enqueue_delete: bool,
+    review_old: bool,
+) -> Result<store::library_write::StrmTransitionResult, ReplaceWithStrmError> {
+    let f = |store: &store::Store| {
+        store.confirm_committed_strm_transition(transition_id, enqueue_delete, review_old)
+    };
+    let res = if foreground {
+        with_foreground_store(state, f)
+            .map_err(|resp| {
+                ReplaceWithStrmError::Busy(format!("store write unavailable ({})", resp.status()))
+            })?
+            .map_err(map_store_error)
+    } else {
+        f(&state.store).map_err(map_store_error)
+    };
+    if !foreground && matches!(res, Err(ReplaceWithStrmError::Conflict(_))) {
+        let _ = state
+            .store
+            .retire_superseded_committed_strm_transition(transition_id);
+    }
+    res
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn settle_committed_transition(
     state: &ApiState,
@@ -120,21 +147,7 @@ pub(super) fn settle_committed_transition(
     let source_state =
         inspect_local_source(old_path, expected, Some(old_id), Some(old_id.size_bytes))?;
     let run_confirm = |enqueue_delete: bool, review_old: bool| {
-        let f = |store: &store::Store| {
-            store.confirm_committed_strm_transition(transition_id, enqueue_delete, review_old)
-        };
-        if foreground {
-            with_foreground_store(state, f)
-                .map_err(|resp| {
-                    ReplaceWithStrmError::Busy(format!(
-                        "store write unavailable ({})",
-                        resp.status()
-                    ))
-                })?
-                .map_err(map_store_error)
-        } else {
-            f(&state.store).map_err(map_store_error)
-        }
+        confirm_or_retire_superseded(state, foreground, transition_id, enqueue_delete, review_old)
     };
     let run_revert = || {
         let f = |store: &store::Store| store.revert_committed_strm_transition(transition_id);
@@ -184,6 +197,22 @@ pub(super) fn settle_committed_transition(
             StagedTargetState::InvalidOrMissing,
             LocalSourceState::Missing | LocalSourceState::Changed,
         ) => {
+            if !foreground
+                && state
+                    .store
+                    .retire_superseded_committed_strm_transition(transition_id)
+                    .unwrap_or(false)
+            {
+                tracing::info!(
+                    transition_id,
+                    old_path = %old_path.display(),
+                    strm_path = %strm_path.display(),
+                    "已退役归属失效的 committed STRM 转换并保留两侧文件"
+                );
+                return Err(ReplaceWithStrmError::Conflict(
+                    "superseded committed STRM transition retired".into(),
+                ));
+            }
             tracing::error!(
                 transition_id,
                 old_path = %old_path.display(),
@@ -241,6 +270,53 @@ fn revoke_deletion_and_defer(
     Ok(())
 }
 
+type FactRewriteContext = (
+    bool,
+    Option<domain::FileCoverage>,
+    Option<domain::FileCoverage>,
+    bool,
+);
+
+fn load_fact_rewrite_context(
+    state: &ApiState,
+    item: &PendingStrmFactRewrite,
+    old_str: &str,
+) -> Result<FactRewriteContext, store::StoreError> {
+    state.store.with_read_snapshot(
+        &[store::Db::Library],
+        std::time::Duration::from_secs(5),
+        || {
+            let is_current = state.store.strm_rewrite_is_current(item)?;
+            let cov = state.store.file_coverage_by_id(item.file_id)?;
+            let old_owner = state.store.file_coverage_by_path(old_str)?;
+            let mut merging = state.store.media_merge_in_progress(item.media_id)?;
+            if !merging && let Some(c) = cov.as_ref() {
+                merging = state.store.media_merge_in_progress(c.file.media_id)?;
+            }
+            Ok::<_, store::StoreError>((is_current, cov, old_owner, merging))
+        },
+    )?
+}
+
+fn rewrite_subscribe_or_defer_merge(
+    state: &ApiState,
+    item: &PendingStrmFactRewrite,
+    now_ms: i64,
+    op: impl FnOnce() -> Result<(), store::StoreError>,
+) -> Result<bool, store::StoreError> {
+    match op() {
+        Ok(()) => Ok(true),
+        Err(err @ store::StoreError::Protected(_)) => {
+            if state.store.media_merge_in_progress(item.media_id)? {
+                defer_current_rewrite(state, item, now_ms)?;
+                return Ok(false);
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn process_one_fact_rewrite(
     state: &ApiState,
     item: &PendingStrmFactRewrite,
@@ -249,15 +325,14 @@ fn process_one_fact_rewrite(
     let old_str = item.old_path.to_string_lossy().into_owned();
     let strm_str = item.strm_path.to_string_lossy().into_owned();
     let strm_key = state.store.recorded_path_key(&strm_str);
-    let (cov, old_owner) = state.store.with_read_snapshot(
-        &[store::Db::Library],
-        std::time::Duration::from_secs(5),
-        || {
-            let cov = state.store.file_coverage_by_id(item.file_id)?;
-            let old_owner = state.store.file_coverage_by_path(&old_str)?;
-            Ok::<_, store::StoreError>((cov, old_owner))
-        },
-    )??;
+    let (is_current, cov, old_owner, merging) = load_fact_rewrite_context(state, item, &old_str)?;
+    if !is_current {
+        return Ok(RewriteDisposition::AlreadySettled);
+    }
+    if merging {
+        defer_current_rewrite(state, item, now_ms)?;
+        return Ok(RewriteDisposition::Deferred);
+    }
     let old_reused = old_owner
         .as_ref()
         .is_some_and(|other| other.file.file_id != item.file_id);
@@ -282,53 +357,61 @@ fn process_one_fact_rewrite(
 
     if same_identity_target && !is_present && !old_reused {
         if exact_version {
-            // Exact same version temporarily offline: keep deletion gate intact.
             defer_offline_rewrite(state, item, now_ms)?;
         } else {
-            // Target re-versioned before going offline: revoke stale deletion, keep rewrite.
             revoke_deletion_and_defer(state, item, now_ms)?;
         }
         return Ok(RewriteDisposition::Deferred);
     }
     if exact_version && is_present && !old_reused {
-        state
-            .store
-            .rewrite_fact_paths(item.media_id, &old_str, &strm_str)?;
+        if !rewrite_subscribe_or_defer_merge(state, item, now_ms, || {
+            state
+                .store
+                .rewrite_strm_fact_paths(item.media_id, &old_str, &strm_str)
+        })? {
+            return Ok(RewriteDisposition::Deferred);
+        }
     } else if same_identity_target && is_present && !old_reused {
-        // Target STRM was re-versioned before this rewrite drained: revoke the stale
-        // deletion intent, record path review, and still migrate facts pointing at old_path.
-        state
+        if !state
             .store
-            .revoke_strm_fact_rewrite_deletion_and_record_review(item)?;
-        state
-            .store
-            .rewrite_fact_paths(item.media_id, &old_str, &strm_str)?;
+            .revoke_strm_fact_rewrite_deletion_and_record_review(item)?
+        {
+            return Ok(RewriteDisposition::AlreadySettled);
+        }
+        if !rewrite_subscribe_or_defer_merge(state, item, now_ms, || {
+            state
+                .store
+                .rewrite_strm_fact_paths(item.media_id, &old_str, &strm_str)
+        })? {
+            return Ok(RewriteDisposition::Deferred);
+        }
     } else if same_path_media && !old_reused {
-        // Target publication is temporarily incomplete: revoke stale deletion and wait.
         revoke_deletion_and_defer(state, item, now_ms)?;
         return Ok(RewriteDisposition::Deferred);
     } else {
-        // Target disappeared/changed media or old_path was reused: never overwrite
-        // unrelated facts; revoke stale deletion and wait for path review.
-        state
+        if !state
             .store
-            .revoke_strm_fact_rewrite_deletion_and_record_review(item)?;
+            .revoke_strm_fact_rewrite_deletion_and_record_review(item)?
+        {
+            return Ok(RewriteDisposition::AlreadySettled);
+        }
         crate::subscribe_coverage_review::recover_sync(state, now_ms)?;
         if state.store.has_pending_path_registration_review(&old_str)? {
             defer_current_rewrite(state, item, now_ms)?;
             return Ok(RewriteDisposition::Deferred);
         }
-        if !old_reused {
-            state
-                .store
-                .invalidate_unowned_strm_old_path_facts(item.media_id, &old_str, now_ms)?;
+        if !old_reused
+            && !rewrite_subscribe_or_defer_merge(state, item, now_ms, || {
+                state
+                    .store
+                    .invalidate_unowned_strm_old_path_facts(item.media_id, &old_str, now_ms)
+                    .map(|_| ())
+            })?
+        {
+            return Ok(RewriteDisposition::Deferred);
         }
     }
-    let completed = state.store.complete_pending_strm_fact_rewrite(
-        &item.transition_id,
-        &item.target_version,
-        item.deletion_id.as_deref(),
-    )?;
+    let completed = state.store.complete_pending_strm_fact_rewrite(item)?;
     Ok(if completed {
         RewriteDisposition::Completed
     } else {

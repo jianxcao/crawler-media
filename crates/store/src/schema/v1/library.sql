@@ -522,6 +522,7 @@ CREATE TABLE pending_file_deletions (
 CREATE TABLE pending_strm_transitions (
  transition_id TEXT PRIMARY KEY NOT NULL,
  library_id TEXT NOT NULL,
+ root_id TEXT NOT NULL,
  config_revision INTEGER NOT NULL,
  file_id TEXT NOT NULL UNIQUE,
  expected_revision INTEGER NOT NULL,

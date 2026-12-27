@@ -740,3 +740,378 @@ async fn background_resume_preserves_manual_marker_exemption_while_fingerprint_p
     assert_eq!(diag["job"]["status"], "succeeded");
     state.probe.shutdown_workers().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_0da_refresh_movie_after_theintrodb() {
+    struct NoChapters;
+    impl api::marker_resolver::ChapterProbe for NoChapters {
+        fn probe(&self, _: &Path) -> Option<Vec<marker::Chapter>> {
+            Some(vec![])
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = StubIntroDbServer::start();
+    let state = test_state(dir.path(), ControllableFingerprint::fast())
+        .with_chapter_probe(Arc::new(NoChapters))
+        .with_theintrodb_factory(Arc::new(StubIntroDbFactory(server.url.clone())));
+    state
+        .store()
+        .save_raw_scrape_settings(r#"{"theintrodb_enabled":true}"#)
+        .unwrap();
+    let app = api::router(state.clone());
+    let (lib, media, fid) = seed_movie_with_duration(&state.store(), dir.path(), 7_200_000);
+    let base = format!("/api/v1/libraries/{lib}/items/{media}");
+    let post = |suffix: &str, body: Value| {
+        app.clone().oneshot(common::request(
+            "POST",
+            &format!("{base}/{suffix}"),
+            Some("management-secret"),
+            body,
+        ))
+    };
+    let detected = post("markers/detect", json!({"mode":"theintrodb_only"}))
+        .await
+        .unwrap();
+    assert_eq!(detected.status(), StatusCode::OK);
+    assert_eq!(common::json_data(detected).await["updated_episodes"], 1);
+    let read = || state.store().get_file_marker(fid, UnitKey::WHOLE).unwrap();
+    let before = read().unwrap();
+    assert_eq!(before.source, "theintrodb");
+    let response = post(
+        &format!("chapters/refresh?file_id={fid}"),
+        json!({"capture_policy":"recapture"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let chapters = common::json_data(response).await;
+    assert!(chapters["chapters"].is_array(), "{chapters}");
+    assert_eq!(read(), Some(before), "{chapters}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_0da_movie_refresh_sources() {
+    struct ProbeOpt(Option<Vec<marker::Chapter>>);
+    impl api::marker_resolver::ChapterProbe for ProbeOpt {
+        fn probe(&self, _: &Path) -> Option<Vec<marker::Chapter>> {
+            self.0.clone()
+        }
+    }
+    for (policy, probe_res) in [
+        ("reuse_valid", Some(vec![])),
+        ("reuse_valid", None),
+        ("recapture", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = StubIntroDbServer::start();
+        let state = test_state(dir.path(), ControllableFingerprint::fast())
+            .with_chapter_probe(Arc::new(ProbeOpt(probe_res)))
+            .with_theintrodb_factory(Arc::new(StubIntroDbFactory(server.url.clone())));
+        state
+            .store()
+            .save_raw_scrape_settings(r#"{"theintrodb_enabled":true}"#)
+            .unwrap();
+        let app = api::router(state.clone());
+        let (lib, media, fid) = seed_movie_with_duration(&state.store(), dir.path(), 7_200_000);
+        let base = format!("/api/v1/libraries/{lib}/items/{media}");
+        let det = app
+            .clone()
+            .oneshot(common::request(
+                "POST",
+                &format!("{base}/markers/detect"),
+                Some("management-secret"),
+                json!({"mode":"theintrodb_only"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(det.status(), StatusCode::OK);
+        let before = state
+            .store()
+            .get_file_marker(fid, UnitKey::WHOLE)
+            .unwrap()
+            .unwrap();
+        let ref_res = app
+            .clone()
+            .oneshot(common::request(
+                "POST",
+                &format!("{base}/chapters/refresh?file_id={fid}"),
+                Some("management-secret"),
+                json!({"capture_policy": policy}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ref_res.status(), StatusCode::OK);
+        let ref_body = common::json_data(ref_res).await;
+        let chs = ref_body["chapters"].as_array().unwrap();
+        assert!(chs.len() >= 2, "{policy} {ref_body}");
+        assert_eq!(
+            state
+                .store()
+                .get_file_marker(fid, UnitKey::WHOLE)
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        let stored_res = app
+            .clone()
+            .oneshot(common::request(
+                "GET",
+                &format!("{base}/chapters?file_id={fid}&stored_only=true"),
+                Some("management-secret"),
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stored_res.status(), StatusCode::OK);
+        let stored_chs = common::json_data(stored_res)
+            .await
+            .as_array()
+            .cloned()
+            .unwrap();
+        assert!(stored_chs.len() >= 2, "{policy} {stored_chs:?}");
+    }
+
+    // STRM movie with PanicChapterProbe preserves synced theintrodb marker without reading audio.
+    let dir = tempfile::tempdir().unwrap();
+    let server = StubIntroDbServer::start();
+    let state = test_state(dir.path(), ControllableFingerprint::fast())
+        .with_chapter_probe(Arc::new(PanicChapterProbe))
+        .with_theintrodb_factory(Arc::new(StubIntroDbFactory(server.url.clone())));
+    state
+        .store()
+        .save_raw_scrape_settings(r#"{"theintrodb_enabled":true}"#)
+        .unwrap();
+    let strm_dir = dir.path().join("movies");
+    std::fs::create_dir_all(&strm_dir).unwrap();
+    let strm = strm_dir.join("Cloud.strm");
+    std::fs::write(&strm, "https://example.invalid/cloud.mp4\n").unwrap();
+    let lib = state
+        .store()
+        .create_library(
+            domain::MediaKind::Movie,
+            "Movies",
+            &[strm_dir.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap()
+        .id;
+    let media = domain::Media {
+        id: MediaId::new(),
+        kind: domain::MediaKind::Movie,
+        title: "Cloud Movie".into(),
+        year: Some(2024),
+        original_title: None,
+        tmdb_id: Some("998877".into()),
+        douban_id: None,
+        tvdb_id: None,
+        bangumi_id: None,
+        anilist_id: None,
+        aliases: Vec::new(),
+    };
+    state.store().insert_media(&media).unwrap();
+    let fid = LedgerId::new();
+    let obs = library::observe_source(&strm).unwrap();
+    let file = store::test_support::publish_fixture_file(
+        &state.store(),
+        &store::test_support::FixtureFile {
+            file_id: Some(fid),
+            media_id: media.id,
+            path: strm.to_string_lossy().into_owned(),
+            season: None,
+            episode: None,
+            resolution: Some("1080p".into()),
+            codec: None,
+            hdr: None,
+            quality_source: domain::QualitySource::Probe,
+            confidence: domain::Confidence::High,
+            filter_score: Some(80),
+            source_path: None,
+            transfer_mode: Some("copy".into()),
+        },
+    )
+    .unwrap();
+    publish_duration(&state.store(), fid, 7_200_000);
+    let _ = (file, obs);
+    let app = api::router(state.clone());
+    let base = format!("/api/v1/libraries/{lib}/items/{}", media.id);
+    let det = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("{base}/markers/detect"),
+            Some("management-secret"),
+            json!({"mode":"theintrodb_only"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(det.status(), StatusCode::OK);
+    let before = state
+        .store()
+        .get_file_marker(fid, UnitKey::WHOLE)
+        .unwrap()
+        .unwrap();
+    let ref_res = app
+        .oneshot(common::request(
+            "POST",
+            &format!("{base}/chapters/refresh?file_id={fid}"),
+            Some("management-secret"),
+            json!({"capture_policy":"recapture"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ref_res.status(), StatusCode::OK);
+    assert_eq!(
+        state
+            .store()
+            .get_file_marker(fid, UnitKey::WHOLE)
+            .unwrap()
+            .unwrap(),
+        before
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_0da_movie_refresh_ownership() {
+    struct StaticChapters(Vec<marker::Chapter>);
+    impl api::marker_resolver::ChapterProbe for StaticChapters {
+        fn probe(&self, _: &Path) -> Option<Vec<marker::Chapter>> {
+            Some(self.0.clone())
+        }
+    }
+    // 1. Chapter-only marker gets updated when embedded chapter timing changes.
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path(), ControllableFingerprint::fast()).with_chapter_probe(
+        Arc::new(StaticChapters(vec![marker::Chapter {
+            title: Some("Intro".into()),
+            start_ms: 10_000,
+            end_ms: 95_000,
+        }])),
+    );
+    let (lib, media, fid) = seed_movie_with_duration(&state.store(), dir.path(), 7_200_000);
+    rusqlite::Connection::open(state.store().data_dir().join("library.db"))
+        .unwrap()
+        .execute(
+            "UPDATE libraries SET detect_intros = 1 WHERE library_id = ?1",
+            [&lib],
+        )
+        .unwrap();
+    let cov = state.store().file_coverage_by_id(fid).unwrap().unwrap();
+    state
+        .store()
+        .put_file_marker_checked(
+            &store::StoredFileMarker {
+                file_id: fid,
+                version: cov.file.version.clone(),
+                unit: UnitKey::WHOLE,
+                intro_start_ms: Some(0),
+                intro_end_ms: Some(60_000),
+                outro_start_ms: None,
+                outro_end_ms: None,
+                source: "chapter".into(),
+                locked: false,
+                updated_at: 100,
+            },
+            &[store::SourceObservation {
+                file_id: fid,
+                expected: cov.file.version.clone(),
+                presence: domain::FilePresence::Present,
+            }],
+        )
+        .unwrap();
+    let app = api::router(state.clone());
+    let base = format!("/api/v1/libraries/{lib}/items/{media}");
+    let r1 = app
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("{base}/chapters/refresh?file_id={fid}"),
+            Some("management-secret"),
+            json!({"capture_policy":"recapture"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let m1 = state
+        .store()
+        .get_file_marker(fid, UnitKey::WHOLE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (m1.intro_start_ms, m1.intro_end_ms),
+        (Some(10_000), Some(95_000))
+    );
+
+    // 2. Manual lock is preserved on refresh, and explicit movie cloud marker is NOT permanently locked.
+    let server = StubIntroDbServer::start();
+    let dir2 = tempfile::tempdir().unwrap();
+    let state2 = test_state(dir2.path(), ControllableFingerprint::fast())
+        .with_chapter_probe(Arc::new(StaticChapters(vec![])))
+        .with_theintrodb_factory(Arc::new(StubIntroDbFactory(server.url.clone())));
+    state2
+        .store()
+        .save_raw_scrape_settings(r#"{"theintrodb_enabled":true}"#)
+        .unwrap();
+    let (lib2, media2, fid2) = seed_movie_with_duration(&state2.store(), dir2.path(), 7_200_000);
+    let app2 = api::router(state2.clone());
+    let base2 = format!("/api/v1/libraries/{lib2}/items/{media2}");
+    let det = app2
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("{base2}/markers/detect"),
+            Some("management-secret"),
+            json!({"mode":"theintrodb_only"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(det.status(), StatusCode::OK);
+    let synced = state2
+        .store()
+        .get_file_marker(fid2, UnitKey::WHOLE)
+        .unwrap()
+        .unwrap();
+    assert!(!synced.locked && synced.source == "theintrodb");
+    let ver2 = state2
+        .store()
+        .file_coverage_by_id(fid2)
+        .unwrap()
+        .unwrap()
+        .file
+        .version;
+    let put = app2
+        .clone()
+        .oneshot(common::request(
+            "PUT",
+            &format!("{base2}/markers"),
+            Some("management-secret"),
+            json!({
+                "file_id": fid2.to_string(),
+                "file_version": format!("{}:{}", ver2.revision, ver2.source_version),
+                "intro_start_ms": 5000,
+                "intro_end_ms": 65000,
+                "locked": true
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+    let r2 = app2
+        .clone()
+        .oneshot(common::request(
+            "POST",
+            &format!("{base2}/chapters/refresh?file_id={fid2}"),
+            Some("management-secret"),
+            json!({"capture_policy":"recapture"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let locked = state2
+        .store()
+        .get_file_marker(fid2, UnitKey::WHOLE)
+        .unwrap()
+        .unwrap();
+    assert!(locked.locked && locked.source == "manual" && locked.intro_start_ms == Some(5000));
+}

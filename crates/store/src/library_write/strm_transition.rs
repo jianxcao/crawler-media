@@ -291,10 +291,18 @@ fn validate_transition_row(
     strm_path: &Path,
 ) -> Result<TransitionRow, StoreError> {
     let row = load_transition_row(tx, file_id_str)?;
+    super::rename_guard::ensure_no_live_rename(tx, file_id_str)?;
     if row.library_id != lib_str {
         return Err(StoreError::Invalid(
             "file library_id does not match write scope".into(),
         ));
+    }
+    if Path::new(&row.display_path).with_extension("strm") != strm_path {
+        return Err(StoreError::Protected(format!(
+            "STRM target {} does not match source path {}",
+            strm_path.display(),
+            row.display_path
+        )));
     }
     if row.file_revision != expected.revision || row.source_version != expected.source_version {
         return Err(StoreError::Protected(format!(

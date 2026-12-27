@@ -148,3 +148,23 @@ pub(super) async fn check_duplicate_strm(
         "target .strm changed during replay verification".into(),
     ))
 }
+
+pub(super) async fn recheck_registration(
+    state: &ApiState,
+    req: &ReplaceWithStrmRequest,
+    original: ReplaceWithStrmError,
+) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
+    let lookup = load_transition_lookup(state, req).await?;
+    if lookup.is_strm {
+        return check_duplicate_strm(state, lookup, req).await;
+    }
+    if lookup.file.file_id == req.expected_file_id
+        && lookup.file.version == req.expected_version
+        && lookup.pending_phase.is_some()
+    {
+        return Err(ReplaceWithStrmError::Busy(
+            "STRM transition is awaiting confirmation".into(),
+        ));
+    }
+    Err(original)
+}

@@ -124,6 +124,220 @@ fn recovery_retires_a_rename_whose_file_record_disappeared() {
 }
 
 #[test]
+fn review_0da_strm_settlement_ignores_moved_file_and_reused_old_path() {
+    let fx = fixture();
+    let other_root = fx.tmp.join("other");
+    let old_path = fx.file.path.clone();
+    let strm_path = old_path.with_extension("strm");
+    std::fs::write(&strm_path, "https://example.invalid/moved\n").unwrap();
+    let before = recorded(&fx.store, fx.file.file_id);
+    let mo = std::fs::metadata(&old_path).unwrap();
+    let ms = std::fs::metadata(&strm_path).unwrap();
+    let obs = library::observe_source(&strm_path).unwrap();
+    #[cfg(unix)]
+    let ids = |m: &std::fs::Metadata| {
+        use std::os::unix::fs::MetadataExt;
+        (
+            m.dev(),
+            m.ino(),
+            m.mtime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(m.mtime_nsec()),
+        )
+    };
+    #[cfg(not(unix))]
+    let ids = |_: &std::fs::Metadata| (0u64, 0u64, 0i64);
+    let ((od, oi, om), (sd, si, sm)) = (ids(&mo), ids(&ms));
+    fx.store
+        .register_pending_strm_transition(&store::library_write::RegisterPendingStrmTransition {
+            transition_id: "tx-store-moved".into(),
+            library_id: before.library_id,
+            config_revision: fx
+                .store
+                .library_config_revision(&before.library_id.to_string())
+                .unwrap(),
+            file_id: fx.file.file_id,
+            expected: before.version.clone(),
+            old_size: mo.len(),
+            old_device: od,
+            old_inode: oi,
+            old_mtime_ns: om,
+            temp_path: std::path::PathBuf::new(),
+            strm_path: strm_path.clone(),
+            strm_size: ms.len(),
+            strm_device: sd,
+            strm_inode: si,
+            strm_mtime_ns: sm,
+            strm_source_version: obs.source_version,
+            strm_content_digest: obs.content_digest,
+            delete_local: true,
+            created_at_ms: 1000,
+        })
+        .unwrap();
+    fx.store
+        .commit_pending_strm_transition("tx-store-moved")
+        .unwrap();
+    let committed = recorded(&fx.store, fx.file.file_id);
+    // Simulate a bypassed move to another Library with identical version.
+    let moved_to = other_root.join("Moved.strm");
+    let other_lib: domain::LibraryId = fx
+        .store
+        .list_libraries()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.name == "B")
+        .unwrap()
+        .id
+        .parse()
+        .unwrap();
+    let db = rusqlite::Connection::open(fx.store.data_dir().join("library.db")).unwrap();
+    let other_root_id: String = db
+        .query_row(
+            "SELECT root_id FROM library_roots WHERE library_id = ?1 LIMIT 1",
+            [other_lib.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let moved_key = fx.store.recorded_path_key(&moved_to.to_string_lossy());
+    db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    db.execute(
+        "DELETE FROM library_item_terms WHERE library_id = ?1 AND media_id = ?2",
+        rusqlite::params![before.library_id.to_string(), before.media_id.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM library_units WHERE library_id = ?1 AND media_id = ?2",
+        rusqlite::params![before.library_id.to_string(), before.media_id.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM library_items WHERE library_id = ?1 AND media_id = ?2",
+        rusqlite::params![before.library_id.to_string(), before.media_id.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE library_files SET library_id = ?1, root_id = ?2, display_path = ?3, path_key = ?4
+         WHERE file_id = ?5",
+        rusqlite::params![
+            other_lib.to_string(),
+            other_root_id,
+            moved_to.to_string_lossy(),
+            moved_key,
+            fx.file.file_id.to_string(),
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE library_file_units SET library_id = ?1 WHERE file_id = ?2",
+        rusqlite::params![other_lib.to_string(), fx.file.file_id.to_string()],
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    use rusqlite::OptionalExtension;
+    let fk_err: Option<String> = db
+        .query_row("PRAGMA foreign_key_check;", [], |r| r.get(0))
+        .optional()
+        .unwrap();
+    assert!(fk_err.is_none(), "unexpected FK error: {fk_err:?}");
+    drop(db);
+
+    assert!(matches!(
+        fx.store
+            .confirm_committed_strm_transition("tx-store-moved", true, false),
+        Err(store::StoreError::Protected(_))
+    ));
+    assert!(
+        fx.store
+            .list_pending_strm_fact_rewrites(10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !fx.store
+            .revert_committed_strm_transition("tx-store-moved")
+            .unwrap()
+    );
+    let after = recorded(&fx.store, fx.file.file_id);
+    assert_eq!(after.library_id, other_lib);
+    assert_eq!(after.path, moved_to);
+    assert_eq!(after.version, committed.version);
+    assert!(fx.store.list_pending_strm_transitions().unwrap().is_empty());
+
+    // Control: old_path reused by another file blocks revert without touching either file.
+    let fx2 = fixture();
+    let old2 = fx2.file.path.clone();
+    let strm2 = old2.with_extension("strm");
+    std::fs::write(&strm2, "https://example.invalid/reused\n").unwrap();
+    let before2 = recorded(&fx2.store, fx2.file.file_id);
+    let mo2 = std::fs::metadata(&old2).unwrap();
+    let ms2 = std::fs::metadata(&strm2).unwrap();
+    let obs2 = library::observe_source(&strm2).unwrap();
+    let ((od2, oi2, om2), (sd2, si2, sm2)) = (ids(&mo2), ids(&ms2));
+    fx2.store
+        .register_pending_strm_transition(&store::library_write::RegisterPendingStrmTransition {
+            transition_id: "tx-store-reused".into(),
+            library_id: before2.library_id,
+            config_revision: fx2
+                .store
+                .library_config_revision(&before2.library_id.to_string())
+                .unwrap(),
+            file_id: fx2.file.file_id,
+            expected: before2.version.clone(),
+            old_size: mo2.len(),
+            old_device: od2,
+            old_inode: oi2,
+            old_mtime_ns: om2,
+            temp_path: std::path::PathBuf::new(),
+            strm_path: strm2.clone(),
+            strm_size: ms2.len(),
+            strm_device: sd2,
+            strm_inode: si2,
+            strm_mtime_ns: sm2,
+            strm_source_version: obs2.source_version,
+            strm_content_digest: obs2.content_digest,
+            delete_local: false,
+            created_at_ms: 1000,
+        })
+        .unwrap();
+    fx2.store
+        .commit_pending_strm_transition("tx-store-reused")
+        .unwrap();
+    let new_owner_id = domain::LedgerId::new();
+    store::test_support::publish_fixture_file(
+        &fx2.store,
+        &store::test_support::FixtureFile {
+            file_id: Some(new_owner_id),
+            media_id: before2.media_id,
+            path: old2.to_string_lossy().into_owned(),
+            season: None,
+            episode: None,
+            resolution: None,
+            codec: None,
+            hdr: None,
+            quality_source: domain::QualitySource::Probe,
+            confidence: domain::Confidence::High,
+            filter_score: None,
+            source_path: None,
+            transfer_mode: Some("copy".into()),
+        },
+    )
+    .unwrap();
+    assert!(
+        !fx2.store
+            .revert_committed_strm_transition("tx-store-reused")
+            .unwrap()
+    );
+    assert_eq!(recorded(&fx2.store, fx2.file.file_id).path, strm2);
+    assert_eq!(recorded(&fx2.store, new_owner_id).path, old2);
+    assert!(
+        fx2.store
+            .list_pending_strm_transitions()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn removal_can_freeze_either_library_after_rename_publication_finishes() {
     let fx = fixture();
     let to = fx.tmp.join("other").join("Moved.mkv");

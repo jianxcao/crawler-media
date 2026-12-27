@@ -32,6 +32,7 @@ impl crate::LibraryConnection<'_> {
         let from_str = request.from_path.to_string_lossy().into_owned();
         let to_str = request.to_path.to_string_lossy().into_owned();
         let owned = load_owned(&tx, &id, &from_str)?;
+        super::super::rename_guard::ensure_no_pending_strm_transition(&tx, &id)?;
         if owned.revision != request.expected.revision
             || owned.source_version != request.expected.source_version
         {

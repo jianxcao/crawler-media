@@ -564,3 +564,337 @@ fn review_f7_detached_rollback_reimport_and_library_removal() {
         "whole-library removal must leave no committed pending transitions"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_0da_register_while_staged() {
+    concurrent_replay(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_0da_register_after_confirm() {
+    concurrent_replay(true).await;
+}
+
+async fn concurrent_replay(after_confirm: bool) {
+    let fix = PresenceFixture::new();
+    let rel = "Concurrent/Movie.mkv";
+    let (lib, fid, _, _, size) = seed_local_movie(&fix, rel, false);
+    let req = current_req(&fix, lib, rel, STRM_URL.into(), false, Some(size));
+    let state = fix.state.clone();
+    let retry = req.clone();
+    let (ready, wait) = tokio::sync::oneshot::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let second = tokio::spawn(async move {
+        api::strm_transition::replace_with_strm_register_hooks_for_test(
+            &state,
+            retry,
+            move || {
+                ready.send(()).unwrap();
+                proceed
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            },
+            || {},
+        )
+        .await
+    });
+    wait.await.unwrap();
+    let result = if after_confirm {
+        let applied = replace_with_strm(&fix.state, req.clone()).await;
+        release.send(()).unwrap();
+        assert!(
+            matches!(applied, Ok(ReplaceWithStrmOutcome::Applied { .. })),
+            "{applied:?}"
+        );
+        second.await.unwrap()
+    } else {
+        let state = fix.state.clone();
+        let original = req.clone();
+        let (published, wait) = tokio::sync::oneshot::channel();
+        let (resume, go) = std::sync::mpsc::channel();
+        let first = tokio::spawn(async move {
+            api::strm_transition::replace_with_strm_after_publish_for_test(
+                &state,
+                original,
+                move || {
+                    published.send(()).unwrap();
+                    go.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                },
+            )
+            .await
+        });
+        wait.await.unwrap();
+        release.send(()).unwrap();
+        let raced = second.await.unwrap();
+        resume.send(()).unwrap();
+        let applied = first.await.unwrap();
+        assert!(
+            matches!(applied, Ok(ReplaceWithStrmOutcome::Applied { .. })),
+            "{applied:?}"
+        );
+        raced
+    };
+    assert_eq!(
+        replace_with_strm(&fix.state, req).await.unwrap(),
+        ReplaceWithStrmOutcome::Duplicate { file_id: fid }
+    );
+    if after_confirm {
+        assert!(
+            matches!(result,Ok(ReplaceWithStrmOutcome::Duplicate{file_id}) if file_id==fid)
+                || matches!(result, Err(ReplaceWithStrmError::Busy(_))),
+            "{result:?}"
+        );
+    } else {
+        assert!(
+            matches!(result, Err(ReplaceWithStrmError::Busy(_))),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn review_0da_merge_pending_rewrite() {
+    let fix = PresenceFixture::new();
+    let (fid, old, target) = committed_for_review(&fix);
+    let s = fix.state.store();
+    let cov = s.file_coverage_by_id(fid).unwrap().unwrap();
+    let loser = cov.file.media_id;
+    let sid = "a227ac29-97e2-4ab1-9855-735b9d587335";
+    insert_movie_subscribe(&s, cov.file.library_id, loser, sid, "active", &old, 88);
+    s.confirm_committed_strm_transition("tx-staged-ctrl", true, false)
+        .unwrap();
+    assert_eq!(s.list_pending_strm_fact_rewrites(10).unwrap().len(), 1);
+    let mut media = s.get_media(loser).unwrap().unwrap();
+    media.id = MediaId::new();
+    media.title = "Movie survivor".into();
+    s.insert_media(&media).unwrap();
+    let survivor = media.id;
+    let op = s
+        .begin_media_merge(
+            &store::playback::MediaMergeRequest {
+                request_id: "00000000-0000-0000-0001-0000000000c3".into(),
+                survivor,
+                loser,
+                survivor_revision: s.media_revision(survivor).unwrap().unwrap(),
+                loser_revision: s.media_revision(loser).unwrap().unwrap(),
+                refresh_targets: Default::default(),
+            },
+            1000,
+        )
+        .unwrap();
+    assert_eq!(s.advance_media_merge(&op, 1200).unwrap().state, "succeeded");
+    let moved = s.file_coverage_by_id(fid).unwrap().unwrap().file;
+    assert_eq!(moved.media_id, survivor);
+    assert_eq!(moved.path, target);
+    for _ in 0..2 {
+        api::strm_transition::drain_strm_fact_rewrites(&fix.state).unwrap();
+    }
+    assert!(s.list_pending_strm_fact_rewrites(10).unwrap().is_empty());
+    let db = Connection::open(s.data_dir().join("subscribe.db")).unwrap();
+    let fact:(String,String,String,i64)=db.query_row(
+        "SELECT s.media_id, f.path, f.path_key, f.score FROM subscribes s JOIN subscribe_facts f ON f.subscribe_id=s.id WHERE s.id=?1",
+        [sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+    assert_eq!(fact.0, survivor.to_string());
+    let path = target.to_string_lossy().into_owned();
+    assert_eq!(
+        (fact.1, fact.2, fact.3),
+        (path.clone(), s.recorded_path_key(&path), 88)
+    );
+}
+
+#[test]
+fn review_0da_rename_before_confirmation() {
+    let fix = PresenceFixture::new();
+    let (fid, old, target) = committed_for_review(&fix);
+    let s = fix.state.store();
+    let before = s.file_coverage_by_id(fid).unwrap().unwrap().file;
+    let other = fix.root.parent().unwrap().join("other-library");
+    std::fs::create_dir_all(&other).unwrap();
+    s.create_library(
+        MediaKind::Movie,
+        "Other",
+        &[other.to_str().unwrap()],
+        "everyone",
+        true,
+        &[],
+    )
+    .unwrap();
+    let to = other.join("Other.strm");
+    let request = match s.begin_file_rename(fid, &before.version, &target, &to, 1000) {
+        Ok(request) => request,
+        Err(store::StoreError::Protected(_)) => {
+            api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+            assert_eq!(
+                s.file_coverage_by_id(fid).unwrap().unwrap().file.path,
+                target
+            );
+            assert!(target.is_file() && !to.exists());
+            return;
+        }
+        Err(error) => panic!("{error:?}"),
+    };
+    assert_ne!(request.from_library_id, request.to_library_id);
+    let _ = s.apply_file_rename(&request, 1001).unwrap();
+    let moved = s.file_coverage_by_id(fid).unwrap().unwrap().file;
+    assert_eq!(moved.path, to);
+    assert_eq!(moved.library_id, request.to_library_id);
+    assert_eq!(moved.version, before.version);
+    assert!(old.is_file() && to.is_file() && !target.exists());
+    api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    let after = s.file_coverage_by_id(fid).unwrap().unwrap().file;
+    assert_eq!(after.library_id, request.to_library_id);
+    assert!(to.is_file());
+    assert_eq!(after.path, to);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_0da_rename_guards() {
+    // 1. Both staged and committed STRM transitions block same-root & cross-library renames.
+    for commit_first in [false, true] {
+        let fix = PresenceFixture::new();
+        let rel = "RenameBlock/Movie.mkv";
+        let (lib, fid, old, _, sz) = seed_local_movie(&fix, rel, false);
+        let s = fix.state.store();
+        let lkp = s.resolve_strm_transition_target(lib, None, rel).unwrap();
+        let meta = std::fs::metadata(&old).unwrap();
+        let (dev, ino, mtime) = file_id_tuple(&meta);
+        let strm = old.with_extension("strm");
+        std::fs::write(&strm, format!("{STRM_URL}\n")).unwrap();
+        let sm = std::fs::metadata(&strm).unwrap();
+        let (sdev, sino, smtime) = file_id_tuple(&sm);
+        let obs = library::observe_source(&strm).unwrap();
+        s.register_pending_strm_transition(&store::library_write::RegisterPendingStrmTransition {
+            transition_id: format!("tx-rb-{commit_first}"),
+            library_id: lib,
+            config_revision: lkp.config_revision,
+            file_id: fid,
+            expected: lkp.file.version.clone(),
+            old_size: sz,
+            old_device: dev,
+            old_inode: ino,
+            old_mtime_ns: mtime,
+            temp_path: old.with_extension("rb.tmp"),
+            strm_path: strm.clone(),
+            strm_size: sm.len(),
+            strm_device: sdev,
+            strm_inode: sino,
+            strm_mtime_ns: smtime,
+            strm_source_version: obs.source_version,
+            strm_content_digest: obs.content_digest,
+            delete_local: false,
+            created_at_ms: 1000,
+        })
+        .unwrap();
+        if commit_first {
+            s.commit_pending_strm_transition(&format!("tx-rb-{commit_first}"))
+                .unwrap();
+        }
+        let cur = s.file_coverage_by_id(fid).unwrap().unwrap().file;
+        let same_dest = cur.path.with_file_name("MovedSame.mkv");
+        assert!(matches!(
+            s.begin_file_rename(fid, &cur.version, &cur.path, &same_dest, 2000),
+            Err(store::StoreError::Protected(_))
+        ));
+        assert!(!same_dest.exists());
+        assert!(cur.path.exists());
+    }
+
+    // 2. Active rename (planned -> disk moved -> before publish) blocks STRM transition; succeeds after rename.
+    let fix = PresenceFixture::new();
+    let rel = "RenameFirst/Movie.mkv";
+    let (lib, fid, old, _, sz) = seed_local_movie(&fix, rel, false);
+    let s = fix.state.store();
+    let cur = s.file_coverage_by_id(fid).unwrap().unwrap().file;
+    let renamed = old.with_file_name("Renamed.mkv");
+    let ren_req = s
+        .begin_file_rename(fid, &cur.version, &old, &renamed, 1000)
+        .unwrap();
+    let strm_req = current_req(&fix, lib, rel, STRM_URL.into(), false, Some(sz));
+    let res = replace_with_strm(&fix.state, strm_req).await;
+    assert!(
+        matches!(
+            res,
+            Err(ReplaceWithStrmError::Conflict(_) | ReplaceWithStrmError::Busy(_))
+        ),
+        "{res:?}"
+    );
+    assert!(!old.with_extension("strm").exists());
+    assert!(old.exists());
+    let loaded = s.load_file_rename(&ren_req.rename_id).unwrap();
+    let moved_disk = store::library_write::execute_rename_disk(&loaded).unwrap();
+    s.record_rename_disk(&moved_disk, 1001).unwrap();
+    s.complete_file_rename(&ren_req.rename_id, 1002).unwrap();
+
+    let after_req = current_req(
+        &fix,
+        lib,
+        "RenameFirst/Renamed.mkv",
+        STRM_URL.into(),
+        false,
+        Some(sz),
+    );
+    let applied = replace_with_strm(&fix.state, after_req).await;
+    assert!(
+        matches!(applied, Ok(ReplaceWithStrmOutcome::Applied { file_id, .. }) if file_id == fid),
+        "{applied:?}"
+    );
+}
+
+#[test]
+fn review_0da_real_reassignment() {
+    // Re-importing a different file at old_path preserves the new owner's facts and clears pending rewrite.
+    let fix = PresenceFixture::new();
+    let (fid, mkv, target) = committed_for_review(&fix);
+    let s = fix.state.store();
+    s.confirm_committed_strm_transition("tx-staged-ctrl", false, false)
+        .unwrap();
+    let cov = s.file_coverage_by_id(fid).unwrap().unwrap();
+    let sid = "44444444-42f8-4b43-8692-22fcd69621f2";
+    insert_movie_subscribe(
+        &s,
+        cov.file.library_id,
+        cov.file.media_id,
+        sid,
+        "active",
+        &mkv,
+        95,
+    );
+    let other_media = Media {
+        id: MediaId::new(),
+        kind: MediaKind::Movie,
+        title: "New Owner".into(),
+        year: Some(2025),
+        original_title: None,
+        tmdb_id: None,
+        douban_id: None,
+        tvdb_id: None,
+        bangumi_id: None,
+        anilist_id: None,
+        aliases: Vec::new(),
+    };
+    s.insert_media(&other_media).unwrap();
+    let new_fid = LedgerId::new();
+    store::test_support::publish_fixture_file(
+        &s,
+        &store::test_support::FixtureFile {
+            file_id: Some(new_fid),
+            media_id: other_media.id,
+            path: mkv.to_string_lossy().into_owned(),
+            season: None,
+            episode: None,
+            resolution: Some("4K".into()),
+            codec: Some("hevc".into()),
+            hdr: None,
+            quality_source: domain::QualitySource::Probe,
+            confidence: domain::Confidence::High,
+            filter_score: Some(95),
+            source_path: None,
+            transfer_mode: Some("copy".into()),
+        },
+    )
+    .unwrap();
+    api::strm_transition::drain_strm_fact_rewrites(&fix.state).unwrap();
+    assert!(s.file_coverage_by_id(new_fid).unwrap().is_some());
+    assert!(target.exists());
+    assert!(s.list_pending_strm_fact_rewrites(10).unwrap().is_empty());
+}

@@ -15,6 +15,7 @@ impl crate::LibraryConnection<'_> {
         let id = file_id.to_string();
         let from_str = from.to_string_lossy().into_owned();
         let owned = load_owned(&tx, &id, &from_str)?;
+        super::super::rename_guard::ensure_no_pending_strm_transition(&tx, &id)?;
         if owned.revision != expected.revision || owned.source_version != expected.source_version {
             return Err(StoreError::Protected(format!("file {id} version changed")));
         }

@@ -153,28 +153,34 @@ impl Store {
         self.with_library_write(|db| db.wake_pending_strm_fact_rewrites_for_file(file_id))
     }
 
+    pub fn strm_rewrite_is_current(
+        &self,
+        item: &PendingStrmFactRewrite,
+    ) -> Result<bool, StoreError> {
+        self.with_library_read(|db| db.strm_rewrite_is_current(item))
+    }
+
+    pub fn media_merge_in_progress(&self, media_id: MediaId) -> Result<bool, StoreError> {
+        self.with_library_read(|db| db.media_merge_in_progress(media_id))
+    }
+
     pub fn complete_pending_strm_fact_rewrite(
         &self,
-        transition_id: &str,
-        expected_target_version: &FileVersion,
-        expected_deletion_id: Option<&str>,
+        item: &PendingStrmFactRewrite,
     ) -> Result<bool, StoreError> {
-        self.with_library_write(|db| {
-            db.complete_pending_strm_fact_rewrite(
-                transition_id,
-                expected_target_version,
-                expected_deletion_id,
-            )
-        })
+        self.with_library_write(|db| db.complete_pending_strm_fact_rewrite(item))
     }
 
     /// Revoke the old-version deferred deletion (if linked) and record a path
     /// registration review in one Library transaction when target version/path
     /// changed or `old_path` was reused before the rewrite drained.
+    ///
+    /// Returns `Ok(false)` when the snapshot is stale or a Media merge is active;
+    /// callers must not touch `pending_file_deletions` or continue with that snapshot.
     pub fn revoke_strm_fact_rewrite_deletion_and_record_review(
         &self,
         item: &PendingStrmFactRewrite,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.with_library_write(|db| db.revoke_strm_fact_rewrite_deletion_and_record_review(item))
     }
 }
@@ -208,6 +214,17 @@ impl LibraryConnection<'_> {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn strm_rewrite_is_current(
+        &self,
+        item: &PendingStrmFactRewrite,
+    ) -> Result<bool, StoreError> {
+        rewrite_matches_conn(self.library, item)
+    }
+
+    pub fn media_merge_in_progress(&self, media_id: MediaId) -> Result<bool, StoreError> {
+        Ok(crate::media_operations::merge_holder(self.library, &media_id.to_string())?.is_some())
+    }
+
     pub fn defer_pending_strm_fact_rewrite(
         &self,
         item: &PendingStrmFactRewrite,
@@ -218,13 +235,17 @@ impl LibraryConnection<'_> {
             "UPDATE pending_strm_fact_rewrites
              SET next_retry_at_ms = ?1
              WHERE transition_id = ?2
-               AND target_revision = ?3
-               AND target_source_version = ?4
-               AND deletion_id IS ?5
-               AND next_retry_at_ms = ?6",
+               AND file_id = ?3
+               AND media_id = ?4
+               AND target_revision = ?5
+               AND target_source_version = ?6
+               AND deletion_id IS ?7
+               AND next_retry_at_ms = ?8",
             params![
                 next_retry_at_ms,
                 item.transition_id,
+                item.file_id.to_string(),
+                item.media_id.to_string(),
                 item.target_version.revision,
                 item.target_version.source_version,
                 item.deletion_id,
@@ -245,22 +266,25 @@ impl LibraryConnection<'_> {
             "UPDATE pending_strm_fact_rewrites
              SET next_retry_at_ms = ?1
              WHERE transition_id = ?2
-               AND target_revision = ?3
-               AND target_source_version = ?4
-               AND deletion_id IS ?5
-               AND next_retry_at_ms = ?6
+               AND file_id = ?3
+               AND media_id = ?4
+               AND target_revision = ?5
+               AND target_source_version = ?6
+               AND deletion_id IS ?7
+               AND next_retry_at_ms = ?8
                AND NOT EXISTS (
                    SELECT 1 FROM library_files
-                   WHERE file_id = ?7 AND presence_state = 'present'
+                   WHERE file_id = ?3 AND presence_state = 'present'
                )",
             params![
                 next_retry_at_ms,
                 item.transition_id,
+                item.file_id.to_string(),
+                item.media_id.to_string(),
                 item.target_version.revision,
                 item.target_version.source_version,
                 item.deletion_id,
                 item.next_retry_at_ms,
-                item.file_id.to_string(),
             ],
         )?;
         tx.commit()?;
@@ -273,26 +297,32 @@ impl LibraryConnection<'_> {
         next_retry_at_ms: i64,
     ) -> Result<bool, StoreError> {
         let tx = crate::write_tx(self.library)?;
+        if rewrite_media_merging(&tx, item)? {
+            return Ok(false);
+        }
         let changed = tx.execute(
             "UPDATE pending_strm_fact_rewrites
              SET deletion_id = NULL, next_retry_at_ms = ?1
              WHERE transition_id = ?2
-               AND target_revision = ?3
-               AND target_source_version = ?4
-               AND deletion_id IS ?5
-               AND next_retry_at_ms = ?6
+               AND file_id = ?3
+               AND media_id = ?4
+               AND target_revision = ?5
+               AND target_source_version = ?6
+               AND deletion_id IS ?7
+               AND next_retry_at_ms = ?8
                AND NOT EXISTS (
                    SELECT 1 FROM library_files
-                   WHERE file_id = ?7 AND presence_state = 'present'
+                   WHERE file_id = ?3 AND presence_state = 'present'
                )",
             params![
                 next_retry_at_ms,
                 item.transition_id,
+                item.file_id.to_string(),
+                item.media_id.to_string(),
                 item.target_version.revision,
                 item.target_version.source_version,
                 item.deletion_id,
                 item.next_retry_at_ms,
-                item.file_id.to_string(),
             ],
         )?;
         if changed == 0 {
@@ -326,22 +356,24 @@ impl LibraryConnection<'_> {
 
     pub fn complete_pending_strm_fact_rewrite(
         &self,
-        transition_id: &str,
-        expected_target_version: &FileVersion,
-        expected_deletion_id: Option<&str>,
+        item: &PendingStrmFactRewrite,
     ) -> Result<bool, StoreError> {
         let tx = crate::write_tx(self.library)?;
         let changed = tx.execute(
             "DELETE FROM pending_strm_fact_rewrites
              WHERE transition_id = ?1
-               AND target_revision = ?2
-               AND target_source_version = ?3
-               AND deletion_id IS ?4",
+               AND file_id = ?2
+               AND media_id = ?3
+               AND target_revision = ?4
+               AND target_source_version = ?5
+               AND deletion_id IS ?6",
             params![
-                transition_id,
-                expected_target_version.revision,
-                expected_target_version.source_version,
-                expected_deletion_id,
+                item.transition_id,
+                item.file_id.to_string(),
+                item.media_id.to_string(),
+                item.target_version.revision,
+                item.target_version.source_version,
+                item.deletion_id,
             ],
         )?;
         tx.commit()?;
@@ -351,8 +383,11 @@ impl LibraryConnection<'_> {
     pub fn revoke_strm_fact_rewrite_deletion_and_record_review(
         &self,
         item: &PendingStrmFactRewrite,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let tx = crate::write_tx(self.library)?;
+        if rewrite_media_merging(&tx, item)? || !rewrite_matches_conn(&tx, item)? {
+            return Ok(false);
+        }
         if let Some(deletion_id) = item.deletion_id.as_deref() {
             tx.execute(
                 "DELETE FROM pending_file_deletions WHERE deletion_id = ?1",
@@ -365,6 +400,56 @@ impl LibraryConnection<'_> {
             None,
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
+}
+
+fn rewrite_matches_conn(
+    conn: &rusqlite::Connection,
+    item: &PendingStrmFactRewrite,
+) -> Result<bool, StoreError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM pending_strm_fact_rewrites
+             WHERE transition_id = ?1
+               AND file_id = ?2
+               AND media_id = ?3
+               AND target_revision = ?4
+               AND target_source_version = ?5
+               AND deletion_id IS ?6
+         )",
+        params![
+            item.transition_id,
+            item.file_id.to_string(),
+            item.media_id.to_string(),
+            item.target_version.revision,
+            item.target_version.source_version,
+            item.deletion_id,
+        ],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+fn rewrite_media_merging(
+    conn: &rusqlite::Connection,
+    item: &PendingStrmFactRewrite,
+) -> Result<bool, StoreError> {
+    use rusqlite::OptionalExtension;
+    if crate::media_operations::merge_holder(conn, &item.media_id.to_string())?.is_some() {
+        return Ok(true);
+    }
+    let file_media: Option<String> = conn
+        .query_row(
+            "SELECT media_id FROM library_files WHERE file_id = ?1",
+            [item.file_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(media) = file_media
+        && crate::media_operations::merge_holder(conn, &media)?.is_some()
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
