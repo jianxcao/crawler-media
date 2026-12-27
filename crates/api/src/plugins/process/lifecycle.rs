@@ -109,14 +109,15 @@ fn scoped_library_roots(
     let dtos: Vec<LibraryRootsDto> = libs
         .into_iter()
         .filter(|lib| {
-            lib_grants.iter().any(|g| {
-                crate::plugins::hooks_runtime::grant_covers_target_scope(
-                    &g.scope,
-                    None,
-                    Some(&lib.id),
-                    None,
-                )
-            })
+            store.library_accepts_work(&lib.id).unwrap_or(false)
+                && lib_grants.iter().any(|g| {
+                    crate::plugins::hooks_runtime::grant_covers_target_scope(
+                        &g.scope,
+                        None,
+                        Some(&lib.id),
+                        None,
+                    )
+                })
         })
         .map(|lib| LibraryRootsDto {
             roots: by_lib.remove(&lib.id).unwrap_or_default(),
@@ -140,8 +141,13 @@ pub(crate) async fn notify_process_plugins_libraries_updated(state: &ApiState) {
     if !state.instance_writable() {
         return;
     }
-    let ids = state.plugins().process_supervisor().running_plugin_ids();
+    let supervisor = state.plugins().process_supervisor();
+    let ids = supervisor.running_plugin_ids();
     for pid in ids {
+        if supervisor.is_starting_or_backoff(&pid) {
+            // Defer push until the newly starting/restarting child reaches Ready.
+            supervisor.mark_roots_dirty(&pid);
+        }
         let pid_read = pid.clone();
         let payload = crate::http::store_wait::store_read(
             state,
@@ -169,11 +175,7 @@ pub(crate) async fn notify_process_plugins_libraries_updated(state: &ApiState) {
         )
         .await;
         if let Ok(Ok(Some(bytes))) = payload
-            && let Err(err) = state
-                .plugins()
-                .process_supervisor()
-                .push_event(&pid, &bytes)
-                .await
+            && let Err(err) = supervisor.push_event(&pid, &bytes).await
         {
             tracing::debug!(plugin_id = %pid, error = %err, "host.libraries.updated push skipped");
         }
@@ -245,24 +247,23 @@ pub(crate) fn build_writable_dirs_json(
     serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
 }
 
-pub(crate) fn build_process_spec(
-    state: &ApiState,
+pub(crate) fn build_process_spec_from_parts(
+    data_dir: &std::path::Path,
     plugin: &PluginRecord,
     version: &PluginVersionMetadata,
     manifest: &PluginManifest,
     config: Option<&PluginConfig>,
+    libraries_json: String,
 ) -> Result<ProcessPluginSpec, PluginServiceError> {
     let (platform, rel_bin, bin_sha256) = host_binary_info(manifest)?;
     let proc_cfg = manifest.process.as_ref().ok_or_else(|| {
         PluginServiceError::invalid("plugin.invalid_package", "missing [process] section")
     })?;
-    let data_dir = state.store.data_dir();
     let base = resolve_artifact_path(data_dir, &version.artifact_path);
     let binary_path = safe_rel_path(&base, rel_bin)?;
     let config_json = config
         .map(|c| serde_json::to_string(&c.values).unwrap_or_else(|_| "{}".into()))
         .unwrap_or_else(|| "{}".into());
-    let libraries_json = build_libraries_json(&state.store, &plugin.plugin_id)?;
     let writable_dirs_json = build_writable_dirs_json(manifest, config, data_dir);
     Ok(ProcessPluginSpec {
         plugin_id: plugin.plugin_id.clone(),
@@ -308,6 +309,55 @@ pub(crate) fn check_process_trust_for_enable(
     Ok(())
 }
 
+fn build_process_preflight(
+    store: std::sync::Arc<Store>,
+    spec: &ProcessPluginSpec,
+) -> ProcessPreflight {
+    let pid = spec.plugin_id.clone();
+    let expected_generation = spec.generation;
+    let expected_package_hash = spec.package_hash.clone();
+    let expected_binary_sha256 = spec.binary_sha256.clone();
+    let expected_platform = spec.platform.clone();
+    std::sync::Arc::new(move || {
+        store
+            .with_read_snapshot(
+                &[store::Db::Library, store::Db::App],
+                Duration::from_secs(1),
+                || {
+                    let Some(plugin) = store
+                        .get_plugin(&pid)
+                        .map_err(|e| ProcessError::Io(e.to_string()))?
+                    else {
+                        return Err(ProcessError::NotRunning(pid.clone()));
+                    };
+                    if plugin.lifecycle != PluginLifecycle::Enabled || !plugin.desired_enabled {
+                        return Err(ProcessError::NotRunning(format!("{pid} disabled")));
+                    }
+                    if plugin.generation != expected_generation
+                        || plugin.package_hash != expected_package_hash
+                    {
+                        return Err(ProcessError::TrustRequired(format!(
+                            "{pid} generation or package changed"
+                        )));
+                    }
+                    let trusted = verify_active_process_trust(
+                        &store,
+                        &pid,
+                        &expected_package_hash,
+                        &expected_binary_sha256,
+                        &expected_platform,
+                    )
+                    .map_err(|e| ProcessError::Io(e.to_string()))?;
+                    if !trusted {
+                        return Err(ProcessError::TrustRequired(pid.clone()));
+                    }
+                    build_libraries_json(&store, &pid).map_err(|e| ProcessError::Io(e.to_string()))
+                },
+            )
+            .map_err(|e| ProcessError::Io(format!("preflight read failed: {e}")))?
+    })
+}
+
 pub(crate) async fn ensure_process_plugin_started(
     state: &ApiState,
     plugin_id: &str,
@@ -316,7 +366,8 @@ pub(crate) async fn ensure_process_plugin_started(
         return Err(ProcessError::ReadOnlyInstance);
     }
     let pid = plugin_id.to_string();
-    let st_read = state.clone();
+    // Keep only DB reads inside the read snapshot; run all filesystem canonicalization
+    // and binary preparation after releasing Library/App read leases.
     let loaded = crate::http::store_wait::store_read(
         state,
         &[store::Db::Library, store::Db::App],
@@ -338,18 +389,22 @@ pub(crate) async fn ensure_process_plugin_started(
             if manifest.runtime != PluginRuntime::Process {
                 return Ok(Some(Err("disabled")));
             }
-            let config = store.get_plugin_config(&pid)?;
-            let spec = build_process_spec(&st_read, &plugin, &version, &manifest, config.as_ref())
+            let (platform, _, bin_sha) = host_binary_info(&manifest)
                 .map_err(|e| store::StoreError::Invalid(e.to_string()))?;
-            let trusted = verify_active_process_trust(
-                store,
-                &pid,
-                &version.package_hash,
-                &spec.binary_sha256,
-                &spec.platform,
-            )
-            .map_err(|e| store::StoreError::Invalid(e.to_string()))?;
-            Ok::<_, store::StoreError>(Some(Ok((spec, trusted))))
+            let config = store.get_plugin_config(&pid)?;
+            let libraries_json = build_libraries_json(store, &plugin.plugin_id)
+                .map_err(|e| store::StoreError::Invalid(e.to_string()))?;
+            let trusted =
+                verify_active_process_trust(store, &pid, &version.package_hash, bin_sha, platform)
+                    .map_err(|e| store::StoreError::Invalid(e.to_string()))?;
+            Ok::<_, store::StoreError>(Some(Ok((
+                plugin,
+                version,
+                manifest,
+                config,
+                libraries_json,
+                trusted,
+            ))))
         },
     )
     .await
@@ -360,47 +415,22 @@ pub(crate) async fn ensure_process_plugin_started(
         None => Err(ProcessError::NotRunning(plugin_id.to_string())),
         Some(Err("disabled")) => Ok(()),
         Some(Err(msg)) => Err(ProcessError::Io(msg.into())),
-        Some(Ok((spec, trusted))) => {
-            let store = state.store.clone();
-            let pid = spec.plugin_id.clone();
-            let expected_generation = spec.generation;
-            let expected_package_hash = spec.package_hash.clone();
-            let expected_binary_sha256 = spec.binary_sha256.clone();
-            let expected_platform = spec.platform.clone();
-            let preflight: ProcessPreflight = std::sync::Arc::new(move || {
-                store
-                    .with_read_snapshot(&[store::Db::App], Duration::from_secs(1), || {
-                        let Some(plugin) = store
-                            .get_plugin(&pid)
-                            .map_err(|e| ProcessError::Io(e.to_string()))?
-                        else {
-                            return Err(ProcessError::NotRunning(pid.clone()));
-                        };
-                        if plugin.lifecycle != PluginLifecycle::Enabled || !plugin.desired_enabled {
-                            return Err(ProcessError::NotRunning(format!("{pid} disabled")));
-                        }
-                        if plugin.generation != expected_generation
-                            || plugin.package_hash != expected_package_hash
-                        {
-                            return Err(ProcessError::TrustRequired(format!(
-                                "{pid} generation or package changed"
-                            )));
-                        }
-                        let trusted = verify_active_process_trust(
-                            &store,
-                            &pid,
-                            &expected_package_hash,
-                            &expected_binary_sha256,
-                            &expected_platform,
-                        )
-                        .map_err(|e| ProcessError::Io(e.to_string()))?;
-                        if !trusted {
-                            return Err(ProcessError::TrustRequired(pid.clone()));
-                        }
-                        Ok(())
-                    })
-                    .map_err(|e| ProcessError::Io(format!("preflight read failed: {e}")))?
-            });
+        Some(Ok((plugin, version, manifest, config, libraries_json, trusted))) => {
+            let data_dir = state.store.data_dir().to_path_buf();
+            let spec = tokio::task::spawn_blocking(move || {
+                build_process_spec_from_parts(
+                    &data_dir,
+                    &plugin,
+                    &version,
+                    &manifest,
+                    config.as_ref(),
+                    libraries_json,
+                )
+            })
+            .await
+            .map_err(|e| ProcessError::Io(format!("spec build join failed: {e}")))?
+            .map_err(|e| ProcessError::Io(e.to_string()))?;
+            let preflight = build_process_preflight(state.store.clone(), &spec);
             state
                 .plugins
                 .process_supervisor()

@@ -179,24 +179,38 @@ pub(super) fn refresh_library_sidecars(
                 );
             }
             MediaKind::Tv => {
-                let show_root = crate::scrape_metadata::show_root(path, preferred);
-                crate::scrape_metadata::scrape_tv_sidecars_with_options(
-                    state,
-                    media,
-                    &show_root,
-                    &live,
-                    force_overwrite,
-                );
-                if mirror_images && !lease.control().is_cancelled() {
-                    if force_overwrite {
-                        let _ =
-                            crate::poster_fetch::refresh_poster_from_catalog(state, media, path);
-                        let _ = crate::poster_fetch::force_attach_backdrop(state, media, path);
-                    } else {
-                        let _ = crate::poster_fetch::attach_poster_outcome_if_missing(
-                            state, media, path,
+                let groups = crate::scrape_metadata::targets::live_groups(&live);
+                for (show_root, group_rows) in &groups {
+                    if lease.control().is_cancelled() {
+                        break;
+                    }
+                    let group_refs: Vec<&FileCoverage> = group_rows.iter().collect();
+                    let Some(preferred) = crate::http::library::preferred_coverage(&group_refs)
+                    else {
+                        continue;
+                    };
+                    let path = &preferred.file.path;
+                    crate::scrape_metadata::scrape_tv_sidecars_with_options(
+                        state,
+                        media,
+                        show_root,
+                        group_rows,
+                        force_overwrite,
+                    );
+                    if mirror_images && !lease.control().is_cancelled() {
+                        let _ = crate::poster_fetch::refresh_show_poster(
+                            state,
+                            media,
+                            path,
+                            show_root,
+                            force_overwrite,
                         );
-                        let _ = crate::poster_fetch::attach_backdrop_outcome(state, media, path);
+                        if force_overwrite {
+                            let _ = crate::poster_fetch::force_attach_backdrop(state, media, path);
+                        } else {
+                            let _ =
+                                crate::poster_fetch::attach_backdrop_outcome(state, media, path);
+                        }
                     }
                 }
             }

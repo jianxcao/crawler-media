@@ -1,6 +1,33 @@
 //! SQL on one explicitly borrowed database connection.
 use super::*;
 
+fn apply_scan_batch_reducers(
+    tx: &rusqlite::Connection,
+    affected: HashMap<(String, MediaId), BatchChange>,
+) -> Result<(), StoreError> {
+    for ((library_id, media_id), change) in affected {
+        let library_id = library_id.parse::<LibraryId>()?;
+        if let Some(file_id) = change.file_id {
+            let after = read_file_summary_facts(tx, &file_id)?
+                .ok_or_else(|| StoreError::Missing(format!("file {file_id}")))?;
+            reduce_library_media_incremental(
+                tx,
+                library_id,
+                media_id,
+                &ChangedFile {
+                    before: None,
+                    before_units: &[],
+                    after: &after,
+                    after_units: &change.units,
+                },
+            )?;
+        } else {
+            reduce_library_media(tx, library_id, media_id)?;
+        }
+    }
+    Ok(())
+}
+
 impl crate::LibraryConnection<'_> {
     pub fn insert_scanned_files(
         &self,
@@ -30,7 +57,8 @@ impl crate::LibraryConnection<'_> {
         contexts: &[crate::ScanWriteContext],
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        self.insert_scanned_files_in_contexts_with_outbox(rows, contexts, now_ms, &[])
+        self.insert_scanned_files_in_contexts_with_outbox(rows, contexts, now_ms, &[])?;
+        Ok(())
     }
 
     pub fn insert_scanned_files_in_contexts_with_outbox(
@@ -38,8 +66,8 @@ impl crate::LibraryConnection<'_> {
         rows: &[ScannedLedger],
         contexts: &[crate::ScanWriteContext],
         now_ms: i64,
-        outbox: &[crate::plugin_events::EmitOutboxEventInput],
-    ) -> Result<(), StoreError> {
+        outbox: &[(LedgerId, crate::plugin_events::EmitOutboxEventInput)],
+    ) -> Result<Vec<LedgerId>, StoreError> {
         self.record_scanned_files(rows, contexts, now_ms, outbox, None)
     }
 
@@ -48,16 +76,16 @@ impl crate::LibraryConnection<'_> {
         rows: &[ScannedLedger],
         contexts: &[crate::ScanWriteContext],
         now_ms: i64,
-        outbox: &[crate::plugin_events::EmitOutboxEventInput],
+        outbox: &[(LedgerId, crate::plugin_events::EmitOutboxEventInput)],
         watch_proofs: Option<&[Option<WatchIntakeProof>]>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<LedgerId>, StoreError> {
         if rows.len() != contexts.len() {
             return Err(StoreError::Invalid(
                 "scan context count does not match files".into(),
             ));
         }
         if rows.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if rows.len() > MAX_SCAN_BATCH {
             return Err(StoreError::Invalid(format!(
@@ -66,6 +94,9 @@ impl crate::LibraryConnection<'_> {
         }
         let tx = crate::write_tx(self.library)?;
         let mut affected: HashMap<(String, MediaId), BatchChange> = HashMap::new();
+        let mut published_ids: Vec<LedgerId> = Vec::with_capacity(rows.len());
+        let mut published_set: std::collections::HashSet<LedgerId> =
+            std::collections::HashSet::with_capacity(rows.len());
         for (i, (scanned, context)) in rows.iter().zip(contexts).enumerate() {
             let kind = media_kind(&tx, scanned.media_id)?;
             context.validate(&tx, Path::new(&scanned.path), kind)?;
@@ -78,10 +109,24 @@ impl crate::LibraryConnection<'_> {
                     scanned.path
                 )));
             }
+            let watch_proof = watch_proofs.and_then(|proofs| proofs[i].as_ref());
+            if crate::pending_file_deletions::path_has_pending_deletion(&tx, &scanned.path)? {
+                if watch_proof.is_some() {
+                    return Err(StoreError::Protected(format!(
+                        "path {} has a deletion owner",
+                        scanned.path
+                    )));
+                }
+                tracing::debug!(
+                    path = %scanned.path,
+                    "跳过由持久删除意图持有的扫描路径"
+                );
+                continue;
+            }
             let library_id = context.library_id.to_string();
             ensure_media_writable(&tx, scanned.media_id)?;
             let mut file = scanned_file(scanned, context);
-            if let Some(proof) = watch_proofs.and_then(|proofs| proofs[i].as_ref()) {
+            if let Some(proof) = watch_proof {
                 super::watch::finalize_pending_watch(&tx, &mut file, proof)?;
             } else {
                 insert_file_row(&tx, &file)?;
@@ -105,6 +150,8 @@ impl crate::LibraryConnection<'_> {
                 )));
             }
             enqueue_probe(&tx, file.file_id, now_ms)?;
+            published_ids.push(file.file_id);
+            published_set.insert(file.file_id);
             let change = affected.entry((library_id, scanned.media_id)).or_default();
             change.count += 1;
             if change.count == 1 {
@@ -118,31 +165,17 @@ impl crate::LibraryConnection<'_> {
                 change.units.clear();
             }
         }
-        for ((library_id, media_id), change) in affected {
-            let library_id = library_id.parse::<LibraryId>()?;
-            if let Some(file_id) = change.file_id {
-                let after = read_file_summary_facts(&tx, &file_id)?
-                    .ok_or_else(|| StoreError::Missing(format!("file {file_id}")))?;
-                reduce_library_media_incremental(
-                    &tx,
-                    library_id,
-                    media_id,
-                    &ChangedFile {
-                        before: None,
-                        before_units: &[],
-                        after: &after,
-                        after_units: &change.units,
-                    },
-                )?;
-            } else {
-                reduce_library_media(&tx, library_id, media_id)?;
+        if published_ids.is_empty() {
+            return Ok(published_ids);
+        }
+        apply_scan_batch_reducers(&tx, affected)?;
+        for (file_id, ev) in outbox {
+            if published_set.contains(file_id) {
+                crate::plugin_events::emit_outbox_event_in_tx(&tx, ev)?;
             }
         }
-        for ev in outbox {
-            crate::plugin_events::emit_outbox_event_in_tx(&tx, ev)?;
-        }
         tx.commit()?;
-        Ok(())
+        Ok(published_ids)
     }
 
     pub fn scan_probe_obligations(

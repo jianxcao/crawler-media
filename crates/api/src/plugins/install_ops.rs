@@ -566,7 +566,8 @@ fn build_install_prep_view(
         version: version_str.clone(),
         package_hash: pkg_hash,
         base_revision: 0,
-
+        runtime: validated.manifest.runtime,
+        process_preview: super::process::preview::build_process_preview(&validated.manifest),
         required_capabilities: required_caps.clone(),
         http_destinations: validated.manifest.http.clone(),
         grant_diff: GrantDiffView {

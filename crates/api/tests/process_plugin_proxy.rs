@@ -2870,3 +2870,6 @@ async fn review_fcd_proxy_conflicting_action_id_interleave() {
 
 #[path = "process_plugin_proxy/f7_replay.rs"]
 mod f7_replay;
+
+#[path = "process_plugin_proxy/review_efae.rs"]
+mod review_efae;

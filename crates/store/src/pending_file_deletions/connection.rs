@@ -186,12 +186,7 @@ impl crate::LibraryConnection<'_> {
     }
 
     pub fn file_deletion_pending(&self, path: &str) -> Result<bool, StoreError> {
-        Ok(self.library.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_file_deletions
-                WHERE path_key=COALESCE((SELECT path_key FROM pending_file_deletions WHERE path=?1),norm_path_key(?1)))",
-            [path],
-            |row| row.get(0),
-        )?)
+        super::path_has_pending_deletion(self.library, path)
     }
 
     /// Accepted deletion intents cannot serve as retained copies in a cleanup plan.

@@ -63,8 +63,11 @@ impl crate::LibraryConnection<'_> {
         }
 
         let previous = super::super::event_duration::read_event_resume(&tx, event, media_id, unit)?;
-        let duration =
-            super::super::event_duration::effective_event_duration(event, previous.as_ref());
+        let duration = super::super::event_duration::effective_event_duration(
+            event,
+            previous.as_ref(),
+            strm_target.as_ref(),
+        );
         if let Some(position_ms) = event.position_ms {
             write_unit_facts(
                 self,

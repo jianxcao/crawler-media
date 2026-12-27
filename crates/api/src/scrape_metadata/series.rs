@@ -1,258 +1,18 @@
-use domain::{EntityScope, MetadataAdoption, MetadataPreferences};
-
-use crate::scrape_store::ScrapeStoreExt;
-use domain::Media;
 use std::path::{Path, PathBuf};
+
+use domain::{EntityScope, Media};
 
 use super::targets;
 use super::work::{
     LeasedArtworkFetch, adopt_tmdb_metadata, fetch_tmdb_metadata, nfo_from_tmdb,
-    preferred_language, record_scraped_display, write_nfo,
+    preferred_language, record_scraped_display,
 };
+use crate::scrape_store::ScrapeStoreExt;
 
-fn adopt_tmdb_episode(
-    state: &crate::management::ApiState,
-    media: &Media,
-    tmdb_id: &str,
-    season: u32,
-    episode_number: u32,
-    episode: &media::EpisodeMeta,
-    locale: &str,
-    expected_revision: i64,
-) {
-    let preferences = MetadataPreferences {
-        language_priority: vec![locale.to_string()],
-        cert_country_priority: Vec::new(),
-    };
-    let mut payload = serde_json::Map::new();
-    if let Some(value) = &episode.name {
-        payload.insert("title".into(), value.clone().into());
-    }
-    if let Some(value) = &episode.overview {
-        payload.insert("overview".into(), value.clone().into());
-    }
-    if let Some(value) = &episode.air_date {
-        payload.insert("air_date".into(), value.clone().into());
-    }
-    if let Some(value) = episode.runtime_minutes {
-        payload.insert("runtime".into(), value.into());
-    }
-    if let Some(value) = episode
-        .rating
-        .as_deref()
-        .and_then(|value| value.parse::<f64>().ok())
-    {
-        payload.insert("vote_average".into(), value.into());
-    }
-    if let Some(value) = episode.vote_count {
-        payload.insert("vote_count".into(), value.into());
-    }
-    if let Some(value) = &episode.still_path {
-        payload.insert("still_path".into(), value.clone().into());
-    }
-    let scope = EntityScope::Episode {
-        season,
-        episode: episode_number,
-    };
-    let normalized = match media::normalize_metadata(
-        "tmdb",
-        scope,
-        &serde_json::Value::Object(payload).to_string(),
-        &preferences,
-    ) {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::warn!(%error, media_id=%media.id, season, episode_number, "episode metadata normalization failed");
-            return;
-        }
-    };
-    let fetched_at = crate::job_loop::unix_now() * 1000;
-    let adoption = MetadataAdoption {
-        media_id: media.id,
-        scope,
-        locale: locale.to_string(),
-        source: "tmdb".into(),
-        provider_entity_id: format!("{tmdb_id}:{season}:{episode_number}"),
-        provider_work_id: tmdb_id.to_string(),
-        fetched_at,
-        normalized,
-        expected_revision: Some(expected_revision),
-        preferences,
-    };
-    if let Err(error) = state.store.as_ref().adopt_metadata(&adoption, fetched_at) {
-        tracing::warn!(%error, media_id=%media.id, season, episode_number, "episode metadata adoption failed");
-    }
-}
-
-fn adopt_tmdb_season(
-    state: &crate::management::ApiState,
-    media: &Media,
-    tmdb_id: &str,
-    season: &media::TvSeason,
-    locale: &str,
-    expected_revision: i64,
-) {
-    let preferences = MetadataPreferences {
-        language_priority: vec![locale.to_string()],
-        cert_country_priority: Vec::new(),
-    };
-    let mut payload = serde_json::Map::new();
-    payload.insert("name".into(), season.name.clone().into());
-    if let Some(value) = &season.overview {
-        payload.insert("overview".into(), value.clone().into());
-    }
-    if let Some(value) = &season.air_date {
-        payload.insert("air_date".into(), value.clone().into());
-    }
-    if let Some(value) = season.episode_count {
-        payload.insert("episode_count".into(), value.into());
-    }
-    if let Some(value) = &season.poster_path {
-        payload.insert("poster_path".into(), value.clone().into());
-    }
-    let scope = EntityScope::Season(season.season_number);
-    let normalized = match media::normalize_metadata(
-        "tmdb",
-        scope,
-        &serde_json::Value::Object(payload).to_string(),
-        &preferences,
-    ) {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::warn!(%error, media_id=%media.id, season=season.season_number, "season metadata normalization failed");
-            return;
-        }
-    };
-    let fetched_at = crate::job_loop::unix_now() * 1000;
-    let adoption = MetadataAdoption {
-        media_id: media.id,
-        scope,
-        locale: locale.to_string(),
-        source: "tmdb".into(),
-        provider_entity_id: format!("{tmdb_id}:{}", season.season_number),
-        provider_work_id: tmdb_id.to_string(),
-        fetched_at,
-        normalized,
-        expected_revision: Some(expected_revision),
-        preferences,
-    };
-    if let Err(error) = state.store.as_ref().adopt_metadata(&adoption, fetched_at) {
-        tracing::warn!(%error, media_id=%media.id, season=season.season_number, "season metadata adoption failed");
-    }
-}
-
-pub(crate) fn write_series_nfos(
-    state: &crate::management::ApiState,
-    media: &Media,
-    tmdb_id: &str,
-    show_root: &Path,
-    coverages: &[domain::FileCoverage],
-    show_metadata: &library::NfoMeta,
-    language: &str,
-) -> Vec<(PathBuf, Option<String>)> {
-    let target = show_root.join("tvshow.nfo");
-    let lease = match state.acquire_path_work(&target, media.kind) {
-        Ok(Some(lease)) => lease,
-        _ => return Vec::new(),
-    };
-    // Published ownership is the row's explicit Library: the NFO goes beside the
-    // files this Library recorded, nothing path-guessed. No Store read is needed.
-    let rows: Vec<_> = coverages
-        .iter()
-        .filter(|coverage| {
-            coverage.file.library_id.to_string() == lease.library_id()
-                && super::show_root(&coverage.file.path, coverage) == show_root
-        })
-        .cloned()
-        .collect();
-    let catalog = state.catalog.as_ref();
-    let Ok(captured) = crate::metadata_service::capture_metadata_revision(state, media.id) else {
-        return Vec::new();
-    };
-    if lease
-        .publish(|| Ok(write_nfo(&target, media, show_metadata)))
-        .is_err()
-    {
-        return Vec::new();
-    }
-    let mut matched_episodes = Vec::new();
-    let seasons = rows
-        .iter()
-        .flat_map(|coverage| coverage.units.iter())
-        .filter_map(|unit| unit.episode_coordinates())
-        .map(|(season, _)| season)
-        .collect::<std::collections::BTreeSet<_>>();
-    for season in seasons {
-        let Some(episodes) = season_episodes(catalog, tmdb_id, season, language) else {
-            continue;
-        };
-        for row in &rows {
-            for unit in &row.units {
-                let Some((unit_season, episode_number)) = unit.episode_coordinates() else {
-                    continue;
-                };
-                if unit_season != season {
-                    continue;
-                }
-                if lease.control().is_cancelled() {
-                    return matched_episodes;
-                }
-                if !targets::video_present(&row.file.path) {
-                    continue;
-                }
-                let Some(episode) = episodes
-                    .iter()
-                    .find(|episode| episode.episode_number == episode_number)
-                    .cloned()
-                else {
-                    continue;
-                };
-                // One file has one sidecar: it describes the file's first
-                // episode. Later units of a multi-episode file still adopt
-                // their metadata but must not overwrite that NFO.
-                let writes_file_nfo =
-                    file_nfo_episode(&row.units) == Some((unit_season, episode_number));
-                let path = row.file.path.with_extension("nfo");
-                let mut still_path = episode.still_path.clone();
-                if still_path.is_none()
-                    && let Ok(stills) = catalog.episode_stills(tmdb_id, season, episode_number)
-                {
-                    still_path = stills.into_iter().next();
-                }
-                adopt_tmdb_episode(
-                    state,
-                    media,
-                    tmdb_id,
-                    season,
-                    episode_number,
-                    &episode,
-                    language,
-                    captured,
-                );
-                let episode_coverage = domain::FileCoverage {
-                    path_key: String::new(),
-                    file: row.file.clone(),
-                    units: vec![*unit],
-                };
-                if writes_file_nfo
-                    && lease
-                        .publish(|| {
-                            Ok(write_nfo(
-                                &path,
-                                media,
-                                &nfo_from_episode(&episode_coverage, episode),
-                            ))
-                        })
-                        .is_err()
-                {
-                    return matched_episodes;
-                }
-                matched_episodes.push((row.file.path.clone(), still_path));
-            }
-        }
-    }
-    matched_episodes
-}
+mod episodes;
+use episodes::{
+    adopt_tmdb_season, build_season_artworks, process_series_episodes, write_tvshow_and_season_nfos,
+};
 
 /// Episode a file's own `.nfo` describes: its first episode unit.
 fn file_nfo_episode(units: &[domain::UnitKey]) -> Option<(u32, u32)> {
@@ -447,7 +207,7 @@ fn scrape_tv_episodes_and_nfos(
         }
     };
 
-    let owned_seasons: std::collections::HashSet<u32> = rows
+    let owned_seasons: std::collections::BTreeSet<u32> = rows
         .iter()
         .flat_map(|row| row.units.iter())
         .filter_map(|unit| unit.episode_coordinates())
@@ -467,63 +227,32 @@ fn scrape_tv_episodes_and_nfos(
             );
         }
     }
-    let season_artworks: Vec<crate::fanart_artwork::SeasonArtwork> = tv_seasons
-        .into_iter()
-        .filter(|s| owned_seasons.contains(&s.season_number))
-        .map(|s| crate::fanart_artwork::SeasonArtwork {
-            number: s.season_number,
-            name: Some(s.name),
-            overview: s.overview,
-            air_date: s.air_date,
-            poster_url: s
-                .poster_path
-                .as_deref()
-                .filter(|p| p.starts_with('/'))
-                .map(|p| format!("https://image.tmdb.org/t/p/w780{p}")),
-        })
-        .collect();
-
+    let season_artworks = build_season_artworks(tv_seasons, &owned_seasons);
+    let lease = state
+        .acquire_path_work(show_root, media.kind)
+        .ok()
+        .flatten();
     if mirror_nfo {
-        let mut ep_matches = write_series_nfos(
+        write_tvshow_and_season_nfos(
             state,
             media,
-            tmdb_id,
             show_root,
             rows,
             &show_nfo,
-            &preferred_lang,
+            seasons_ok,
+            &season_artworks,
         );
-        if seasons_ok && let Ok(lease) = state.acquire_path_work(show_root, media.kind) {
-            let write = || {
-                crate::fanart_artwork::write_season_nfos(show_root, rows, &season_artworks);
-                Ok(())
-            };
-            let _ = match lease {
-                Some(lease) => lease.publish(write),
-                None => write(),
-            };
-        }
-        for row in rows {
-            let row_path = row.file.path.clone();
-            if !ep_matches.iter().any(|(p, _)| p == &row_path) {
-                let still_path = row
-                    .units
-                    .iter()
-                    .find_map(|unit| unit.episode_coordinates())
-                    .and_then(|(s, e)| {
-                        state
-                            .catalog
-                            .episode_stills(tmdb_id, s, e)
-                            .ok()
-                            .and_then(|mut v| v.drain(..).next())
-                    });
-                ep_matches.push((row_path, still_path));
-            }
-        }
-        ep_matches
-    } else {
-        scrape_tv_episode_stills(state, tmdb_id, rows, &owned_seasons)
     }
+    process_series_episodes(
+        state,
+        media,
+        tmdb_id,
+        rows,
+        &preferred_lang,
+        captured,
+        lease.as_ref(),
+        mirror_nfo,
+    )
 }
 
 fn scrape_tv_stills(
@@ -720,63 +449,4 @@ fn scrape_tv_fanart(
             tracing::warn!(%error, %tvdb_id, "请求 Fanart.tv 失败");
         }
     }
-}
-
-fn season_episodes(
-    catalog: &dyn crate::catalog::Catalog,
-    tmdb_id: &str,
-    season: u32,
-    language: &str,
-) -> Option<Vec<media::EpisodeMeta>> {
-    let episodes = match catalog.season_details_lang(tmdb_id, season, language) {
-        Ok(episodes) if !episodes.is_empty() => episodes,
-        Ok(_) => match catalog.season_details(tmdb_id, season) {
-            Ok(episodes) => episodes,
-            Err(error) => {
-                tracing::warn!(%error, tmdb_id, season, "failed to scrape TV season episode metadata");
-                return None;
-            }
-        },
-        Err(error) => {
-            tracing::warn!(%error, tmdb_id, season, "failed to scrape TV season episode metadata");
-            return None;
-        }
-    };
-    Some(episodes)
-}
-
-fn scrape_tv_episode_stills(
-    state: &crate::management::ApiState,
-    tmdb_id: &str,
-    rows: &[domain::FileCoverage],
-    owned_seasons: &std::collections::HashSet<u32>,
-) -> Vec<(PathBuf, Option<String>)> {
-    let mut ep_matches = Vec::new();
-    for season in owned_seasons {
-        let episodes = state
-            .catalog
-            .season_details(tmdb_id, *season)
-            .unwrap_or_default();
-        for row in rows.iter() {
-            for unit in &row.units {
-                let Some((unit_season, ep_num)) = unit.episode_coordinates() else {
-                    continue;
-                };
-                if unit_season != *season {
-                    continue;
-                }
-                let mut still_path = episodes
-                    .iter()
-                    .find(|e| e.episode_number == ep_num)
-                    .and_then(|ep| ep.still_path.clone());
-                if still_path.is_none()
-                    && let Ok(stills) = state.catalog.episode_stills(tmdb_id, *season, ep_num)
-                {
-                    still_path = stills.into_iter().next();
-                }
-                ep_matches.push((row.file.path.clone(), still_path));
-            }
-        }
-    }
-    ep_matches
 }

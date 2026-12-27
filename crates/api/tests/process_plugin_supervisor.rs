@@ -492,7 +492,7 @@ async fn process_plugin_refuses_spawn_on_readonly_instance() {
         .state
         .plugins()
         .process_supervisor()
-        .start_plugin(spec, false, true, std::sync::Arc::new(|| Ok(())))
+        .start_plugin(spec, false, true, std::sync::Arc::new(|| Ok("[]".into())))
         .await
         .expect_err("read-only instance must refuse spawn");
     assert!(matches!(err, ProcessError::ReadOnlyInstance), "got {err:?}");
@@ -2977,3 +2977,6 @@ async fn review_70_preserve_controls() {
         gen2
     );
 }
+
+#[path = "process_plugin_supervisor/review_efae.rs"]
+mod review_efae;

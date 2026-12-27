@@ -1,31 +1,32 @@
 //! Deterministic inbound interactive command router for Notification Hub.
 
+mod buttons;
 mod commands;
 pub mod defaults;
+mod session;
 
-use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
 
 use domain::{
     Coverage, Media, NotificationChannelId, PosterSource, Subscribe, Torrent, User, UserId,
     UserRole,
 };
 use parking_lot::Mutex;
-use tokio::sync::Mutex as AsyncMutex;
 
 use super::driver::{BoxFuture, InboundMessage, OutboundButton};
 use super::pairing::{PairingManager, PairingOutcome};
 use crate::Store;
 use crate::write_gate::WriteGate;
+use session::{
+    ChatKey, ChatSession, EnqueueOutcome, RouterState, chat_key, delivery_key, try_enqueue_job,
+};
+pub use session::{DEDUPE_CAPACITY, MAX_SESSION_ENTRIES, SESSION_TTL};
 
-pub const DEDUPE_CAPACITY: usize = 512;
-pub const SESSION_TTL: Duration = Duration::from_secs(10 * 60);
 pub const MAX_CATALOG_CANDIDATES: usize = 8;
 pub const MAX_TORRENT_CANDIDATES: usize = 5;
-pub const MAX_SESSION_ENTRIES: usize = 1024;
-const MAX_CHAT_LOCK_ENTRIES: usize = 1024;
+const BUSY_REPLY: &str = "当前会话繁忙，请稍后重试。";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InteractiveReply {
@@ -155,176 +156,105 @@ pub struct InteractiveDeps {
     pub checkin_trigger: Arc<dyn CheckinTrigger>,
 }
 
-type ChatKey = (NotificationChannelId, String);
-
-#[derive(Clone, Default)]
-pub(super) struct ChatSession {
-    pub(super) updated_at: Option<Instant>,
-    pub(super) catalog_candidates: Vec<CatalogCandidate>,
-    pub(super) selected: Option<CatalogCandidate>,
-    pub(super) torrent_candidates: Vec<TorrentCandidate>,
-}
-
-impl ChatSession {
-    fn is_expired(&self, now: Instant) -> bool {
-        self.updated_at
-            .is_some_and(|at| now.saturating_duration_since(at) > SESSION_TTL)
-    }
-
-    pub(super) fn touch(&mut self, now: Instant) {
-        self.updated_at = Some(now);
-    }
-}
-
-struct MessageDedupe {
-    capacity: usize,
-    order: VecDeque<(NotificationChannelId, String)>,
-    map: std::collections::HashSet<(NotificationChannelId, String)>,
-}
-
-impl MessageDedupe {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            order: VecDeque::with_capacity(capacity.min(64)),
-            map: std::collections::HashSet::with_capacity(capacity.min(64)),
-        }
-    }
-
-    fn check_and_insert(&mut self, channel_id: NotificationChannelId, key: String) -> bool {
-        let entry = (channel_id, key);
-        if self.map.contains(&entry) {
-            return true;
-        }
-        if self.order.len() >= self.capacity
-            && let Some(evicted) = self.order.pop_front()
-        {
-            self.map.remove(&evicted);
-        }
-        self.order.push_back(entry.clone());
-        self.map.insert(entry);
-        false
-    }
-}
-
 pub struct InteractiveRouter {
     deps: InteractiveDeps,
-    dedupe: Mutex<MessageDedupe>,
-    sessions: Mutex<HashMap<ChatKey, ChatSession>>,
-    chat_locks: Mutex<HashMap<ChatKey, Arc<AsyncMutex<()>>>>,
+    state: Arc<Mutex<RouterState>>,
 }
 
 impl InteractiveRouter {
     pub fn new(deps: InteractiveDeps) -> Self {
         Self {
             deps,
-            dedupe: Mutex::new(MessageDedupe::new(DEDUPE_CAPACITY)),
-            sessions: Mutex::new(HashMap::new()),
-            chat_locks: Mutex::new(HashMap::new()),
+            state: Arc::new(Mutex::new(RouterState::new())),
         }
     }
 
     pub async fn handle_inbound(&self, msg: InboundMessage) -> Option<InteractiveReply> {
-        let dedupe_key = match msg.callback.as_ref() {
-            Some(cb) if !cb.callback_id.is_empty() => format!("cb:{}", cb.callback_id),
-            Some(_) => String::new(),
-            None => msg.message_id.clone(),
-        };
-        if !dedupe_key.is_empty()
-            && self
-                .dedupe
-                .lock()
-                .check_and_insert(msg.channel_id, dedupe_key)
-        {
-            return None;
+        let dedupe = delivery_key(&msg);
+        let key = chat_key(&msg);
+        let deps = self.deps.clone();
+        let state = Arc::clone(&self.state);
+        match try_enqueue_job(&self.state, key, dedupe, msg, move |actor_key, mut rx| {
+            tokio::spawn(async move {
+                loop {
+                    let Some(job) = rx.recv().await else {
+                        let mut guard = state.lock();
+                        if guard
+                            .actors
+                            .get(&actor_key)
+                            .is_some_and(|tx| tx.is_closed())
+                        {
+                            guard.actors.remove(&actor_key);
+                        }
+                        break;
+                    };
+                    let reply = process_serialized(&deps, &state, &actor_key, job.msg).await;
+                    let _ = job.reply_tx.send(reply);
+                    // Reap actor once its queue drains so idle chats hold zero tasks.
+                    let mut guard = state.lock();
+                    if rx.is_empty() {
+                        guard.actors.remove(&actor_key);
+                        drop(guard);
+                        break;
+                    }
+                }
+            });
+        }) {
+            EnqueueOutcome::Duplicate => None,
+            EnqueueOutcome::Busy => Some(InteractiveReply::text(BUSY_REPLY)),
+            EnqueueOutcome::Enqueued(rx) => rx.await.ok().flatten(),
         }
+    }
+}
 
-        let chat_key = (msg.channel_id, msg.chat_id.clone());
-        let chat_lock = self.chat_lock_for(chat_key.clone());
-        let _serial = chat_lock.lock().await;
+async fn process_serialized(
+    deps: &InteractiveDeps,
+    state: &Arc<Mutex<RouterState>>,
+    chat_key: &ChatKey,
+    msg: InboundMessage,
+) -> Option<InteractiveReply> {
+    let Some(store) = deps.store.resolve() else {
+        return Some(InteractiveReply::text("实例已停止。"));
+    };
 
-        let Some(store) = self.deps.store.resolve() else {
-            return Some(InteractiveReply::text("实例已停止。"));
-        };
+    // 1. Pairing check runs BEFORE authorization so an unbound admin can pair.
+    let pairing_outcome = {
+        let pairing = deps.pairing.clone();
+        let store = store.clone();
+        let msg_c = msg.clone();
+        let writable = deps.instance_writable.clone();
+        let write_gate = deps.write_gate.clone();
+        tokio::task::spawn_blocking(move || match (writable, write_gate) {
+            (Some(w), Some(g)) => pairing.try_consume_with_admission(&store, w, g, &msg_c),
+            _ => pairing.try_consume(&store, &msg_c),
+        })
+        .await
+        .unwrap_or(PairingOutcome::NotPairing)
+    };
+    if let Some(reply) = pairing_reply(pairing_outcome) {
+        return Some(reply);
+    }
 
-        // 1. Pairing check runs BEFORE authorization so an unbound admin can pair.
-        let pairing_outcome = {
-            let pairing = self.deps.pairing.clone();
-            let store = store.clone();
-            let msg_c = msg.clone();
-            let writable = self.deps.instance_writable.clone();
-            let write_gate = self.deps.write_gate.clone();
-            tokio::task::spawn_blocking(move || match (writable, write_gate) {
-                (Some(w), Some(g)) => pairing.try_consume_with_admission(&store, w, g, &msg_c),
-                _ => pairing.try_consume(&store, &msg_c),
-            })
-            .await
-            .unwrap_or(PairingOutcome::NotPairing)
-        };
-        if let Some(reply) = pairing_reply(pairing_outcome) {
-            return Some(reply);
-        }
-
-        // 2. Live authorization check on EVERY non-pairing inbound message.
-        let user = {
-            let channel_id = msg.channel_id;
-            let platform_user_id = msg.platform_user_id.clone();
-            tokio::task::spawn_blocking(move || {
-                authorize_live(&store, channel_id, &platform_user_id)
-            })
+    // 2. Live authorization check on EVERY non-pairing inbound message.
+    let user = {
+        let channel_id = msg.channel_id;
+        let platform_user_id = msg.platform_user_id.clone();
+        tokio::task::spawn_blocking(move || authorize_live(&store, channel_id, &platform_user_id))
             .await
             .ok()
             .flatten()
-        };
-        let Some(user) = user else {
-            return Some(InteractiveReply::text(
-                "未授权操作：请先由管理员绑定并启用当前账号。",
-            ));
-        };
+    };
+    let Some(user) = user else {
+        return Some(InteractiveReply::text(
+            "未授权操作：请先由管理员绑定并启用当前账号。",
+        ));
+    };
 
-        // 3. Route command or callback using per-chat TTL session state.
-        let mut session = self.load_session(&chat_key);
-        let reply = commands::dispatch(&self.deps, &user, &msg, &mut session).await;
-        self.save_session(chat_key, session);
-        Some(reply)
-    }
-
-    fn chat_lock_for(&self, key: ChatKey) -> Arc<AsyncMutex<()>> {
-        let mut guard = self.chat_locks.lock();
-        if let Some(lock) = guard.get(&key) {
-            return lock.clone();
-        }
-        if guard.len() >= MAX_CHAT_LOCK_ENTRIES {
-            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
-        }
-        let lock = Arc::new(AsyncMutex::new(()));
-        guard.insert(key, lock.clone());
-        lock
-    }
-
-    fn load_session(&self, key: &ChatKey) -> ChatSession {
-        let now = Instant::now();
-        let mut guard = self.sessions.lock();
-        guard.retain(|_, s| !s.is_expired(now));
-        guard.get(key).cloned().unwrap_or_default()
-    }
-
-    fn save_session(&self, key: ChatKey, session: ChatSession) {
-        let now = Instant::now();
-        let mut guard = self.sessions.lock();
-        if guard.len() >= MAX_SESSION_ENTRIES && !guard.contains_key(&key) {
-            guard.retain(|_, s| !s.is_expired(now));
-            if guard.len() >= MAX_SESSION_ENTRIES
-                && let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, s)| s.updated_at.unwrap_or(now))
-                    .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
-            }
-        }
-        guard.insert(key, session);
-    }
+    // 3. Route command or callback using isolated per-chat/user/thread TTL session state.
+    let mut session = state.lock().load_session(chat_key, user.id);
+    let reply = commands::dispatch(deps, &user, &msg, &mut session).await;
+    state.lock().save_session(chat_key.clone(), session);
+    Some(reply)
 }
 
 fn authorize_live(

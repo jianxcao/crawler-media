@@ -6,6 +6,7 @@ pub(crate) mod env;
 pub mod event_delivery;
 pub mod lifecycle;
 pub(crate) mod log_pipe;
+pub mod preview;
 pub(crate) mod supervisor;
 pub(crate) mod uds_client;
 

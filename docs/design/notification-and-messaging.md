@@ -244,12 +244,13 @@ CREATE INDEX notification_delivery_logs_channel_idx
 ```
 渠道入站（TG getUpdates / 企微长连接 / 企微回调 / 微信 iLink）
   → 归一化 InboundMessage
-  → 幂等去重（按 channel_id + message_id，LRU 512）
+  → 幂等去重（按 channel_id + chat_id + 类型化 InboundId(Message/Callback)，LRU 512；与有界会话队列入队同锁原子完成，队满时返回可重试繁忙提示且不写入去重表）
   → 优先检查 6 位配对码（10 分钟有效、单码最多 5 次失败即作废）
   → 身份解析：查 notification_channel_bindings 联表核验 users 实时状态
       - 必须同时满足 users.enabled == 1 且（一期限制）users.role == 'admin'
       - 未绑定、已禁用（含 DELETE /users/{id} 202 异步清理中）或降权账号：立即拒绝业务查询与操作（出站个人路由同样跳过 enabled == 0 用户）
-  → 同会话串行路由（InteractiveRouter，内存会话 TTL 10 分钟）
+  → 按 (channel_id, chat_id, platform_user_id, thread_id) 隔离的有界串行会话队列（InteractiveRouter，内存会话 TTL 10 分钟，核验会话归属 user_id 一致）
+  → 按钮回调仅接受当前阶段不透明令牌格式（sel:<token>:<idx> / act:<token>:sub / act:<token>:dl / dl:<token>:<idx>，1~64 字节）；缺失、不匹配或旧格式一律提示过期且不刷新会话 TTL
   → 通过渠道回复文本 / 海报 / TG 按钮
 ```
 

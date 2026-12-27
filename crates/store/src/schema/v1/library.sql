@@ -564,8 +564,7 @@ CREATE INDEX pending_strm_fact_rewrites_deletion
 CREATE INDEX pending_strm_fact_rewrites_due
  ON pending_strm_fact_rewrites(next_retry_at_ms, created_at_ms, transition_id);
 CREATE INDEX pending_strm_fact_rewrites_file
- ON pending_strm_fact_rewrites(file_id)
- WHERE next_retry_at_ms > 0;
+ ON pending_strm_fact_rewrites(file_id);
 CREATE UNIQUE INDEX pending_deletions_path_key ON pending_file_deletions(path_key);
 CREATE INDEX pending_deletions_library ON pending_file_deletions(library_id,path_key);
 -- Store::list_due_file_deletions reads the retry window; the caller orders by

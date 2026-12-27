@@ -1,11 +1,10 @@
 //! Safe single path-segment percent encoding and HTTP Ack dispatch for process plugin actions.
 
-use std::path::Path;
-
 use axum::http::Method;
 use serde::Serialize;
 use store::plugins::PluginActionReceiptRecord;
 
+use super::super::supervisor::{ProcessSupervisor, ReadyInstance};
 use super::{ACTION_POLL_TIMEOUT, send_json_request};
 
 #[derive(Serialize)]
@@ -36,11 +35,19 @@ pub(super) fn ack_path(action_id: &str) -> Result<String, String> {
 }
 
 pub(super) async fn ack_saved(
-    sock: &Path,
+    supervisor: &ProcessSupervisor,
+    plugin_id: &str,
+    source: &ReadyInstance,
     receipt: PluginActionReceiptRecord,
 ) -> Result<(), String> {
+    let Some(current) = supervisor.ready_instance_if_ready(plugin_id) else {
+        return Err("process plugin no longer ready for ack".into());
+    };
+    if current.spawn_id != source.spawn_id {
+        return Err("process plugin instance replaced before ack".into());
+    }
     send_ack(
-        sock,
+        &current.socket_path,
         &receipt.action_id,
         receipt.outcome.as_str(),
         receipt.detail,
@@ -49,7 +56,7 @@ pub(super) async fn ack_saved(
 }
 
 async fn send_ack(
-    sock: &Path,
+    sock: &std::path::Path,
     action_id: &str,
     outcome: &str,
     detail: Option<String>,

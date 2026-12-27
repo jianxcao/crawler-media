@@ -372,10 +372,13 @@ export interface HttpDestinationView {
   path_prefix: string;
   methods: string[];
 }
+import type { ProcessPreviewView } from "./plugin-process";
+export type { ProcessPreviewView, ProcessPublicRoutePreviewView } from "./plugin-process";
 export interface GrantDiffView { added: PluginGrantSpec[]; kept: PluginGrantSpec[]; removed: PluginGrantSpec[]; required: string[] }
 export interface PreparationImpactView { summary: string; requires_drain: boolean; requires_reauth: boolean; resets_state: boolean }
 export interface InstallationPreparationView {
   preparation_id: string; plugin_id: string; version: string; package_hash: string; base_revision: number;
+  runtime: "wasm" | "process"; process_preview: ProcessPreviewView | null;
   required_capabilities: string[]; http_destinations?: HttpDestinationView[];
   grant_diff: GrantDiffView; config_schema: Record<string, unknown>;
   config_schema_revision: string; state_schema: number; impact: PreparationImpactView;
@@ -386,13 +389,17 @@ export interface ConfigDiffView {
   old_schema_revision: string | null; new_schema_revision: string;
   target_config_digest: string; existing_valid: boolean; validation_errors: SchemaFieldErrorView[];
 }
-export interface StateResetPreviewView { kv_entries: number; blob_entries: number; kv_bytes: number; blob_bytes: number; state_revision: number }
+export interface StateResetPreviewView {
+  kv_entries: number; blob_entries: number; kv_bytes: number; blob_bytes: number; state_revision: number;
+  removes_private_data: boolean;
+}
 export interface StateDiffView {
   old_state_schema: number; new_state_schema: number; schema_changed: boolean;
   preserve_allowed: boolean; reset_preview: StateResetPreviewView | null;
 }
 export interface UpgradePreparationView {
   preparation_id: string; plugin_id: string; version: string; package_hash: string; base_revision: number;
+  runtime: "wasm" | "process"; process_preview: ProcessPreviewView | null;
   state_policy: string; target_config_digest: string; http_destinations?: HttpDestinationView[];
   grant_diff: GrantDiffView; config_diff: ConfigDiffView; state_diff: StateDiffView;
   impact: PreparationImpactView; consent_token: string; expires_at: string;
@@ -717,62 +724,16 @@ export {
   savePluginConfigLive,
 } from "./plugin-workflows";
 
-export interface ProcessPluginStatusView {
-  plugin_id: string;
-  state: "stopped" | "starting" | "ready" | "backoff" | "degraded";
-  pid: number | null;
-  platform: string | null;
-  socket_path: string | null;
-  restart_count: number;
-  last_exit_code: number | null;
-  last_error: string | null;
-  active_jobs: number;
-  started_at: number | null;
-}
-
-export interface ProcessPluginTrustInfo {
-  platform: string;
-  binary_path: string;
-  binary_sha256: string;
-  package_sha256: string;
-  trusted: boolean;
-  trust_revision: number;
-}
-
-export interface ProcessPluginStatusResponse {
-  status: ProcessPluginStatusView;
-  trust: ProcessPluginTrustInfo | null;
-}
-
-export function getProcessPluginStatus(pluginId: string): Promise<ProcessPluginStatusResponse> {
-  return unwrap(request<ApiEnvelope<ProcessPluginStatusResponse>>(`/plugins/${encodeURIComponent(pluginId)}/process/status`));
-}
-
-export function grantProcessPluginTrust(
-  pluginId: string,
-  body: {
-    expected_revision: number;
-    reauth_token: string;
-    package_sha256: string;
-    binary_sha256: string;
-  },
-): Promise<{ revision: number }> {
-  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/process-trust/grant`, body);
-}
-
-export function revokeProcessPluginTrust(pluginId: string, expectedRevision: number): Promise<{ revision: number }> {
-  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/process-trust/revoke`, {
-    expected_revision: expectedRevision,
-  });
-}
-
-export function restartProcessPlugin(pluginId: string): Promise<{ restarted: boolean }> {
-  return writeJson("POST", `/plugins/${encodeURIComponent(pluginId)}/process/restart`, {}, { timeoutMs: 45_000 });
-}
-
-export function getProcessPluginLogs(pluginId: string, tail = 200): Promise<{ lines: string[] }> {
-  return unwrap(request<ApiEnvelope<{ lines: string[] }>>(`/plugins/${encodeURIComponent(pluginId)}/process/logs?tail=${tail}`));
-}
+export {
+  getProcessPluginLogs,
+  getProcessPluginStatus,
+  grantProcessPluginTrust,
+  type ProcessPluginStatusResponse,
+  type ProcessPluginStatusView,
+  type ProcessPluginTrustInfo,
+  restartProcessPlugin,
+  revokeProcessPluginTrust,
+} from "./plugin-process";
 
 export async function waitOperationTerminal(
   operationOrId: string | OperationAdminView,

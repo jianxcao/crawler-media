@@ -58,10 +58,10 @@ pub(crate) fn verify_and_prepare_binary(
     Ok(())
 }
 
-fn build_command(spec: &ProcessPluginSpec) -> Result<Command, ProcessError> {
+fn build_command(spec: &ProcessPluginSpec, libraries_json: &str) -> Result<Command, ProcessError> {
     let mut cmd = Command::new(&spec.binary_path);
     cmd.env_clear();
-    for (k, v) in build_child_env(spec) {
+    for (k, v) in build_child_env(spec, libraries_json) {
         cmd.env(k, v);
     }
     cmd.current_dir(&spec.plugin_data_dir);
@@ -149,49 +149,53 @@ async fn run_preflight_step(
     managed: &ManagedProcess,
     crash_times: &mut VecDeque<Instant>,
     backoff_idx: &mut usize,
-) -> Result<bool, ()> {
+) -> Result<Option<String>, ()> {
     let bin_path = managed.spec.binary_path.clone();
     let expected_sha = managed.spec.binary_sha256.clone();
     let data_dir = managed.spec.plugin_data_dir.clone();
     let preflight = Arc::clone(&managed.preflight);
     let preflight_res = tokio::task::spawn_blocking(move || {
         verify_and_prepare_binary(&bin_path, &expected_sha)?;
-        preflight()?;
+        let fresh_libraries_json = preflight()?;
         prepare_private_dir(&data_dir)?;
-        Ok::<(), ProcessError>(())
+        Ok::<String, ProcessError>(fresh_libraries_json)
     })
     .await
     .unwrap_or_else(|e| Err(ProcessError::Io(format!("preflight join failed: {e}"))));
-    let Err(err) = preflight_res else {
-        return Ok(true);
+    let fresh_libraries_json = match preflight_res {
+        Ok(json) => json,
+        Err(err) => {
+            let fatal = is_fatal_preflight_error(&err);
+            managed.set_status(|s| {
+                s.last_error = Some(err.to_string());
+                s.pid = None;
+                s.state = if fatal {
+                    ProcessPluginState::Degraded
+                } else {
+                    ProcessPluginState::Backoff
+                };
+            });
+            managed.ready_notify.notify_waiters();
+            if fatal {
+                tracing::error!(
+                    plugin_id = %managed.spec.plugin_id,
+                    error = %err,
+                    "进程插件重启前校验失败，停止重试"
+                );
+                return Err(());
+            }
+            if !record_crash_or_degrade(managed, crash_times, backoff_idx).await {
+                return Err(());
+            }
+            return Ok(None);
+        }
     };
-    let fatal = is_fatal_preflight_error(&err);
-    managed.set_status(|s| {
-        s.last_error = Some(err.to_string());
-        s.pid = None;
-        s.state = if fatal {
-            ProcessPluginState::Degraded
-        } else {
-            ProcessPluginState::Backoff
-        };
-    });
-    managed.ready_notify.notify_waiters();
-    if fatal {
-        tracing::error!(
-            plugin_id = %managed.spec.plugin_id,
-            error = %err,
-            "进程插件重启前校验失败，停止重试"
-        );
-        return Err(());
-    }
-    if !record_crash_or_degrade(managed, crash_times, backoff_idx).await {
-        return Err(());
-    }
-    Ok(false)
+    Ok(Some(fresh_libraries_json))
 }
 
 fn spawn_child_with_pipes(
     managed: &ManagedProcess,
+    libraries_json: &str,
 ) -> Result<
     (
         Child,
@@ -200,7 +204,7 @@ fn spawn_child_with_pipes(
     ),
     ProcessError,
 > {
-    let mut child = build_command(&managed.spec).and_then(|mut c| {
+    let mut child = build_command(&managed.spec, libraries_json).and_then(|mut c| {
         c.spawn()
             .map_err(|e| ProcessError::Io(format!("spawn failed: {e}")))
     })?;
@@ -242,11 +246,12 @@ pub(super) async fn supervise_loop(managed: Arc<ManagedProcess>) -> Result<(), S
         if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
             break;
         }
-        match run_preflight_step(&managed, &mut crash_times, &mut backoff_idx).await {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(()) => break,
-        }
+        let fresh_libraries_json =
+            match run_preflight_step(&managed, &mut crash_times, &mut backoff_idx).await {
+                Ok(Some(json)) => json,
+                Ok(None) => continue,
+                Err(()) => break,
+            };
         if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
             break;
         }
@@ -254,30 +259,34 @@ pub(super) async fn supervise_loop(managed: Arc<ManagedProcess>) -> Result<(), S
         if fs::symlink_metadata(&managed.spec.socket_path).is_ok() {
             let _ = fs::remove_file(&managed.spec.socket_path);
         }
+        managed.ready_spawn_id.store(0, Ordering::Release);
         managed.set_status(|s| {
             s.state = ProcessPluginState::Starting;
             s.pid = None;
         });
-        let (mut child, stdout_task, stderr_task) = match spawn_child_with_pipes(&managed) {
-            Ok(parts) => parts,
-            Err(err) => {
-                managed.set_status(|s| {
-                    s.last_error = Some(err.to_string());
-                    s.state = ProcessPluginState::Backoff;
-                });
-                managed.ready_notify.notify_waiters();
-                if !record_crash_or_degrade(&managed, &mut crash_times, &mut backoff_idx).await {
-                    break;
+        let (mut child, stdout_task, stderr_task) =
+            match spawn_child_with_pipes(&managed, &fresh_libraries_json) {
+                Ok(parts) => parts,
+                Err(err) => {
+                    managed.set_status(|s| {
+                        s.last_error = Some(err.to_string());
+                        s.state = ProcessPluginState::Backoff;
+                    });
+                    managed.ready_notify.notify_waiters();
+                    if !record_crash_or_degrade(&managed, &mut crash_times, &mut backoff_idx).await
+                    {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-        };
+            };
         // Re-check owner immediately after spawn so a lost owner kills right away.
         let exit_code = if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
             terminate_child(&mut child, managed.spec.graceful_shutdown_timeout).await
         } else {
             run_child_lifecycle(&managed, &mut child).await
         };
+        managed.ready_spawn_id.store(0, Ordering::Release);
         if let Some(t) = stdout_task {
             let _ = tokio::time::timeout(Duration::from_secs(1), t).await;
         }
@@ -337,6 +346,7 @@ pub(super) fn remove_socket_if_owned(managed: &ManagedProcess) {
 
 async fn run_child_lifecycle(managed: &ManagedProcess, child: &mut Child) -> Option<i32> {
     let start_deadline = Instant::now() + managed.spec.startup_timeout;
+    let spawn_id = super::NEXT_SPAWN_ID.fetch_add(1, Ordering::Relaxed);
     let mut ready = false;
     let mut consecutive_fails = 0u32;
     let lost = managed.owner.lost_notify();
@@ -348,28 +358,47 @@ async fn run_child_lifecycle(managed: &ManagedProcess, child: &mut Child) -> Opt
         if let Ok(Some(status)) = child.try_wait() {
             return status.code();
         }
+        let check_timeout = if ready {
+            HEALTH_RPC_TIMEOUT
+        } else {
+            let remaining = start_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                managed.set_status(|s| {
+                    s.last_error = Some("startup timeout: health check did not become ok".into())
+                });
+                return terminate_child(child, managed.spec.graceful_shutdown_timeout).await;
+            }
+            remaining.min(HEALTH_RPC_TIMEOUT)
+        };
+        if managed.socket_identity.lock().is_none()
+            && let Some(ident) = current_file_identity(&managed.spec.socket_path)
+        {
+            *managed.socket_identity.lock() = Some(ident);
+        }
         let health = check_health(
             &managed.spec.socket_path,
             &managed.spec.health_path,
-            HEALTH_RPC_TIMEOUT,
+            check_timeout,
         )
         .await;
+        if managed.socket_identity.lock().is_none()
+            && let Some(ident) = current_file_identity(&managed.spec.socket_path)
+        {
+            *managed.socket_identity.lock() = Some(ident);
+        }
         if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
             return terminate_child(child, managed.spec.graceful_shutdown_timeout).await;
         }
         match health {
             Ok(snap) => {
                 consecutive_fails = 0;
-                if managed.socket_identity.lock().is_none() {
-                    *managed.socket_identity.lock() =
-                        current_file_identity(&managed.spec.socket_path);
-                }
-                if !ready && snap.status == "ok" {
+                if !ready {
                     if managed.stop.load(Ordering::SeqCst) || !managed.owner.is_current() {
                         return terminate_child(child, managed.spec.graceful_shutdown_timeout)
                             .await;
                     }
                     ready = true;
+                    managed.ready_spawn_id.store(spawn_id, Ordering::Release);
                     managed.set_status(|s| {
                         s.state = ProcessPluginState::Ready;
                         s.active_jobs = snap.active_jobs;
@@ -377,7 +406,8 @@ async fn run_child_lifecycle(managed: &ManagedProcess, child: &mut Child) -> Opt
                     });
                     managed.ready_notify.notify_waiters();
                     managed.state_notify.notify_waiters();
-                } else if ready {
+                    managed.events_notify.notify_waiters();
+                } else {
                     managed.set_status(|s| s.active_jobs = snap.active_jobs);
                 }
             }
@@ -389,6 +419,7 @@ async fn run_child_lifecycle(managed: &ManagedProcess, child: &mut Child) -> Opt
                 if ready {
                     consecutive_fails += 1;
                     if consecutive_fails >= MAX_CONSECUTIVE_HEALTH_FAILS {
+                        managed.ready_spawn_id.store(0, Ordering::Release);
                         managed
                             .set_status(|s| s.last_error = Some(format!("health failed: {err}")));
                         return terminate_child(child, managed.spec.graceful_shutdown_timeout)

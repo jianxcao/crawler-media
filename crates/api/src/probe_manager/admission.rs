@@ -226,6 +226,11 @@ impl ProbeManager {
                 if !matches!(promoted, policy::ProbeRequestResult::AlreadyRunning) {
                     return Ok(promoted);
                 }
+                if !self.fingerprint_dispatch_paused()
+                    && let Some(job_id) = self.try_prefer_queued_auto_fingerprint_metadata(row)?
+                {
+                    return Ok(policy::ProbeRequestResult::Queued { job_id });
+                }
             }
             if !metadata_valid
                 && self.fingerprint_dispatch_paused()
@@ -576,6 +581,38 @@ impl ProbeManager {
             }
         }
         true
+    }
+
+    fn try_prefer_queued_auto_fingerprint_metadata(
+        &self,
+        row: &domain::FileCoverage,
+    ) -> Result<Option<String>, store::StoreError> {
+        if self.should_defer_remote_dispatch(&row.file.path) {
+            return Ok(None);
+        }
+        let ledger_id = row.file.file_id.to_string();
+        let Some(active) = self.store.active_probe_unit_for_ledger(&ledger_id)? else {
+            return Ok(None);
+        };
+        let is_queued_auto_fp_meta = active.status == "queued"
+            && active.stage == store::ProbeDispatchStage::Metadata
+            && active.force_fingerprint
+            && !active.overwrite_markers
+            && self
+                .store
+                .get_probe_job(&active.job_id)?
+                .is_some_and(|job| job.kind == "fingerprint_probe");
+        if !is_queued_auto_fp_meta {
+            return Ok(None);
+        }
+        if !self.prefer_playback_metadata(store::ProbeDispatchId {
+            job_id: active.job_id.clone(),
+            ledger_id,
+            stage: active.stage,
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(active.job_id))
     }
 
     fn promote_queued_unit(

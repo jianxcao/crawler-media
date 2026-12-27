@@ -687,6 +687,19 @@ pub(super) fn settle_process_event(
             );
             false
         }
+        ProcessEventOutcome::WaitingForReady => {
+            if let Err(err) = ctx.store.defer_unattempted_delivery(
+                db,
+                &item.event.event_id,
+                plugin_id,
+                claim_nonce,
+                now_ms.saturating_add(1_000),
+                now_ms,
+            ) {
+                tracing::warn!(event_id = %item.event.event_id, plugin_id, error = %err, "defer event failed");
+            }
+            true
+        }
         ProcessEventOutcome::Retry(reason) if item.delivery.attempt_count < MAX_EVENT_ATTEMPTS => {
             schedule_delivery_retry(
                 &ctx.store,

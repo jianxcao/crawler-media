@@ -7,19 +7,26 @@ use super::{Store, StoreError};
 
 pub(crate) mod scope;
 
+/// True when a durable deletion intent owns `path` (matched by exact path or canonical key).
+pub(crate) fn path_has_pending_deletion(
+    conn: &rusqlite::Connection,
+    path: &str,
+) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_file_deletions
+                WHERE path_key=COALESCE((SELECT path_key FROM pending_file_deletions WHERE path=?1),norm_path_key(?1)))",
+        [path],
+        |row| row.get(0),
+    )?)
+}
+
 /// The durable deletion owns this path until it is completed or explicitly
 /// abandoned. Source writers check this in their own write transaction.
 pub(crate) fn ensure_path_not_pending_deletion(
     conn: &rusqlite::Connection,
     path: &str,
 ) -> Result<(), StoreError> {
-    let pending: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pending_file_deletions
-                WHERE path_key=COALESCE((SELECT path_key FROM pending_file_deletions WHERE path=?1),norm_path_key(?1)))",
-        [path],
-        |row| row.get(0),
-    )?;
-    if pending {
+    if path_has_pending_deletion(conn, path)? {
         tracing::warn!(path, "拒绝修改由持久删除意图持有的路径");
         return Err(StoreError::Protected(format!(
             "path {path} has a deletion owner"

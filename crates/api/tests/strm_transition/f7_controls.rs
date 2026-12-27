@@ -898,3 +898,34 @@ fn review_0da_real_reassignment() {
     assert!(target.exists());
     assert!(s.list_pending_strm_fact_rewrites(10).unwrap().is_empty());
 }
+
+#[test]
+fn review_efae_rename_during_fact_rewrite() {
+    let fix = PresenceFixture::new();
+    let (fid, old, target) = committed_for_review(&fix);
+    let s = fix.state.store();
+    let file = s.file_coverage_by_id(fid).unwrap().unwrap().file;
+    let sid = "a227ac29-97e2-4ab1-9855-735b9d587335";
+    insert_movie_subscribe(&s, file.library_id, file.media_id, sid, "active", &old, 88);
+    s.confirm_committed_strm_transition("tx-staged-ctrl", true, false)
+        .unwrap();
+    assert_eq!(s.list_pending_strm_fact_rewrites(10).unwrap().len(), 1);
+    let dest = target.with_file_name("Moved.strm");
+    let result = s.begin_file_rename(fid, &file.version, &target, &dest, 2000);
+    let blocked = matches!(&result, Err(store::StoreError::Protected(_)));
+    if let Ok(request) = result {
+        let _ = s.apply_file_rename(&request, 2001).unwrap();
+    }
+    api::strm_transition::drain_strm_fact_rewrites(&fix.state).unwrap();
+    if blocked {
+        let request = s
+            .begin_file_rename(fid, &file.version, &target, &dest, 2002)
+            .unwrap();
+        let _ = s.apply_file_rename(&request, 2003).unwrap();
+    }
+    let facts = s.load_subscribe_facts(sid.parse().unwrap()).unwrap();
+    let fact = facts.get(None, None).expect("lost movie fact after rename");
+    assert_eq!(fact.path.as_deref(), dest.to_str());
+    assert_eq!(fact.score, 88);
+    assert!(blocked, "rename must wait for the pending STRM rewrite");
+}

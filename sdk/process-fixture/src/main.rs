@@ -35,7 +35,10 @@ async fn main() {
         library_roots_json,
         events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
     };
-    let hub_router = state.hub.router();
+    let hub_router = state
+        .hub
+        .router()
+        .layer(axum::middleware::from_fn(review_barrier));
     let router = Router::new()
         .route("/healthz", get(health))
         .route("/health", get(health))
@@ -118,10 +121,11 @@ async fn bad_redirect(
 }
 
 async fn health(State(state): State<FixtureState>) -> Json<HealthResponse> {
-    Json(HealthResponse::ok(
-        state.version,
-        state.active_jobs.load(Ordering::Relaxed),
-    ))
+    let mut reply = HealthResponse::ok(state.version, state.active_jobs.load(Ordering::Relaxed));
+    if std::path::Path::new("review-starting").exists() {
+        reply.status = crawler_process_plugin_sdk::HealthStatus::Starting;
+    }
+    Json(reply)
 }
 
 async fn receive_event(
@@ -215,4 +219,27 @@ async fn play_stream(headers: HeaderMap) -> Response {
         Body::from(data.to_vec()),
     )
         .into_response()
+}
+
+async fn review_barrier(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use std::path::Path;
+    let route = request.uri().path().to_owned();
+    if route == "/actions/review-hold/ack" {
+        std::fs::write("review-entered", b"1").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !Path::new("review-release").exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    let response = next.run(request).await;
+    if route == "/actions/stream" {
+        std::fs::write("review-stream", b"1").unwrap();
+    }
+    if route == "/actions/pending" && Path::new("review-entered").exists() {
+        std::fs::write("review-polled", b"1").unwrap();
+    }
+    if route == "/actions/review-hold/ack" && response.status().is_success() {
+        std::fs::write("review-acked", b"1").unwrap();
+    }
+    response
 }

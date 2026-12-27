@@ -473,6 +473,15 @@ fn strm_transition_preserves_locked_and_auto_file_markers_and_chapter_tasks() {
 
 #[test]
 fn direct_play_and_live_session_survive_strm_transition_and_close_cleanly() {
+    check_direct_play_stop(false);
+}
+
+#[test]
+fn review_efae_stop_after_strm_without_duration() {
+    check_direct_play_stop(true);
+}
+
+fn check_direct_play_stop(omit_duration: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     let store = Store::open(&data_dir).unwrap();
@@ -583,7 +592,12 @@ fn direct_play_and_live_session_survive_strm_transition_and_close_cleanly() {
 
     let stopped = store::playback::BoundPlaybackEvent {
         event_sequence: Some(2),
-        position_ms: Some(300_000),
+        position_ms: Some(if omit_duration { 5_200_000 } else { 300_000 }),
+        duration_ms: if omit_duration {
+            None
+        } else {
+            playing.duration_ms
+        },
         paused: true,
         event_type: store::playback::PlaybackEventType::Stopped,
         ..playing
@@ -598,6 +612,26 @@ fn direct_play_and_live_session_survive_strm_transition_and_close_cleanly() {
         "session must be closed after Stopped event"
     );
 
+    if omit_duration {
+        let unit = store
+            .unit_state(user_id, media.id, -1, -1)
+            .unwrap()
+            .unwrap();
+        let logs = store
+            .list_logs(10, None, None, None, 1010, Some(user_id))
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(
+            (
+                unit.duration_ms,
+                unit.played,
+                unit.play_count,
+                logs[0].completed
+            ),
+            (Some(5_400_000), true, 1, true)
+        );
+        return;
+    }
     let conn = Connection::open(data_dir.join("library.db")).unwrap();
     let (res_rev, res_src, pos): (i64, String, i64) = conn
         .query_row(
@@ -610,4 +644,94 @@ fn direct_play_and_live_session_survive_strm_transition_and_close_cleanly() {
     assert_eq!(res_rev, res.version.revision);
     assert_eq!(res_src, res.version.source_version);
     assert_eq!(pos, 300_000);
+}
+
+#[test]
+fn review_efae_defer_unattempted_delivery_restores_attempt_budget() {
+    use store::plugin_events::{
+        ClaimDueDeliveriesInput, EmitOutboxEventInput, OutboxDb, SeedSubscriberDeliveriesInput,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("data")).unwrap();
+    store
+        .emit_outbox_event(
+            OutboxDb::App,
+            &EmitOutboxEventInput {
+                event_id: "evt-defer-1".into(),
+                schema_version: 1,
+                event_domain: "test".into(),
+                event_kind: "download.after".into(),
+                entity_type: "download".into(),
+                entity_id: "dl-1".into(),
+                entity_sequence: None,
+                entity_revision: 1,
+                cause_id: "cause-1".into(),
+                subject: "system".into(),
+                site_id: None,
+                subscribe_id: None,
+                library_id: None,
+                handles_json: "[]".into(),
+                payload_json: "{}".into(),
+                occurred_at: 1_000,
+                created_at: 1_000,
+            },
+        )
+        .unwrap();
+    store
+        .seed_event_fanout(
+            OutboxDb::App,
+            &SeedSubscriberDeliveriesInput {
+                event_id: "evt-defer-1".into(),
+                plugin_ids: vec!["proc.demo".into()],
+                next_attempt_at: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    let claimed = store
+        .claim_due_deliveries(
+            OutboxDb::App,
+            &ClaimDueDeliveriesInput {
+                plugin_id: Some("proc.demo".into()),
+                now_ms: 1_000,
+                lease_duration_ms: 5_000,
+                limit: Some(1),
+            },
+        )
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].delivery.attempt_count, 1);
+    let deferred = store
+        .defer_unattempted_delivery(
+            OutboxDb::App,
+            "evt-defer-1",
+            "proc.demo",
+            &claimed[0].claim_nonce,
+            2_000,
+            1_000,
+        )
+        .unwrap();
+    assert!(deferred);
+    // Stale claim_nonce must not mutate again.
+    let stale = store
+        .defer_unattempted_delivery(
+            OutboxDb::App,
+            "evt-defer-1",
+            "proc.demo",
+            &claimed[0].claim_nonce,
+            3_000,
+            2_000,
+        )
+        .unwrap();
+    assert!(!stale);
+    let delivery = store
+        .get_delivery_receipt(OutboxDb::App, "evt-defer-1", "proc.demo")
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery.attempt_count, 0);
+    assert_eq!(delivery.next_attempt_at, 2_000);
+    assert_eq!(
+        delivery.status,
+        store::plugin_events::OutboxDeliveryStatus::Pending
+    );
 }

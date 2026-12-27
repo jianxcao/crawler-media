@@ -8,7 +8,9 @@ use crate::management::ApiState;
 use crate::scrape_store::ScrapeStoreExt;
 
 mod policy;
+mod series;
 pub(crate) use policy::allowed_fanart_url;
+pub(crate) use series::refresh_show_poster;
 
 pub trait PosterFetch: Send + Sync {
     fn get(&self, url: &str) -> Result<Vec<u8>, String>;
@@ -507,6 +509,14 @@ fn poster_url_at_size(url: &str, size: &str) -> String {
 /// reference. The version check keeps a late worker from attaching artwork to a file
 /// that was replaced while the download ran.
 pub(crate) fn record_discovered_artwork(state: &ApiState, video: &Path) {
+    record_discovered_artwork_with_poster(state, video, None);
+}
+
+pub(super) fn record_discovered_artwork_with_poster(
+    state: &ApiState,
+    video: &Path,
+    poster_override: Option<&Path>,
+) {
     let captured =
         crate::http::store_wait::with_store_read(state, &[store::Db::Library], |store| {
             store.file_version_for_path(&video.to_string_lossy())
@@ -526,6 +536,10 @@ pub(crate) fn record_discovered_artwork(state: &ApiState, video: &Path) {
     let discovered = store::files::DiscoveredArtwork::discover_with(video, |path| {
         state.file_stats.is_file(path)
     });
+    let poster = match poster_override {
+        Some(path) if state.file_stats.is_file(path) => Some(path),
+        _ => discovered.poster.as_deref(),
+    };
     let result = crate::http::store_wait::with_foreground_store(state, |store| {
         state
             .require_writable()
@@ -537,7 +551,7 @@ pub(crate) fn record_discovered_artwork(state: &ApiState, video: &Path) {
             file_id,
             &version,
             &store::library_write::FileArtwork {
-                poster: discovered.poster.as_deref(),
+                poster,
                 backdrop: discovered.backdrop.as_deref(),
                 still: discovered.still.as_deref(),
             },

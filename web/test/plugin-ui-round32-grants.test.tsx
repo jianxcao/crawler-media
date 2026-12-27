@@ -29,6 +29,7 @@ function installationPrep(): InstallationPreparationView {
   return {
     preparation_id: "prep-1", plugin_id: "cm.checkin", version: "2.0.0", package_hash: "b".repeat(64),
     base_revision: 0,
+    runtime: "wasm", process_preview: null,
     required_capabilities: [], grant_diff: { required: [], added: [], kept: [], removed: [] },
     config_schema: {}, config_schema_revision: "s1", state_schema: 1,
     impact: { summary: "安装", requires_reauth: false, requires_drain: false, resets_state: false },
@@ -241,6 +242,14 @@ function consentServer(t: TestContext, updating = true) {
       const grant_diff = { required: entry.capabilities, kept, added, removed: [] };
       const prep = upgrade ? upgradePreparation({
         state_policy: payload.state_policy, grant_diff, base_revision: installed.revision,
+        state_diff: {
+          old_state_schema: 1, new_state_schema: reset ? 2 : 1, schema_changed: reset,
+          preserve_allowed: !reset,
+          reset_preview: reset ? {
+            kv_entries: 1, blob_entries: 0, kv_bytes: 16, blob_bytes: 0,
+            state_revision: 1, removes_private_data: false,
+          } : null,
+        },
         impact: { summary: "升级", requires_reauth: reset, requires_drain: installed.enabled, resets_state: reset },
       }) : { ...installationPrep(), grant_diff, required_capabilities: entry.capabilities };
       server.serial++;

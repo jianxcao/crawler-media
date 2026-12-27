@@ -79,6 +79,19 @@ pub(crate) fn plan_paths_with_intake_pins(
             tracing::debug!(path = %file.path.display(), "跳过正在整理中的扫描路径");
             continue;
         }
+        if store
+            .file_deletion_pending(&file.path.to_string_lossy())
+            .map_err(|e| e.to_string())?
+        {
+            if intake_pin.is_some() {
+                return Err(format!(
+                    "Watch intake 目标路径正由持久删除意图持有: {}",
+                    file.path.display()
+                ));
+            }
+            tracing::debug!(path = %file.path.display(), "跳过待删除中的扫描路径");
+            continue;
+        }
         if let Some(pin) = &intake_pin
             && let IntakeLedgerBinding::Pending(proof) = &pin.proof
         {
@@ -136,6 +149,13 @@ pub(crate) fn plan_video_paths(
             .map_err(|e| e.to_string())?
         {
             tracing::debug!(path = %path.display(), "跳过正在整理中的扫描视频路径");
+            continue;
+        }
+        if store
+            .file_deletion_pending(&path.to_string_lossy())
+            .map_err(|e| e.to_string())?
+        {
+            tracing::debug!(path = %path.display(), "跳过待删除中的扫描视频路径");
             continue;
         }
         if plan.reuse(store, &path, false, None)? {
@@ -407,13 +427,14 @@ impl ObservedScanFiles {
                 .map(|r| ((r.library_id, r.id), r.path))
                 .collect()
         };
+        let mut published_ids = std::collections::HashSet::with_capacity(self.rows.len());
         for ((batch, contexts), watch_proofs) in self
             .rows
             .chunks(store::MAX_SCAN_BATCH)
             .zip(self.contexts.chunks(store::MAX_SCAN_BATCH))
             .zip(self.watch_proofs.chunks(store::MAX_SCAN_BATCH))
         {
-            let outbox_events: Vec<store::plugin_events::EmitOutboxEventInput> = batch
+            let outbox_events: Vec<(LedgerId, store::plugin_events::EmitOutboxEventInput)> = batch
                 .iter()
                 .zip(contexts.iter())
                 .filter_map(|(row, ctx)| {
@@ -458,9 +479,10 @@ impl ObservedScanFiles {
                         format!("transfer:watch:{}", row.file_id),
                         now_ms,
                     )
+                    .map(|ev| (row.file_id, ev))
                 })
                 .collect();
-            if watch_proofs.iter().any(Option::is_some) {
+            let batch_published = if watch_proofs.iter().any(Option::is_some) {
                 store.publish_watch_intake_files(
                     batch,
                     contexts,
@@ -477,8 +499,14 @@ impl ObservedScanFiles {
                 )
             }
             .map_err(|e| e.to_string())?;
+            published_ids.extend(batch_published);
         }
-        inserted.extend(self.rows.into_iter().map(|row| PathBuf::from(row.path)));
+        inserted.extend(
+            self.rows
+                .into_iter()
+                .filter(|row| published_ids.contains(&row.file_id))
+                .map(|row| PathBuf::from(row.path)),
+        );
         Ok(inserted)
     }
 }

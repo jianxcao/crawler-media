@@ -5,6 +5,10 @@ use std::time::Instant;
 
 use domain::{Coverage, Media, MediaId, MediaKind, Subscribe, User, redact_notification_text};
 
+use super::buttons::{
+    EXPIRED_BUTTON_REPLY, ParsedCallback, action_download_callback, action_subscribe_callback,
+    download_callback, mint_token, parse_callback, select_callback,
+};
 use super::{
     ChatSession, InteractiveDeps, InteractiveReply, MAX_CATALOG_CANDIDATES, MAX_TORRENT_CANDIDATES,
 };
@@ -34,22 +38,34 @@ async fn handle_callback(
     data: &str,
     session: &mut ChatSession,
 ) -> InteractiveReply {
-    if let Some(raw_idx) = data.strip_prefix("sel:") {
-        return match raw_idx.parse::<usize>() {
-            Ok(idx) => select_candidate(idx, session),
-            Err(_) => InteractiveReply::text("无效的候选编号。"),
-        };
-    }
-    if let Some(raw_idx) = data.strip_prefix("dl:") {
-        return match raw_idx.parse::<usize>() {
-            Ok(idx) => submit_torrent(deps, user, idx, session).await,
-            Err(_) => InteractiveReply::text("无效的种子编号。"),
-        };
-    }
-    match data {
-        "act:sub" => create_subscribe_for_selected(deps, user, None, session).await,
-        "act:dl" => search_torrents_for_selected(deps, session).await,
-        _ => InteractiveReply::text("未知按钮操作，发送 /help 查看可用指令。"),
+    let Some(parsed) = parse_callback(data) else {
+        return InteractiveReply::text(EXPIRED_BUTTON_REPLY);
+    };
+    match parsed {
+        ParsedCallback::Select { token, index } => {
+            if session.catalog_token.as_deref() != Some(token) {
+                return InteractiveReply::text(EXPIRED_BUTTON_REPLY);
+            }
+            select_candidate(index, session)
+        }
+        ParsedCallback::ActionSubscribe { token } => {
+            if session.selection_token.as_deref() != Some(token) {
+                return InteractiveReply::text(EXPIRED_BUTTON_REPLY);
+            }
+            create_subscribe_for_selected(deps, user, None, session).await
+        }
+        ParsedCallback::ActionDownload { token } => {
+            if session.selection_token.as_deref() != Some(token) {
+                return InteractiveReply::text(EXPIRED_BUTTON_REPLY);
+            }
+            search_torrents_for_selected(deps, session).await
+        }
+        ParsedCallback::Download { token, index } => {
+            if session.torrent_token.as_deref() != Some(token) {
+                return InteractiveReply::text(EXPIRED_BUTTON_REPLY);
+            }
+            submit_torrent(deps, user, index, session).await
+        }
     }
 }
 
@@ -84,9 +100,10 @@ async fn handle_text(
         _ => {}
     }
 
-    if let Some(idx) = parse_selection_index(text)
-        && !session.catalog_candidates.is_empty()
-    {
+    if let Some(idx) = parse_selection_index(text) {
+        if session.catalog_candidates.is_empty() {
+            return InteractiveReply::text("当前没有可选的影片候选，请先搜索影片。");
+        }
         return select_candidate(idx, session);
     }
 
@@ -258,9 +275,12 @@ async fn search_catalog(
         }
     };
     if candidates.is_empty() {
+        session.clear_all_results();
+        session.touch(Instant::now());
         return InteractiveReply::text(format!("未找到与「{query}」相关的影片。"));
     }
 
+    let catalog_token = mint_token();
     let mut lines = vec![format!(
         "搜索「{query}」结果（回复序号 1~{} 选择）：",
         candidates.len()
@@ -281,7 +301,7 @@ async fn search_catalog(
         ));
         row.push(OutboundButton {
             label: format!("{idx}. {}", truncate_label(&item.media.title, 10)),
-            callback_data: format!("sel:{idx}"),
+            callback_data: select_callback(&catalog_token, idx),
         });
         if row.len() == 2 {
             buttons.push(std::mem::take(&mut row));
@@ -291,9 +311,9 @@ async fn search_catalog(
         buttons.push(row);
     }
 
+    session.catalog_token = Some(catalog_token);
     session.catalog_candidates = candidates;
-    session.selected = None;
-    session.torrent_candidates.clear();
+    session.clear_downstream_selection();
     session.touch(Instant::now());
 
     InteractiveReply::text(lines.join("\n")).with_buttons(buttons)
@@ -323,18 +343,21 @@ fn select_candidate(idx: usize, session: &mut ChatSession) -> InteractiveReply {
         MediaKind::Tv => "\n回复 s（或 s <季号>）添加订阅，回复 d 搜索种子。",
         MediaKind::Movie | MediaKind::Video => "\n回复 s 添加订阅，回复 d 搜索种子。",
     };
+    let selection_token = mint_token();
+    session.selection_token = Some(selection_token.clone());
     session.selected = Some(candidate.clone());
+    session.torrent_token = None;
     session.torrent_candidates.clear();
     session.touch(Instant::now());
 
     let buttons = vec![vec![
         OutboundButton {
             label: "添加订阅".to_string(),
-            callback_data: "act:sub".to_string(),
+            callback_data: action_subscribe_callback(&selection_token),
         },
         OutboundButton {
             label: "搜索种子".to_string(),
-            callback_data: "act:dl".to_string(),
+            callback_data: action_download_callback(&selection_token),
         },
     ]];
     InteractiveReply::text(format!(
@@ -408,9 +431,13 @@ async fn search_torrents_for_selected(
         }
     };
     if results.is_empty() {
+        session.torrent_token = None;
+        session.torrent_candidates.clear();
+        session.touch(Instant::now());
         return InteractiveReply::text(format!("未找到「{query}」的可用种子。"));
     }
 
+    let torrent_token = mint_token();
     let mut lines = vec![format!(
         "「{query}」种子结果（回复 d1~d{} 下载）：",
         results.len()
@@ -433,10 +460,11 @@ async fn search_torrents_for_selected(
         ));
         buttons.push(vec![OutboundButton {
             label: format!("下载 d{idx}（{} / {size}）", cand.site_name),
-            callback_data: format!("dl:{idx}"),
+            callback_data: download_callback(&torrent_token, idx),
         }]);
     }
 
+    session.torrent_token = Some(torrent_token);
     session.torrent_candidates = results;
     session.touch(Instant::now());
     InteractiveReply::text(lines.join("\n")).with_buttons(buttons)

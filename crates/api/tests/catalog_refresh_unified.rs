@@ -1113,3 +1113,158 @@ async fn transfer_refreshes_intake_metadata_even_with_default_transfer_scrape_fa
     );
     assert!(ep_xml.contains("Ep1 v1"), "episode.nfo: {ep_xml}");
 }
+
+#[tokio::test]
+async fn review_efae_tv_keep_season_art() {
+    check_tv_refresh(true).await;
+}
+
+#[tokio::test]
+async fn review_efae_tv_adopt_without_nfo() {
+    check_tv_refresh(false).await;
+}
+
+async fn check_tv_refresh(mirror_nfo: bool) {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let mock = MockTmdb::new(1, "Returning Series");
+    let poster = Arc::new(Mutex::new(Ok(b"img-v1".to_vec())));
+    let state = make_state(tmp.path(), mock.clone(), poster.clone());
+    let app = router(state.clone());
+    let tv_dir = tmp.path().join("tv");
+    std::fs::create_dir_all(&tv_dir).unwrap();
+    let tv_show = make_media(MediaKind::Tv, "Show 200 v1", "200");
+    let ep1_path = tv_dir.join("Show/Season 1/Show - S01E01.mkv");
+    let store = state.store();
+    let lib: LibraryId = store
+        .create_library(
+            MediaKind::Tv,
+            "TV",
+            &[tv_dir.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap()
+        .id
+        .parse()
+        .unwrap();
+    store.insert_media(&tv_show).unwrap();
+    publish_file(
+        &store,
+        &lib,
+        &tv_show,
+        &ep1_path,
+        UnitKey::new(1, 1),
+        api::job_loop::unix_now() - DAY_SECS,
+    );
+    let (status, _) = json_body(
+        app.clone()
+            .oneshot(req(
+                "PUT",
+                "/api/v1/settings/scrape",
+                json!({"setting": {"mirror_nfo": mirror_nfo, "mirror_images": true}}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    run_global_catalog_refresh_job(&app).await;
+    let season = ep1_path.parent().unwrap().join("poster.jpg");
+    std::fs::write(&season, b"season-art").unwrap();
+    *mock.version.lock() = 2;
+    *poster.lock() = Ok(b"img-v2".to_vec());
+    run_global_catalog_refresh_job(&app).await;
+    if mirror_nfo {
+        assert_eq!(std::fs::read(&season).unwrap(), b"season-art");
+        assert_eq!(
+            std::fs::read(tv_dir.join("Show/poster.jpg")).unwrap(),
+            b"img-v2"
+        );
+    } else {
+        assert!(!ep1_path.with_extension("nfo").exists());
+        let eps = store
+            .adopted_episode_metadata(tv_show.id, 1, None, "zh-CN")
+            .unwrap();
+        assert_eq!(
+            eps.iter()
+                .find(|e| e.episode == 1)
+                .and_then(|e| e.title.as_deref()),
+            Some("Ep1 v2")
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_efae_tv_locked_show_poster_and_fetch_failure_preserve_file() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let mock = MockTmdb::new(1, "Returning Series");
+    let poster = Arc::new(Mutex::new(Ok(b"img-v1".to_vec())));
+    let state = make_state(tmp.path(), mock.clone(), poster.clone());
+    let app = router(state.clone());
+    let tv_dir = tmp.path().join("tv");
+    std::fs::create_dir_all(&tv_dir).unwrap();
+    let tv_show = make_media(MediaKind::Tv, "Show 201 v1", "201");
+    let ep1_path = tv_dir.join("Show201/Season 1/Show201 - S01E01.mkv");
+    let show_poster = tv_dir.join("Show201/poster.jpg");
+    let store = state.store();
+    let lib: LibraryId = store
+        .create_library(
+            MediaKind::Tv,
+            "TV",
+            &[tv_dir.to_str().unwrap()],
+            "everyone",
+            true,
+            &[],
+        )
+        .unwrap()
+        .id
+        .parse()
+        .unwrap();
+    store.insert_media(&tv_show).unwrap();
+    publish_file(
+        &store,
+        &lib,
+        &tv_show,
+        &ep1_path,
+        UnitKey::new(1, 1),
+        api::job_loop::unix_now() - DAY_SECS,
+    );
+    let _ = json_body(
+        app.clone()
+            .oneshot(req(
+                "PUT",
+                "/api/v1/settings/scrape",
+                json!({"setting": {"mirror_nfo": true, "mirror_images": true}}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    run_global_catalog_refresh_job(&app).await;
+    assert_eq!(std::fs::read(&show_poster).unwrap(), b"img-v1");
+
+    // Lock poster: refresh must preserve existing show-root poster.
+    store
+        .put_setting(
+            &format!("artwork.{}", tv_show.id),
+            &json!({"poster_locked": true}).to_string(),
+        )
+        .unwrap();
+    *mock.version.lock() = 2;
+    *poster.lock() = Ok(b"img-v2".to_vec());
+    run_global_catalog_refresh_job(&app).await;
+    assert_eq!(std::fs::read(&show_poster).unwrap(), b"img-v1");
+
+    // Unlock and fail fetch: existing show-root poster must remain intact.
+    store
+        .put_setting(
+            &format!("artwork.{}", tv_show.id),
+            &json!({"poster_locked": false}).to_string(),
+        )
+        .unwrap();
+    *mock.version.lock() = 3;
+    *poster.lock() = Err("boom".into());
+    run_global_catalog_refresh_job(&app).await;
+    assert_eq!(std::fs::read(&show_poster).unwrap(), b"img-v1");
+}

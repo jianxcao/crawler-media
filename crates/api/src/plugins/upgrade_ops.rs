@@ -581,6 +581,8 @@ fn build_upgrade_prep_view(
         version: ver_str.clone(),
         package_hash: pkg_hash.clone(),
         base_revision: input.expected_revision,
+        runtime: validated.manifest.runtime,
+        process_preview: super::process::preview::build_process_preview(&validated.manifest),
         state_policy: input.state_policy.clone(),
         target_config_digest: analysis.target_config_digest.clone(),
         http_destinations: validated.manifest.http.clone(),

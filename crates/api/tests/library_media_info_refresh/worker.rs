@@ -768,3 +768,75 @@ fn playback_info_returns_promptly_when_probe_fails() {
 mod intro_backoff;
 #[path = "worker/playback_deadline.rs"]
 mod playback_deadline;
+
+#[test]
+fn review_efae_playback_before_auto_fingerprint_metadata() {
+    let mut fixture = Fixture::new();
+    let ordinary = fixture.file(1);
+    let preferred = fixture.file(2);
+    bind_test_device(&fixture);
+    let observed = Arc::new(ProbeStartOrder(Mutex::new(Vec::new())));
+    fixture.state = fixture
+        .state
+        .with_probe_engines(
+            Arc::new(marker::ChromaprintEngine),
+            Arc::new(NoCapture),
+            observed.clone(),
+        )
+        .unwrap();
+    let store = fixture.state.store();
+    store
+        .set_library_intro_settings(&fixture.library, true, true)
+        .unwrap();
+    let row = store
+        .file_coverage_by_id(ordinary.file_id)
+        .unwrap()
+        .unwrap();
+    fixture
+        .state
+        .probe
+        .request_probe(&row, api::probe_manager::policy::ProbeRequestOrigin::Detail)
+        .unwrap();
+    let pref = store
+        .file_coverage_by_id(preferred.file_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fixture
+            .state
+            .probe
+            .enqueue_auto_fingerprint_for_file(&pref)
+            .unwrap(),
+        api::probe_manager::AutoFingerprintAdmission::Queued
+    );
+    let unit = store
+        .active_probe_unit_for_ledger(&preferred.file_id.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(unit.stage, store::ProbeDispatchStage::Metadata);
+    assert_eq!(
+        store.get_probe_job(&unit.job_id).unwrap().unwrap().kind,
+        "fingerprint_probe"
+    );
+    let app = router(fixture.state.clone());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let response = app
+            .oneshot(jellyfin_playback(&fixture, 2, false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(fixture.state.probe.try_start_workers());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while observed.0.lock().len() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        fixture.state.probe.shutdown_workers().await.unwrap();
+        assert_eq!(
+            observed.0.lock().as_slice(),
+            &["Episode.2.mkv", "Episode.1.mkv"]
+        );
+    });
+}

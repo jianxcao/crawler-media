@@ -389,6 +389,9 @@ pub struct InstallationPreparationView {
     pub version: String,
     pub package_hash: String,
     pub base_revision: i64,
+    pub runtime: plugin_package::PluginRuntime,
+    #[serde(default)]
+    pub process_preview: Option<super::process::preview::ProcessPreviewView>,
     pub required_capabilities: Vec<String>,
     #[serde(default)]
     pub http_destinations: Vec<plugin_package::HttpDestinationManifest>,
@@ -483,6 +486,9 @@ pub struct UpgradePreparationView {
     pub version: String,
     pub package_hash: String,
     pub base_revision: i64,
+    pub runtime: plugin_package::PluginRuntime,
+    #[serde(default)]
+    pub process_preview: Option<super::process::preview::ProcessPreviewView>,
     pub state_policy: String,
     #[serde(default)]
     pub target_config_digest: String,

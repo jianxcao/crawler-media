@@ -117,11 +117,20 @@ function PackageDetails({ prep, source, useDefaults }: ReviewProps) {
             {useDefaults ? "将使用新版默认配置覆盖原配置" : "保留已保存的配置"}
           </p>
           {upgrade.state_policy === "reset" ? (
-            <p className="text-amber-200">
-              将重置插件私有状态
-              {upgrade.state_diff.reset_preview &&
-                `，清空 KV ${upgrade.state_diff.reset_preview.kv_entries} 项 / Blob ${upgrade.state_diff.reset_preview.blob_entries} 项`}
-            </p>
+            upgrade.state_diff.reset_preview && typeof upgrade.state_diff.reset_preview.removes_private_data === "boolean" ? (
+              <div className="space-y-1">
+                <p className="text-amber-200">
+                  {`将重置插件私有状态，清空 KV ${upgrade.state_diff.reset_preview.kv_entries} 项 / Blob ${upgrade.state_diff.reset_preview.blob_entries} 项`}
+                </p>
+                {upgrade.state_diff.reset_preview.removes_private_data && (
+                  <p role="alert" className="text-amber-200">
+                    注意：完整重置将删除整个进程插件私有目录（含私有状态与本地数据文件）。
+                  </p>
+                )}
+              </div>
+            ) : (
+              <p role="alert" className="text-amber-200">状态重置预检信息不完整，请重新预检。</p>
+            )
           ) : <p>保留插件私有状态</p>}
         </div>
       )}
@@ -153,15 +162,13 @@ function ReviewForm(props: ReviewProps & { rows: ReturnType<typeof grantCandidat
   const [reauthPassword, setPassword] = useState("");
   const selected = new Set(rows.filter((row) => keys.has(row.key)).map((row) => row.grant.capability));
   const missing = prep.grant_diff.required.filter((cap) => !selected.has(cap));
-  const blocked = busy || missing.length > 0 || (prep.impact.requires_reauth && !reauthPassword);
+  const resetPreviewInvalid = upgrade && prep.state_policy === "reset" && (
+    !prep.state_diff.reset_preview || typeof prep.state_diff.reset_preview.removes_private_data !== "boolean"
+  );
+  const blocked = busy || missing.length > 0 || resetPreviewInvalid || (prep.impact.requires_reauth && !reauthPassword);
   const action = upgrade ? (props.local ? "升级" : "更新") : "安装";
-  const highRiskProcessCaps = new Set([
-    "endpoints:public",
-    "endpoints:external-redirect",
-    "command:library.replace-with-strm",
-    "library:read",
-  ]);
-  const hasHighRiskProcessCap = rows.some((r) => highRiskProcessCaps.has(r.grant.capability));
+  const isProcess = prep.runtime === "process";
+  const procPreview = isProcess ? prep.process_preview : null;
 
   return (
     <form className="space-y-4" onSubmit={(e) => {
@@ -169,9 +176,28 @@ function ReviewForm(props: ReviewProps & { rows: ReturnType<typeof grantCandidat
       if (!blocked) onConfirm(keys, reauthPassword);
     }}>
       <PackageDetails {...props} />
-      {hasHighRiskProcessCap && (
-        <div role="note" className="rounded-xl border border-amber-400/35 bg-amber-400/10 p-3 text-caption text-amber-100">
-          该插件申请了公开路由、外部 302 跳转、媒体库只读或原地转 STRM 等高权限能力；如为独立进程插件，安装后还需在详情页单独授予进程执行信任才会启动。
+      {isProcess && (
+        <div role="note" className="space-y-1.5 rounded-xl border border-amber-400/35 bg-amber-400/10 p-3 text-caption text-amber-100">
+          <p>该插件为独立进程插件，安装或升级后不会自动启用，需在详情页核对包与二进制摘要并单独授予进程执行信任才会启动。</p>
+          {procPreview && (
+            <div className="space-y-1 font-mono text-[var(--text-muted)]">
+              <p>平台：{procPreview.platform}</p>
+              <p>二进制 SHA-256：{procPreview.binary_sha256}</p>
+              {procPreview.writable_dir_slots.length > 0 && (
+                <p>可写目录槽位：{procPreview.writable_dir_slots.join(", ")}</p>
+              )}
+              {procPreview.public_routes.length > 0 && (
+                <ul className="space-y-0.5">
+                  {procPreview.public_routes.map((route) => (
+                    <li key={`${route.method}:${route.path}`}>
+                      公开路由：{route.method} {route.path}
+                      {route.allow_external_redirect ? "（允许外部 302 跳转）" : ""}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </div>
       )}
       <fieldset disabled={busy} className="min-w-0 space-y-2 text-caption">
@@ -198,7 +224,11 @@ function ReviewForm(props: ReviewProps & { rows: ReturnType<typeof grantCandidat
         )}
         <p className="text-[var(--text-muted)]">此操作不授予前端信任。如需运行插件界面，请在详情页单独核对包摘要并验证密码。</p>
         {upgrade ? (
-          <p>{prep.impact.requires_drain ? "升级后重新启用插件，仅恢复先前已启用的任务。" : "升级后插件保持停用。"}</p>
+          <p>
+            {isProcess
+              ? "进程插件升级后保持停用，须重新授予进程执行信任后手动启动。"
+              : prep.impact.requires_drain ? "升级后重新启用插件，仅恢复先前已启用的任务。" : "升级后插件保持停用。"}
+          </p>
         ) : (
           <p>安装后插件保持停用。请先配置，再在插件列表或详情页启动。</p>
         )}
@@ -214,7 +244,7 @@ function ReviewForm(props: ReviewProps & { rows: ReturnType<typeof grantCandidat
       {error && <p role="alert" className="text-caption text-[var(--danger)]">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" disabled={busy} onClick={onCancel} className="btn-glass px-4 py-2 text-sub">
-          {props.local ? "返回" : "取消"}
+          {resetPreviewInvalid ? "重新预检" : props.local ? "返回" : "取消"}
         </button>
         <button type="submit" disabled={blocked} className="btn-accent rounded-full px-4 py-2 text-sub font-semibold disabled:opacity-50">
           {busy ? "执行中…" : "确认" + action}

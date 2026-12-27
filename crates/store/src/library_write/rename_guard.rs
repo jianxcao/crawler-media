@@ -29,7 +29,8 @@ pub(crate) fn ensure_no_pending_strm_transition(
     file_id: &str,
 ) -> Result<(), StoreError> {
     let pending: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pending_strm_transitions WHERE file_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM pending_strm_transitions WHERE file_id = ?1)
+             OR EXISTS(SELECT 1 FROM pending_strm_fact_rewrites WHERE file_id = ?1)",
         [file_id],
         |row| row.get(0),
     )?;

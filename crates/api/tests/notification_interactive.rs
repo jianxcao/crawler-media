@@ -654,15 +654,35 @@ async fn interactive_search_creates_subscribe_and_submits_torrent_download() {
         .unwrap();
     assert!(search.text.contains("1.") && search.text.contains("三体"));
     let btns: Vec<&OutboundButton> = search.buttons.iter().flatten().collect();
-    assert!(btns.iter().any(|b| b.callback_data == "sel:1"));
+    let sel1_cb = btns
+        .iter()
+        .find(|b| b.label.starts_with("1."))
+        .expect("missing button 1")
+        .callback_data
+        .clone();
+    let sel2_cb = btns
+        .iter()
+        .find(|b| b.label.starts_with("2."))
+        .expect("missing button 2")
+        .callback_data
+        .clone();
+    assert!(sel1_cb.starts_with("sel:") && sel1_cb.ends_with(":1") && sel1_cb.len() <= 64);
 
     let sel = router
         .handle_inbound(inbound(ch, "s2", "tg-admin", "1"))
         .await
         .unwrap();
     let sel_btns: Vec<&OutboundButton> = sel.buttons.iter().flatten().collect();
-    assert!(sel_btns.iter().any(|b| b.callback_data == "act:sub"));
-    assert!(sel_btns.iter().any(|b| b.callback_data == "act:dl"));
+    assert!(
+        sel_btns
+            .iter()
+            .any(|b| b.callback_data.starts_with("act:") && b.callback_data.ends_with(":sub"))
+    );
+    assert!(
+        sel_btns
+            .iter()
+            .any(|b| b.callback_data.starts_with("act:") && b.callback_data.ends_with(":dl"))
+    );
 
     let sub = router
         .handle_inbound(inbound(ch, "s3", "tg-admin", "s"))
@@ -678,7 +698,11 @@ async fn interactive_search_creates_subscribe_and_submits_torrent_download() {
         .unwrap();
     assert!(dl_list.text.contains("MTeam") && dl_list.text.contains("Free"));
     let dl_btns: Vec<&OutboundButton> = dl_list.buttons.iter().flatten().collect();
-    assert!(dl_btns.iter().any(|b| b.callback_data == "dl:1"));
+    assert!(
+        dl_btns
+            .iter()
+            .any(|b| b.callback_data.starts_with("dl:") && b.callback_data.ends_with(":1"))
+    );
 
     let dl_done = router
         .handle_inbound(inbound(ch, "s5", "tg-admin", "d1"))
@@ -687,12 +711,19 @@ async fn interactive_search_creates_subscribe_and_submits_torrent_download() {
     assert!(dl_done.text.contains("Three.Body.S01.2160p"));
     assert_eq!(td.downloader.submitted.lock().len(), 1);
 
-    // Callback button flow: sel:2 -> s 2 -> act:dl -> dl:2
-    let cb_sel = router
-        .handle_inbound(callback_msg(ch, "10", "tg-admin", "sel:2"))
-        .await
-        .unwrap();
+    // Callback button flow using fresh stage-scoped tokens: sel:2 -> s 2 -> act:dl -> dl:2
+    let mut sel2_msg = callback_msg(ch, "10", "tg-admin", &sel2_cb);
+    sel2_msg.thread_id = Some("thread-1".to_string());
+    let cb_sel = router.handle_inbound(sel2_msg).await.unwrap();
     assert!(cb_sel.text.contains("三体（美国版）"));
+    let cb_act_dl = cb_sel
+        .buttons
+        .iter()
+        .flatten()
+        .find(|b| b.callback_data.ends_with(":dl"))
+        .expect("missing act:dl button")
+        .callback_data
+        .clone();
     let cb_s2 = router
         .handle_inbound(inbound(ch, "s6", "tg-admin", "s 2"))
         .await
@@ -705,15 +736,21 @@ async fn interactive_search_creates_subscribe_and_submits_torrent_download() {
             .iter()
             .any(|s| matches!(s.coverage, Coverage::Tv { season: 2, .. }))
     );
-    let cb_torrents = router
-        .handle_inbound(callback_msg(ch, "11", "tg-admin", "act:dl"))
-        .await
-        .unwrap();
+    let mut act_dl_msg = callback_msg(ch, "11", "tg-admin", &cb_act_dl);
+    act_dl_msg.thread_id = Some("thread-1".to_string());
+    let cb_torrents = router.handle_inbound(act_dl_msg).await.unwrap();
     assert!(cb_torrents.text.contains("CHDBits"));
-    let cb_dl = router
-        .handle_inbound(callback_msg(ch, "12", "tg-admin", "dl:2"))
-        .await
-        .unwrap();
+    let cb_dl2 = cb_torrents
+        .buttons
+        .iter()
+        .flatten()
+        .find(|b| b.callback_data.ends_with(":2"))
+        .expect("missing dl:2 button")
+        .callback_data
+        .clone();
+    let mut dl2_msg = callback_msg(ch, "12", "tg-admin", &cb_dl2);
+    dl2_msg.thread_id = Some("thread-1".to_string());
+    let cb_dl = router.handle_inbound(dl2_msg).await.unwrap();
     assert!(cb_dl.text.contains("1080p"));
     assert_eq!(td.downloader.submitted.lock().len(), 2);
 }
@@ -829,4 +866,252 @@ async fn interactive_commands_list_subs_jobs_and_trigger_checkin_with_dedupe() {
     assert_eq!(driver.recorded().len(), before);
 
     hub.shutdown().await;
+}
+
+fn review_chat() -> (
+    tempfile::TempDir,
+    Arc<api::Store>,
+    domain::NotificationChannelId,
+    fakes::TestDeps,
+) {
+    let (_tmp, store, admin_id, _member_id, filter_id) = setup_store_and_users();
+    let ch = create_channel(
+        &store,
+        "telegram",
+        "TG",
+        CategorySubscription::default_subscription(),
+        false,
+        json!({}),
+    );
+    store
+        .upsert_notification_binding(&UpsertNotificationBinding {
+            channel_id: ch,
+            user_id: admin_id,
+            platform_user_id: "tg-admin".to_string(),
+            platform_chat_id: "chat-tg-admin".to_string(),
+            platform_thread_id: None,
+            display_name: Some("Admin".to_string()),
+            receive_notifications: true,
+            allow_interaction: true,
+        })
+        .unwrap();
+
+    let td = make_deps(store.clone(), Arc::new(PairingManager::new()), filter_id);
+    (_tmp, store, ch, td)
+}
+
+#[tokio::test]
+async fn review_efae_old_subscription_button() {
+    let (_tmp, store, ch, td) = review_chat();
+    let router = InteractiveRouter::new(td.deps);
+    router
+        .handle_inbound(inbound(ch, "s1", "tg-admin", "三体"))
+        .await
+        .unwrap();
+    let one = router
+        .handle_inbound(inbound(ch, "s2", "tg-admin", "1"))
+        .await
+        .unwrap();
+    let old = one
+        .buttons
+        .iter()
+        .flatten()
+        .find(|b| b.label == "添加订阅")
+        .unwrap();
+    let two = router
+        .handle_inbound(inbound(ch, "s3", "tg-admin", "2"))
+        .await
+        .unwrap();
+    assert!(two.text.contains("美国版"));
+    let mut msg = callback_msg(ch, "10", "tg-admin", &old.callback_data);
+    msg.thread_id = Some("thread-1".into());
+    let reply = router.handle_inbound(msg).await.unwrap();
+    assert!(
+        store.list_all_subscribes().unwrap().is_empty(),
+        "{}",
+        reply.text
+    );
+    assert!(reply.text.contains("过期"));
+}
+
+#[tokio::test]
+async fn review_efae_same_message_id_in_two_chats() {
+    let (_tmp, _store, ch, td) = review_chat();
+    let router = InteractiveRouter::new(td.deps);
+    let a = inbound(ch, "41", "tg-admin", "/help");
+    let mut b = a.clone();
+    b.chat_id = "other-chat".into();
+    let mut control = b.clone();
+    control.message_id = "40".into();
+    let expected = router.handle_inbound(control).await.unwrap();
+    assert!(!expected.text.contains("未授权"));
+    assert!(router.handle_inbound(a.clone()).await.is_some());
+    assert_eq!(
+        router
+            .handle_inbound(b)
+            .await
+            .expect("second chat was suppressed"),
+        expected
+    );
+    assert!(router.handle_inbound(a).await.is_none());
+}
+
+#[tokio::test]
+async fn review_efae_text_selection_is_thread_local() {
+    let (_tmp, _store, ch, td) = review_chat();
+    let router = InteractiveRouter::new(td.deps);
+    let results = router
+        .handle_inbound(inbound(ch, "a1", "tg-admin", "三体"))
+        .await
+        .unwrap();
+    assert!(results.text.contains("三体"));
+    let mut other = inbound(ch, "a2", "tg-admin", "2");
+    other.thread_id = Some("thread-2".into());
+    let response = router.handle_inbound(other).await.unwrap();
+    let original = router
+        .handle_inbound(inbound(ch, "a3", "tg-admin", "2"))
+        .await
+        .unwrap();
+    assert!(original.text.contains("美国版"));
+    assert!(!response.text.contains("美国版"), "{}", response.text);
+}
+
+#[tokio::test]
+async fn review_efae_old_download_button() {
+    use api::notifications::driver::BoxFuture;
+    use api::notifications::interactive::{TorrentCandidate, TorrentSearcher};
+    struct DifferentOrder(fakes::FakeTorrents);
+    impl TorrentSearcher for DifferentOrder {
+        fn search<'a>(
+            &'a self,
+            query: &'a str,
+            limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<TorrentCandidate>, String>> {
+            Box::pin(async move {
+                let mut rows = self.0.search(query, limit).await?;
+                if query.contains("美国版") {
+                    rows.reverse();
+                }
+                Ok(rows)
+            })
+        }
+    }
+    let (_tmp, _store, ch, mut td) = review_chat();
+    td.deps.torrent_search = Arc::new(DifferentOrder(fakes::FakeTorrents::sample()));
+    let router = InteractiveRouter::new(td.deps);
+    for (id, text) in [("d1", "三体"), ("d2", "1")] {
+        router
+            .handle_inbound(inbound(ch, id, "tg-admin", text))
+            .await
+            .unwrap();
+    }
+    let first = router
+        .handle_inbound(inbound(ch, "d3", "tg-admin", "d"))
+        .await
+        .unwrap();
+    let old = first.buttons[0][0].callback_data.clone();
+    assert!(first.buttons[0][0].label.contains("MTeam"));
+    router
+        .handle_inbound(inbound(ch, "d4", "tg-admin", "2"))
+        .await
+        .unwrap();
+    let second = router
+        .handle_inbound(inbound(ch, "d5", "tg-admin", "d"))
+        .await
+        .unwrap();
+    assert!(second.buttons[0][0].label.contains("CHDBits"));
+    let mut msg = callback_msg(ch, "d6", "tg-admin", &old);
+    msg.thread_id = Some("thread-1".into());
+    let reply = router.handle_inbound(msg).await.unwrap();
+    assert!(td.downloader.submitted.lock().is_empty(), "{}", reply.text);
+    assert!(reply.text.contains("过期"));
+}
+
+#[tokio::test]
+async fn review_efae_empty_search_clears_tokens_and_invalid_callback_rejected() {
+    use api::notifications::driver::BoxFuture;
+    use api::notifications::interactive::{CatalogCandidate, CatalogSearcher};
+    struct EmptyCatalog;
+    impl CatalogSearcher for EmptyCatalog {
+        fn search<'a>(
+            &'a self,
+            _query: &'a str,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<CatalogCandidate>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+    let (_tmp, store, ch, mut td) = review_chat();
+    let first_router = InteractiveRouter::new(td.deps.clone());
+    let search = first_router
+        .handle_inbound(inbound(ch, "e1", "tg-admin", "三体"))
+        .await
+        .unwrap();
+    let old_sel = search.buttons[0][0].callback_data.clone();
+    assert!((1..=64).contains(&old_sel.len()));
+    let mut legacy = callback_msg(ch, "e2", "tg-admin", "sel:1");
+    legacy.thread_id = Some("thread-1".into());
+    assert!(
+        first_router
+            .handle_inbound(legacy)
+            .await
+            .unwrap()
+            .text
+            .contains("过期")
+    );
+    let mut out_of_range = callback_msg(
+        ch,
+        "e3",
+        "tg-admin",
+        &format!("{}:9", old_sel.rsplit_once(':').unwrap().0),
+    );
+    out_of_range.thread_id = Some("thread-1".into());
+    assert!(
+        first_router
+            .handle_inbound(out_of_range)
+            .await
+            .unwrap()
+            .text
+            .contains("超出范围")
+    );
+    let _ = first_router
+        .handle_inbound(inbound(ch, "e4", "tg-admin", "1"))
+        .await
+        .unwrap();
+
+    // Empty search via a second router sharing the same store semantics: verify empty reply
+    td.deps.catalog_search = Arc::new(EmptyCatalog);
+    let empty_router = InteractiveRouter::new(td.deps);
+    let empty_reply = empty_router
+        .handle_inbound(inbound(ch, "e5", "tg-admin", "不存在的片名"))
+        .await
+        .unwrap();
+    assert!(empty_reply.text.contains("未找到"));
+    let mut stale = callback_msg(ch, "e6", "tg-admin", &old_sel);
+    stale.thread_id = Some("thread-1".into());
+    assert!(
+        empty_router
+            .handle_inbound(stale)
+            .await
+            .unwrap()
+            .text
+            .contains("过期")
+    );
+    assert!(store.list_all_subscribes().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn review_efae_callback_and_message_dedupe_are_typed() {
+    let (_tmp, _store, ch, td) = review_chat();
+    let router = InteractiveRouter::new(td.deps);
+    let text_msg = inbound(ch, "77", "tg-admin", "/help");
+    let mut cb_msg = callback_msg(ch, "77", "tg-admin", "sel:invalid");
+    cb_msg.thread_id = Some("thread-1".into());
+    assert!(router.handle_inbound(text_msg.clone()).await.is_some());
+    assert!(
+        router.handle_inbound(cb_msg.clone()).await.is_some(),
+        "callback with same raw id as text message must not be suppressed"
+    );
+    assert!(router.handle_inbound(text_msg).await.is_none());
+    assert!(router.handle_inbound(cb_msg).await.is_none());
 }

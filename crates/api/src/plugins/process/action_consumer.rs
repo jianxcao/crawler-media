@@ -1,23 +1,29 @@
 //! SSE + pull-based action consumer for managed process plugins (`/actions/{stream,pending,id/ack}`).
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::http::Method;
 use domain::{FileVersion, LedgerId, LibraryId};
 use http_body_util::BodyExt;
+use plugin_host::Invocation;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use store::plugins::{PluginActionOutcome, PluginGrant, RecordPluginActionReceipt};
 
 mod ack;
+mod admission;
 mod refresh_targets;
 use ack::ack_saved;
+use admission::{
+    ActionAdmission, InFlightActionGuard, PollGuard, check_action_source_admitted,
+    clear_poll_cursor, enter_action_invocation, load_poll_cursor, recheck_before_side_effect,
+    store_poll_cursor,
+};
 use refresh_targets::{execute_explicit_library_refresh, execute_path_based_refresh};
 
+use super::supervisor::ReadyInstance;
 use super::uds_client::{open_sse_stream, send_json_request};
 use crate::http::store_wait::{store_read, store_write};
 use crate::management::ApiState;
@@ -25,91 +31,6 @@ use crate::plugins::hooks_runtime::grant_covers_target_scope;
 use crate::strm_transition::{
     ReplaceWithStrmError, ReplaceWithStrmOutcome, ReplaceWithStrmRequest, replace_with_strm,
 };
-
-static IN_FLIGHT_ACTIONS: LazyLock<Mutex<HashSet<(String, String)>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-
-static PLUGIN_POLL_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-struct PollCursorState {
-    pid: Option<u32>,
-    started_at: Option<i64>,
-    cursor: Option<String>,
-}
-
-static PLUGIN_POLL_CURSORS: LazyLock<Mutex<HashMap<String, PollCursorState>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn plugin_poll_lock(plugin_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut map = PLUGIN_POLL_LOCKS.lock().unwrap_or_else(|p| p.into_inner());
-    map.entry(plugin_id.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
-}
-
-fn load_poll_cursor(plugin_id: &str, pid: Option<u32>, started_at: Option<i64>) -> Option<String> {
-    let mut map = PLUGIN_POLL_CURSORS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let state = map.get(plugin_id)?;
-    if state.pid == pid && state.started_at == started_at {
-        state.cursor.clone()
-    } else {
-        map.remove(plugin_id);
-        None
-    }
-}
-
-fn store_poll_cursor(
-    plugin_id: &str,
-    pid: Option<u32>,
-    started_at: Option<i64>,
-    cursor: Option<String>,
-) {
-    let mut map = PLUGIN_POLL_CURSORS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(cursor) = cursor {
-        map.insert(
-            plugin_id.to_string(),
-            PollCursorState {
-                pid,
-                started_at,
-                cursor: Some(cursor),
-            },
-        );
-    } else {
-        map.remove(plugin_id);
-    }
-}
-
-fn clear_poll_cursor(plugin_id: &str) {
-    let mut map = PLUGIN_POLL_CURSORS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    map.remove(plugin_id);
-}
-
-struct InFlightActionGuard {
-    key: (String, String),
-}
-
-impl InFlightActionGuard {
-    fn try_acquire(plugin_id: &str, action_id: &str) -> Option<Self> {
-        let key = (plugin_id.to_string(), action_id.to_string());
-        let mut guard = IN_FLIGHT_ACTIONS.lock().ok()?;
-        guard.insert(key.clone()).then_some(Self { key })
-    }
-}
-
-impl Drop for InFlightActionGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = IN_FLIGHT_ACTIONS.lock() {
-            guard.remove(&self.key);
-        }
-    }
-}
 
 const ACTION_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
@@ -196,9 +117,10 @@ fn pending_actions_uri(cursor: Option<&str>) -> String {
 /// Advances up to two cursor-paginated pages per round (limit 50) so blocked actions
 /// at the head of the queue cannot starve ready items behind them.
 pub async fn drain_pending_actions(state: &ApiState, plugin_id: &str) -> Result<usize, String> {
-    let poll_lock = plugin_poll_lock(plugin_id);
-    let _poll_guard = poll_lock.lock().await;
-    let Some((sock, pid, started_at)) = state
+    let Some(_poll_guard) = PollGuard::try_acquire(plugin_id) else {
+        return Ok(0);
+    };
+    let Some(source) = state
         .plugins
         .process_supervisor()
         .ready_instance_if_ready(plugin_id)
@@ -206,13 +128,25 @@ pub async fn drain_pending_actions(state: &ApiState, plugin_id: &str) -> Result<
         clear_poll_cursor(plugin_id);
         return Ok(0);
     };
-    let mut cursor = load_poll_cursor(plugin_id, pid, started_at);
+    let mut cursor = load_poll_cursor(plugin_id, source.spawn_id);
     let mut processed = 0usize;
     for _ in 0..MAX_PAGES_PER_POLL {
+        if !matches!(
+            check_action_source_admitted(state, plugin_id, &source, None, false).await,
+            ActionAdmission::Allowed(_)
+        ) {
+            break;
+        }
         let uri = pending_actions_uri(cursor.as_deref());
-        let (status, body) = send_json_request(&sock, Method::GET, &uri, None, ACTION_POLL_TIMEOUT)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (status, body) = send_json_request(
+            &source.socket_path,
+            Method::GET,
+            &uri,
+            None,
+            ACTION_POLL_TIMEOUT,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         if !status.is_success() {
             if matches!(status.as_u16(), 400 | 422) {
                 clear_poll_cursor(plugin_id);
@@ -224,9 +158,16 @@ pub async fn drain_pending_actions(state: &ApiState, plugin_id: &str) -> Result<
         }
         let pending: PendingActionsEnvelope = serde_json::from_slice(&body)
             .map_err(|e| format!("invalid pending actions JSON: {e}"))?;
+        let mut aborted = false;
         for action in pending.items {
-            process_single_action(state, plugin_id, &sock, action).await;
+            if !process_single_action(state, plugin_id, &source, action).await {
+                aborted = true;
+                break;
+            }
             processed += 1;
+        }
+        if aborted {
+            break;
         }
         let next_cursor = pending.next_cursor;
         if next_cursor.is_some() && next_cursor == cursor {
@@ -239,7 +180,7 @@ pub async fn drain_pending_actions(state: &ApiState, plugin_id: &str) -> Result<
             break;
         }
         cursor = next_cursor;
-        store_poll_cursor(plugin_id, pid, started_at, cursor.clone());
+        store_poll_cursor(plugin_id, source.spawn_id, cursor.clone());
         if cursor.is_none() {
             break;
         }
@@ -250,52 +191,80 @@ pub async fn drain_pending_actions(state: &ApiState, plugin_id: &str) -> Result<
 async fn process_single_action(
     state: &ApiState,
     plugin_id: &str,
-    sock: &Path,
+    source: &ReadyInstance,
     action: ProcessAction,
-) {
+) -> bool {
     let action_id = action.action_id().to_string();
+    let action_lib = match &action {
+        ProcessAction::ReplaceWithStrm { library_id, .. } => Some(library_id.clone()),
+        ProcessAction::LibraryRefresh { library_id, .. } => library_id.clone(),
+    };
     let Some(_in_flight) = InFlightActionGuard::try_acquire(plugin_id, &action_id) else {
         tracing::debug!(
             plugin_id,
             action_id,
             "action already in flight; skipping duplicate delivery"
         );
-        return;
+        return true;
     };
+    let grants =
+        match check_action_source_admitted(state, plugin_id, source, action_lib.as_deref(), true)
+            .await
+        {
+            ActionAdmission::Allowed(grants) => grants,
+            ActionAdmission::Denied(reason) => {
+                tracing::debug!(plugin_id, action_id, reason, "stopping action processing");
+                return false;
+            }
+            ActionAdmission::Retry => return true,
+        };
     let pid = plugin_id.to_string();
     let aid = action_id.clone();
-    let existing_and_grants = store_read(state, &[store::Db::App], move |store| {
-        let existing = store.get_action_receipt(&pid, &aid)?;
-        let grants = if existing.is_none() {
-            store.get_plugin_grants(&pid)?
-        } else {
-            Vec::new()
-        };
-        Ok::<_, store::StoreError>((existing, grants))
+    let existing = match store_read(state, &[store::Db::App], move |store| {
+        store.get_action_receipt(&pid, &aid)
     })
-    .await;
-    let (existing, grants) = match existing_and_grants {
-        Ok(Ok(pair)) => pair,
+    .await
+    {
+        Ok(Ok(existing)) => existing,
         Ok(Err(err)) => {
             tracing::warn!(plugin_id, action_id, error = %err, "action receipt read failed; will retry");
-            return;
+            return true;
         }
         Err(_) => {
             tracing::debug!(plugin_id, action_id, "action receipt read busy; will retry");
-            return;
+            return true;
         }
     };
     if let Some(receipt) = existing {
-        if let Err(error) = ack_saved(sock, receipt).await {
+        if let Err(error) = ack_saved(
+            state.plugins().process_supervisor(),
+            plugin_id,
+            source,
+            receipt,
+        )
+        .await
+        {
             tracing::warn!(plugin_id, action_id, %error, "action ack replay pending");
         }
-        return;
+        return true;
     }
 
-    let Some(decision) = execute_action(state, plugin_id, &grants, action).await else {
-        // Transient busy/IO error: leave action unacked without poisoning receipts.
-        return;
+    let Some((inv, _inv_guard)) = enter_action_invocation(state, plugin_id, source, action_lib)
+    else {
+        tracing::debug!(
+            plugin_id,
+            action_id,
+            "action invocation rejected (draining or library cancelled)"
+        );
+        return false;
     };
+    let Some(decision) = execute_action(state, plugin_id, source, &inv, &grants, action).await
+    else {
+        return true;
+    };
+    if !recheck_before_side_effect(state, plugin_id, source, &inv, None).await {
+        return false;
+    }
 
     let created_at = store::unix_now_ms().unwrap_or(0);
     let rec_input = RecordPluginActionReceipt {
@@ -314,16 +283,24 @@ async fn process_single_action(
         Ok(Ok(saved)) => saved,
         Ok(Err(error)) => {
             tracing::warn!(plugin_id, action_id, %error, "action receipt write failed");
-            return;
+            return true;
         }
         Err(response) => {
             tracing::warn!(plugin_id, action_id, status = %response.status(), "action receipt busy");
-            return;
+            return true;
         }
     };
-    if let Err(error) = ack_saved(sock, saved).await {
+    if let Err(error) = ack_saved(
+        state.plugins().process_supervisor(),
+        plugin_id,
+        source,
+        saved,
+    )
+    .await
+    {
         tracing::warn!(plugin_id, action_id, %error, "action ack pending");
     }
+    true
 }
 
 fn has_scoped_command_grant(grants: &[PluginGrant], capability: &str, library_id: &str) -> bool {
@@ -336,6 +313,8 @@ fn has_scoped_command_grant(grants: &[PluginGrant], capability: &str, library_id
 async fn execute_action(
     state: &ApiState,
     plugin_id: &str,
+    source: &ReadyInstance,
+    inv: &Invocation,
     grants: &[PluginGrant],
     action: ProcessAction,
 ) -> Option<ActionDecision> {
@@ -354,6 +333,9 @@ async fn execute_action(
         } => {
             execute_replace_with_strm(
                 state,
+                plugin_id,
+                source,
+                inv,
                 grants,
                 &action_id,
                 library_id,
@@ -378,6 +360,8 @@ async fn execute_action(
             execute_library_refresh(
                 state,
                 plugin_id,
+                source,
+                inv,
                 &action_id,
                 grants,
                 library_id,
@@ -393,6 +377,9 @@ async fn execute_action(
 #[allow(clippy::too_many_arguments)]
 async fn execute_replace_with_strm(
     state: &ApiState,
+    plugin_id: &str,
+    source: &ReadyInstance,
+    inv: &Invocation,
     grants: &[PluginGrant],
     action_id: &str,
     library_id: String,
@@ -460,6 +447,9 @@ async fn execute_replace_with_strm(
             root_id,
             relative_path: Some(relative_path),
         });
+    }
+    if !recheck_before_side_effect(state, plugin_id, source, inv, Some(&library_id)).await {
+        return None;
     }
     let (outcome, detail) = match replace_with_strm(
         state,
@@ -564,6 +554,8 @@ pub(super) fn refresh_request_digest(
 async fn execute_library_refresh(
     state: &ApiState,
     plugin_id: &str,
+    source: &ReadyInstance,
+    inv: &Invocation,
     action_id: &str,
     grants: &[PluginGrant],
     library_id: Option<String>,
@@ -643,8 +635,17 @@ async fn execute_library_refresh(
     }
     match lib_trimmed {
         None if !paths.is_empty() => {
-            execute_path_based_refresh(state, plugin_id, action_id, &request_digest, grants, paths)
-                .await
+            execute_path_based_refresh(
+                state,
+                plugin_id,
+                source,
+                inv,
+                action_id,
+                &request_digest,
+                grants,
+                paths,
+            )
+            .await
         }
         None => Some(rejected_refresh(
             "library_refresh requires library_id or paths",
@@ -656,6 +657,8 @@ async fn execute_library_refresh(
             execute_explicit_library_refresh(
                 state,
                 plugin_id,
+                source,
+                inv,
                 action_id,
                 &request_digest,
                 grants,
@@ -668,9 +671,9 @@ async fn execute_library_refresh(
     }
 }
 
-async fn watch_plugin_action_stream(state: ApiState, plugin_id: String, sock: PathBuf) {
+async fn watch_plugin_action_stream(state: ApiState, plugin_id: String, source: ReadyInstance) {
     let _ = drain_pending_actions(&state, &plugin_id).await;
-    let Ok(mut body) = open_sse_stream(&sock, "/actions/stream").await else {
+    let Ok(mut body) = open_sse_stream(&source.socket_path, "/actions/stream").await else {
         return;
     };
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
@@ -681,8 +684,11 @@ async fn watch_plugin_action_stream(state: ApiState, plugin_id: String, sock: Pa
         };
         for &byte in data.iter() {
             if byte == b'\n' {
-                if !overflow && let Some(action) = parse_sse_action_line(&buf) {
-                    process_single_action(&state, &plugin_id, &sock, action).await;
+                if !overflow
+                    && let Some(action) = parse_sse_action_line(&buf)
+                    && !process_single_action(&state, &plugin_id, &source, action).await
+                {
+                    return;
                 }
                 buf.clear();
                 overflow = false;
@@ -730,23 +736,31 @@ pub fn spawn_action_loop(state: ApiState) -> tokio::task::JoinHandle<()> {
                 true
             });
             if state.instance_writable() {
+                let mut resync_roots = false;
                 for pid in state.plugins().process_supervisor().running_plugin_ids() {
-                    if let Some(sock) = state
+                    if let Some(source) = state
                         .plugins()
                         .process_supervisor()
-                        .socket_path_if_ready(&pid)
-                        && !watchers.contains_key(&pid)
+                        .ready_instance_if_ready(&pid)
                     {
-                        let st = state.clone();
-                        let pid_w = pid.clone();
-                        watchers.insert(
-                            pid.clone(),
-                            tokio::spawn(watch_plugin_action_stream(st, pid_w, sock)),
-                        );
+                        if state.plugins().process_supervisor().take_roots_dirty(&pid) {
+                            resync_roots = true;
+                        }
+                        if !watchers.contains_key(&pid) {
+                            let st = state.clone();
+                            let pid_w = pid.clone();
+                            watchers.insert(
+                                pid.clone(),
+                                tokio::spawn(watch_plugin_action_stream(st, pid_w, source)),
+                            );
+                        }
                     }
                     if let Err(err) = drain_pending_actions(&state, &pid).await {
                         tracing::debug!(plugin_id = %pid, error = %err, "action poll skipped");
                     }
+                }
+                if resync_roots {
+                    super::lifecycle::notify_process_plugins_libraries_updated(&state).await;
                 }
             }
             tokio::select! {

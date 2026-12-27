@@ -72,14 +72,21 @@ pub(crate) async fn check_health(
 ) -> Result<HealthSnapshot, ProcessError> {
     let (status, body) =
         send_json_request(socket_path, Method::GET, health_path, None, timeout).await?;
-    if !status.is_success() {
+    if status != StatusCode::OK {
         return Err(ProcessError::Protocol(format!(
             "{health_path} returned HTTP {}",
             status.as_u16()
         )));
     }
-    serde_json::from_slice(&body)
-        .map_err(|e| ProcessError::Protocol(format!("invalid {health_path} JSON: {e}")))
+    let snap: HealthSnapshot = serde_json::from_slice(&body)
+        .map_err(|e| ProcessError::Protocol(format!("invalid {health_path} JSON: {e}")))?;
+    if snap.status != "ok" {
+        return Err(ProcessError::NotReady(format!(
+            "{health_path} status={}",
+            snap.status
+        )));
+    }
+    Ok(snap)
 }
 
 pub(crate) async fn send_json_request(

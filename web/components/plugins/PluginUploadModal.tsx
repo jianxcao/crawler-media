@@ -11,6 +11,7 @@ import {
   executePluginUpgrade,
   getPluginConfig,
   getPluginDetail,
+  getProcessPluginStatus,
   type InstallationPreparationView,
   notifyPluginsChanged,
   type PluginConfigView,
@@ -27,7 +28,7 @@ import {
   waitOperationTerminal,
 } from "@/lib/api/plugins";
 import { evictPluginFederationCache, resetPluginRuntime } from "@/lib/plugins/federation-loader";
-import { queueUpgradeReloadNotice } from "@/lib/plugins/reload-notice";
+import { queueUpgradeReloadNotice, type UpgradeReloadReason } from "@/lib/plugins/reload-notice";
 
 import { PluginGrantReview, type PackagePreparation } from "./PluginGrantReview";
 import { selectedGrants } from "./plugin-grants";
@@ -148,6 +149,7 @@ export async function runPreparedInstallOrUpgrade(args: {
 
   let enableWarning: string | null = null;
   let pendingTaskIds: string[] = [];
+  let reloadReason: UpgradeReloadReason | undefined;
   if (upgradePrep ? upgradePrep.impact.requires_drain : args.autoEnable) {
     try {
       const fresh = await getPluginDetail(pluginId);
@@ -160,7 +162,39 @@ export async function runPreparedInstallOrUpgrade(args: {
             : result.lifecycle !== "installed-disabled" || fresh.lifecycle !== result.lifecycle || fresh.revision !== 1)) {
         throw new Error("插件版本已变更，请刷新后核对");
       }
-      if (!fresh.enabled) await enableSnapshotAndTasks(fresh, upgradeTasks?.enabled);
+      if (!fresh.enabled) {
+        if (prep.runtime === "process") {
+          let trustOk = false;
+          let trustFetchFailed = false;
+          try {
+            const procStatus = await getProcessPluginStatus(pluginId);
+            const trust = procStatus.trust;
+            const preview = prep.process_preview;
+            trustOk = Boolean(
+              trust &&
+              trust.trusted === true &&
+              trust.package_sha256 === prep.package_hash &&
+              (!preview || (
+                trust.platform === preview.platform &&
+                trust.binary_sha256 === preview.binary_sha256
+              )),
+            );
+          } catch {
+            trustFetchFailed = true;
+          }
+          if (trustFetchFailed) {
+            enableWarning = "无法核验进程执行信任状态，请刷新后在详情页核对并启动。";
+            reloadReason = "trust-unavailable";
+          } else if (!trustOk) {
+            enableWarning = "新版本进程插件尚未获得进程执行信任，请在详情页单独授予信任后再启动。";
+            reloadReason = "trust-required";
+          } else {
+            await enableSnapshotAndTasks(fresh, upgradeTasks?.enabled);
+          }
+        } else {
+          await enableSnapshotAndTasks(fresh, upgradeTasks?.enabled);
+        }
+      }
     } catch (enableErr) {
       if (enableErr instanceof PluginTaskEnableError) {
         enableWarning = enableErr.message;
@@ -171,7 +205,7 @@ export async function runPreparedInstallOrUpgrade(args: {
     }
   }
   const reloading = Boolean(upgradePrep && resetPluginRuntime(pluginId, undefined, () => {
-    queueUpgradeReloadNotice(pluginId, prep.version, enableWarning !== null, pendingTaskIds);
+    queueUpgradeReloadNotice(pluginId, prep.version, enableWarning !== null, pendingTaskIds, reloadReason);
   }));
   if (!reloading) notifyPluginsChanged();
   return { pluginId, upgraded: Boolean(upgradePrep), enableWarning, reloading };

@@ -173,9 +173,9 @@ impl Store {
         rows: &[ScannedLedger],
         contexts: &[crate::ScanWriteContext],
         now_ms: i64,
-        outbox: &[crate::plugin_events::EmitOutboxEventInput],
+        outbox: &[(LedgerId, crate::plugin_events::EmitOutboxEventInput)],
         proofs: &[Option<WatchIntakeProof>],
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<LedgerId>, StoreError> {
         if proofs.len() != rows.len() {
             return Err(StoreError::Invalid(
                 "Watch proof count does not match files".into(),

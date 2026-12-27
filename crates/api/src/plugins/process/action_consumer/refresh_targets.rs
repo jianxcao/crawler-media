@@ -8,8 +8,11 @@
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use plugin_host::Invocation;
 use store::plugins::{PluginActionOutcome, PluginGrant};
 
+use super::super::supervisor::ReadyInstance;
+use super::admission::recheck_before_side_effect;
 use super::{ActionDecision, has_scoped_command_grant, rejected_refresh};
 use crate::http::store_wait::store_read;
 use crate::management::ApiState;
@@ -233,15 +236,26 @@ fn map_refresh_enqueue_outcome(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_multi_library_refresh(
     state: &ApiState,
     plugin_id: &str,
+    source: &ReadyInstance,
+    inv: &Invocation,
     action_id: &str,
     request_digest: &str,
     targets_by_lib: Vec<(String, Vec<PathBuf>)>,
     first_path: Option<String>,
 ) -> Option<ActionDecision> {
     let first_lib = targets_by_lib[0].0.clone();
+    if !recheck_before_side_effect(state, plugin_id, source, inv, None).await {
+        return None;
+    }
+    for (lib_id, _) in &targets_by_lib {
+        if !recheck_before_side_effect(state, plugin_id, source, inv, Some(lib_id)).await {
+            return None;
+        }
+    }
     let items: Vec<crate::scan_operations::PluginRefreshLibraryTarget> = targets_by_lib
         .into_iter()
         .map(
@@ -272,9 +286,12 @@ async fn enqueue_multi_library_refresh(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_path_based_refresh(
     state: &ApiState,
     plugin_id: &str,
+    source: &ReadyInstance,
+    inv: &Invocation,
     action_id: &str,
     request_digest: &str,
     grants: &[PluginGrant],
@@ -337,6 +354,8 @@ pub(super) async fn execute_path_based_refresh(
     enqueue_multi_library_refresh(
         state,
         plugin_id,
+        source,
+        inv,
         action_id,
         request_digest,
         targets_by_lib,
@@ -458,6 +477,8 @@ async fn resolve_explicit_refresh_targets(
 async fn enqueue_explicit_refresh(
     state: &ApiState,
     plugin_id: &str,
+    source: &ReadyInstance,
+    inv: &Invocation,
     action_id: &str,
     request_digest: &str,
     library_id: String,
@@ -465,6 +486,9 @@ async fn enqueue_explicit_refresh(
     first_rel: Option<String>,
     targets: Vec<PathBuf>,
 ) -> Option<ActionDecision> {
+    if !recheck_before_side_effect(state, plugin_id, source, inv, Some(&library_id)).await {
+        return None;
+    }
     let items = vec![crate::scan_operations::PluginRefreshLibraryTarget {
         library_id: library_id.clone(),
         root_id: root_id.clone(),
@@ -494,6 +518,8 @@ async fn enqueue_explicit_refresh(
 pub(super) async fn execute_explicit_library_refresh(
     state: &ApiState,
     plugin_id: &str,
+    source: &ReadyInstance,
+    inv: &Invocation,
     action_id: &str,
     request_digest: &str,
     grants: &[PluginGrant],
@@ -543,6 +569,8 @@ pub(super) async fn execute_explicit_library_refresh(
     enqueue_explicit_refresh(
         state,
         plugin_id,
+        source,
+        inv,
         action_id,
         request_digest,
         library_id,

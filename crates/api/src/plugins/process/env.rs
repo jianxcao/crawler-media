@@ -16,7 +16,10 @@ const PASSTHROUGH_ENV_KEYS: &[&str] = &[
 ];
 
 /// Build the exact environment passed to a child process plugin (all other host vars cleared).
-pub(crate) fn build_child_env(spec: &ProcessPluginSpec) -> Vec<(OsString, OsString)> {
+pub(crate) fn build_child_env(
+    spec: &ProcessPluginSpec,
+    libraries_json: &str,
+) -> Vec<(OsString, OsString)> {
     let mut vars: Vec<(OsString, OsString)> = vec![
         ("CM_PLUGIN_ID".into(), spec.plugin_id.clone().into()),
         ("CM_PLUGIN_VERSION".into(), spec.version.clone().into()),
@@ -36,10 +39,7 @@ pub(crate) fn build_child_env(spec: &ProcessPluginSpec) -> Vec<(OsString, OsStri
             "CM_PLUGIN_CONFIG_JSON".into(),
             spec.config_json.clone().into(),
         ),
-        (
-            "CM_LIBRARY_ROOTS_JSON".into(),
-            spec.libraries_json.clone().into(),
-        ),
+        ("CM_LIBRARY_ROOTS_JSON".into(), libraries_json.into()),
         (
             "CM_WRITABLE_DIRS_JSON".into(),
             spec.writable_dirs_json.clone().into(),

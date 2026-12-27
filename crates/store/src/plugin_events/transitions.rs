@@ -169,6 +169,46 @@ impl Store {
         })
     }
 
+    /// Release an unattempted claimed delivery back to `pending`, restoring
+    /// its `attempt_count` so waiting on a starting/restarting process plugin
+    /// never burns the retry budget.
+    pub fn defer_unattempted_delivery(
+        &self,
+        db: OutboxDb,
+        event_id: &str,
+        plugin_id: &str,
+        claim_nonce: &str,
+        next_attempt_at: i64,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        validate_non_empty(event_id, "event_id must not be empty")?;
+        validate_non_empty(plugin_id, "plugin_id must not be empty")?;
+        validate_non_empty(claim_nonce, "claim_nonce must not be empty")?;
+        if now_ms < 0 || next_attempt_at < now_ms {
+            return Err(PluginError::Invalid("next_attempt_at must be >= now_ms >= 0").into());
+        }
+        self.with_writer(db.into(), |conn| {
+            let tx = crate::write_tx(conn)?;
+            let changed = tx.execute(
+                "UPDATE plugin_event_deliveries
+                 SET status = 'pending',
+                     attempt_count = attempt_count - 1,
+                     next_attempt_at = ?4,
+                     claimed_at = NULL,
+                     lease_until = NULL,
+                     claim_nonce = NULL,
+                     revision = revision + 1,
+                     updated_at = ?5
+                 WHERE event_id = ?1 AND plugin_id = ?2
+                   AND status = 'delivering' AND claim_nonce = ?3
+                   AND attempt_count > 0",
+                params![event_id, plugin_id, claim_nonce, next_attempt_at, now_ms],
+            )?;
+            tx.commit()?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn schedule_retry(
         &self,
         db: OutboxDb,

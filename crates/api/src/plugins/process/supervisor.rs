@@ -1,7 +1,8 @@
 //! Managed child-process plugin supervisor (spawn, healthz, backoff, graceful stop).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -74,7 +75,21 @@ struct FileIdentity {
     ino: u64,
 }
 
-pub type ProcessPreflight = Arc<dyn Fn() -> Result<(), ProcessError> + Send + Sync>;
+static NEXT_SPAWN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReadyInstance {
+    pub(crate) spawn_id: u64,
+    pub(crate) generation: i64,
+    pub(crate) package_hash: String,
+    pub(crate) socket_path: PathBuf,
+    pub(crate) pid: Option<u32>,
+    pub(crate) started_at: Option<i64>,
+}
+
+/// Preflight closure run before every spawn (including crash restarts).
+/// Verifies plugin lifecycle/trust and returns the fresh `CM_LIBRARY_ROOTS_JSON`.
+pub type ProcessPreflight = Arc<dyn Fn() -> Result<String, ProcessError> + Send + Sync>;
 
 struct ManagedProcess {
     spec: ProcessPluginSpec,
@@ -86,6 +101,9 @@ struct ManagedProcess {
     restart_notify: Arc<Notify>,
     ready_notify: Arc<Notify>,
     state_notify: Arc<Notify>,
+    events_notify: Arc<Notify>,
+    ready_spawn_id: AtomicU64,
+    roots_dirty: AtomicBool,
     status: Mutex<ProcessPluginStatusView>,
     task: Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
     socket_identity: Mutex<Option<FileIdentity>>,
@@ -107,6 +125,7 @@ pub struct ProcessSupervisor {
     plugin_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     owner: Arc<RwLock<OwnerState>>,
     state_notify: Arc<Notify>,
+    events_notify: Arc<Notify>,
 }
 
 impl Default for ProcessSupervisor {
@@ -117,10 +136,14 @@ impl Default for ProcessSupervisor {
 
 impl ProcessSupervisor {
     pub fn new() -> Self {
-        Self::with_state_notify(Arc::new(Notify::new()))
+        Self::with_notifiers(Arc::new(Notify::new()), Arc::new(Notify::new()))
     }
 
     pub fn with_state_notify(state_notify: Arc<Notify>) -> Self {
+        Self::with_notifiers(state_notify, Arc::new(Notify::new()))
+    }
+
+    pub fn with_notifiers(state_notify: Arc<Notify>, events_notify: Arc<Notify>) -> Self {
         Self {
             entries: Arc::new(RwLock::new(HashMap::new())),
             plugin_locks: Mutex::new(HashMap::new()),
@@ -130,6 +153,7 @@ impl ProcessSupervisor {
                 lease_ever_bound: false,
             })),
             state_notify,
+            events_notify,
         }
     }
 
@@ -197,25 +221,56 @@ impl ProcessSupervisor {
         }
     }
 
-    pub(crate) fn socket_path_if_ready(&self, plugin_id: &str) -> Option<std::path::PathBuf> {
+    pub(crate) fn socket_path_if_ready(&self, plugin_id: &str) -> Option<PathBuf> {
         self.ready_instance_if_ready(plugin_id)
-            .map(|(path, _, _)| path)
+            .map(|inst| inst.socket_path)
     }
 
-    pub(crate) fn ready_instance_if_ready(
-        &self,
-        plugin_id: &str,
-    ) -> Option<(std::path::PathBuf, Option<u32>, Option<i64>)> {
+    pub(crate) fn ready_instance_if_ready(&self, plugin_id: &str) -> Option<ReadyInstance> {
         let entry = self.entries.read().get(plugin_id).cloned()?;
         if entry.stop.load(Ordering::SeqCst) || !entry.owner.is_current() {
             return None;
         }
+        let spawn_id = entry.ready_spawn_id.load(Ordering::Acquire);
         let snap = entry.snapshot();
-        if snap.state == ProcessPluginState::Ready {
-            Some((entry.spec.socket_path.clone(), snap.pid, snap.started_at))
+        if snap.state == ProcessPluginState::Ready && spawn_id != 0 {
+            Some(ReadyInstance {
+                spawn_id,
+                generation: entry.spec.generation,
+                package_hash: entry.spec.package_hash.clone(),
+                socket_path: entry.spec.socket_path.clone(),
+                pid: snap.pid,
+                started_at: snap.started_at,
+            })
         } else {
             None
         }
+    }
+
+    pub(crate) fn is_starting_or_backoff(&self, plugin_id: &str) -> bool {
+        let Some(entry) = self.entries.read().get(plugin_id).cloned() else {
+            return false;
+        };
+        if entry.stop.load(Ordering::SeqCst) || !entry.owner.is_current() {
+            return false;
+        }
+        matches!(
+            entry.snapshot().state,
+            ProcessPluginState::Starting | ProcessPluginState::Backoff
+        )
+    }
+
+    pub(crate) fn mark_roots_dirty(&self, plugin_id: &str) {
+        if let Some(entry) = self.entries.read().get(plugin_id).cloned() {
+            entry.roots_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn take_roots_dirty(&self, plugin_id: &str) -> bool {
+        self.entries
+            .read()
+            .get(plugin_id)
+            .is_some_and(|entry| entry.roots_dirty.swap(false, Ordering::AcqRel))
     }
 
     pub(crate) fn is_current_owner_ready_or_starting(&self, plugin_id: &str) -> bool {
@@ -286,6 +341,9 @@ impl ProcessSupervisor {
             restart_notify: Arc::new(Notify::new()),
             ready_notify: Arc::new(Notify::new()),
             state_notify: Arc::clone(&self.state_notify),
+            events_notify: Arc::clone(&self.events_notify),
+            ready_spawn_id: AtomicU64::new(0),
+            roots_dirty: AtomicBool::new(false),
             status: Mutex::new(initial_status),
             task: Mutex::new(None),
             socket_identity: Mutex::new(None),
@@ -448,16 +506,22 @@ impl ProcessSupervisor {
         Ok(())
     }
 
-    pub(crate) async fn push_event(
+    pub(crate) async fn push_event_to_instance(
         &self,
         plugin_id: &str,
+        instance: &ReadyInstance,
         event_json: &[u8],
     ) -> Result<(), ProcessError> {
-        let sock = self
-            .socket_path_if_ready(plugin_id)
+        let current = self
+            .ready_instance_if_ready(plugin_id)
             .ok_or_else(|| ProcessError::NotReady(plugin_id.to_string()))?;
+        if current.spawn_id != instance.spawn_id {
+            return Err(ProcessError::NotReady(format!(
+                "{plugin_id} instance replaced"
+            )));
+        }
         let (status, _) = send_json_request(
-            &sock,
+            &current.socket_path,
             Method::POST,
             "/events",
             Some(event_json),
@@ -471,5 +535,17 @@ impl ProcessSupervisor {
             )));
         }
         Ok(())
+    }
+
+    pub(crate) async fn push_event(
+        &self,
+        plugin_id: &str,
+        event_json: &[u8],
+    ) -> Result<(), ProcessError> {
+        let instance = self
+            .ready_instance_if_ready(plugin_id)
+            .ok_or_else(|| ProcessError::NotReady(plugin_id.to_string()))?;
+        self.push_event_to_instance(plugin_id, &instance, event_json)
+            .await
     }
 }

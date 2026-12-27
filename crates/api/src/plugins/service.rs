@@ -118,6 +118,7 @@ impl Default for PluginService {
 impl PluginService {
     pub fn new() -> Self {
         let actions_notify = Arc::new(tokio::sync::Notify::new());
+        let events_notify = Arc::new(tokio::sync::Notify::new());
         Self {
             effects: Arc::new(ProductionEffectAdapter::default()),
             task_runner: Arc::new(WasmTaskRunner),
@@ -137,9 +138,10 @@ impl PluginService {
             staging_pins: Arc::new(ActiveStagingPins::default()),
             ui_handles: super::ui_handles::UiHandleSigner::default(),
             hook_traces: Mutex::new(super::hooks_runtime::HookTraceBuffers::default()),
-            events_notify: Arc::new(tokio::sync::Notify::new()),
-            process_supervisor: Arc::new(super::process::ProcessSupervisor::with_state_notify(
+            events_notify: Arc::clone(&events_notify),
+            process_supervisor: Arc::new(super::process::ProcessSupervisor::with_notifiers(
                 Arc::clone(&actions_notify),
+                Arc::clone(&events_notify),
             )),
             actions_notify,
             events_last_pruned_ms: std::sync::atomic::AtomicI64::new(i64::MIN),

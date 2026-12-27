@@ -166,6 +166,7 @@ function makeUiDescriptor(overrides: Partial<UiDescriptorView> = {}): UiDescript
 function makeUpgradePrepResult(requiresReauth: boolean) {
   return {
     preparation_id: "prep-up-rem-1", base_revision: 2,
+    runtime: "wasm", process_preview: null,
     plugin_id: "cm.checkin",
     target_version: "2.0.0",
     version: "2.0.0",

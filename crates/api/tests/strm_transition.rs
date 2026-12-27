@@ -280,9 +280,22 @@ fn active_local_playback_defers_unlink_until_session_ends_without_burning_attemp
 
 #[test]
 fn replace_with_strm_rewrites_subscribe_fact_paths_and_defers_until_real_stop_event() {
+    check_deferred_with_scan(false);
+}
+
+#[test]
+fn review_efae_scan_during_deferred_delete() {
+    check_deferred_with_scan(true);
+}
+
+fn check_deferred_with_scan(scan: bool) {
     let fix = PresenceFixture::new();
-    let (lib_id, file_id, mkv_path, _dl_src, size) =
-        seed_local_movie(&fix, "SubMovie/SubMovie.mkv", false);
+    let rel = if scan {
+        "SubMovie (2024)/SubMovie (2024).mkv"
+    } else {
+        "SubMovie/SubMovie.mkv"
+    };
+    let (lib_id, file_id, mkv_path, _dl_src, size) = seed_local_movie(&fix, rel, false);
     let store = fix.state.store();
     let cov = store.file_coverage_by_id(file_id).unwrap().unwrap();
     let user_id = UserId::new();
@@ -359,14 +372,7 @@ fn replace_with_strm_rewrites_subscribe_fact_paths_and_defers_until_real_stop_ev
     let outcome = rt
         .block_on(replace_with_strm(
             &fix.state,
-            current_req(
-                &fix,
-                lib_id,
-                "SubMovie/SubMovie.mkv",
-                STRM_URL.into(),
-                true,
-                Some(size),
-            ),
+            current_req(&fix, lib_id, rel, STRM_URL.into(), true, Some(size)),
         ))
         .unwrap();
     assert!(matches!(
@@ -391,6 +397,34 @@ fn replace_with_strm_rewrites_subscribe_fact_paths_and_defers_until_real_stop_ev
         .unwrap();
     assert_eq!(fact_path, expected_strm);
     drop(sub_db);
+    let mut duplicate = None;
+    if scan {
+        let other = fix.root.join("Other (2025)/Other (2025).mkv");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, b"fake-video-bytes-for-strm-transition").unwrap();
+        rt.block_on(fix.scan_and_wait_completed(&fix.library_id));
+        assert!(
+            store
+                .file_coverage_by_path(other.to_str().unwrap())
+                .unwrap()
+                .is_some(),
+            "expected the other movie to be scanned"
+        );
+        let shadow = store
+            .file_coverage_by_path(mkv_path.to_str().unwrap())
+            .unwrap();
+        duplicate = shadow.map(|c| c.file.file_id);
+        assert_eq!(
+            store
+                .file_coverage_by_path(&expected_strm)
+                .unwrap()
+                .unwrap()
+                .file
+                .file_id,
+            file_id
+        );
+        assert!(mkv_path.is_file());
+    }
 
     let stopped = store::playback::BoundPlaybackEvent {
         event_sequence: Some(2),
@@ -410,8 +444,8 @@ fn replace_with_strm_rewrites_subscribe_fact_paths_and_defers_until_real_stop_ev
             .unwrap();
     }
     api::strm_transition::retry_queued_deletions_for_test(&fix.state).unwrap();
-    assert!(!mkv_path.exists());
-    assert!(store.list_pending_file_deletions().unwrap().is_empty());
+    let pending = store.list_pending_file_deletions().unwrap().len();
+    assert_eq!((duplicate, mkv_path.exists(), pending), (None, false, 0));
 }
 
 #[test]

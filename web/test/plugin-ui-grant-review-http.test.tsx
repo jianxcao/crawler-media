@@ -15,6 +15,8 @@ function makePrep(): InstallationPreparationView {
     version: "1.0.0",
     package_hash: "0".repeat(64),
     base_revision: 0,
+    runtime: "wasm",
+    process_preview: null,
     required_capabilities: ["http"],
     grant_diff: {
       required: ["http"],

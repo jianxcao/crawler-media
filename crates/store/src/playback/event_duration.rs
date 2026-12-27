@@ -55,18 +55,24 @@ pub(super) fn read_event_resume(
 }
 
 /// The event's own positive duration, else the stored duration of the same
-/// bound source; never a non-positive value (which would auto-complete at 0).
+/// bound source (or its verified STRM transition target); never a non-positive
+/// value (which would auto-complete at 0).
 pub(super) fn effective_event_duration(
     event: &BoundPlaybackEvent,
     previous: Option<&EventResumeSnapshot>,
+    strm_target: Option<&(i64, String)>,
 ) -> Option<i64> {
     if let Some(duration) = event.duration_ms.filter(|duration| *duration > 0) {
         return Some(duration);
     }
     let previous = previous?;
+    let (expected_revision, expected_source_version) = match strm_target {
+        Some((revision, source_version)) => (*revision, source_version.as_str()),
+        None => (event.source_id.revision, event.source_version.as_str()),
+    };
     let same_source = previous.file_id == event.source_id.file_id.to_string()
-        && previous.revision == event.source_id.revision
-        && previous.source_version == event.source_version
+        && previous.revision == expected_revision
+        && previous.source_version == expected_source_version
         && previous.timeline == TimelineMode::FullFile.as_str();
     same_source
         .then_some(previous.duration_ms)

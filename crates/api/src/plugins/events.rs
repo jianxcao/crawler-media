@@ -333,10 +333,17 @@ async fn deliver_one_item_async(
 
     if let Some(prep) = prepared {
         let outcome = match prep {
-            super::process::event_delivery::PreparedProcessEvent::Send(body) => {
+            super::process::event_delivery::PreparedProcessEvent::Send {
+                generation,
+                library_id,
+                body,
+            } => {
                 super::process::event_delivery::send_prepared_process_event(
+                    &ctx.store,
                     &ctx.plugins,
                     &item.delivery.plugin_id,
+                    generation,
+                    library_id,
                     &body,
                 )
                 .await
@@ -467,7 +474,7 @@ fn load_enabled_plugins_snapshot(store: &Store) -> Result<Vec<EligibleSubscriber
     Ok(out)
 }
 
-pub(super) fn extract_event_scope(
+pub(crate) fn extract_event_scope(
     event: &OutboxEventRecord,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let non_empty = |v: &Option<String>| {
