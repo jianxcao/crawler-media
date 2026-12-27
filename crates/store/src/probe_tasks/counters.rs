@@ -65,19 +65,35 @@ pub(crate) fn aggregate_marker_refresh_terminal_in_tx(
     if active.as_deref() != Some("marker_refresh") {
         return Ok(None);
     }
-    let mut stmt =
-        tx.prepare("SELECT stage, status, error FROM probe_job_units WHERE job_id = ?1")?;
-    let units = stmt
-        .query_map([job_id], |row| {
+    let (total_units, incomplete, failed_or_partial, cancelled, succeeded, silent_succeeded): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = tx.query_row(
+        "SELECT
+             COUNT(*),
+             COALESCE(SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN status IN ('failed', 'partial') THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN status = 'succeeded' AND stage = 'fingerprint' AND error = 'no_audio_track' THEN 1 ELSE 0 END), 0)
+         FROM probe_job_units WHERE job_id = ?1",
+        [job_id],
+        |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
             ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-    if units.is_empty() {
+        },
+    )?;
+    if total_units == 0 {
         tx.execute(
             "UPDATE probe_jobs
              SET status = 'cancelled',
@@ -88,19 +104,13 @@ pub(crate) fn aggregate_marker_refresh_terminal_in_tx(
         )?;
         return Ok(Some("cancelled"));
     }
-    if units
-        .iter()
-        .any(|(_, status, _)| matches!(status.as_str(), "queued" | "running"))
-    {
+    if incomplete > 0 {
         return Ok(None);
     }
     if crate::probe_analysis::fail_incomplete_marker_refresh_in_tx(tx, job_id, now_ms)? {
         return Ok(Some("failed"));
     }
-    if units
-        .iter()
-        .any(|(_, status, _)| matches!(status.as_str(), "failed" | "partial"))
-    {
+    if failed_or_partial > 0 {
         tx.execute(
             "UPDATE probe_jobs
              SET status = 'failed',
@@ -110,7 +120,7 @@ pub(crate) fn aggregate_marker_refresh_terminal_in_tx(
         )?;
         return Ok(Some("failed"));
     }
-    if units.iter().all(|(_, status, _)| status == "cancelled") {
+    if cancelled == total_units {
         tx.execute(
             "UPDATE probe_jobs
              SET status = 'cancelled',
@@ -120,15 +130,7 @@ pub(crate) fn aggregate_marker_refresh_terminal_in_tx(
         )?;
         return Ok(Some("cancelled"));
     }
-    let succeeded_units: Vec<_> = units
-        .iter()
-        .filter(|(_, status, _)| status == "succeeded")
-        .collect();
-    let all_silent_no_audio = !succeeded_units.is_empty()
-        && succeeded_units.iter().all(|(stage, _, err)| {
-            stage == "fingerprint" && err.as_deref() == Some("no_audio_track")
-        });
-    if all_silent_no_audio {
+    if succeeded > 0 && silent_succeeded == succeeded {
         let updated = tx.execute(
             "UPDATE probe_jobs
              SET status = 'succeeded',

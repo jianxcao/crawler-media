@@ -220,6 +220,17 @@ impl Store {
         })
     }
 
+    pub fn has_pending_path_registration_review(&self, path: &str) -> Result<bool, StoreError> {
+        self.with_read(Db::Library, |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_path_registration_reviews
+                               WHERE path_key = norm_path_key(?1))",
+                params![path],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     /// Page completed, active, or paused non-wash-cut subscriptions whose saved
     /// `subscribe_facts.path_key` equals `path_key`, using
     /// `subscribe_facts_path_key_idx`.

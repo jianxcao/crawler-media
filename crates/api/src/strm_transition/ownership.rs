@@ -29,7 +29,9 @@ impl TransitionOwners {
 
     pub(crate) fn try_acquire(self: &Arc<Self>, id: &str) -> Option<TransitionLease> {
         let mut active = self.active.lock();
-        if active.get(id).and_then(Weak::upgrade).is_some() {
+        // Inspect strong_count without calling Weak::upgrade(): upgrading inside
+        // the mutex could become the last strong ref and re-enter LeaseInner::drop.
+        if active.get(id).is_some_and(|entry| entry.strong_count() > 0) {
             return None;
         }
         let inner = Arc::new(LeaseInner {
@@ -47,5 +49,27 @@ impl Drop for LeaseInner {
         if active.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
             active.remove(&self.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clones_hold_ownership_and_old_drop_cannot_evict_replacement() {
+        let owners = Arc::new(TransitionOwners::new());
+        let first = owners.try_acquire("tx-1").unwrap();
+        let clone = first.clone();
+        assert!(owners.try_acquire("tx-1").is_none());
+        let other = owners.try_acquire("tx-2").unwrap();
+        drop(first);
+        assert!(owners.try_acquire("tx-1").is_none());
+        drop(clone);
+        let replacement = owners.try_acquire("tx-1").unwrap();
+        drop(other);
+        assert!(owners.try_acquire("tx-1").is_none());
+        drop(replacement);
+        assert!(owners.try_acquire("tx-1").is_some());
     }
 }

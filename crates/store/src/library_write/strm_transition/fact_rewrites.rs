@@ -17,7 +17,34 @@ pub struct PendingStrmFactRewrite {
     pub old_path: PathBuf,
     pub strm_path: PathBuf,
     pub deletion_id: Option<String>,
+    pub next_retry_at_ms: i64,
     pub created_at_ms: i64,
+}
+
+const COLS: &str = "transition_id, media_id, file_id, target_revision,
+    target_source_version, old_path, strm_path, deletion_id,
+    next_retry_at_ms, created_at_ms";
+
+fn map_rewrite_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingStrmFactRewrite> {
+    let parse_err = |col, e: Box<dyn std::error::Error + Send + Sync>| {
+        rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, e)
+    };
+    let media_raw: String = r.get(1)?;
+    let file_raw: String = r.get(2)?;
+    Ok(PendingStrmFactRewrite {
+        transition_id: r.get(0)?,
+        media_id: media_raw.parse().map_err(|e| parse_err(1, Box::new(e)))?,
+        file_id: file_raw.parse().map_err(|e| parse_err(2, Box::new(e)))?,
+        target_version: FileVersion {
+            revision: r.get(3)?,
+            source_version: r.get(4)?,
+        },
+        old_path: PathBuf::from(r.get::<_, String>(5)?),
+        strm_path: PathBuf::from(r.get::<_, String>(6)?),
+        deletion_id: r.get(7)?,
+        next_retry_at_ms: r.get(8)?,
+        created_at_ms: r.get(9)?,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -35,8 +62,9 @@ pub(super) fn record_in_tx(
     tx.execute(
         "INSERT OR REPLACE INTO pending_strm_fact_rewrites (
             transition_id, media_id, file_id, target_revision,
-            target_source_version, old_path, strm_path, deletion_id, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            target_source_version, old_path, strm_path, deletion_id,
+            next_retry_at_ms, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
         params![
             transition_id,
             media_id,
@@ -58,6 +86,29 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<PendingStrmFactRewrite>, StoreError> {
         self.with_library_read(|db| db.list_pending_strm_fact_rewrites(limit))
+    }
+
+    pub fn list_due_pending_strm_fact_rewrites(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<PendingStrmFactRewrite>, StoreError> {
+        self.with_library_read(|db| db.list_due_pending_strm_fact_rewrites(now_ms, limit))
+    }
+
+    pub fn defer_pending_strm_fact_rewrite(
+        &self,
+        transition_id: &str,
+        expected_target_version: &FileVersion,
+        next_retry_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.with_library_write(|db| {
+            db.defer_pending_strm_fact_rewrite(
+                transition_id,
+                expected_target_version,
+                next_retry_at_ms,
+            )
+        })
     }
 
     pub fn complete_pending_strm_fact_rewrite(
@@ -91,34 +142,52 @@ impl LibraryConnection<'_> {
         &self,
         limit: usize,
     ) -> Result<Vec<PendingStrmFactRewrite>, StoreError> {
-        let mut stmt = self.library.prepare(
-            "SELECT transition_id, media_id, file_id, target_revision,
-                    target_source_version, old_path, strm_path, deletion_id, created_at_ms
-             FROM pending_strm_fact_rewrites
+        let mut stmt = self.library.prepare(&format!(
+            "SELECT {COLS} FROM pending_strm_fact_rewrites
              ORDER BY created_at_ms, transition_id
-             LIMIT ?1",
-        )?;
-        let parse_err = |col, e: Box<dyn std::error::Error + Send + Sync>| {
-            rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, e)
-        };
-        let rows = stmt.query_map([limit as i64], |r| {
-            let media_raw: String = r.get(1)?;
-            let file_raw: String = r.get(2)?;
-            Ok(PendingStrmFactRewrite {
-                transition_id: r.get(0)?,
-                media_id: media_raw.parse().map_err(|e| parse_err(1, Box::new(e)))?,
-                file_id: file_raw.parse().map_err(|e| parse_err(2, Box::new(e)))?,
-                target_version: FileVersion {
-                    revision: r.get(3)?,
-                    source_version: r.get(4)?,
-                },
-                old_path: PathBuf::from(r.get::<_, String>(5)?),
-                strm_path: PathBuf::from(r.get::<_, String>(6)?),
-                deletion_id: r.get(7)?,
-                created_at_ms: r.get(8)?,
-            })
-        })?;
+             LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([limit as i64], map_rewrite_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_due_pending_strm_fact_rewrites(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<PendingStrmFactRewrite>, StoreError> {
+        let mut stmt = self.library.prepare(&format!(
+            "SELECT {COLS} FROM pending_strm_fact_rewrites
+             WHERE next_retry_at_ms <= ?1
+             ORDER BY next_retry_at_ms, created_at_ms, transition_id
+             LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![now_ms, limit as i64], map_rewrite_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn defer_pending_strm_fact_rewrite(
+        &self,
+        transition_id: &str,
+        expected_target_version: &FileVersion,
+        next_retry_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        let changed = tx.execute(
+            "UPDATE pending_strm_fact_rewrites
+             SET next_retry_at_ms = ?4
+             WHERE transition_id = ?1
+               AND target_revision = ?2
+               AND target_source_version = ?3",
+            params![
+                transition_id,
+                expected_target_version.revision,
+                expected_target_version.source_version,
+                next_retry_at_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     pub fn complete_pending_strm_fact_rewrite(

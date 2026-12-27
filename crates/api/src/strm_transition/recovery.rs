@@ -198,10 +198,18 @@ pub(super) fn settle_committed_transition(
     }
 }
 
+const OFFLINE_REWRITE_RETRY_MS: i64 = 60_000;
+
+enum RewriteDisposition {
+    Completed,
+    Deferred,
+}
+
 fn process_one_fact_rewrite(
     state: &ApiState,
     item: &PendingStrmFactRewrite,
-) -> Result<(), store::StoreError> {
+    now_ms: i64,
+) -> Result<RewriteDisposition, store::StoreError> {
     let old_str = item.old_path.to_string_lossy().into_owned();
     let strm_str = item.strm_path.to_string_lossy().into_owned();
     let strm_key = state.store.recorded_path_key(&strm_str);
@@ -217,25 +225,37 @@ fn process_one_fact_rewrite(
     let old_reused = old_owner
         .as_ref()
         .is_some_and(|other| other.file.file_id != item.file_id);
-    let same_live_target = cov.as_ref().is_some_and(|c| {
+    let same_identity_target = cov.as_ref().is_some_and(|c| {
         c.file.media_id == item.media_id
             && c.file.publication == FilePublication::Published
-            && c.file.presence == FilePresence::Present
             && state
                 .store
                 .recorded_path_key(&c.file.path.to_string_lossy())
                 == strm_key
     });
-    let exact_version = same_live_target
+    let is_present = cov
+        .as_ref()
+        .is_some_and(|c| c.file.presence == FilePresence::Present);
+    let exact_version = same_identity_target
         && cov
             .as_ref()
             .is_some_and(|c| c.file.version == item.target_version);
 
-    if exact_version && !old_reused {
+    if exact_version && !is_present && !old_reused {
+        // Target is only temporarily offline (Missing/Unknown) with the exact same
+        // identity and version: keep both the rewrite todo and the deletion gate.
+        state.store.defer_pending_strm_fact_rewrite(
+            &item.transition_id,
+            &item.target_version,
+            now_ms.saturating_add(OFFLINE_REWRITE_RETRY_MS),
+        )?;
+        return Ok(RewriteDisposition::Deferred);
+    }
+    if exact_version && is_present && !old_reused {
         state
             .store
             .rewrite_fact_paths(item.media_id, &old_str, &strm_str)?;
-    } else if same_live_target && !old_reused {
+    } else if same_identity_target && is_present && !old_reused {
         // Target STRM was re-versioned before this rewrite drained: revoke the stale
         // deletion intent, record path review, and still migrate facts pointing at old_path.
         state
@@ -245,32 +265,43 @@ fn process_one_fact_rewrite(
             .store
             .rewrite_fact_paths(item.media_id, &old_str, &strm_str)?;
     } else {
-        // Target disappeared/changed media or old_path was reused: never overwrite
-        // unrelated facts; revoke stale deletion, trigger coverage review, and wait for it.
+        // Target disappeared/changed media/re-versioned while offline or old_path was reused:
+        // never overwrite unrelated facts; revoke stale deletion and wait for path review.
         state
             .store
             .revoke_strm_fact_rewrite_deletion_and_record_review(item)?;
-        let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
         crate::subscribe_coverage_review::recover_sync(state, now_ms)?;
+        if state.store.has_pending_path_registration_review(&old_str)? {
+            state.store.defer_pending_strm_fact_rewrite(
+                &item.transition_id,
+                &item.target_version,
+                now_ms.saturating_add(OFFLINE_REWRITE_RETRY_MS),
+            )?;
+            return Ok(RewriteDisposition::Deferred);
+        }
     }
     state.store.complete_pending_strm_fact_rewrite(
         &item.transition_id,
         &item.target_version,
         item.deletion_id.as_deref(),
     )?;
-    Ok(())
+    Ok(RewriteDisposition::Completed)
 }
 
 /// Drain durable Library-side `pending_strm_fact_rewrites` obligations by rewriting
 /// `subscribe_facts` path/path_key conditionally on the old path, then clearing each
 /// completed Library record in a separate transaction.
 pub fn drain_strm_fact_rewrites(state: &ApiState) -> Result<usize, store::StoreError> {
-    let items = state.store.list_pending_strm_fact_rewrites(64)?;
+    let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
+    let items = state
+        .store
+        .list_due_pending_strm_fact_rewrites(now_ms, 64)?;
     let mut drained = 0;
     let mut first_err = None;
     for item in items {
-        match process_one_fact_rewrite(state, &item) {
-            Ok(()) => drained += 1,
+        match process_one_fact_rewrite(state, &item, now_ms) {
+            Ok(RewriteDisposition::Completed) => drained += 1,
+            Ok(RewriteDisposition::Deferred) => {}
             Err(err) => {
                 tracing::warn!(
                     transition_id = %item.transition_id,

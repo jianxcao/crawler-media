@@ -200,6 +200,53 @@ impl crate::LibraryConnection<'_> {
             .collect()
     }
 
+    pub(crate) fn terminal_marker_refresh_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.library.prepare(
+            "SELECT j.id
+             FROM probe_jobs j
+             WHERE j.kind = 'marker_refresh'
+               AND j.status IN ('queued', 'running')
+               AND NOT EXISTS (
+                   SELECT 1 FROM probe_job_units u
+                   WHERE u.job_id = j.id AND u.status IN ('queued', 'running')
+               )
+               AND (
+                   NOT EXISTS (SELECT 1 FROM probe_job_units u WHERE u.job_id = j.id)
+                   OR EXISTS (
+                       SELECT 1 FROM probe_job_units u
+                       WHERE u.job_id = j.id AND u.status IN ('failed', 'partial')
+                   )
+                   OR NOT EXISTS (
+                       SELECT 1 FROM probe_job_units u
+                       WHERE u.job_id = j.id AND u.status <> 'cancelled'
+                   )
+                   OR (
+                       EXISTS (
+                           SELECT 1 FROM probe_job_units u
+                           WHERE u.job_id = j.id AND u.status = 'succeeded'
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM probe_job_units u
+                           WHERE u.job_id = j.id AND u.status = 'succeeded'
+                             AND NOT (u.stage = 'fingerprint' AND COALESCE(u.error, '') = 'no_audio_track')
+                       )
+                   )
+               )
+             ORDER BY j.created_at_ms, j.id
+             LIMIT ?1",
+        )?;
+        statement
+            .query_map([limit as i64], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     pub fn active_completed_probe_jobs(&self, limit: usize) -> Result<Vec<ProbeJob>, StoreError> {
         if limit == 0 {
             return Ok(Vec::new());

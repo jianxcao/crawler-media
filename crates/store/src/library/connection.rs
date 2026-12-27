@@ -280,6 +280,15 @@ impl crate::LibraryConnection<'_> {
              WHERE display_path = ?1 AND (missing_at IS NOT NULL OR presence_state <> 'present')",
             params![path],
         )?;
+        if changed > 0 {
+            tx.execute(
+                "UPDATE pending_strm_fact_rewrites
+                 SET next_retry_at_ms = 0
+                 WHERE file_id IN (SELECT file_id FROM library_files WHERE display_path = ?1)
+                   AND next_retry_at_ms > 0",
+                params![path],
+            )?;
+        }
         for (library_id, media_id) in owners {
             crate::library_write::reduce::reduce_library_media(&tx, library_id, media_id)?;
         }

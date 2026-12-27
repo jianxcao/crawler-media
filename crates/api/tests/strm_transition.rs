@@ -1693,10 +1693,10 @@ fn review_fcd_recovered_subscription() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_fcd_cancelled_publish() {
     use std::time::Duration;
-    // 1. delete_local=false race while waiting for Library writer still conflicts and keeps replaced STRM.
     let fix = PresenceFixture::new();
     let rel = "NoDeleteRace/Movie.mkv";
     let (lib_id, _, path, _, size) = seed_local_movie(&fix, rel, false);
+    let original_bytes = std::fs::read(&path).unwrap();
     let dest = path.with_extension("strm");
     let store = fix.state.store();
     let (held_tx, held_rx) = std::sync::mpsc::channel();
@@ -1710,29 +1710,54 @@ async fn review_fcd_cancelled_publish() {
         })
     });
     held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    // Spawn an unrelated Library writer waiter to prove cancel sync never depends on global waiters == 0.
+    let unrelated_store = store.clone();
+    let (unrelated_done_tx, unrelated_done_rx) = std::sync::mpsc::channel();
+    let unrelated = std::thread::spawn(move || {
+        let _ = unrelated_store.with_writer(store::Db::Library, |_| Ok(()));
+        let _ = unrelated_done_tx.send(());
+    });
+    let (before_reg_tx, before_reg_rx) = tokio::sync::oneshot::channel();
+    let (after_reg_tx, after_reg_rx) = tokio::sync::oneshot::channel();
     let req_task = current_req(&fix, lib_id, rel, STRM_URL.into(), false, Some(size));
     let state = fix.state.clone();
-    let task = tokio::spawn(async move { replace_with_strm(&state, req_task).await });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while store.writer_waiters(store::Db::Library) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("waiting for Library writer");
+    let task = tokio::spawn(async move {
+        api::strm_transition::replace_with_strm_register_hooks_for_test(
+            &state,
+            req_task,
+            move || {
+                let _ = before_reg_tx.send(());
+            },
+            move || {
+                let _ = after_reg_tx.send(());
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), before_reg_rx)
+        .await
+        .expect("request entered registration stage")
+        .unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while store.writer_waiters(store::Db::Library) > 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
     release_tx.send(()).unwrap();
     worker.join().unwrap().unwrap();
+    // Wait for THIS request's registration attempt closure to finish deterministically.
+    tokio::time::timeout(Duration::from_secs(3), after_reg_rx)
+        .await
+        .expect("request registration attempt finished")
+        .unwrap();
+    let _ = unrelated_done_rx.recv_timeout(Duration::from_secs(3));
+    unrelated.join().unwrap();
     api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
     let orphan = dest.is_file();
+    let leftover_tmp: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
+        .collect();
+    assert!(leftover_tmp.is_empty(), "leftover_tmp={leftover_tmp:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
     let retry = current_req(&fix, lib_id, rel, STRM_URL.into(), false, Some(size));
     let result = replace_with_strm(&fix.state, retry).await;
     assert!(result.is_ok(), "orphan={orphan}, replay={result:?}");
@@ -2161,4 +2186,205 @@ async fn review_70_strm_controls() {
         )
         .unwrap();
     assert_eq!((p, sc), (target2.to_string_lossy().into_owned(), 88));
+}
+
+#[tokio::test]
+async fn review_68_offline_rewrite() {
+    // Subscribe write failure retains pending_strm_fact_rewrites; retry updates path/path_key and keeps score.
+    let fix = PresenceFixture::new();
+    let (file_id, mkv_path, target) = committed_for_review(&fix);
+    let store = fix.state.store();
+    let cov = store.file_coverage_by_id(file_id).unwrap().unwrap();
+    let user_id = UserId::new();
+    store
+        .insert_user(&domain::User {
+            id: user_id,
+            login: format!("subc-{user_id}"),
+            enabled: true,
+            role: domain::UserRole::Member,
+        })
+        .unwrap();
+    let sub_db = Connection::open(store.data_dir().join("subscribe.db")).unwrap();
+    sub_db
+        .execute(
+            "INSERT INTO subscribes(id, user_id, media_id, coverage_kind, fetch_mode, filter_id, created_at, updated_at, jobs_sync_generation, lifecycle_epoch)
+             VALUES ('d4848a6b-42f8-4b43-8692-22fcd69621f2', ?1, ?2, 'work', 'auto', 'default', 100, 100, 'gen-c', 1)",
+            params![user_id.to_string(), cov.file.media_id.to_string()],
+        )
+        .unwrap();
+    let mkv_str = mkv_path.to_string_lossy().into_owned();
+    let mkv_key = store.recorded_path_key(&mkv_str);
+    sub_db
+        .execute(
+            "INSERT INTO subscribe_facts(subscribe_id, season, episode, score, path, path_key)
+             VALUES ('d4848a6b-42f8-4b43-8692-22fcd69621f2', -1, -1, 88, ?1, ?2)",
+            params![mkv_str, mkv_key],
+        )
+        .unwrap();
+    sub_db
+        .execute_batch(
+            "CREATE TRIGGER fail_fact_rewrite BEFORE UPDATE ON subscribe_facts
+             BEGIN SELECT RAISE(ABORT, 'subscribe busy'); END;",
+        )
+        .unwrap();
+    drop(sub_db);
+
+    assert!(api::strm_transition::recover_pending_strm_transitions(&fix.state).is_err());
+    assert_eq!(store.list_pending_strm_fact_rewrites(10).unwrap().len(), 1);
+    api::strm_transition::retry_queued_deletions_for_test(&fix.state).unwrap();
+    assert!(target.is_file());
+    let offline = target.with_extension("offline");
+    std::fs::rename(&target, &offline).unwrap();
+    let result = store
+        .apply_ledger_presence(
+            &[store::LedgerPresenceObservation {
+                observed_source: None,
+                path_key: cov.path_key.clone(),
+                file: cov.clone(),
+                missing_at: None,
+                presence: domain::FilePresence::Missing,
+            }],
+            store::LedgerPresenceMode::Verify,
+            9000,
+        )
+        .unwrap();
+    assert_eq!(result.missing, 1);
+    let sub_db = Connection::open(store.data_dir().join("subscribe.db")).unwrap();
+    sub_db
+        .execute_batch("DROP TRIGGER fail_fact_rewrite")
+        .unwrap();
+    api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    let pending_offline = store.list_pending_strm_fact_rewrites(10).unwrap().len();
+    std::fs::rename(&offline, &target).unwrap();
+    assert!(
+        store
+            .clear_ledger_missing(&target.to_string_lossy())
+            .unwrap()
+    );
+    let restored = store.file_coverage_by_id(file_id).unwrap().unwrap();
+    assert_eq!(restored.file.version, cov.file.version);
+    assert_eq!(restored.file.presence, domain::FilePresence::Present);
+    for _ in 0..2 {
+        api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    }
+    let (actual, score): (String, i64) = sub_db.query_row(
+        "SELECT path, score FROM subscribe_facts WHERE subscribe_id='d4848a6b-42f8-4b43-8692-22fcd69621f2'",
+        [], |r| Ok((r.get(0)?, r.get(1)?))
+    ).unwrap();
+    assert_eq!(score, 88);
+    assert_eq!(
+        actual,
+        target.to_string_lossy(),
+        "pending_offline={pending_offline}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_68_strm_controls() {
+    // 1. Overlapping recovery on active publish + concurrent transition on a second file both complete cleanly.
+    let fix = PresenceFixture::new();
+    let (lib_a, fid_a, mkv_a, _, sz_a) = seed_local_movie(&fix, "OverlapA/Movie.mkv", false);
+    let (lib_b, fid_b, mkv_b, _, sz_b) = seed_local_movie(&fix, "OverlapB/Movie.mkv", false);
+    let req_a = current_req(
+        &fix,
+        lib_a,
+        "OverlapA/Movie.mkv",
+        STRM_URL.into(),
+        false,
+        Some(sz_a),
+    );
+    let req_b = current_req(
+        &fix,
+        lib_b,
+        "OverlapB/Movie.mkv",
+        STRM_URL.into(),
+        false,
+        Some(sz_b),
+    );
+    let state_rec = fix.state.clone();
+    let state_b = fix.state.clone();
+    let (res_a, res_b) = tokio::join!(
+        api::strm_transition::replace_with_strm_after_publish_for_test(
+            &fix.state,
+            req_a,
+            move || {
+                api::strm_transition::recover_pending_strm_transitions(&state_rec).unwrap();
+            },
+        ),
+        replace_with_strm(&state_b, req_b),
+    );
+    assert!(res_a.is_ok(), "{res_a:?}");
+    assert!(res_b.is_ok(), "{res_b:?}");
+    assert_eq!(
+        fix.state
+            .store()
+            .file_coverage_by_id(fid_a)
+            .unwrap()
+            .unwrap()
+            .file
+            .path,
+        mkv_a.with_extension("strm")
+    );
+    assert_eq!(
+        fix.state
+            .store()
+            .file_coverage_by_id(fid_b)
+            .unwrap()
+            .unwrap()
+            .file
+            .path,
+        mkv_b.with_extension("strm")
+    );
+    assert!(
+        fix.state
+            .store()
+            .list_pending_strm_transitions()
+            .unwrap()
+            .is_empty()
+    );
+    let replay_a = current_req(
+        &fix,
+        lib_a,
+        "OverlapA/Movie.mkv",
+        STRM_URL.into(),
+        false,
+        Some(sz_a),
+    );
+    assert!(matches!(
+        replace_with_strm(&fix.state, replay_a).await,
+        Ok(ReplaceWithStrmOutcome::Duplicate { .. })
+    ));
+
+    // 2. 65 deferred offline rewrites must not starve a 66th ready rewrite in drain_strm_fact_rewrites.
+    let fix2 = PresenceFixture::new();
+    let (fid2, mkv2, target2) = committed_for_review(&fix2);
+    let s2 = fix2.state.store();
+    s2.confirm_committed_strm_transition("tx-staged-ctrl", true, false)
+        .unwrap();
+    let cov2 = s2.file_coverage_by_id(fid2).unwrap().unwrap();
+    let future_ms = api::job_loop::unix_now().saturating_mul(1_000) + 3_600_000;
+    let db = Connection::open(s2.data_dir().join("library.db")).unwrap();
+    for i in 0..65 {
+        db.execute(
+            "INSERT INTO pending_strm_fact_rewrites(transition_id, media_id, file_id, target_revision, target_source_version, old_path, strm_path, deletion_id, next_retry_at_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, 1, 'v-off', ?4, ?5, NULL, ?6, ?7)",
+            params![
+                format!("off-{i:03}"),
+                cov2.file.media_id.to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                format!("/old/{i}.mkv"),
+                format!("/new/{i}.strm"),
+                future_ms,
+                100 + i,
+            ],
+        )
+        .unwrap();
+    }
+    drop(db);
+    assert_eq!(
+        api::strm_transition::drain_strm_fact_rewrites(&fix2.state).unwrap(),
+        1
+    );
+    assert_eq!(s2.list_pending_strm_fact_rewrites(100).unwrap().len(), 65);
+    assert!(mkv2.exists() && target2.exists());
 }

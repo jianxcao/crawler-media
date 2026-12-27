@@ -1,6 +1,32 @@
 //! SQL on one explicitly borrowed database connection.
 use super::*;
 
+fn load_active_probe_job(
+    tx: &rusqlite::Connection,
+    job_id: &str,
+) -> Result<(Option<(usize, String, ProbeCounts)>, i64), StoreError> {
+    let mut statement = tx.prepare(
+        "SELECT total, kind, completed, succeeded, failed, partial
+         FROM probe_jobs WHERE id = ?1 AND status IN ('queued', 'running')",
+    )?;
+    let result = statement
+        .query_row([job_id], |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, usize>(0)?,
+                row.get::<_, String>(1)?,
+                ProbeCounts {
+                    completed: row.get::<_, usize>(2)?,
+                    succeeded: row.get::<_, usize>(3)?,
+                    failed: row.get::<_, usize>(4)?,
+                    partial: row.get::<_, usize>(5)?,
+                },
+            ))
+        })
+        .optional()?;
+    let steps = i64::from(statement.get_status(rusqlite::StatementStatus::VmStep));
+    Ok((result, steps))
+}
+
 impl crate::LibraryConnection<'_> {
     pub(in crate::probe_tasks) fn finish_probe_transition(
         &self,
@@ -10,30 +36,8 @@ impl crate::LibraryConnection<'_> {
         error: Option<&str>,
     ) -> Result<(ProbeJob, bool, bool, i64), StoreError> {
         let started_at = std::time::Instant::now();
-        let mut vm_steps = 0_i64;
         let tx = crate::write_tx(self.library)?;
-        let existing = {
-            let mut statement = tx.prepare(
-                "SELECT total, kind, completed, succeeded, failed, partial
-                 FROM probe_jobs WHERE id = ?1 AND status IN ('queued', 'running')",
-            )?;
-            let result = statement
-                .query_row([job_id], |row: &rusqlite::Row<'_>| {
-                    Ok((
-                        row.get::<_, usize>(0)?,
-                        row.get::<_, String>(1)?,
-                        ProbeCounts {
-                            completed: row.get::<_, usize>(2)?,
-                            succeeded: row.get::<_, usize>(3)?,
-                            failed: row.get::<_, usize>(4)?,
-                            partial: row.get::<_, usize>(5)?,
-                        },
-                    ))
-                })
-                .optional()?;
-            vm_steps += i64::from(statement.get_status(rusqlite::StatementStatus::VmStep));
-            result
-        };
+        let (existing, mut vm_steps) = load_active_probe_job(&tx, job_id)?;
         let Some((total, kind, current)) = existing else {
             tx.commit()?;
             let job = self
@@ -99,7 +103,7 @@ impl crate::LibraryConnection<'_> {
             if status == "cancelled" {
                 crate::probe_analysis::fail_incomplete_marker_refresh_in_tx(&tx, job_id, now_ms())?;
             }
-            if kind == "marker_refresh" {
+            if kind == "marker_refresh" && completed >= total {
                 super::aggregate_marker_refresh_terminal_in_tx(&tx, job_id, now_ms())?;
             }
         }

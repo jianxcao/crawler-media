@@ -321,3 +321,159 @@ fn retiring_a_partial_unit_keeps_the_job_counters_honest() {
     assert_eq!(job.status, "succeeded");
     assert_eq!(job.succeeded + job.failed + job.partial, job.completed);
 }
+
+#[test]
+fn review_68_idle_reconciliation() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    let (jobs, stats) = store.with_stats(store::stats::StatsScope::Library, || {
+        store.reconcile_terminal_marker_refresh_jobs(64).unwrap()
+    });
+    assert!(jobs.is_empty());
+    assert_eq!(stats.covered_owned_write_tx_count, 0, "empty refresh queue");
+}
+
+#[test]
+fn review_68_marker_cost() {
+    let run = |n: usize, kind: &str| {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        store.relax_sync_for_scale_seed();
+        let ids: Vec<_> = (0..n).map(|i| format!("file-{i}")).collect();
+        let specs: Vec<_> = ids
+            .iter()
+            .map(|id| ProbeJobUnitSpec {
+                ledger_id: id,
+                kind: "tv",
+                force_fingerprint: true,
+                reuse_fingerprint_cache: true,
+                overwrite_markers: true,
+                reuse_media_info_cache: true,
+            })
+            .collect();
+        assert!(
+            store
+                .create_probe_job("job", "scan", "series", Some(1), "season", &specs)
+                .unwrap()
+        );
+        if kind == "marker_refresh" {
+            let seed = rusqlite::Connection::open(store.data_dir().join("library.db")).unwrap();
+            seed.execute_batch(
+                "BEGIN;
+                 UPDATE probe_jobs SET kind='marker_refresh' WHERE id='job';
+                 UPDATE probe_job_units SET stage='fingerprint' WHERE job_id='job';
+                 COMMIT;",
+            )
+            .unwrap();
+        }
+        let (_, stats) = store.with_stats(store::stats::StatsScope::Library, || {
+            for id in &ids {
+                let (_, accepted, _) = store
+                    .finish_probe_unit_with_status(
+                        "job",
+                        id,
+                        "succeeded",
+                        Some("no_audio_track"),
+                        Some("no_audio_track"),
+                    )
+                    .unwrap();
+                assert!(accepted);
+            }
+        });
+        let job = store.get_probe_job("job").unwrap().unwrap();
+        assert_eq!(job.completed, n);
+        assert_eq!(job.status, "succeeded");
+        stats.vm_steps
+    };
+    let control = (run(100, "scan"), run(1000, "scan"));
+    let marker = (run(100, "marker_refresh"), run(1000, "marker_refresh"));
+    assert!(
+        control.0 > 0 && control.1 <= control.0 * 15,
+        "scan={control:?}"
+    );
+    assert!(
+        marker.1 <= marker.0 * 15,
+        "marker={marker:?}, scan={control:?}"
+    );
+}
+
+#[test]
+fn review_68_reconciliation_controls() {
+    // 1. Holding Library writer must not block idle reconciliation (read-only fast path).
+    let temp = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(Store::open(temp.path()).unwrap());
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+    let s_bg = store.clone();
+    let holder = std::thread::spawn(move || {
+        s_bg.with_writer(store::Db::Library, |_| {
+            held_tx.send(()).unwrap();
+            let _ = rel_rx.recv_timeout(std::time::Duration::from_secs(5));
+            Ok(())
+        })
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap();
+    let (jobs, stats) = store.with_stats(store::stats::StatsScope::Library, || {
+        store.reconcile_terminal_marker_refresh_jobs(64).unwrap()
+    });
+    assert!(jobs.is_empty());
+    assert_eq!(stats.covered_owned_write_tx_count, 0);
+    rel_tx.send(()).unwrap();
+    holder.join().unwrap().unwrap();
+
+    // 2. 65 normal waiting-audio jobs must not starve a 66th silent no_audio_track job.
+    let db = rusqlite::Connection::open(store.data_dir().join("library.db")).unwrap();
+    db.execute_batch("BEGIN;").unwrap();
+    for i in 0..65 {
+        let jid = format!("wait-{i:03}");
+        let fid = format!("f-wait-{i:03}");
+        db.execute(
+            "INSERT INTO probe_jobs(id, kind, media_id, season, scope_key, status, total, completed, succeeded, failed, partial, created_at_ms)
+             VALUES (?1, 'marker_refresh', 'm1', 1, ?2, 'running', 1, 1, 1, 0, 0, ?3)",
+            rusqlite::params![jid, format!("sc:{jid}"), 1000 + i],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO probe_job_units(job_id, file_id, kind, stage, status)
+             VALUES (?1, ?2, 'tv', 'fingerprint', 'succeeded')",
+            rusqlite::params![jid, fid],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO probe_jobs(id, kind, media_id, season, scope_key, status, total, completed, succeeded, failed, partial, created_at_ms)
+         VALUES ('silent-66', 'marker_refresh', 'm1', 1, 'sc:silent-66', 'running', 1, 1, 1, 0, 0, 2000)",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO probe_job_units(job_id, file_id, kind, stage, status, error)
+         VALUES ('silent-66', 'f-silent-66', 'tv', 'fingerprint', 'succeeded', 'no_audio_track')",
+        [],
+    )
+    .unwrap();
+    db.execute_batch("COMMIT;").unwrap();
+    drop(db);
+
+    let finalized = store.reconcile_terminal_marker_refresh_jobs(64).unwrap();
+    assert_eq!(finalized.len(), 1);
+    assert_eq!(finalized[0].id, "silent-66");
+    assert_eq!(finalized[0].status, "succeeded");
+    let finished_at = finalized[0].finished_at_ms;
+    // Double reconciliation is idle (0 write tx) and preserves finished_at_ms.
+    let (again, stats2) = store.with_stats(store::stats::StatsScope::Library, || {
+        store.reconcile_terminal_marker_refresh_jobs(64).unwrap()
+    });
+    assert!(again.is_empty());
+    assert_eq!(stats2.covered_owned_write_tx_count, 0);
+    assert_eq!(
+        store
+            .get_probe_job("silent-66")
+            .unwrap()
+            .unwrap()
+            .finished_at_ms,
+        finished_at
+    );
+}

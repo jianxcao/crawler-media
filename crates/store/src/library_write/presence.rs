@@ -54,6 +54,14 @@ impl PresenceBatch {
                 removed.published = false;
                 removed
             });
+            if before.presence != "present" && after.presence == "present" {
+                tx.execute(
+                    "UPDATE pending_strm_fact_rewrites
+                     SET next_retry_at_ms = 0
+                     WHERE file_id = ?1 AND next_retry_at_ms > 0",
+                    [&before.file_id],
+                )?;
+            }
             changes
                 .entry(library_id)
                 .or_default()

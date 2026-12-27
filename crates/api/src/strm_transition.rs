@@ -244,8 +244,20 @@ fn prepare_disk_temp(
 
 #[derive(Default)]
 struct TransitionHooks {
+    before_register: Option<Box<dyn FnOnce() + Send>>,
+    after_register_attempt: Option<Box<dyn FnOnce() + Send>>,
     after_publish: Option<Box<dyn FnOnce() + Send>>,
     after_commit: Option<Box<dyn FnOnce() + Send>>,
+}
+
+struct FnDropGuard(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for FnDropGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
 }
 
 pub async fn replace_with_strm(
@@ -253,6 +265,26 @@ pub async fn replace_with_strm(
     req: ReplaceWithStrmRequest,
 ) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
     replace_with_strm_inner(state, req, TransitionHooks::default()).await
+}
+
+/// Test seam to synchronize right around this request's registration write attempt.
+#[doc(hidden)]
+pub async fn replace_with_strm_register_hooks_for_test(
+    state: &ApiState,
+    req: ReplaceWithStrmRequest,
+    before_register: impl FnOnce() + Send + 'static,
+    after_register_attempt: impl FnOnce() + Send + 'static,
+) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
+    replace_with_strm_inner(
+        state,
+        req,
+        TransitionHooks {
+            before_register: Some(Box::new(before_register)),
+            after_register_attempt: Some(Box::new(after_register_attempt)),
+            ..TransitionHooks::default()
+        },
+    )
+    .await
 }
 
 /// Test seam to synchronize right after exclusive publish and before the commit write.
@@ -267,7 +299,7 @@ pub async fn replace_with_strm_after_publish_for_test(
         req,
         TransitionHooks {
             after_publish: Some(Box::new(before_commit)),
-            after_commit: None,
+            ..TransitionHooks::default()
         },
     )
     .await
@@ -284,8 +316,8 @@ pub async fn replace_with_strm_after_commit_for_test(
         state,
         req,
         TransitionHooks {
-            after_publish: None,
             after_commit: Some(Box::new(before_confirm)),
+            ..TransitionHooks::default()
         },
     )
     .await
@@ -546,6 +578,29 @@ async fn abort_and_cleanup(
     .await;
 }
 
+async fn publish_and_verify_staged(
+    old_path: &Path,
+    expected_version: &FileVersion,
+    expected_size: Option<u64>,
+    strm_path: &Path,
+    prepared: &PreparedStrm,
+    lease: ownership::TransitionLease,
+) -> Result<(), ReplaceWithStrmError> {
+    let pub_prepared = prepared.clone();
+    let pub_dest = strm_path.to_path_buf();
+    let pub_old = old_path.to_path_buf();
+    let pub_ver = expected_version.clone();
+    tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        publish_prepared(&pub_prepared, &pub_dest)?;
+        verify_staged_target(&pub_prepared.as_staged(), &pub_dest)?;
+        verified_local_source(&pub_old, &pub_ver, expected_size)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_registered_transition(
     state: &ApiState,
@@ -578,7 +633,12 @@ async fn execute_registered_transition(
     );
     let reg_disarm = temp_guard.disarm_handle();
     let reg_lease = lease.clone();
+    if let Some(hook) = hooks.before_register {
+        hook();
+    }
+    let reg_done_guard = FnDropGuard(hooks.after_register_attempt);
     let reg_res = store_write(state, move |store| {
+        let _done = reg_done_guard;
         let _lease = reg_lease;
         let res = store.register_pending_strm_transition(&reg);
         if res.is_ok() {
@@ -593,21 +653,16 @@ async fn execute_registered_transition(
         Err(err) => return Err(map_write_err(err)),
     }
 
-    let pub_prepared = prepared.clone();
-    let pub_dest = strm_path.to_path_buf();
-    let pub_old = old_path.to_path_buf();
-    let pub_ver = lookup.file.version.clone();
-    let pub_lease = lease.clone();
-    let pub_res = tokio::task::spawn_blocking(move || {
-        let _lease = pub_lease;
-        publish_prepared(&pub_prepared, &pub_dest)?;
-        verify_staged_target(&pub_prepared.as_staged(), &pub_dest)?;
-        verified_local_source(&pub_old, &pub_ver, expected_size)?;
-        Ok(())
-    })
+    if let Err(err) = publish_and_verify_staged(
+        old_path,
+        &lookup.file.version,
+        expected_size,
+        strm_path,
+        prepared,
+        lease.clone(),
+    )
     .await
-    .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?;
-    if let Err(err) = pub_res {
+    {
         abort_and_cleanup(state, &transition_id, prepared, lease).await;
         return Err(err);
     }
