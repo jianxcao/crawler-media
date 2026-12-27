@@ -2,21 +2,30 @@
 
 **接续关键词为 `fix/db-reliability`。** 两个仓库使用同名分支。本次移交停在编写回归测试阶段，尚未验证，不能作为发布版本。请先读[数据库审查报告](./database-review.md)，再按下方的修复顺序和验收条件推进。
 
-## 1. 在另一台电脑接收
+## 1. 在原项目目录切换到交接分支
 
-复用 `~/work/fun/crawler-media` 和 `~/work/fun/crawler-media-plugins`。先确认它们的 origin 分别是 GitHub 上的 `jianxcao/crawler-media` 和 `jianxcao/crawler-media-plugins`。下面的命令适用于两个仓库均已存在、尚未检出交接分支、目标目录尚未使用的情况。每个仓库从远程交接分支建立独立 worktree，保留原工作目录和已有改动。
+在另一台电脑的 `~/work/fun/crawler-media` 和 `~/work/fun/crawler-media-plugins` 直接切换到 GitHub 已有的 `fix/db-reliability`。保留原项目目录，不增加 worktree，不另起开发分支，保持 `main` 不变。先确认两个 origin 分别为 `jianxcao/crawler-media` 和 `jianxcao/crawler-media-plugins`。
+
+以下命令适用于两个仓库已经克隆到上述目录的情况。若遇到本地未提交修改、分支分叉、同一分支已在别处检出或无法快进，请保留现场并先检查原因。不要强制切换、重置或自动暂存。
 
 ```sh
-cd "$HOME/work/fun" && mkdir -p db-reliability
 for repo in crawler-media crawler-media-plugins; do
-    git -C "$HOME/work/fun/$repo" fetch origin refs/heads/fix/db-reliability:refs/remotes/origin/fix/db-reliability || break
-    git -C "$HOME/work/fun/$repo" worktree add --track -b fix/db-reliability "$HOME/work/fun/db-reliability/$repo" origin/fix/db-reliability || break
-    git -C "$HOME/work/fun/db-reliability/$repo" status --short --branch || break
-    git -C "$HOME/work/fun/db-reliability/$repo" log -2 --oneline || break
+    (
+        cd "$HOME/work/fun/$repo" || exit 1
+        git status --short --branch || exit 1
+        changes=$(git status --porcelain) || exit 1
+        if [ -n "$changes" ]; then
+            echo "$repo 存在未提交的修改，已保留当前工作区。" >&2
+            exit 1
+        fi
+        git fetch origin refs/heads/fix/db-reliability:refs/remotes/origin/fix/db-reliability || exit 1
+        git -c checkout.defaultRemote=origin switch fix/db-reliability || exit 1
+        git merge --ff-only origin/fix/db-reliability || exit 1
+        git status --short --branch || exit 1
+        git log -2 --oneline
+    ) || break
 done
 ```
-
-若本地分支已经存在，先用 `git worktree list` 检查它的位置。复用现有工作树并核对提交。只有在工作区干净且可快进时才更新到远端，分支有分叉时保留现场。若某个仓库尚不存在，可以用 `git clone --branch fix/db-reliability` 从对应 GitHub 地址直接克隆到 `~/work/fun/db-reliability/` 下的同名子目录。不要重置、清理或覆盖原项目。
 
 | 仓库 | 已提交基线 | 需要包含的测试提交 | 保存内容 |
 |---|---|---|---|
@@ -25,11 +34,13 @@ done
 
 在对应工作树中用 `git show --stat d1fa901b` 或 `git show --stat e158dea` 核对移交内容。GitHub 上的分支只包含已提交历史。原工作目录未提交的更改、开发机的业务数据库、日志和本地依赖均不在本次交接范围。原宿主工作区有在途的 `pending_strm_transitions.root_id` 修改，未进入本次基线。日后若整合其他分支，应重新核对 Library 结构和版本，避免不同定义使用同一版本。
 
-## 2. 给下一台电脑上的 Codex
+## 2. 给另一台电脑上的 Codex
 
-在 `~/work/fun` 下打开 Codex，粘贴下方指令。若已经按上节准备好两个工作树，直接复用。
+打开 `~/work/fun` 目录，粘贴以下指令即可。若两个项目已切换，直接核对分支并继续。
 
-> 接续数据库修复 fix/db-reliability。项目在 ~/work/fun，仓库是 jianxcao/crawler-media 和 jianxcao/crawler-media-plugins。获取两个 origin/fix/db-reliability，保留原目录改动，在 ~/work/fun/db-reliability/ 下创建或复用两个相邻的同名工作树。先核对宿主包含 d1fa901b、插件包含 e158dea。读取两个 AGENTS.md、宿主 CONTEXT.md 相关部分及 docs/agents/db-reliability/README.md 和 database-review.md。当前只到测试草稿和少量结构整理，尚未验证。按交接顺序逐项先复现再修复，验证通过后分别本地提交。遵守构建锁和资源规则，使用临时数据库、可控替身和本地回环。不要操作真实 115、业务数据库或线上服务，不推送、不合并、不开 PR、不发布插件。汇报每一项验证证据、未决风险和部署影响。
+> 接续 fix/db-reliability 数据库修复。请在 ~/work/fun/crawler-media 和 ~/work/fun/crawler-media-plugins 原目录直接切换到已有的 fix/db-reliability 分支并快进同步，保护本地修改，不另建分支或 worktree。读取宿主 docs/agents/db-reliability/README.md 和同目录的 database-review.md，按移交方案继续开发直至完成验证。
+
+先读取两个仓库的 AGENTS.md 和宿主 CONTEXT.md 相关部分。核对宿主分支包含 d1fa901b、插件分支包含 e158dea。按下方顺序逐项复现、修复和验证，在各自的 fix/db-reliability 上本地提交。遵守构建锁和资源规则，使用临时数据库、可控替身和本地回环。不要操作真实 115、业务数据库或线上服务。未经另行要求，不推送、不开 PR、不发布插件。汇报每一项验证证据、未决风险和部署影响。
 
 ## 3. 交接边界
 
