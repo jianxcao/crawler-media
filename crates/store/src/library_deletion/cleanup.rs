@@ -143,6 +143,12 @@ fn finalize(tx: &rusqlite::Connection, id: &str, library: &str) -> Result<(), St
             "Library 删除期间出现未捕获文件".into(),
         ));
     }
+    tx.execute(
+        "DELETE FROM pending_strm_transitions
+         WHERE library_id = ?1 AND phase = 'committed'
+           AND NOT EXISTS (SELECT 1 FROM library_files WHERE file_id = pending_strm_transitions.file_id)",
+        [library],
+    )?;
     tx.execute("DELETE FROM library_roots WHERE library_id=?1", [library])?;
     tx.execute("DELETE FROM libraries WHERE library_id=?1", [library])?;
     let promoted: Vec<(String, String)> = {

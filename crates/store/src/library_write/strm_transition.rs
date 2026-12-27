@@ -34,6 +34,7 @@ pub struct StrmTransitionLookup {
     pub is_strm: bool,
     pub strm_from_revision: Option<i64>,
     pub strm_from_source_version: Option<String>,
+    pub pending_phase: Option<PendingStrmPhase>,
 }
 
 #[derive(Clone, Debug)]
@@ -193,29 +194,23 @@ impl LibraryConnection<'_> {
         let root_path = PathBuf::from(&chosen_root_path);
         let full_path = root_path.join(rel);
 
-        let file = match query_file_at(self.library, &lib_str, &full_path)? {
-            Some(file) => file,
-            None if !is_strm_path(&full_path) => {
-                let strm_path = full_path.with_extension("strm");
-                query_file_at(self.library, &lib_str, &strm_path)?.ok_or_else(|| {
-                    StoreError::Missing(format!("file not found at {}", full_path.display()))
-                })?
-            }
-            None => {
-                return Err(StoreError::Missing(format!(
-                    "file not found at {}",
-                    full_path.display()
-                )));
-            }
-        };
+        let (file, strm_from_revision, strm_from_source_version, pending_phase) =
+            match query_file_at(self.library, &lib_str, &full_path)? {
+                Some(row) => row,
+                None if !is_strm_path(&full_path) => {
+                    let strm_path = full_path.with_extension("strm");
+                    query_file_at(self.library, &lib_str, &strm_path)?.ok_or_else(|| {
+                        StoreError::Missing(format!("file not found at {}", full_path.display()))
+                    })?
+                }
+                None => {
+                    return Err(StoreError::Missing(format!(
+                        "file not found at {}",
+                        full_path.display()
+                    )));
+                }
+            };
         let is_strm = is_strm_path(&file.path);
-        let (strm_from_revision, strm_from_source_version): (Option<i64>, Option<String>) = self
-            .library
-            .query_row(
-                "SELECT strm_from_revision, strm_from_source_version FROM library_files WHERE file_id = ?1",
-                [file.file_id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
         Ok(StrmTransitionLookup {
             file,
             root_id: chosen_root_id,
@@ -224,6 +219,7 @@ impl LibraryConnection<'_> {
             is_strm,
             strm_from_revision,
             strm_from_source_version,
+            pending_phase,
         })
     }
 
@@ -515,19 +511,45 @@ fn select_root(
     }
 }
 
+type TransitionFileRow = (
+    LibraryFile,
+    Option<i64>,
+    Option<String>,
+    Option<PendingStrmPhase>,
+);
+
 fn query_file_at(
     conn: &rusqlite::Connection,
     library_id: &str,
     path: &Path,
-) -> Result<Option<LibraryFile>, StoreError> {
+) -> Result<Option<TransitionFileRow>, StoreError> {
     let sql = format!(
-        "SELECT {LIBRARY_FILE_COLUMNS}
+        "SELECT {LIBRARY_FILE_COLUMNS},
+                f.strm_from_revision,
+                f.strm_from_source_version,
+                p.phase AS pending_phase
          FROM library_files f
+         LEFT JOIN pending_strm_transitions p ON p.file_id = f.file_id
          WHERE f.library_id = ?1 AND f.path_key = norm_path_key(?2)"
     );
     let path_str = path.to_string_lossy();
     Ok(conn
-        .query_row(&sql, params![library_id, path_str], map_library_file)
+        .query_row(&sql, params![library_id, path_str], |row| {
+            let file = map_library_file(row)?;
+            let strm_from_revision: Option<i64> = row.get("strm_from_revision")?;
+            let strm_from_source_version: Option<String> = row.get("strm_from_source_version")?;
+            let pending_phase: Option<String> = row.get("pending_phase")?;
+            let pending_phase = pending_phase
+                .as_deref()
+                .map(PendingStrmPhase::from_db)
+                .transpose()?;
+            Ok((
+                file,
+                strm_from_revision,
+                strm_from_source_version,
+                pending_phase,
+            ))
+        })
         .optional()?)
 }
 

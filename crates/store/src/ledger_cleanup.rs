@@ -69,6 +69,14 @@ pub(crate) fn delete_file_in_tx(conn: &Connection, file_id: &str) -> Result<bool
     )?;
 
     let changed = conn.execute("DELETE FROM library_files WHERE file_id = ?1", [file_id])?;
+    if changed > 0 {
+        conn.execute(
+            "DELETE FROM pending_strm_transitions
+             WHERE file_id = ?1 AND phase = 'committed'
+               AND NOT EXISTS (SELECT 1 FROM library_files WHERE file_id = ?1)",
+            [file_id],
+        )?;
+    }
     Ok(changed > 0)
 }
 

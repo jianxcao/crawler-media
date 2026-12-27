@@ -98,17 +98,59 @@ impl Store {
 
     pub fn defer_pending_strm_fact_rewrite(
         &self,
-        transition_id: &str,
-        expected_target_version: &FileVersion,
+        item: &PendingStrmFactRewrite,
+        next_retry_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.with_library_write(|db| db.defer_pending_strm_fact_rewrite(item, next_retry_at_ms))
+    }
+
+    pub fn defer_failed_strm_rewrite(
+        &self,
+        item: &PendingStrmFactRewrite,
+        retry_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.defer_pending_strm_fact_rewrite(item, retry_at_ms)
+    }
+
+    pub fn defer_offline_strm_fact_rewrite(
+        &self,
+        item: &PendingStrmFactRewrite,
+        next_retry_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.with_library_write(|db| db.defer_offline_strm_fact_rewrite(item, next_retry_at_ms))
+    }
+
+    /// Conditionally clear the stale `deletion_id` link, delete that pending
+    /// deletion row, and defer the rewrite while the target remains non-present.
+    /// Does not bump `pending_path_registration_reviews`.
+    pub fn revoke_strm_fact_rewrite_deletion_and_defer(
+        &self,
+        item: &PendingStrmFactRewrite,
         next_retry_at_ms: i64,
     ) -> Result<bool, StoreError> {
         self.with_library_write(|db| {
-            db.defer_pending_strm_fact_rewrite(
-                transition_id,
-                expected_target_version,
-                next_retry_at_ms,
-            )
+            db.revoke_strm_fact_rewrite_deletion_and_defer(item, next_retry_at_ms)
         })
+    }
+
+    pub fn wake_pending_strm_fact_rewrites_for_file(
+        &self,
+        file_id: LedgerId,
+    ) -> Result<usize, StoreError> {
+        let has_deferred: bool = self.with_library_read(|db| {
+            Ok(db.library.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM pending_strm_fact_rewrites
+                     WHERE file_id = ?1 AND next_retry_at_ms > 0
+                 )",
+                [file_id.to_string()],
+                |r| r.get(0),
+            )?)
+        })?;
+        if !has_deferred {
+            return Ok(0);
+        }
+        self.with_library_write(|db| db.wake_pending_strm_fact_rewrites_for_file(file_id))
     }
 
     pub fn complete_pending_strm_fact_rewrite(
@@ -168,26 +210,118 @@ impl LibraryConnection<'_> {
 
     pub fn defer_pending_strm_fact_rewrite(
         &self,
-        transition_id: &str,
-        expected_target_version: &FileVersion,
+        item: &PendingStrmFactRewrite,
         next_retry_at_ms: i64,
     ) -> Result<bool, StoreError> {
         let tx = crate::write_tx(self.library)?;
         let changed = tx.execute(
             "UPDATE pending_strm_fact_rewrites
-             SET next_retry_at_ms = ?4
-             WHERE transition_id = ?1
-               AND target_revision = ?2
-               AND target_source_version = ?3",
+             SET next_retry_at_ms = ?1
+             WHERE transition_id = ?2
+               AND target_revision = ?3
+               AND target_source_version = ?4
+               AND deletion_id IS ?5
+               AND next_retry_at_ms = ?6",
             params![
-                transition_id,
-                expected_target_version.revision,
-                expected_target_version.source_version,
                 next_retry_at_ms,
+                item.transition_id,
+                item.target_version.revision,
+                item.target_version.source_version,
+                item.deletion_id,
+                item.next_retry_at_ms,
             ],
         )?;
         tx.commit()?;
         Ok(changed > 0)
+    }
+
+    pub fn defer_offline_strm_fact_rewrite(
+        &self,
+        item: &PendingStrmFactRewrite,
+        next_retry_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        let changed = tx.execute(
+            "UPDATE pending_strm_fact_rewrites
+             SET next_retry_at_ms = ?1
+             WHERE transition_id = ?2
+               AND target_revision = ?3
+               AND target_source_version = ?4
+               AND deletion_id IS ?5
+               AND next_retry_at_ms = ?6
+               AND NOT EXISTS (
+                   SELECT 1 FROM library_files
+                   WHERE file_id = ?7 AND presence_state = 'present'
+               )",
+            params![
+                next_retry_at_ms,
+                item.transition_id,
+                item.target_version.revision,
+                item.target_version.source_version,
+                item.deletion_id,
+                item.next_retry_at_ms,
+                item.file_id.to_string(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    pub fn revoke_strm_fact_rewrite_deletion_and_defer(
+        &self,
+        item: &PendingStrmFactRewrite,
+        next_retry_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        let changed = tx.execute(
+            "UPDATE pending_strm_fact_rewrites
+             SET deletion_id = NULL, next_retry_at_ms = ?1
+             WHERE transition_id = ?2
+               AND target_revision = ?3
+               AND target_source_version = ?4
+               AND deletion_id IS ?5
+               AND next_retry_at_ms = ?6
+               AND NOT EXISTS (
+                   SELECT 1 FROM library_files
+                   WHERE file_id = ?7 AND presence_state = 'present'
+               )",
+            params![
+                next_retry_at_ms,
+                item.transition_id,
+                item.target_version.revision,
+                item.target_version.source_version,
+                item.deletion_id,
+                item.next_retry_at_ms,
+                item.file_id.to_string(),
+            ],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        if let Some(deletion_id) = item.deletion_id.as_deref() {
+            tx.execute(
+                "DELETE FROM pending_file_deletions WHERE deletion_id = ?1",
+                [deletion_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn wake_pending_strm_fact_rewrites_for_file(
+        &self,
+        file_id: LedgerId,
+    ) -> Result<usize, StoreError> {
+        let tx = crate::write_tx(self.library)?;
+        let changed = tx.execute(
+            "UPDATE pending_strm_fact_rewrites
+             SET next_retry_at_ms = 0
+             WHERE file_id = ?1 AND next_retry_at_ms > 0",
+            [file_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn complete_pending_strm_fact_rewrite(

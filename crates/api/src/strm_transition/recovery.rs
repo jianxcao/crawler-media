@@ -199,10 +199,46 @@ pub(super) fn settle_committed_transition(
 }
 
 const OFFLINE_REWRITE_RETRY_MS: i64 = 60_000;
+const FACT_REWRITE_PAGE_LIMIT: usize = 64;
 
 enum RewriteDisposition {
     Completed,
     Deferred,
+    AlreadySettled,
+}
+
+fn defer_current_rewrite(
+    state: &ApiState,
+    item: &PendingStrmFactRewrite,
+    now_ms: i64,
+) -> Result<(), store::StoreError> {
+    state
+        .store
+        .defer_pending_strm_fact_rewrite(item, now_ms.saturating_add(OFFLINE_REWRITE_RETRY_MS))?;
+    Ok(())
+}
+
+fn defer_offline_rewrite(
+    state: &ApiState,
+    item: &PendingStrmFactRewrite,
+    now_ms: i64,
+) -> Result<(), store::StoreError> {
+    state
+        .store
+        .defer_offline_strm_fact_rewrite(item, now_ms.saturating_add(OFFLINE_REWRITE_RETRY_MS))?;
+    Ok(())
+}
+
+fn revoke_deletion_and_defer(
+    state: &ApiState,
+    item: &PendingStrmFactRewrite,
+    now_ms: i64,
+) -> Result<(), store::StoreError> {
+    state.store.revoke_strm_fact_rewrite_deletion_and_defer(
+        item,
+        now_ms.saturating_add(OFFLINE_REWRITE_RETRY_MS),
+    )?;
+    Ok(())
 }
 
 fn process_one_fact_rewrite(
@@ -225,14 +261,17 @@ fn process_one_fact_rewrite(
     let old_reused = old_owner
         .as_ref()
         .is_some_and(|other| other.file.file_id != item.file_id);
-    let same_identity_target = cov.as_ref().is_some_and(|c| {
+    let same_path_media = cov.as_ref().is_some_and(|c| {
         c.file.media_id == item.media_id
-            && c.file.publication == FilePublication::Published
             && state
                 .store
                 .recorded_path_key(&c.file.path.to_string_lossy())
                 == strm_key
     });
+    let same_identity_target = same_path_media
+        && cov
+            .as_ref()
+            .is_some_and(|c| c.file.publication == FilePublication::Published);
     let is_present = cov
         .as_ref()
         .is_some_and(|c| c.file.presence == FilePresence::Present);
@@ -241,14 +280,14 @@ fn process_one_fact_rewrite(
             .as_ref()
             .is_some_and(|c| c.file.version == item.target_version);
 
-    if exact_version && !is_present && !old_reused {
-        // Target is only temporarily offline (Missing/Unknown) with the exact same
-        // identity and version: keep both the rewrite todo and the deletion gate.
-        state.store.defer_pending_strm_fact_rewrite(
-            &item.transition_id,
-            &item.target_version,
-            now_ms.saturating_add(OFFLINE_REWRITE_RETRY_MS),
-        )?;
+    if same_identity_target && !is_present && !old_reused {
+        if exact_version {
+            // Exact same version temporarily offline: keep deletion gate intact.
+            defer_offline_rewrite(state, item, now_ms)?;
+        } else {
+            // Target re-versioned before going offline: revoke stale deletion, keep rewrite.
+            revoke_deletion_and_defer(state, item, now_ms)?;
+        }
         return Ok(RewriteDisposition::Deferred);
     }
     if exact_version && is_present && !old_reused {
@@ -264,28 +303,37 @@ fn process_one_fact_rewrite(
         state
             .store
             .rewrite_fact_paths(item.media_id, &old_str, &strm_str)?;
+    } else if same_path_media && !old_reused {
+        // Target publication is temporarily incomplete: revoke stale deletion and wait.
+        revoke_deletion_and_defer(state, item, now_ms)?;
+        return Ok(RewriteDisposition::Deferred);
     } else {
-        // Target disappeared/changed media/re-versioned while offline or old_path was reused:
-        // never overwrite unrelated facts; revoke stale deletion and wait for path review.
+        // Target disappeared/changed media or old_path was reused: never overwrite
+        // unrelated facts; revoke stale deletion and wait for path review.
         state
             .store
             .revoke_strm_fact_rewrite_deletion_and_record_review(item)?;
         crate::subscribe_coverage_review::recover_sync(state, now_ms)?;
         if state.store.has_pending_path_registration_review(&old_str)? {
-            state.store.defer_pending_strm_fact_rewrite(
-                &item.transition_id,
-                &item.target_version,
-                now_ms.saturating_add(OFFLINE_REWRITE_RETRY_MS),
-            )?;
+            defer_current_rewrite(state, item, now_ms)?;
             return Ok(RewriteDisposition::Deferred);
         }
+        if !old_reused {
+            state
+                .store
+                .invalidate_unowned_strm_old_path_facts(item.media_id, &old_str, now_ms)?;
+        }
     }
-    state.store.complete_pending_strm_fact_rewrite(
+    let completed = state.store.complete_pending_strm_fact_rewrite(
         &item.transition_id,
         &item.target_version,
         item.deletion_id.as_deref(),
     )?;
-    Ok(RewriteDisposition::Completed)
+    Ok(if completed {
+        RewriteDisposition::Completed
+    } else {
+        RewriteDisposition::AlreadySettled
+    })
 }
 
 /// Drain durable Library-side `pending_strm_fact_rewrites` obligations by rewriting
@@ -293,21 +341,35 @@ fn process_one_fact_rewrite(
 /// completed Library record in a separate transaction.
 pub fn drain_strm_fact_rewrites(state: &ApiState) -> Result<usize, store::StoreError> {
     let now_ms = crate::job_loop::unix_now().saturating_mul(1_000);
-    let items = state
+    let mut items = state
         .store
-        .list_due_pending_strm_fact_rewrites(now_ms, 64)?;
+        .list_due_pending_strm_fact_rewrites(now_ms, FACT_REWRITE_PAGE_LIMIT + 1)?;
+    let has_more_due = items.len() > FACT_REWRITE_PAGE_LIMIT;
+    items.truncate(FACT_REWRITE_PAGE_LIMIT);
     let mut drained = 0;
     let mut first_err = None;
     for item in items {
         match process_one_fact_rewrite(state, &item, now_ms) {
             Ok(RewriteDisposition::Completed) => drained += 1,
-            Ok(RewriteDisposition::Deferred) => {}
+            Ok(RewriteDisposition::Deferred | RewriteDisposition::AlreadySettled) => {}
             Err(err) => {
                 tracing::warn!(
                     transition_id = %item.transition_id,
                     %err,
                     "STRM 订阅路径改写待办暂未完成，保留待重试"
                 );
+                if has_more_due
+                    && let Err(defer_err) = state.store.defer_failed_strm_rewrite(
+                        &item,
+                        now_ms.saturating_add(OFFLINE_REWRITE_RETRY_MS),
+                    )
+                {
+                    tracing::warn!(
+                        transition_id = %item.transition_id,
+                        error = %defer_err,
+                        "STRM 订阅路径改写失败延期写入失败，保留原错误"
+                    );
+                }
                 first_err.get_or_insert(err);
             }
         }
@@ -373,7 +435,7 @@ fn recover_committed(state: &ApiState, item: &PendingStrmTransition) {
         mtime_ns: item.old_mtime_ns,
     };
     let _ = cleanup_owned_temp(&item.temp_path, &staged);
-    if let Err(err) = settle_committed_transition(
+    match settle_committed_transition(
         state,
         false,
         &item.transition_id,
@@ -384,11 +446,20 @@ fn recover_committed(state: &ApiState, item: &PendingStrmTransition) {
         &item.strm_path,
         &staged,
     ) {
-        tracing::warn!(
-            transition_id = %item.transition_id,
-            %err,
-            "STRM committed 恢复未能确认终态"
-        );
+        Ok(_) => {}
+        Err(ReplaceWithStrmError::NotFound(_)) => {
+            tracing::debug!(
+                transition_id = %item.transition_id,
+                "STRM committed 恢复期间转换已被并发退役"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                transition_id = %item.transition_id,
+                %err,
+                "STRM committed 恢复未能确认终态"
+            );
+        }
     }
 }
 

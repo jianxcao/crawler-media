@@ -275,6 +275,60 @@ impl Store {
         })
     }
 
+    /// Remove stale `subscribe_facts` rows still pointing at an unowned old STRM
+    /// source path for `media_id`, enqueueing coverage rechecks for affected
+    /// completed non-wash-cut subscriptions in the same Subscribe transaction.
+    pub fn invalidate_unowned_strm_old_path_facts(
+        &self,
+        media_id: MediaId,
+        old_path: &str,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let old_key = self.recorded_path_key(old_path);
+        let media_str = media_id.to_string();
+        let has_stale: bool = self.with_read(Db::Subscribe, |subscribe| {
+            Ok(subscribe.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM subscribe_facts sf
+                     JOIN subscribes s ON s.id = sf.subscribe_id
+                     WHERE sf.path_key = ?1 AND s.media_id = ?2
+                 )",
+                params![old_key, media_str],
+                |row| row.get(0),
+            )?)
+        })?;
+        if !has_stale {
+            return Ok(0);
+        }
+        self.with_writer(Db::Subscribe, |subscribe| {
+            let tx = crate::write_tx(subscribe)?;
+            let affected: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT s.id
+                       FROM subscribe_facts sf
+                       JOIN subscribes s ON s.id = sf.subscribe_id
+                      WHERE sf.path_key = ?1 AND s.media_id = ?2",
+                )?;
+                let rows = stmt.query_map(params![old_key, media_str], |row| row.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let deleted = tx.execute(
+                "DELETE FROM subscribe_facts
+                  WHERE path_key = ?1
+                    AND subscribe_id IN (SELECT id FROM subscribes WHERE media_id = ?2)",
+                params![old_key, media_str],
+            )?;
+            if deleted > 0 {
+                for raw_id in affected {
+                    let sub_id: SubscribeId = raw_id.parse()?;
+                    finish_fact_delete_in_tx(&tx, sub_id, 1, now_ms)?;
+                }
+            }
+            tx.commit()?;
+            Ok(deleted)
+        })
+    }
+
     fn delete_exact_subscribe_facts(
         &self,
         subscribe_id: SubscribeId,

@@ -2208,10 +2208,12 @@ async fn review_68_offline_rewrite() {
     sub_db
         .execute(
             "INSERT INTO subscribes(id, user_id, media_id, coverage_kind, fetch_mode, filter_id, created_at, updated_at, jobs_sync_generation, lifecycle_epoch)
-             VALUES ('d4848a6b-42f8-4b43-8692-22fcd69621f2', ?1, ?2, 'work', 'auto', 'default', 100, 100, 'gen-c', 1)",
+             VALUES ('d4848a6b-42f8-4b43-8692-22fcd69621f2', ?1, ?2, 'movie', 'search', 'fc9851a3-a478-43cf-bb73-6b80072ab016', 100, 100, 'gen-c', 1)",
             params![user_id.to_string(), cov.file.media_id.to_string()],
         )
         .unwrap();
+    let sid = "d4848a6b-42f8-4b43-8692-22fcd69621f2".parse().unwrap();
+    assert!(store.get_subscribe(sid).unwrap().is_some());
     let mkv_str = mkv_path.to_string_lossy().into_owned();
     let mkv_key = store.recorded_path_key(&mkv_str);
     sub_db
@@ -2388,3 +2390,267 @@ async fn review_68_strm_controls() {
     assert_eq!(s2.list_pending_strm_fact_rewrites(100).unwrap().len(), 65);
     assert!(mkv2.exists() && target2.exists());
 }
+
+#[tokio::test]
+async fn review_f7_replay_before_confirmation() {
+    let fix = PresenceFixture::new();
+    let (fid, old, target) = committed_for_review(&fix);
+    let state = &fix.state;
+    let store = state.store();
+    let lib = fix.library_id.parse().unwrap();
+    let replay = current_req(
+        &fix,
+        lib,
+        "RecoverStaged/Movie.mkv",
+        STRM_URL.into(),
+        true,
+        None,
+    );
+    assert_eq!(replay.expected_file_id, fid);
+    let external = target.with_extension("external");
+    std::fs::write(&external, STRM_URL).unwrap();
+    std::fs::rename(&external, &target).unwrap();
+    let result = replace_with_strm(state, replay).await;
+    api::strm_transition::recover_pending_strm_transitions(state).unwrap();
+    let actual = store.file_coverage_by_id(fid).unwrap().unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), STRM_URL.as_bytes());
+    assert!(old.exists());
+    assert_eq!(actual.file.path, old);
+    assert!(
+        matches!(result, Err(ReplaceWithStrmError::Busy(_))),
+        "replay={result:?}, ledger={:?}",
+        actual.file.path
+    );
+}
+
+#[test]
+fn review_f7_failed_page() {
+    let fix = PresenceFixture::new();
+    let (fid, old, target) = committed_for_review(&fix);
+    let store = fix.state.store();
+    store
+        .confirm_committed_strm_transition("tx-staged-ctrl", true, false)
+        .unwrap();
+    let item = store
+        .list_pending_strm_fact_rewrites(1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(item.file_id, fid);
+    let db = Connection::open(store.data_dir().join("library.db")).unwrap();
+    for i in 0..64 {
+        db.execute(
+            "INSERT INTO pending_strm_fact_rewrites(transition_id, media_id, file_id,
+              target_revision, target_source_version, old_path, strm_path, created_at_ms)
+             VALUES (?1, ?2, ?3, 1, 'old', ?4, ?5, ?6)",
+            params![
+                format!("blocked-{i}"),
+                item.media_id.to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                format!("/old/{i}.mkv"),
+                format!("/new/{i}.strm"),
+                i
+            ],
+        )
+        .unwrap();
+    }
+    db.execute_batch(
+        "CREATE TRIGGER block_old BEFORE DELETE ON pending_strm_fact_rewrites
+         WHEN OLD.transition_id LIKE 'blocked-%'
+         BEGIN SELECT RAISE(ABORT, 'older task temporarily blocked'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let first = api::strm_transition::drain_strm_fact_rewrites(&fix.state).unwrap_err();
+    assert!(
+        first.to_string().contains("older task temporarily blocked"),
+        "{first}"
+    );
+    for _ in 0..2 {
+        let _ = api::strm_transition::drain_strm_fact_rewrites(&fix.state);
+    }
+    api::strm_transition::retry_queued_deletions_for_test(&fix.state).unwrap();
+    let remaining = store.list_pending_strm_fact_rewrites(100).unwrap();
+    assert!(target.is_file());
+    assert_eq!(
+        remaining
+            .iter()
+            .filter(|r| r.transition_id.starts_with("blocked-"))
+            .count(),
+        64
+    );
+    assert!(
+        !remaining.iter().any(|r| r.file_id == fid) && !old.exists(),
+        "remaining={}, old_exists={}",
+        remaining.len(),
+        old.exists()
+    );
+}
+
+#[tokio::test]
+async fn review_f7_changed_offline() {
+    let fix = PresenceFixture::new();
+    let (file_id, mkv_path, target) = committed_for_review(&fix);
+    let store = fix.state.store();
+    let cov = store.file_coverage_by_id(file_id).unwrap().unwrap();
+    let user_id = UserId::new();
+    store
+        .insert_user(&domain::User {
+            id: user_id,
+            login: format!("subc-{user_id}"),
+            enabled: true,
+            role: domain::UserRole::Member,
+        })
+        .unwrap();
+    let sub_db = Connection::open(store.data_dir().join("subscribe.db")).unwrap();
+    sub_db
+        .execute(
+            "INSERT INTO subscribes(id, user_id, media_id, coverage_kind, fetch_mode, filter_id, created_at, updated_at, jobs_sync_generation, lifecycle_epoch)
+             VALUES ('d4848a6b-42f8-4b43-8692-22fcd69621f2', ?1, ?2, 'movie', 'search', 'fc9851a3-a478-43cf-bb73-6b80072ab016', 100, 100, 'gen-c', 1)",
+            params![user_id.to_string(), cov.file.media_id.to_string()],
+        )
+        .unwrap();
+    let mkv_str = mkv_path.to_string_lossy().into_owned();
+    let mkv_key = store.recorded_path_key(&mkv_str);
+    sub_db
+        .execute(
+            "INSERT INTO subscribe_facts(subscribe_id, season, episode, score, path, path_key)
+             VALUES ('d4848a6b-42f8-4b43-8692-22fcd69621f2', -1, -1, 88, ?1, ?2)",
+            params![mkv_str, mkv_key],
+        )
+        .unwrap();
+    sub_db
+        .execute_batch(
+            "CREATE TRIGGER fail_fact_rewrite BEFORE UPDATE ON subscribe_facts
+             BEGIN SELECT RAISE(ABORT, 'subscribe busy'); END;",
+        )
+        .unwrap();
+    drop(sub_db);
+
+    assert!(api::strm_transition::recover_pending_strm_transitions(&fix.state).is_err());
+    assert_eq!(store.list_pending_strm_fact_rewrites(10).unwrap().len(), 1);
+    api::strm_transition::retry_queued_deletions_for_test(&fix.state).unwrap();
+    assert!(target.is_file());
+    let lookup = store
+        .resolve_strm_transition_target(cov.file.library_id, None, "RecoverStaged/Movie.strm")
+        .unwrap();
+    let scope = store::library_write::WriteScope {
+        library_id: cov.file.library_id,
+        config_revision: lookup.config_revision,
+    };
+    std::fs::write(
+        &target,
+        b"https://example.invalid/revised-playback-location",
+    )
+    .unwrap();
+    let obs = library::observe_source(&target).unwrap();
+    let version = store
+        .replace_file_source(&scope, file_id, &cov.file.version, &obs, 5000)
+        .unwrap();
+    assert_ne!(version, cov.file.version);
+    let cov = store.file_coverage_by_id(file_id).unwrap().unwrap();
+    let sid = "d4848a6b-42f8-4b43-8692-22fcd69621f2".parse().unwrap();
+    assert!(store.get_subscribe(sid).unwrap().is_some());
+    let offline = target.with_extension("offline");
+    std::fs::rename(&target, &offline).unwrap();
+    let result = store
+        .apply_ledger_presence(
+            &[store::LedgerPresenceObservation {
+                observed_source: None,
+                path_key: cov.path_key.clone(),
+                file: cov.clone(),
+                missing_at: None,
+                presence: domain::FilePresence::Missing,
+            }],
+            store::LedgerPresenceMode::Verify,
+            9000,
+        )
+        .unwrap();
+    assert_eq!(result.missing, 1);
+    let sub_db = Connection::open(store.data_dir().join("subscribe.db")).unwrap();
+    sub_db
+        .execute_batch("DROP TRIGGER fail_fact_rewrite")
+        .unwrap();
+    api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    let pending_offline = store.list_pending_strm_fact_rewrites(10).unwrap().len();
+    std::fs::rename(&offline, &target).unwrap();
+    assert!(
+        store
+            .clear_ledger_missing(&target.to_string_lossy())
+            .unwrap()
+    );
+    let restored = store.file_coverage_by_id(file_id).unwrap().unwrap();
+    assert_eq!(restored.file.version, cov.file.version);
+    assert_eq!(restored.file.presence, domain::FilePresence::Present);
+    for _ in 0..2 {
+        api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    }
+    let (actual, score): (String, i64) = sub_db.query_row(
+        "SELECT path, score FROM subscribe_facts WHERE subscribe_id='d4848a6b-42f8-4b43-8692-22fcd69621f2'",
+        [], |r| Ok((r.get(0)?, r.get(1)?))
+    ).unwrap();
+    assert_eq!(score, 88);
+    assert_eq!(
+        actual,
+        target.to_string_lossy(),
+        "pending_offline={pending_offline}"
+    );
+}
+
+#[test]
+fn review_f7_detached_owner() {
+    let fix = PresenceFixture::new();
+    let (fid, old, target) = committed_for_review(&fix);
+    let store = fix.state.store();
+    store.delete_ledger_path(&target.to_string_lossy()).unwrap();
+    assert!(store.file_coverage_by_id(fid).unwrap().is_none());
+    for _ in 0..2 {
+        api::strm_transition::recover_pending_strm_transitions(&fix.state).unwrap();
+    }
+    api::strm_transition::retry_queued_deletions_for_test(&fix.state).unwrap();
+    assert!(old.exists() && target.exists());
+    assert!(store.file_coverage_by_id(fid).unwrap().is_none());
+    assert!(
+        store.list_pending_strm_transitions().unwrap().is_empty(),
+        "unowned committed intent still retried after removal"
+    );
+}
+
+#[tokio::test]
+async fn review_f7_confirmed_control() {
+    let fix = PresenceFixture::new();
+    let (fid, _, target) = committed_for_review(&fix);
+    let state = &fix.state;
+    api::strm_transition::recover_pending_strm_transitions(state).unwrap();
+    assert!(
+        state
+            .store()
+            .list_pending_strm_transitions()
+            .unwrap()
+            .is_empty()
+    );
+    let lib = fix.library_id.parse().unwrap();
+    let replay = current_req(
+        &fix,
+        lib,
+        "RecoverStaged/Movie.mkv",
+        STRM_URL.into(),
+        true,
+        None,
+    );
+    let result = replace_with_strm(state, replay).await;
+    assert!(matches!(result, Ok(ReplaceWithStrmOutcome::Duplicate {file_id}) if file_id == fid));
+    assert_eq!(
+        state
+            .store()
+            .file_coverage_by_id(fid)
+            .unwrap()
+            .unwrap()
+            .file
+            .path,
+        target
+    );
+}
+
+#[path = "strm_transition/f7_controls.rs"]
+mod f7_controls;

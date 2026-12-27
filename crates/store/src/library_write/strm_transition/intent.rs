@@ -29,7 +29,7 @@ impl PendingStrmPhase {
         }
     }
 
-    fn from_db(raw: &str) -> rusqlite::Result<Self> {
+    pub(super) fn from_db(raw: &str) -> rusqlite::Result<Self> {
         match raw {
             "staged" => Ok(Self::Staged),
             "committed" => Ok(Self::Committed),

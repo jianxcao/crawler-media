@@ -2867,3 +2867,6 @@ async fn review_fcd_proxy_conflicting_action_id_interleave() {
     );
     env.state.plugins().process_supervisor().stop_all().await;
 }
+
+#[path = "process_plugin_proxy/f7_replay.rs"]
+mod f7_replay;

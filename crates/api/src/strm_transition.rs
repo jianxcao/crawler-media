@@ -13,6 +13,7 @@ use store::library_write::RegisterPendingStrmTransition;
 
 mod ownership;
 mod recovery;
+mod replay;
 mod staged_file;
 
 pub(crate) use ownership::TransitionOwners;
@@ -24,7 +25,7 @@ use staged_file::{
 };
 
 use crate::http::file_delete::transfer_claim;
-use crate::http::store_wait::{store_read, store_write};
+use crate::http::store_wait::store_write;
 use crate::management::ApiState;
 
 const MAX_STRM_URL_BYTES: usize = 8192;
@@ -333,9 +334,9 @@ async fn replace_with_strm_inner(
         .acquire_library_work(&req.library_id.to_string())
         .map_err(|e| ReplaceWithStrmError::Conflict(e.to_string()))?;
 
-    let lookup = load_transition_lookup(state, &req).await?;
+    let lookup = replay::load_transition_lookup(state, &req).await?;
     if lookup.is_strm {
-        return check_duplicate_strm(state, &lookup, &req).await;
+        return replay::check_duplicate_strm(state, lookup, &req).await;
     }
     if lookup.file.file_id != req.expected_file_id || lookup.file.version != req.expected_version {
         return Err(ReplaceWithStrmError::Conflict(format!(
@@ -347,6 +348,11 @@ async fn replace_with_strm_inner(
             lookup.file.version.revision,
             lookup.file.version.source_version,
         )));
+    }
+    if lookup.pending_phase.is_some() {
+        return Err(ReplaceWithStrmError::Busy(
+            "STRM transition is awaiting confirmation".into(),
+        ));
     }
 
     let transition_id = uuid::Uuid::new_v4().to_string();
@@ -412,63 +418,6 @@ async fn replace_with_strm_inner(
         strm_path,
         deferred_local_deletion: result.deferred_local_deletion,
     })
-}
-
-async fn load_transition_lookup(
-    state: &ApiState,
-    req: &ReplaceWithStrmRequest,
-) -> Result<store::library_write::StrmTransitionLookup, ReplaceWithStrmError> {
-    let lib_id = req.library_id;
-    let root_id = req.root_id.clone();
-    let rel = req.relative_path.clone();
-    store_read(state, &[store::Db::Library], move |store| {
-        store.resolve_strm_transition_target(lib_id, root_id.as_deref(), &rel)
-    })
-    .await
-    .map_err(|e| ReplaceWithStrmError::Busy(e.to_string()))?
-    .map_err(map_store_error)
-}
-
-async fn check_duplicate_strm(
-    state: &ApiState,
-    lookup: &store::library_write::StrmTransitionLookup,
-    req: &ReplaceWithStrmRequest,
-) -> Result<ReplaceWithStrmOutcome, ReplaceWithStrmError> {
-    if lookup.file.file_id != req.expected_file_id
-        || lookup.strm_from_revision != Some(req.expected_version.revision)
-        || lookup.strm_from_source_version.as_deref()
-            != Some(req.expected_version.source_version.as_str())
-    {
-        return Err(ReplaceWithStrmError::Conflict(
-            "target .strm does not match expected source file identity/version".into(),
-        ));
-    }
-    let existing_path = lookup.file.path.clone();
-    let existing_url = tokio::task::spawn_blocking(move || library::read_strm_url(&existing_path))
-        .await
-        .map_err(|e| ReplaceWithStrmError::Io(e.to_string()))?;
-    let requested_playable = marker::target::parse_strm_url(req.strm_url.as_bytes());
-    if let (Some(existing), Some(requested)) =
-        (existing_url.as_deref(), requested_playable.as_deref())
-        && library::strm_urls_equivalent(existing, requested)
-    {
-        let drain_state = state.clone();
-        match tokio::task::spawn_blocking(move || drain_strm_fact_rewrites(&drain_state)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "STRM Duplicate 重放时补写 subscribe_facts 未完成");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "STRM Duplicate 重放时补写 subscribe_facts 任务中断");
-            }
-        }
-        return Ok(ReplaceWithStrmOutcome::Duplicate {
-            file_id: lookup.file.file_id,
-        });
-    }
-    Err(ReplaceWithStrmError::Conflict(
-        "target is already a .strm file with a different URL".into(),
-    ))
 }
 
 async fn stage_temp_on_disk(
